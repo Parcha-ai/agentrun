@@ -157,6 +157,23 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
+/** A bridge gives the CLI both streams together. Mask each on its own (stderr may interrupt a split value on
+ *  stdout), and in the order the CLI sees them (the command can write a value partly on each). */
+export function commandMask(values: () => readonly string[]): (data: Buffer, stream: "stdout" | "stderr") => Buffer {
+  const merged = byteMask(values);
+  const separate = { stdout: byteMask(values), stderr: byteMask(values) };
+  return (data, stream) => {
+    if (!values().length) return data;
+    const together = merged(data);
+    const alone = separate[stream](data);
+    if (alone === data) return together;
+    if (together === data) return alone;
+    // Both masks changed bytes. Combine their marks without changing the original buffer.
+    for (let i = 0; i < data.length; i++) if (alone[i] !== data[i]) together[i] = alone[i]!;
+    return together;
+  };
+}
+
 /** `text` with each whole occurrence of each of `forms` put as `*`s. */
 function masked(text: string, forms: readonly string[]): string {
   const marks = new Set<number>();

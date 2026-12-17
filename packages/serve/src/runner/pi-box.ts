@@ -141,7 +141,7 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
 
 /** A shell command (pi's bash, a person's `!command`) in `cwd`, its stdout and stderr to `onData` as they come; its exit
  *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
-export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
-  const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
+export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer, stream: "stdout" | "stderr") => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
+  const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`), stream);
+  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: (data) => onData(data, "stdout"), onStderr: (data) => onData(data, "stderr"), onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
 }

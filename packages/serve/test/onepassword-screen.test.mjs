@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { byteMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+import { byteMask, commandMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
 
 const made = () => `tok_${randomBytes(12).toString("hex")}`;
 const stars = (text) => "*".repeat(text.length);
@@ -67,6 +67,23 @@ test("a command's output as bytes: a value's UTF-8 bytes put as *s, other bytes 
   assert.equal(shown.toString("utf8"), `été ${"*".repeat(Buffer.byteLength(value))} \u{1F600}`);
   const binary = Buffer.from([0, 255, 128, 10, 27, 91]);
   assert.equal(byteMask(() => [value])(binary), binary, "the same buffer, when nothing is cut");
+});
+
+test("a command masks both a value divided between streams and a split value interrupted by the other stream", () => {
+  const a = made();
+  const b = made();
+  const mask = commandMask(() => [a, b]);
+  const split = 12;
+  const send = (text, stream) => {
+    const bytes = Buffer.from(text);
+    const out = mask(bytes, stream);
+    assert.equal(bytes.toString(), text, "the input buffer is still the sandbox's");
+    return out.toString();
+  };
+  assert.equal(send(a.slice(0, split), "stdout") + send(a.slice(split), "stderr"), stars(a));
+  assert.equal(send(b.slice(0, split), "stderr"), stars(b.slice(0, split)));
+  assert.equal(send("progress", "stdout"), "progress");
+  assert.equal(send(b.slice(split) + a, "stderr"), stars(b.slice(split)) + stars(a));
 });
 
 test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {

@@ -115,6 +115,152 @@ const GRANTS = [
   { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
 ];
 
+test("the connection stays out of a default pane, including commands that request a named key", async (t) => {
+  const { fx, secrets, carried } = await paneKeys(t, GRANTS);
+  const { sh } = await bridged(t, secrets);
+  for (const prefix of ["", "agentrun-secret exec --keys GH_TOKEN -- "]) {
+    assert.deepEqual(await sh(prefix + "printenv OP_SERVICE_ACCOUNT_TOKEN"), { code: 1, out: "" });
+  }
+  assert.ok(!carried.includes(fx.token));
+  assert.ok(!secrets.shown().includes(fx.token));
+});
+
+test("opted-in pi, Claude and bash commands get the connection only in env, masked before dispatch and through split output", async (t) => {
+  const end = new AbortController();
+  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS, [], { tokenInBox: end.signal });
+  const starts = [];
+  const { sh, call } = await bridged(t, secrets, (client) => ({
+    ...client,
+    call(method, params) {
+      if (method === "process.start") {
+        const { env, ...rest } = params;
+        starts.push({ env, rest, protected: carried.includes(fx.token) && secrets.shown().includes(fx.token) });
+      }
+      return client.call(method, params);
+    },
+  }));
+  const stars = "*".repeat(fx.token.length);
+  const print = "printenv OP_SERVICE_ACCOUNT_TOKEN";
+  assert.deepEqual(await sh(print), { code: 0, out: stars + "\n" });
+  assert.deepEqual(await sh(claudeWrapped(print + " >&2")), { code: 0, out: stars + "\n" });
+  const split = await call("/exec", { command: 'printf %s "${OP_SERVICE_ACCOUNT_TOKEN:0:12}"; sleep 0.3; printf %s "${OP_SERVICE_ACCOUNT_TOKEN:12}"' });
+  assert.ok(split.output.length >= 2);
+  assert.equal(Buffer.concat(split.output).toString(), stars);
+  const both = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv OP_SERVICE_ACCOUNT_TOKEN GH_TOKEN");
+  assert.deepEqual(both, { code: 0, out: stars + "\n" + "*".repeat(fx.values.github.length) + "\n" });
+  assert.equal(starts.length, 4);
+  for (const start of starts) {
+    assert.equal(start.env.OP_SERVICE_ACCOUNT_TOKEN, fx.token);
+    assert.ok(start.protected);
+    assert.ok(!JSON.stringify(start.rest).includes(fx.token));
+  }
+  assert.deepEqual(audit.filter((line) => line.name === "OP_SERVICE_ACCOUNT_TOKEN"),
+    [{ name: "OP_SERVICE_ACCOUNT_TOKEN", to: "pane", source: "1password", outcome: "granted" }]);
+  assert.ok(!JSON.stringify(audit).includes(fx.token));
+  assert.equal((await sh("agentrun-secret exec --keys NOT_GRANTED -- true")).code, 2);
+  end.abort();
+  assert.equal((await sh(print)).code, 2);
+  assert.equal(starts.length, 4, "a refused grant and an ended pane send no command");
+});
+
+test("a bridge masks the token across interleaved stdout and stderr, and in sandbox failures", async (t) => {
+  const { secrets, fx } = await paneKeys(t, [], [], { tokenInBox: new AbortController().signal });
+  const stars = "*".repeat(fx.token.length);
+  let failed = false;
+  const { call } = await bridged(t, secrets, () => ({
+    async call(method, params) {
+      if (method === "process.start") {
+        if (failed) return { ok: false, error: { message: `start refused ${params.env.OP_SERVICE_ACCOUNT_TOKEN}` } };
+        return { ok: true, value: { id: "job" } };
+      }
+      if (method === "process.read") {
+        // The two streams are drained concurrently. stderr answers between stdout's first and second reads.
+        const part = params.stream === "stderr" ? "note" : params.offset ? fx.token.slice(12) : fx.token.slice(0, 12);
+        return { ok: true, value: { data: Buffer.from(part).toString("base64"), nextOffset: params.offset + part.length, exited: params.stream === "stderr" || params.offset > 0 } };
+      }
+      assert.equal(method, "process.wait");
+      return { ok: true, value: { exitCode: 0, running: false } };
+    },
+  }));
+  const { output } = await call("/exec", { command: "true" });
+  assert.equal(Buffer.concat(output).toString(), stars.slice(0, 12) + "note" + stars.slice(12));
+  failed = true;
+  await assert.rejects(call("/exec", { command: "true" }), { message: `the sandbox's process.start: start refused ${stars}` });
+});
+
+test("the runner rechecks its connection at each command, keeps masking rotated tokens, and stops at lease release", async (t) => {
+  const before = randomBytes(34).toString("hex");
+  const after = randomBytes(30).toString("hex");
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: before };
+  const lease = new VaultLease({ env, store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined });
+  const { secrets } = await paneKeys(t, [], [], { lease: () => lease, tokenInBox: new AbortController().signal });
+  const { sh } = await bridged(t, secrets);
+  const command = "printenv OP_SERVICE_ACCOUNT_TOKEN";
+  assert.equal((await sh(command)).out, "*".repeat(before.length) + "\n");
+  delete env.OP_SERVICE_ACCOUNT_TOKEN;
+  assert.equal((await sh(command)).code, 2);
+  env.OP_SERVICE_ACCOUNT_TOKEN = after;
+  assert.equal((await sh(command)).out, "*".repeat(after.length) + "\n");
+  assert.deepEqual(new Set(secrets.shown()), new Set([before, after]));
+  lease.drop();
+  assert.equal((await sh(command)).code, 2);
+});
+
+test("a connection read that finishes after pane or claim release can no longer dispatch a command", async (t) => {
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  for (const release of ["pane", "claim"]) {
+    const end = new AbortController();
+    const started = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const sealKey = randomBytes(32);
+    const store = { sealedKeys: {
+      get: async () => { started.resolve(); return answer.promise; },
+      put: async (_name, sealed) => answer.resolve(sealed),
+    } };
+    const lease = new VaultLease({ env: {}, store, sealKey });
+    const { secrets, fx, carried } = await paneKeys(t, [], [], { lease: () => lease, tokenInBox: end.signal });
+    const { sh, made } = await bridged(t, secrets);
+    const pending = sh("true");
+    await started.promise;
+    if (release === "pane") end.abort();
+    else lease.drop();
+    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+    assert.equal((await pending).code, 2);
+    assert.deepEqual(carried, []);
+    assert.equal(made(), 0);
+  }
+});
+
+test("a connection withdrawn while named keys resolve leaves no grant on the timeline for an unsent command", async (t) => {
+  const env = {};
+  const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], {
+    lease: () => lease, tokenInBox: new AbortController().signal,
+    carry: () => { delete env.OP_SERVICE_ACCOUNT_TOKEN; },
+  });
+  env.OP_SERVICE_ACCOUNT_TOKEN = fx.token;
+  const lease = new VaultLease({ env, store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, maker: fakeMaker(fx.path) });
+  const { sh, made } = await bridged(t, secrets);
+  assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN -- true")).code, 2);
+  assert.equal(made(), 0);
+  assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["GH_TOKEN", "refused"], ["OP_SERVICE_ACCOUNT_TOKEN", "refused"]]);
+});
+
+test("a missing, unreadable or unmaskable connection refuses commands without repeating the storage error", async (t) => {
+  const detail = "fixture-private-storage-message";
+  const store = { sealedKeys: { get: async () => { throw new Error(detail); } } };
+  for (const value of [undefined, "x", "fixture\nvalue"]) {
+    const lease = new VaultLease({ env: { OP_SERVICE_ACCOUNT_TOKEN: value }, store, sealKey: undefined });
+    const { secrets, carried } = await paneKeys(t, [], [], { lease: () => lease, tokenInBox: new AbortController().signal });
+    const { sh, made } = await bridged(t, secrets);
+    const { code, out } = await sh("true");
+    assert.equal(code, 2);
+    assert.match(out, /1Password refused OP_SERVICE_ACCOUNT_TOKEN/);
+    assert.ok(!out.includes(detail));
+    assert.equal(made(), 0);
+    assert.deepEqual(carried, []);
+  }
+});
+
 test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
   const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
   const { sh, root } = await bridged(t, secrets);
@@ -208,6 +354,8 @@ test("a file read to be shown is cut; one read to be written back (an edit's) is
   assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf \"token=%s\\nmode=old\\n\" \"$GH_TOKEN\" > app.env'")).code, 0);
   const read = async (body) => Buffer.concat((await call("/read", body)).output).toString("utf8");
   assert.equal(await read({ path: "/workspace/app.env", shown: true }), `token=${"*".repeat(value.length)}\nmode=old\n`, "pi's read: cut");
+  const probe = await call("/probe", { path: "/workspace/app.env" });
+  assert.equal(Buffer.from(probe.done.head, "base64").toString(), `token=${"*".repeat(value.length)}\nmode=old\n`);
   // An edit: read whole, change one line, write back.
   const whole = await read({ path: "/workspace/app.env" });
   assert.equal(whole, `token=${value}\nmode=old\n`, "an edit's read: as it is");

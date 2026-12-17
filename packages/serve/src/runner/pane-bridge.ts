@@ -21,7 +21,7 @@ import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
-import { byteMask } from "../onepassword/screen-mask.js";
+import { byteMask, commandMask, streamMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
 import type { CommandEnv } from "./operator-github.js";
 
@@ -93,17 +93,17 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
   // the bytes as they are: a cut there would write the *s over the key.
   const secrets = opts.secrets;
   const github = opts.github;
-  const cut = (output: (data: Buffer) => void) => {
-    if (!secrets && !github) return output;
-    const mask = byteMask(() => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])]);
-    return (data: Buffer) => output(mask(data));
-  };
+  const values = () => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])];
+  const shown = (text: string) => streamMask(values)(text);
   const operations: Record<string, Operation> = {
     "/probe": (body, _output, signal) => inBox(async (client) => {
       const got = await boxProbe(client, pathOf(body), signal);
-      return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
+      return { readable: got.readable, writable: got.writable, head: byteMask(values)(got.head).toString("base64") };
     }),
-    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), body.shown === true ? cut(output) : output, signal)),
+    "/read": (body, output, signal) => {
+      const mask = byteMask(values);
+      return inBox((client) => boxRead(client, pathOf(body), body.shown === true ? (data) => output(mask(data)) : output, signal));
+    },
     "/write": (body, _output, signal) => inBox(async (client) => {
       if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
       await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
@@ -113,12 +113,15 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
       // A command that asks for keys gets them in its own process's environment in the sandbox, and the shell function
       // that runs it: resolved here, on the runner, before the sandbox is asked anything. A refusal runs nothing.
-      const asked = await secretExec(body.command, opts.secrets);
-      if (asked && "refused" in asked) return (output(Buffer.from(`${asked.refused}\n`)), { exitCode: 2 });
+      const active = secrets?.tokenInBox ? AbortSignal.any([signal, secrets.tokenInBox]) : signal;
+      const asked = await secretExec(body.command, secrets, active);
+      if (asked && "refused" in asked) return (output(Buffer.from(`${shown(asked.refused)}\n`)), { exitCode: 2 });
       const command = (asked?.prelude ?? "") + (opts.command ? opts.command(body.command) : body.command);
       // The run's operator GitHub token, when it has one, in this command's environment alone (operator-github.ts).
       const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+      const mask = commandMask(values);
+      const emit = (data: Buffer, stream: "stdout" | "stderr") => output(mask(data, stream));
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, emit, active, env) }));
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).
@@ -128,7 +131,7 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     const operation = operations[req.url ?? ""];
     if (!operation) return void res.writeHead(404).end();
     // Whatever it throws ends this request alone, never the runner.
-    return void bridgeRequest(req, res, operation).catch(() => res.destroy());
+    return void bridgeRequest(req, res, operation, shown).catch(() => res.destroy());
   });
   await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, LOOPBACK, () => resolve()));
   const url = `http://${LOOPBACK}:${(bridge.address() as AddressInfo).port}`;
@@ -146,7 +149,7 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
 /** One call of the bridge's: the request's JSON body, its answer streamed back as JSON lines (`{output}`, base64 bytes as
  *  they come, then `{done}` or `{failed, code?}`, a file's failure keeping Node's code), the sandbox busy and the pane in
  *  use until it ends; a client gone aborts it. */
-async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: Operation): Promise<void> {
+async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: Operation, shown: (text: string) => string): Promise<void> {
   // The body's bytes whole before they are decoded, so a character split between two pieces stays itself. A client gone
   // before its body ends (a cancelled call, the bridge closed) ends the request here.
   const pieces: Buffer[] = [];
@@ -173,7 +176,7 @@ async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: Ope
     send({ done: (await run(body, (data) => send({ output: data.toString("base64") }), aborted.signal)) ?? {} });
   } catch (error) {
     const code = (error as { code?: unknown })?.code;
-    send({ failed: (error as Error)?.message ?? String(error), ...(typeof code === "string" ? { code } : {}) });
+    send({ failed: shown((error as Error)?.message ?? String(error)), ...(typeof code === "string" ? { code: shown(code) } : {}) });
   }
   res.end();
 }
