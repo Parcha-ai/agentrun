@@ -5,6 +5,7 @@
 // a client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long
 // work is another entry of the kinds tasksExtension is given, with its own prefix: mcp.ts gives it the computer tools'
 // (`start:` for a pending start and `exec:` for a background command, mcp-computers.ts).
+import { createHash } from "node:crypto";
 import type { Extension, Failure } from "./mcp.js";
 import type { Context } from "./mcp-tool.js";
 import { sentence } from "./errors.js";
@@ -145,26 +146,29 @@ const RUNS: TaskKind = {
         return runTask(run, "working");
     }
   },
-  // Only the outstanding question's key is taken, accepted with an answer: it is sent as the answer to that question
-  // alone (question_asked_at), so it never lands as a steer or a follow-up, and a question is answered once. Any other
-  // key (an approval's, a spend cap's or a hand-back's, which a person settles on the run's page; one answered or never
-  // asked) is ignored, and so is a declined or cancelled form, which leaves the question waiting.
+  // A retry may arrive after the run has moved on. Resolve the submitted form by
+  // its original timestamp, even if the current run no longer shows that question.
   async update(id, responses, context) {
     const { run } = await readRun(id, context);
     const pending = isObject(run.pending) ? run.pending : undefined;
-    if (pending?.kind !== "question") return;
-    const key = questionKey(pending);
+    const keys = Object.keys(responses).filter((name) => name.startsWith("question:"));
+    const current = pending?.kind === "question" ? questionKey(pending) : undefined;
+    const key = current && responses[current] ? current : keys.length === 1 ? keys[0] : undefined;
+    if (!key) return;
     const response = responses[key];
     if (!isObject(response) || response.action !== "accept") return;
     const answer = isObject(response.content) ? response.content.answer : undefined;
     if (typeof answer !== "string" || !answer) throw new TaskError(INVALID_PARAMS, `inputResponses["${key}"] accepts with content.answer, a non-empty string`);
-    const sent = await context.call({ method: "POST", path: `${runPath(id)}/messages`, body: { content: answer, question_asked_at: String(pending.asked_at) } });
+    const asked = key.slice("question:".length);
+    const digest = createHash("sha256").update(JSON.stringify([id, asked, answer])).digest("hex");
+    const sent = await context.call({
+      method: "POST", path: `${runPath(id)}/messages`,
+      headers: { "idempotency-key": `mcp-answer-${digest}` },
+      body: { content: answer, question_asked_at: asked },
+    });
     if (sent.status === 404) throw notFound(`run:${id}`);
     if (sent.status < 400) return;
     const refusal = refusalOf(sent.bytes);
-    // The question is no longer the one the run waits on (answered meanwhile, here or on its page): the key is not
-    // outstanding, so the response is ignored. Every other refusal is the caller's to see.
-    if (sent.status === 412 && refusal.details?.reason === "question_not_pending") return;
     throw refused(sent.status, refusal, "the answer was not sent");
   },
   // The run's cancel route. A run that already ended is acknowledged as it is (the route's 202 already_terminal: the

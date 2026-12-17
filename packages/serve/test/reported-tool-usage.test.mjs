@@ -95,16 +95,18 @@ for (const [scenario, childUsd, expected] of [
   await wrong.amend(key, () => 1.5);
   const records = await sessions.read(TOOL_SESSION);
   if (twice) {
-    // A different source acknowledges the same destination and amount.
+    // A different source acknowledges the same destination and amount: refused too, so nothing is booked on it.
     await ledger.over({ ...paid, amend: (_, price) => price(undefined, other) }).amend(sources[1], () => 1.5);
-    records.push({ kind: "runner.charge", data: { turn: 2, key: other, usd: 1.5 } });
   }
   assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, scenario === "agree" ? 0 : sources.length);
-  assert.equal(await ledger.spentUsd(), 3 * sources.length + (redirected ? 4 : 0), "the runner still counts the rated figure");
+  // A redirected source stays at its hold (2, rated 4), as the run's cap keeps it: the child booked nothing on the other receipt.
+  assert.equal(await ledger.spentUsd(), (redirected ? 4 : 3) * sources.length + (redirected ? 4 : 0), "the runner counts the rated figure, a redirected source at its hold");
   if (independent) {
     // A second, independent report on the destination receipt must survive
     // removal of the misdirected charge, even if the original fold hid it.
-    const index = scenario.includes("earlier") ? records.findIndex((row) => row.kind === "runner.charge") : records.length;
+    // The child books nothing on a redirect now, so "earlier" puts it ahead of the run's last record.
+    const first = records.findIndex((row) => row.kind === "runner.charge");
+    const index = scenario.includes("earlier") ? (first < 0 ? records.length - 1 : first) : records.length;
     records.splice(index, 0, { kind: "runner.charge", data: { turn: 2, key: other, usd: 0.4 } });
   }
   const journal = store.journal(claim);
@@ -145,16 +147,17 @@ for (const [scenario, childUsd, expected] of [
   if (scenario === "agree") assert.equal(before.mismatches, undefined);
   else {
     const observed = digest(redirected ? other : key);
-    assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5,
-      ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) })));
+    // A redirect is refused before the child names its amount, so its record keeps the runner's amount alone.
+    assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5, ...(redirected ? { refused: true } : {}) })));
   }
 });
 
 // A fal job charged at its quote keeps a priced receipt (its ceiling, the charge). Another receipt's report never lands on
 // it: the runner commits nothing for the source and refuses the delivery, so the child's ledger writes nothing on the job
 // either (charge_misdirected). The run's cap and the runner's ledger then count what main counts, where the job had no
-// receipt: the job at its charge (or its own lower report), the source at its hold. The child here books its own figure,
-// as in the rows above. An unknown destination keeps the mismatch above, at main's figures.
+// receipt: the job at its charge (or its own lower report), the source at its hold. A destination the runner holds no
+// priced receipt for (unknown to it, or the job once lowered) is refused the same way: the runner keeps the mismatch record
+// usage reads, commits nothing, and the run's cap and its ledger both count the source at its hold.
 const B = "priced-receipt";
 const C = "unknown-receipt";
 for (const [scenario, o, want] of [
@@ -165,11 +168,11 @@ for (const [scenario, o, want] of [
   ["the child acknowledges the source's report on it, writing nothing", { ackOn: B, child: 1.5 }, { cap: 4, runner: 4, fal: 2, misdirected: 1 }],
   ["redirect onto it, then its own report 0.5", { to: B, child: 1.5, ownAfter: 0.5 }, { cap: 2.5, runner: 2.5, fal: 0.5, misdirected: 1 }],
   ["its own report 0.5, then a redirect onto it", { to: B, child: 1.5, ownBefore: 0.5 }, { cap: 2.5, runner: 2.5, fal: 0.5, misdirected: 0 }],
-  // Once lowered, the job keeps no receipt the runner holds: an acknowledgement naming it is the mismatch above, whose
-  // split (the source at its hold in the cap, at the runner's report in its ledger) main has for the same acknowledgement.
-  ["its own report 0.5, then the child acknowledges the source's report on it", { ackOn: B, child: 1.5, ownBefore: 0.5 }, { cap: 2.5, runner: 2, fal: 0.5, misdirected: 0 }],
-  // Main's figures for an unknown destination, unchanged here.
-  ["source held 1, report 0.9: redirect onto an unknown receipt, child 0.9", { to: C, child: 0.9, hold: 1, report: 0.9 }, { cap: 3.9, runner: 4.9, fal: 2, misdirected: 0 }],
+  // Once lowered, the job keeps no receipt the runner holds: an acknowledgement naming it is refused as an unknown
+  // receipt's, so the source stays at its hold on both sides (main: 4 / 3.5).
+  ["its own report 0.5, then the child acknowledges the source's report on it", { ackOn: B, child: 1.5, ownBefore: 0.5 }, { cap: 2.5, runner: 2.5, fal: 0.5, misdirected: 0 }],
+  // An unknown destination: the source at its hold on both sides (main: 3.9 / 4.9).
+  ["source held 1, report 0.9: redirect onto an unknown receipt, child 0.9", { to: C, child: 0.9, hold: 1, report: 0.9 }, { cap: 5, runner: 5, fal: 2, misdirected: 0 }],
 ]) test(`a priced fal job and another receipt's report: ${scenario}`, async (t) => {
   const { store } = await storeOn(t);
   await queued(store);
@@ -210,4 +213,60 @@ for (const [scenario, o, want] of [
   const { lines } = await runUsageOverStore(store, runId);
   const fal = lines.find((line) => line.charged_by === "fal");
   assert.deepEqual([fal.usd, fal.billable, fal.absorbed], [want.fal, true, undefined], "the job at its charge or its own report");
+});
+
+// A fal job held at an estimate and cut on a lost claim is booked at that hold (its turn's bookedUsd) with a receipt that
+// may lower it once. When the runner's report for it lands on another receipt (charge_misdirected), the usage line bills
+// the job at the runner's report, as its ledger counts it, never the booked estimate: the repair replaces the booked
+// figure too. The other way round, a report meant for another receipt never lands on the cut job: it keeps its estimate.
+// The run's cap counts what the kernel was told, as the rows above.
+const CUT = "cut-receipt";
+const UNKNOWN = "unknown-receipt";
+for (const shape of ["its own report lands on another receipt", "another receipt's report lands on it"]) test(`a fal job cut at its estimate on a lost claim: ${shape}`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const logs = [];
+  const first = runnerLedger(store, claim, 40, (line) => logs.push(line)).over(await open());
+  await first.admit({ id: UNKNOWN, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await first.settle(UNKNOWN, null, { awaitingCharge: { key: UNKNOWN } });
+  await first.admit({ id: CUT, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
+  await first.rememberCharge(CUT, { key: CUT, ceilingUsd: 2.6, limitUsd: 2.6, unitLimit: 260 });
+  // The claim is lost: the next one's cap cuts the pending job at its hold, with its receipt.
+  const paid = await open();
+  const ledger = runnerLedger(store, claim, 40, (line) => logs.push(line));
+  const cut = (await sessions.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn" && r.data.awaitingCharge?.key === CUT).data;
+  assert.deepEqual([cut.usd, cut.bookedUsd, cut.awaitingCharge.ceilingUsd], [2.6, 2.6, 2.6], "cut at its estimate, booked there, lowered only");
+  const mine = shape.startsWith("its own");
+  const [source, destination, report, child] = mine ? [CUT, UNKNOWN, 0.4, 0.9] : [UNKNOWN, CUT, 0.9, 0.4];
+  await ledger.over({ ...paid, amend: (_, price) => paid.amend(destination, async (...read) => { await price(...read); return child; }) }).amend(source, () => report);
+  const records = await sessions.read(TOOL_SESSION);
+  const row = await store.settings.get(runnerLedgerKey(runId));
+  if (mine) {
+    assert.deepEqual(row.mismatches.map(({ intended, observed, usd }) => ({ intended, observed, usd })), [{ intended: digest(CUT), observed: digest(UNKNOWN), usd: 0.4 }]);
+    near(await ledger.spentUsd(), 2 + 0.4, "the runner's ledger: the job at its report, the other at its hold");
+    near(paid.spentUsd(), 2.6 + 0.9, "the run's cap: what the kernel was told");
+  } else {
+    assert.equal(row?.mismatches, undefined, "nothing to repair");
+    assert.deepEqual(records.filter((r) => r.kind === "runner.charge"), [], "nothing lands on the cut job");
+    assert.equal(logs.filter((line) => line.includes("event=charge_misdirected")).length, 1);
+    near(await ledger.spentUsd(), 4.6, "the runner's ledger");
+    near(paid.spentUsd(), 4.6, "the run's cap");
+  }
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const one of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...records]) {
+    const conversationId = one.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...one } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lines } = await runUsageOverStore(store, runId);
+  const fal = lines.find((line) => line.charged_by === "fal");
+  const other = lines.find((line) => line.charged_by === "other");
+  near(fal.usd, mine ? 0.4 : 2.6, mine ? "the usage line: the job at the runner's report, not its booked estimate" : "the usage line: its estimate");
+  assert.equal(other.usd, null, "the other receipt stays unknown: a report misdirected onto it is undone");
 });

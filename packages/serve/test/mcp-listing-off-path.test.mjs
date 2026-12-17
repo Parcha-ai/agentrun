@@ -136,15 +136,18 @@ test("1.9 MiB of prose rich in what the matcher reads through is answered within
   const listed = proseListing(2.15 * 2 ** 20, 1310);
   assert.ok(bytesOf(listed) >= 1.9 * 2 ** 20 && bytesOf(listed) < 2 * 2 ** 20, `${bytesOf(listed)} bytes`);
   const ceiling = `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`;
+  // Its listing has 30 s left, so the ceiling is what stops a check: one given no time of its own has the ceiling counted
+  // from when it starts waiting, and on a busy host the few ms before the worker takes it come off its check.
+  const left = 30_000;
   // Against a bearer token its check takes about 2 s on an idle host and past the ceiling on a busy one: either answer, never one past the ceiling.
-  const bearer = await onTheLoop(() => unechoedOff(listed, SENT));
+  const bearer = await onTheLoop(() => unechoedOff(listed, SENT, undefined, left));
   t.diagnostic(`${(bytesOf(listed) / 2 ** 20).toFixed(2)} MiB against a bearer token: ${bearer.error ? "refused" : "answered"} in ${bearer.ms.toFixed(0)} ms, the loop's longest wait ${bearer.gap.toFixed(0)} ms`);
   if (bearer.error) assert.equal(bearer.error.message, ceiling);
   else assert.ok(bearer.value === listed, "answered as listed");
   assert.ok(bearer.ms < LISTING_CHECK_MS + 1_500, `within the ceiling: ${bearer.ms.toFixed(0)} ms`);
   assert.ok(bearer.gap < 1_000, `the loop's longest wait ${bearer.gap.toFixed(0)} ms`);
   // Against eight long header values its check takes many times the ceiling anywhere: refused at it.
-  const { error, ms, gap } = await onTheLoop(() => unechoedOff(listed, LONG));
+  const { error, ms, gap } = await onTheLoop(() => unechoedOff(listed, LONG, undefined, left));
   t.diagnostic(`against eight long values: refused in ${ms.toFixed(0)} ms, the loop's longest wait ${gap.toFixed(0)} ms: ${error?.message}`);
   assert.ok(checkEstimateOf(listed, LONG) > 10 * LISTING_CHECK_MS);
   assert.equal(error?.code, "upstream_failed");

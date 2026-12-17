@@ -310,15 +310,15 @@ test("an isolation need is met at its level or above: container < gvisor < micro
 	assert.deepEqual(ids(routeComputer({ kind: "sandbox", isolation: "gvisor", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone([gpus]), [], OPTIONS).picks), ["gpus"]);
 });
 
-test("over the real providers: an H100 is Daytona's or Modal's, as their descriptors declare; isolated as a VM, neither's", () => {
+test("over the real providers: an H100 can also be a Lambda VM", () => {
 	const gpu = { type: "H100", count: 1 };
 	const h100 = routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(ids(h100.picks), ["daytona", "modal"]);
+	assert.deepEqual(ids(h100.picks), ["daytona", "lambda", "modal"]);
 	assert.match(reasons(h100.skipped).e2b, /^E2B: this provider offers no GPU/);
 	const eight = routeComputer({ kind: "sandbox", gpu: { type: "H100", count: 8 }, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(ids(eight.picks), ["modal"], "Daytona gives one");
+	assert.deepEqual(ids(eight.picks), ["lambda", "modal"], "Daytona gives one");
 	const vm = routeComputer({ kind: "sandbox", gpu, isolation: "vm", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(vm.picks, []);
+	assert.deepEqual(ids(vm.picks), ["lambda"]);
 	assert.deepEqual([reasons(vm.skipped).daytona, reasons(vm.skipped).modal], ["Daytona: its sandbox with GPUs is isolated by container, less than vm", "Modal: its sandbox with GPUs is isolated by gvisor, less than vm"]);
 	// Every real configuration declares one, so a need is read off each provider with no vendor call.
 	for (const one of PROVIDERS) for (const configuration of one.capabilities) assert.ok(ISOLATIONS.includes(configuration.isolation), `${one.id}: ${configuration.isolation}`);

@@ -196,6 +196,48 @@ async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs, log } = {}) {
   return { files, disks, store, env, control };
 }
 
+test("a missing destination key refuses file placement with 503 before contacting either disk", async (t) => {
+  const { files, env, control } = await mode2(t);
+  env.AGENTRUN_ARCHIL_PLACEMENT = "agent=aws-us-west-2";
+  await assert.rejects(files.place("run-a", "agent-a", { files: ["file-a"] }), (error) =>
+    error instanceof ApiError && error.status === 503 && error.code === "unavailable" &&
+    /ARCHIL_API_KEY_AWS_US_WEST_2/.test(error.message) && !error.message.includes(FAKE_ARCHIL));
+  assert.deepEqual(control.requests, []);
+});
+
+test("uploads remain in the default account while the run copy and its undo use the saved agent disk", async (t) => {
+  const { files, disks, store, env, control } = await mode2(t);
+  const uploads = await files.here(true);
+  const { file } = await (await uploads.take(new URLSearchParams({ path: "a.txt" }), "text/plain", [Buffer.from("a")])).commit();
+  const region = "gcp-us-central1", diskId = "dsk-bbbbbbbbbbbbbbbb";
+  const destination = new FakeArchilDisk();
+  const other = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  await store.settings.put("archil.agent.agent-a", { diskId, region, scope: { kind: "agent", id: "agent-a" } });
+  env.ARCHIL_API_KEY_GCP_US_CENTRAL1 = "fake-copy-key";
+  const copy = archilUploads({ store, env, control: {
+    fetch: (url, init) => (new URL(url).hostname.includes("gcp") ? other : control).fetch(url, init),
+    makeDisk: (options) => {
+      if (options.disk !== diskId) {
+        assert.equal(options.region, "aws-us-east-1");
+        assert.equal(options.key(), FAKE_ARCHIL);
+        return disks.get(options.disk);
+      }
+      assert.equal(options.region, region);
+      assert.equal(options.key(), env.ARCHIL_API_KEY_GCP_US_CENTRAL1);
+      return destination;
+    },
+  } });
+  const placed = await copy.place("run-a", "agent-a", { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: [file.file_id] });
+  assert.deepEqual(readLaunchBody(launchBody(placed.launch)).archilDisk, { diskId, region, kind: "agent" });
+  assert.deepEqual([...new Set(other.requests.map(r => r.authorization))], ["Bearer fake-copy-key"]);
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${FAKE_ARCHIL}`]);
+  const path = `${runKey("agent-a", "run-a")}/inputs/a.txt`;
+  assert.equal(Buffer.from(destination.files.get(path)).toString(), "a");
+  await placed.undo();
+  assert.equal(destination.files.has(path), false);
+  assert.equal((await uploads.readyFiles([file.file_id])).length, 1);
+});
+
 test("two PUTs of one file in two requests take turns on the uploads disk: one makes it ready, the other's different bytes are a 422", async (t) => {
   const { files, disks } = await mode2(t);
   const { file } = await (await files.here(true)).reserve({ path: "race.txt", size_bytes: 5 });

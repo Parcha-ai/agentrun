@@ -628,20 +628,21 @@ const browserTool: ToolEntry = {
     // The session's browser: the claim's (the agent's computer), else the plane's vendor, opened by the runner on the keys
     // it holds for the claim (host.planeBrowsers: the run holds none), under the run's labels. One that cannot be made
     // refuses each call, in its words.
+    const savedTags = !computer && !host.claim && !host.planeBrowsers ? new Set<string>() : undefined;
     const made = planeRefused
       ? { refused: planeRefused }
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
             const run = host.planeBrowsers?.claim;
-            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], run, { sweep: false }) };
+            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], run, { sweep: false, savedTags }) };
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
             if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
             // Under a claim, its sessions carry this server's id and the run's start beside the run's labels; a claim with no
             // identity to label them by opens none.
             if (host.claim && !run) return { refused: new BrowserFailureError(browserFailure("browser_unavailable", "The browser does not run here: this run's claim names no server and start to label its sessions with.")) };
-            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), run, { sweep: true }) };
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), run, { sweep: true, savedTags }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.
@@ -875,6 +876,13 @@ const browserTool: ToolEntry = {
       if (refused) return;
       // Every session custody still tracks across a restart is held from here; one kept is released an idle window on
       // unless a call uses it.
+      // Without a claim, only this host's pending tags can recover a create after restart.
+      if (savedTags) {
+        const inventory = await harness.snapshot(browser.docs.Inventory as never, context) as { rows?: Record<string, { tag: string; provider: string }> } | undefined;
+        for (const [tag, row] of Object.entries(inventory?.rows ?? {})) {
+          if (row.tag === tag && row.provider === providerName) savedTags.add(tag);
+        }
+      }
       await browser.reconcile(harness as never, () => true, context);
       await spend.reopened(harness, browser.docs, context);
       // A browser an earlier process's let-go released, or sent the release of, and never charged (spend.letGo's record)

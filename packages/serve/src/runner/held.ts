@@ -19,6 +19,7 @@ import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
+import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
 import type { HarnessLook } from "./harness-look.js";
 import type { AlsoRow } from "../store/store.js";
@@ -54,6 +55,8 @@ export type HeldMonidAnswer = { readonly json: string } | { readonly parts: numb
 
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
+  recoverCuts?(steps: readonly string[]): Promise<void>;
+  readonly admissionVersion?: 1;
   readonly tools: readonly HeldMcpTool[];
   /** The servers left out of `tools` for want of the run's credential (mcp-run.ts ClaimMcp.unconnected). */
   readonly unconnected?: readonly string[];
@@ -137,6 +140,10 @@ export interface Held {
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */
   githubAppAccess(): Promise<GithubAppAccessAt | undefined>;
+  /** The claim's GitHub token from its operator's launch hook (operator-github.ts), for a run started with
+   *  `github: "operator"`: the runner's own claim's tokens, asked, held in its redactor and revoked at its release by the
+   *  runner. None for any other run, or when the operator gave none. */
+  githubToken(): Promise<OperatorToken | undefined>;
   /** The saved model keys of the models of the claim's subagent tiers (claim-secrets.ts subagentTierKeys asks): an agentic
    *  run granted the subagent tool gets its routed tiers' keys; a replay's or an audit's grader, its fast tier's key alone
    *  (none when its revision names agree_on or routes no fast tier: its grader is then the run's own model, on the key
@@ -155,6 +162,7 @@ export interface Held {
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
    *  claim's own launch, else the server's. A zone's name, never the trigger's row. */
   runZone(): Promise<string>;
+  turnBudget(): ReturnType<import("../store/store.js").Runs["turnBudget"]>;
   /** The keys saved for the claim's own harness alone (harness-keys.ts openHarnessKeys), by name, opened by the runner:
    *  none unless that harness is a plan-billed recipe, and none unless they are bound to `digest`, the sha256 of the
    *  recipe file the process loaded itself (a file swapped since the runner read its table never takes the first's).
@@ -205,8 +213,9 @@ export interface Held {
   /** The bound writer for this browser binding's ended waits. */
   browserWait(): Promise<BrowserWaitWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
-   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through. */
-  archil(): Promise<{ readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
+   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through.
+   *  Only a runner with regional accounts supplies the disk's region. */
+  archil(): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
   /** The claim's end-of-run step (learning-end.ts learningEndOfRun), run by the runner over its own reads of the claim:
    *  what the run's learning must never keep is every secret the runner holds, which no run's process is given. Its
    *  turns are asked through `input.ask`, the run's own session; `input.keptOf` is read once, for the round the runner

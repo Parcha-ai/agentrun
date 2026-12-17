@@ -705,7 +705,7 @@ async function openOne(input: OpenComputerView, key: string): Promise<OpenedComp
       // The store checks this ID at deletion, so a relaunch under the same kind and tag keeps its row.
       await store.liveViewers.drop(claim, kind, tag, id).catch(() => undefined);
       const said: ServerMessage = typeof why === "object"
-        ? { type: "ended", reason: "parked", message: parkedWords(kind, why.parked), keptMs: Math.max(0, why.until - Date.now()), lapsed: lapsedWords(kind) }
+        ? { type: "ended", reason: "parked", message: parkedWords(kind, why.parked), keptMs: Math.max(0, why.until - Date.now()), lapsed: lapsedWords(kind, why.parked) }
         : { type: "ended", reason: why, message: ENDED[why] };
       for (const conn of [...pending, ...(viewer ? [viewer.conn] : [])]) {
         send(conn, said);

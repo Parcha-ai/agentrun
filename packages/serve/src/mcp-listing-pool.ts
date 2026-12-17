@@ -20,7 +20,8 @@
 // worker within the time its listing has left, and from when the worker takes it runs for at most LISTING_CHECK_MS, or
 // what its listing has left when that is less. Past either, or past the worker's heap limit, the listing is refused
 // (upstream_failed, the words a listing that could not be read takes), never answered unchecked: a check still waiting is
-// dropped, and one running is stopped by terminating its worker.
+// dropped, and one running is stopped by terminating its worker. A check that ran short because it waited is refused as
+// one to send again, naming the wait; one that ran out of its own time, with what to grant instead.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import type { Held } from "./mcp-listing-check.js";
@@ -30,7 +31,10 @@ import { serveFile } from "./serve-file.js";
 import { WorkerPool } from "./worker-pool.js";
 import { workspaceNow } from "./workspace-scope.js";
 
-/** The longest the worker runs one check, whatever its listing: the bound on the worker's time each check takes. */
+/** The longest the worker runs one check, whatever its listing: the bound on the worker's time each check takes. It is
+ *  counted on the clock, not in the worker's CPU time, so which listings it refuses depends on the host's speed and load:
+ *  an idle host checks about 3 times as fast as one under heavy load, and a listing of 1,332 tools checked in under a
+ *  second alone took 2.73 s on one CPU shared with other work. */
 export const LISTING_CHECK_MS = 3_000;
 
 /** The checks one workspace has waiting or running at once, at most, of both kinds. */
@@ -105,13 +109,18 @@ function busy(): ApiError {
   );
 }
 
+const NOUN = "check of the listing";
+
+/** A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it. */
+const ranOut = (why: string): ApiError =>
+  new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+
 let pool: WorkerPool<{ listed: Listed; sent: readonly string[] }, Held> | undefined;
 const poolOf = () =>
   (pool ??= new WorkerPool<{ listed: Listed; sent: readonly string[] }, Held>(serveFile("dist/mcp-listing-worker.js"), {
-    noun: "check of the listing",
+    noun: NOUN,
     unserved: refused,
-    // A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it.
-    late: (why) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`),
+    late: ranOut,
     answer: (reply) => {
       const answer = reply as ListingReply;
       return "held" in answer ? { value: answer.held } : { failed: answer.failed };
@@ -130,6 +139,8 @@ type Check = {
   readonly kind: CheckKind;
   /** When its listing's time runs out (performance.now()). */
   readonly endsAt: number;
+  /** The time it would have had, taken when it started waiting for the worker (ms). */
+  readonly full: number;
   readonly resolve: (held: Held) => void;
   readonly reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
@@ -178,10 +189,11 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
       sent,
       kind,
       endsAt: performance.now() + timeMs,
+      full: Math.min(listingCheck.ms, timeMs),
       resolve: (held) => (release(), resolve(held)),
       reject: (error) => (release(), reject(error)),
     };
-    check.timer = setTimeout(() => dropped(workspace, check, timeMs), timeMs);
+    check.timer = setTimeout(() => dropped(workspace, check), timeMs);
     const lane = lanes[kind];
     let queue = lane.waiting.get(workspace);
     if (!queue) {
@@ -193,15 +205,18 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
   });
 }
 
+/** The words of a check its wait cut short. No duration: the wait is other listings' checks, of any workspace. */
+const WAITED = "it waited for other listings' checks";
+
 /** A check whose listing's time ran out before the worker took it. */
-function dropped(workspace: string, check: Check, timeMs: number): void {
+function dropped(workspace: string, check: Check): void {
   const lane = lanes[check.kind];
   const queue = lane.waiting.get(workspace);
   const at = queue?.indexOf(check) ?? -1;
   if (!queue || at < 0) return;
   queue.splice(at, 1);
   if (queue.length === 0) lane.waiting.delete(workspace);
-  check.reject(refused(`it waited ${(timeMs / 1000).toFixed(1)} s for other listings' checks`));
+  check.reject(refused(WAITED));
 }
 
 /** The kind the worker takes next: light while any wait, but heavy once light checks have had listingCheck.lightTurnMs
@@ -238,10 +253,19 @@ function next(): void {
   if (kind === "heavy") lightTurn = 0;
   clearTimeout(check.timer);
   // Whole milliseconds, as the refusal words them.
-  const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - performance.now())));
   const started = performance.now();
+  const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - started)));
+  // A check its wait left a tenth or more short of the time it would have had: past that, the wait is what to name, and
+  // the listing is one to send again. Short of that, it ran out of its own time and would run out again: what to grant.
+  // Either names the time it would have had (the ceiling in force), never what its wait left of it, which would give the
+  // wait back: other listings' checks, of any workspace.
+  const full = Math.max(1, Math.floor(check.full));
+  const late =
+    check.full - ms >= check.full / 10
+      ? () => refused(`${WAITED}, and the ${NOUN} did not finish within what its listing had left of ${full} ms`)
+      : () => ranOut(`the ${NOUN} did not finish within ${full} ms`);
   void poolOf()
-    .run({ listed: check.listed, sent: check.sent }, ms)
+    .run({ listed: check.listed, sent: check.sent }, ms, late)
     .then(check.resolve, check.reject)
     .finally(() => {
       const took = performance.now() - started;

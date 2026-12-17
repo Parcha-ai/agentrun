@@ -223,6 +223,11 @@ const xmlRefs = (text: string) =>
   });
 const XML_NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
+/** An element's name as the parser keys it: `__proto__`, `constructor` and `prototype`, which the parser refuses a whole
+ *  document for, renamed with a leading `_` (no feed field is read under any of them), every other name as it is. */
+const RESERVED = new Set(["__proto__", "constructor", "prototype"]);
+const tagName = (name: string) => (RESERVED.has(name) ? `_${name}` : name);
+
 // The parser expands nothing (processEntities off: no DOCTYPE entity, and no count of references to cap a long feed);
 // text and attribute values are decoded here instead, and a CDATA section is kept apart (#cdata), as it is written.
 const XML = new XMLParser({
@@ -236,6 +241,7 @@ const XML = new XMLParser({
   processEntities: false,
   htmlEntities: false,
   removeNSPrefix: true,
+  transformTagName: tagName,
   tagValueProcessor: (_name, value) => xmlRefs(value),
   attributeValueProcessor: (_name, value) => xmlRefs(value),
   isArray: (name) => ["item", "entry", "category", "link", "author", "creator"].includes(name),
@@ -253,6 +259,7 @@ const ORDERED = new XMLParser({
   processEntities: false,
   htmlEntities: false,
   removeNSPrefix: true,
+  transformTagName: tagName,
   preserveOrder: true,
   tagValueProcessor: (_name, value) => xmlRefs(value),
   attributeValueProcessor: (_name, value) => xmlRefs(value),

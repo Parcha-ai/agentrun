@@ -449,6 +449,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   });
   const store = new Proxy(opened, {
     get(target, prop) {
+      if (prop === "snapshot" && switches.runnerIntervals) return read => target.snapshot(snapshot => {
+        const intervals = snapshot.computerIntervals;
+        const forRun = intervals.forRun.bind(intervals);
+        intervals.forRun = id => switches.runnerIntervals(id, forRun);
+        return read(snapshot);
+      });
       const value = Reflect.get(target, prop, target);
       if (prop === "runs" && failRunsUpdate) return runsOf(value);
       if (prop === "agents" && failAgentsGet) return agentsOf(value);
@@ -594,7 +600,10 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
       release();
     }
   };
-  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, runnerOptions);
+  // Match the CLI's runner beside this server. A replacement after a crash has its own identity.
+  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, {
+    ...runnerOptions, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation, ...runnerOptions.runnerTiming },
+  });
   // Runners a test crashed (crashRunner), closed with the rest at the stop.
   const crashed = [];
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The

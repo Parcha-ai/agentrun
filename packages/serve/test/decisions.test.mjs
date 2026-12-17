@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
-import { JEV_MODEL } from "@parcha/agentrun-web";
 import { decisionsOf, jevRoute } from "../dist/decisions.js";
 import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -23,7 +22,7 @@ const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 const FAUX_SYSTEM_ONE = new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).href;
 const FAUX_CATALOG_IDS = ["~typesafe/jev-latest", "liquid/d1", "perplexity/pplx-decider-v1.2", "cloudflare/clef", "microsoft/microsoft-decision-1"];
 /** The models capabilities lists for jev on TypeSafe's names, and for parallel, one a mode. */
-const JEV_MODELS = ["jev-latest", JEV_MODEL, "jev-preview"];
+const JEV_MODELS = ["jev-latest", "jev-1.16.0", "jev-preview"];
 const PARALLEL_MODELS = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
 const KEYS = ["TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "AGENTRUN_TEST_FAUX_JEV_CALLS", "AGENTRUN_TEST_FAUX_JEV_STATUS", "AGENTRUN_TEST_FAUX_JEV_HANG", "AGENTRUN_TEST_FAUX_JEV_COST", "PARALLEL_API_KEY", "AGENTRUN_TEST_FAUX_PARALLEL_CALLS", "AGENTRUN_TEST_FAUX_JEV_NO_USAGE"];
 const OPENROUTER_GATEWAY = "https://openrouter.ai/api/v1";
@@ -391,7 +390,7 @@ test("a decision whose cost the provider reports is on its row, and the run's to
   // Its cost line by line: the decision on the model and provider that answered it (its receipt's, the provider's own
   // figure), the model node on the run's model, joining to the run's cost.
   assert.equal(byLine.reason, null);
-  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.14.0", "jev", 1, 0.00003, "reported"]]);
+  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.16.0", "jev", 1, 0.00003, "reported"]]);
   assert.deepEqual(byLine.total, { usd: run.cost.usd });
 });
 

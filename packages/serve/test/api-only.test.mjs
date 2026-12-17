@@ -77,7 +77,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
   for (const [method, raw] of [
     ["POST", "/v2/agents/a1/runs"], ["POST", "/v2/runs"], ["GET", "/v2/runs"], ["GET", "/v2/agents/a1/runs"],
     ["GET", "/v2/runs/run_1"], ["HEAD", "/v2/runs/run_1"], ["PATCH", "/v2/runs/run_1"], ["GET", "/v2/runs/run_1/timeline"],
-    ["GET", "/v2/runs/run_1/usage"], ["HEAD", "/v2/runs/run_1/usage"], ["GET", "/v2/runs/run_1/trace"], ["HEAD", "/v2/runs/run_1/trace"],
+    ["GET", "/v2/runs/run_1/usage/live"], ["HEAD", "/v2/runs/run_1/usage/live"], ["GET", "/v2/runs/run_1/usage"], ["HEAD", "/v2/runs/run_1/usage"], ["GET", "/v2/runs/run_1/trace"], ["HEAD", "/v2/runs/run_1/trace"],
     ["PUT", "/v2/runs/run_1/grade"], ["POST", "/v2/runs/run_1/messages"], ["POST", "/v2/runs/run_1/stop"], ["POST", "/v2/runs/run_1/cancel"],
     ["GET", "/v2/runs/run_1/files"], ["GET", "/v2/runs/run_1/files/out/report.md"], ["POST", "/v2/files"], ["GET", "/v2/files/file_1"],
     ["GET", "/v2/capabilities"], ["GET", "/v2/settings/mcp-server-names"], ["GET", "/v2/settings/mcp-servers/x/composio-id"], ["GET", "/v2/settings/prices"], ["GET", "/v2/health"], ["GET", "/v2/usage"], ["GET", "/v2/capacity"], ["POST", "/v2/templates/import"],
@@ -181,6 +181,7 @@ test("an API-only server serves a run's routes with the token", async (t) => {
   assert.equal(capabilities.body.features.mcp_client.composio_per_run, true, "the per-run Composio binding is said");
   // A message's said (messagesaid/1), which the backend in front reads here before it sends one.
   assert.equal(capabilities.body.features.messages.durable_follow_up, true);
+  assert.equal(capabilities.body.features.messages.durable_answer, true);
   assert.equal(capabilities.body.features.messages.durable_steer, true, "seven-day steering recovery");
   assert.equal(capabilities.body.features.messages.said, true, "a message's said is offered");
   // A message's learn: false (messagelearn/1), for a host that cannot send said.

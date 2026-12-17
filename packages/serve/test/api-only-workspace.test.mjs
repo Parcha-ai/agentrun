@@ -36,7 +36,7 @@ const { deleteTemplate, importTemplate, templateNames } = await import("../dist/
 const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { saveArchilSettings, storeAgentDisk, workspaceDiskKey } = await import("../dist/archil-settings.js");
 const { agentHomeFolder, runKey } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
@@ -143,6 +143,7 @@ const TABLE = {
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
+  getLiveRunUsage: { method: "GET", path: "/v2/runs/{run}/usage/live", row: "run" },
   getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
   resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },
@@ -152,6 +153,7 @@ const TABLE = {
   startRun: { method: "POST", path: "/v2/runs/{run}/start", row: "run", body: {} },
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
+  listAgentPanes: { method: "GET", path: "/v2/agents/{agent}/panes", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
   createInlineRun: { made: true },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },
@@ -255,6 +257,20 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const [method, path] of [["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/quotes"]]) assert.equal(servedScoped(ROUTES, method, path), "not_scoped", `${method} ${path}`);
   assert.equal(servedScoped(ROUTES, "GET", "/v2/nothing-here"), "none");
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
+});
+
+test("delegated live usage is refused before looking up a run in any workspace", async t => {
+  const server = await scopedServer(t);
+  const { run } = await seedW1(server);
+  const headers = { "agentrun-caller": "reader", "x-request-id": "live-delegated" };
+  const get = (read, id) => read(server, "GET", `/v2/runs/${id}/usage/live`, { headers });
+  const missing = await get(inW2, missingLike(run));
+  assert.equal(missing.status, 403, missing.text);
+  for (const read of [inW1, inW2]) {
+    const actual = await get(read, run);
+    assert.equal(actual.status, 403, actual.text);
+    assert.equal(actual.text, missing.text);
+  }
 });
 
 test("a scoped request reads another workspace's row as a missing one, the same 404 to the byte, its lists hold its own rows alone, and its writes are its own", { timeout: 120_000 }, async (t) => {
@@ -473,6 +489,79 @@ test("a scoped request reads the marketplace's list with the package here only w
   assert.deepEqual(await hereIn(inW1), [["deployed", "deployed"], ["notes", template], ["elsewhere", null]]);
   assert.deepEqual(await hereIn(inW2), [["deployed", "deployed"], ["notes", null], ["elsewhere", null]], "W1's import is not here for W2");
   assert.equal((await unscoped(server, "GET", "/v2/marketplace/templates")).status, 404, "unscoped, an API-only server serves it no more than before");
+});
+
+for (const placed of [true, false]) test(`an unscoped pane naming its agent's workspace disk uses the claim's account with ${placed ? "placement" : "regional keys alone"}`, async t => {
+  const homeKey = "fake-default-key", eastKey = "fake-workspace-key", region = "aws-us-east-1";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: homeKey,
+    ...(placed ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}), ARCHIL_API_KEY_AWS_US_EAST_1: eastKey }, ["AGENTRUN_ARCHIL_PLACEMENT"]);
+  const saved = "dsk-0000000000000def", other = "dsk-0000000000000abc";
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true, disks: [{ id: other }] });
+  const east = archilControlFetch({ region, strict: true, disks: placed ? [] : [{ id: saved }] });
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init);
+  const server = await scopedServer(t, { archilControl: { fetch, makeDisk: () => new FakeArchilDisk() } });
+  if (!placed) await server.store.settings.put(workspaceDiskKey(W1), { diskId: saved, region, scope: { kind: "workspace", id: W1 } });
+  const setup = await inW1(server, "POST", "/v2/workspace/disk");
+  assert.equal(setup.status, 200, setup.text);
+  const disk_id = setup.body.workspace_disk.disk_id;
+  const made = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "Notes",
+    instructions: "Answer.", skills: [], tools: [], computer: { kind: "sandbox", provider: "archil" } } } });
+  assert.equal(made.status, 201, made.text);
+  const path = `/v2/agents/${made.body.agent_id}/runs`;
+  const body = { input: { content: "Hi" }, pane: "codex", archil_disk: { disk_id } };
+  assert.equal((await inW2(server, "POST", path, { body })).status, 404, "a different workspace still cannot run this agent");
+  const start = await unscoped(server, "POST", path, { body });
+  assert.equal(start.status, 202, start.text);
+  const runId = start.body.run_id;
+  assert.equal(await server.store.runs.workspace(runId), W1);
+  assert.deepEqual((await server.store.runs.launch(runId)).body.archil_disk, { disk_id, kind: "workspace", region });
+  assert.deepEqual(home.requests, []);
+  assert.equal(east.requests.at(-1).authorization, `Bearer ${eastKey}`);
+  // The fallback applies only to the pane's own disk. A bound external disk is still
+  // indistinguishable from a missing one to an unscoped request, even on this agent.
+  await server.store.settings.put(`archil.launch.${other}`, { workspace: W1 });
+  const refused = await unscoped(server, "POST", path, { body: { ...body, archil_disk: { disk_id: other } } });
+  assert.equal(refused.status, 422, refused.text);
+  assert.equal(refused.body.error.fields[0].field, "archil_disk.disk_id");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${other}`), { workspace: W1 });
+});
+
+test("a scoped API-only request uses its workspace disk's saved account and another workspace gets no disk", async (t) => {
+  const defaultKey = "fake-default-key", workspaceKey = "fake-workspace-key";
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: workspaceKey });
+  const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
+  const disk = new FakeArchilDisk();
+  const archilControl = { fetch: control.fetch, makeDisk(options) {
+    assert.equal(options.region, "aws-us-east-1");
+    assert.equal(options.key(), workspaceKey);
+    return disk;
+  } };
+  const initial = await scopedServer(t, { archilControl });
+  const path = "/v2/workspace/disk";
+  const made = await inW1(initial, "POST", path);
+  assert.equal(made.status, 200, made.text);
+  assert.equal(made.body.workspace_disk.region, "aws-us-east-1");
+  await initial.stop();
+  process.env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
+  const server = await scopedServer(t, { data: initial.data, archilControl });
+  const doc = (await inW1(server, "GET", "/v2/openapi.json")).body;
+  for (const method of ["GET", "POST"]) {
+    const reply = await inW1(server, method, path);
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.workspace_disk, made.body.workspace_disk, method);
+    if (method === "POST") assert.equal(reply.body.made, false);
+    const schema = doc.paths["/workspace/disk"][method.toLowerCase()].responses["200"].content["application/json"].schema;
+    assert.deepEqual(schemaProblems(doc, schema, reply.body), [], method);
+    const { region, ...legacy } = reply.body.workspace_disk;
+    assert.equal(region, "aws-us-east-1", method);
+    assert.deepEqual(schemaProblems(doc, schema, { ...reply.body, workspace_disk: legacy }), [], "region is optional");
+    assert.ok(!reply.text.includes(defaultKey) && !reply.text.includes(workspaceKey));
+  }
+  assert.equal((await inW2(server, "GET", path)).body.workspace_disk, null);
+  assert.equal((await inW1(server, "GET", path + "/files/desk/AGENTS.md")).status, 200);
+  assert.equal((await inW2(server, "GET", path + "/files/desk/AGENTS.md")).status, 404);
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${workspaceKey}`]);
 });
 
 test("a workspace reads and removes its own agent's Archil disk: on a server keeping run folders on its own disk, none", { timeout: 120_000 }, async (t) => {

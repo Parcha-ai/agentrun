@@ -6,6 +6,8 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { requireTimeSample, indexBrowser } from "../time-evidence.js";
+import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -38,6 +40,8 @@ import {
   type TaskQuery,
   type TaskRecord,
 } from "@earendil-works/pi-durable";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
@@ -45,6 +49,7 @@ import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
+import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
 
@@ -290,7 +295,8 @@ export class RunStorage implements Journal {
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `keep`: see `keep`; one
    *  that is not a positive whole number reads whole. */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep }: { keep?: number } = {}) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, browserEnded }: { keep?: number; browserEnded?: () => Promise<void> } = {}) {
+    this.#browserEnded = browserEnded;
     this.#landing = landing;
     this.keep = keep !== undefined && Number.isSafeInteger(keep) && keep > 0 ? keep : undefined;
     this.#db = db;
@@ -304,6 +310,7 @@ export class RunStorage implements Journal {
   }
 
   /** Told when this journal closes (the store drops it from the journals it hands out). */
+  readonly #browserEnded: (() => Promise<void>) | undefined;
   readonly #onClose: (() => void) | undefined;
 
   /** The record column a scan of entries or tasks selects: as kept, or for a light reader as its bytes when it is long
@@ -495,6 +502,25 @@ export class RunStorage implements Journal {
         // or retire, takes nothing: the command's runner puts a marker entry, freshly minted, in that batch).
         const fresh = this.#freshIds(writes, read.types);
         await this.#applyBatch(writer, writes, documentActions, seq, read);
+        // A discovery hint only. The source remains the journal, including
+        // when a crash leaves the browser running without a claim.
+        for (const write of writes) {
+          if (write.type !== "entry") continue;
+          const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
+            await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
+          }
+          if (kind !== "agentrun.browser_session_open" && kind !== "agentrun.browser_session_ended") continue;
+          const tag = (data as { tag?: unknown } | null)?.tag;
+          if (typeof tag !== "string") continue;
+          const key = "usage-browser." + createHash("sha256").update(JSON.stringify([this.#runId, tag])).digest("hex");
+          if (kind === "agentrun.browser_session_ended") {
+            await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
+            await writer.run("DELETE FROM settings WHERE key = ?", key);
+          } else await writer.run(`INSERT INTO settings (key, value, updated_at)
+            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL
+            ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId }), this.#now(), this.#runId);
+        }
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         // A take whose effect this stored batch newly writes is this commit's, and so is the staged patch.
@@ -548,11 +574,13 @@ export class RunStorage implements Journal {
     if (lazy && seqs.length > 0 && this.#dialect.name === "postgres") this.#landing.unproven = true;
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     // Ids written now are no longer fresh: a take staged after this cannot name them.
+    let released = false;
     for (const [index, writes] of batches.entries()) {
       if (index >= seqs.length) break;
       for (const write of writes) {
         const id = writeId(write);
         if (id !== undefined) this.#minted.delete(id);
+        if (write.type === "entry" && write.value.kind === "agentrun.browser_session_ended") released = true;
       }
     }
     // Landed with its effect: no longer staged (a patch whose effect this commit did not store waits).
@@ -563,8 +591,13 @@ export class RunStorage implements Journal {
     if (this.#where !== undefined && (taking.length > 0 || (patching && isFinalRunState(staged?.run?.state)))) {
       wakeCommands(this.#where, { runId: this.#runId, what: "answered" });
     }
+    if (this.#where && watchesUsage(this.#where) && batches.some((batch, index) => index < seqs.length &&
+        batch.some(w => w.type === "entry" && (w.value.kind === RUNNER_RECORDS.turn || w.value.kind === RUNNER_RECORDS.request)))) {
+      usageWritten(this.#where, this.#runId, true);
+    }
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
     for (const [index, seq] of seqs.entries()) receive(index, seq);
+    if (released) await this.#browserEnded?.();
     return refused === undefined ? { kind: "stored", stored: seqs.length } : { kind: "refused", stored: seqs.length, refused: refused.error };
   }
 
