@@ -487,8 +487,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // Usage bills the source at its recorded amount, so this ledger counts it at that amount or its hold, the
               // higher: each refused source's report above its hold is counted here (the run's cap keeps the hold, so this
               // ledger is at or above it), and its own later report commits that same amount at no further delta.
+              // Once the source's own report was committed (`reported`, its acknowledgement lost), the commit already moved
+              // `settled` to that amount, and a redirect carries that same amount (the first record, which the commit read,
+              // or `reported` itself), so there is nothing more to count.
               const kept = base.awaiting?.[key];
-              const raise = amount !== undefined && kept ? Math.max(0, micro(amount * (kept.rate ?? 1)) - kept.usd) : 0;
+              const raise = amount !== undefined && kept && kept.reported === undefined ? Math.max(0, micro(amount * (kept.rate ?? 1)) - kept.usd) : 0;
               const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise,
                 ...(kept.ledgerId && kept.turnId && { charges: { ...base.charges, [kept.ledgerId]: { turnId: kept.turnId, micros: kept.usd + raise } } }),
                 ...(base.turn && base.turn.id === kept.turnId && { turn: { ...base.turn, settled: base.turn.settled + raise } }) } : base;

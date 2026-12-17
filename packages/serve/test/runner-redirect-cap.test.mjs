@@ -189,6 +189,20 @@ test("a redirected report above the source's hold is billed at the runner's amou
   assert.equal(line("fal").usd, 1.5, "billed at 1.5, what the runner's ledger counted");
 });
 
+// A source whose own report above its hold was committed (the runner counts it at that amount) but whose acknowledgement
+// was lost: a redirect after it is refused and counts nothing more, and the report's delivery later adds nothing either.
+test("a source held at 1 whose own 1.5 report was committed but not acknowledged, then redirected: the runner counts 1.5 once", async (t) => {
+  const run = await setup(t, { hold: 1 });
+  const lost = run.ledger.over({ ...run.paid, amend: async (key, price) => { await price(undefined, key); throw new Error("the acknowledgement was lost"); } });
+  await assert.rejects(lost.amend(A, () => 1.5), /the acknowledgement was lost/);
+  near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: the source at its committed 1.5, C at its hold");
+  assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined, "refused");
+  near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: nothing more for the redirect");
+  assert.equal(await run.both.amend(A, () => 0.4), 1.5, "its own report delivers the committed amount");
+  near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: nothing more for the delivery");
+  near(run.paid.spentUsd(), 3.5, "the run's cap: the same");
+});
+
 // Several sources each redirected with a report above its hold: the runner's ledger counts every one at the amount usage
 // bills, so the excess over the holds adds up there and the runner admits no further work on the holds alone.
 test("two sources held at 1, each redirected with a report of 10: the runner's ledger counts 20, as usage bills; the run's cap their holds", async (t) => {
@@ -536,4 +550,27 @@ for (const redirected of [false, true]) test(`hostile: a ${redirected ? "redirec
   assert.deepEqual(await run.row(), before, "nothing written");
   near(await run.ledger.spentUsd(), 4, "the runner's ledger");
   near(run.paid.spentUsd(), 4, "the run's cap");
+});
+
+test("with a turn budget, a source held at 1 whose own 1.5 report was committed but not acknowledged, then redirected: the turn and its charge count 1.5 once", async (t) => {
+  const r = await turned(t);
+  const paid = await r.open();
+  const ledger = r.make();
+  const both = ledger.over(paid);
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
+  await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await both.settle(C, null, { awaitingCharge: { key: C } });
+  await ledger.spentUsd();
+  const id = (await r.row()).awaiting[A].ledgerId;
+  const lost = ledger.over({ ...paid, amend: async (key, price) => { await price(undefined, key); throw new Error("the acknowledgement was lost"); } });
+  await assert.rejects(lost.amend(A, () => 1.5), /the acknowledgement was lost/);
+  const committed = await r.row();
+  assert.deepEqual([committed.settled, committed.turn.settled, committed.charges[id].micros], [3_500_000, 3_500_000, 1_500_000], "the commit counts 1.5 for the source");
+  assert.equal(await onto(ledger, paid, C, 1.5).amend(A, () => 1.5), undefined, "refused");
+  const after = await r.row();
+  assert.deepEqual([after.settled, after.turn.settled, after.charges[id].micros], [3_500_000, 3_500_000, 1_500_000], "the redirect counts nothing more: settled, the turn and the source's charge as the commit left them");
+  assert.equal(await both.amend(A, () => 0.4), 1.5, "its delivery is the committed amount");
+  near(await ledger.spentUsd(), 3.5, "the runner counts the source at 1.5 once");
+  near(paid.spentUsd(), 3.5, "the run's cap counts it once");
 });
