@@ -778,3 +778,19 @@ test("the same attempt number on two logical turns keeps two cumulative groups",
   assert.equal(ordinary.lines.length, 1);
   assert.equal(Object.hasOwn(ordinary.lines[0], "turnId"), false);
 });
+
+test("operator-paid decisions cost the job $0.03 and add nothing to the customer bill", async () => {
+  const { billableOfRead } = await import("../dist/store-view.js");
+  const { infraUsdOf } = await import("../dist/run-usage.js");
+  const entries = [...keys(), ...[1, 2, 3].flatMap(i => decision(i, "d" + i, 0.01))];
+  const receipts = new Map([1, 2, 3].map(i => ["d" + i, { provider: "typesafe", cost_basis: "reported" }]));
+  const { lines, total } = usageLinesOf(entries, undefined, receipts);
+  assert.deepEqual(lines.map(line => [line.provider, line.usd, line.billable]), [["typesafe", 0.03, true]]);
+  // Model the operator's classification at the line boundary. No absorbed tag is required.
+  const operator = { ...lines[0], billable: false };
+  assert.equal(operator.absorbed, undefined);
+  const read = items => billableOfRead(total.usd, total.usd, infraUsdOf(items));
+  assert.deepEqual(read(lines), { usd: 0.03, billable_usd: 0.03 });
+  assert.deepEqual(read([operator]), { usd: 0.03, billable_usd: 0 });
+  assert.deepEqual(read([{ ...operator, usd: null }]), { usd: 0.03, billable_usd: null });
+});
