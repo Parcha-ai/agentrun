@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { END_MARK_WAIT_MS, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+import { heldRedactor } from "../dist/runner/redact.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { liveUsageOverStore, runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { storeOn } from "./store-helpers.mjs";
+import { call } from "./tool-admission-support.mjs";
+
+const { run_id: runId, turn_id: turnId, host_scope: hostScope } = call;
+const cap = { capUsd: () => 20, modelOf: () => undefined };
+const records = async store => (await journalRecords(store.readJournal(runId), ctx)).entries;
+const job = (id, chargedBy, holdUsd) => ({ id, name: "render", chargedBy, basis: "estimate", holdUsd, reported: true });
+
+async function claimed(t, live) {
+  const { store, clock, file } = await storeOn(t);
+  const body = { host_scope: hostScope, turn_id: turnId, place: { mode: "runner" },
+    ...(live && { features: { live_usage_v1: true } }) };
+  await store.runs.createInline({
+    agent: { id: "agent", name: "Example", ref: "example:program:42" },
+    revision: { id: "revision", version: "1", kind: "agentic", body: { instructions: "Render." }, skills: {} },
+    run: { id: runId }, launch: { body },
+  });
+  const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+  return { store, clock, claim, file };
+}
+
+async function usage(store, clock, final) {
+  const usage = await runUsageOverStore(store, runId);
+  if (final !== undefined) {
+    const cuts = store.usageSnapshots;
+    const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch,
+      complete: true, observedThrough: new Date(clock.now).toISOString() };
+    for (const source of ["compute_time", "browser_time"]) {
+      await cuts.recordTimeSample({ ...base, source, revision: (await cuts.head(runId)).sequence + 1, lines: [] });
+    }
+    for (const source of ["tools", "gateway"]) {
+      await cuts.reportCoverage(source, { ...base, hostScope, revision: 1, coveredIds: [], unmatched: [] });
+    }
+    for (let i = 0; i < 2; i++) {
+      const sample = await usageJournalSample(store, runId, clock.now);
+      assert.equal(sample.complete, final, "journal completeness on refresh " + i);
+      await cuts.recordSource(sample);
+      const current = await liveUsageOverStore(store, runId, clock.now, true);
+      assert.equal(current.final, final, current.missing_sources.join());
+    }
+  }
+  return usage.lines.filter(line => line.meter === "tools");
+}
+
+// A host call has outlived the session's interrupt. Its report is already in the
+// cap, but the price callback across the runner channel hasn't returned yet.
+async function stopDuringReport(t, { live = true, drainReports = live, by = "mcp", order = "late" } = {}) {
+  const { store, clock, claim } = await claimed(t, live);
+  const collecting = Promise.withResolvers(), price = Promise.withResolvers(), interrupted = Promise.withResolvers();
+  const events = [];
+  let amended, paid;
+  const adapter = {
+    id: "cli", check: () => [],
+    async open() {
+      return {
+        state: "new",
+        async send() {
+          await paid.admit(job("A", by, 2));
+          await paid.settle("A", null, { awaitingCharge: { key: "receipt" } });
+          amended = paid.amend("receipt", () => {
+            collecting.resolve();
+            return price.promise;
+          });
+          amended.catch(() => {});
+        },
+        turnEnd: () => interrupted.promise,
+        async interrupt() { interrupted.resolve({ status: "interrupted" }); },
+        async recover() {}, async settleOpenTurn() {}, async close() {},
+      };
+    },
+  };
+  const loop = createAdapterLoop((_claim, run) => {
+    paid = run.ledger.paid;
+    return {
+      adapter, record: "loop", input: "Job.", gate: () => "allow",
+      hooks: { async beforeIntent() {}, async beforeResult() {} },
+      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+      runCap: { ...cap, drainReports },
+      async endCheckout() {
+        events.push("checkout");
+        // A full tick after the session has stopped, past the synchronous end path.
+        if (order === "late") setImmediate(() => price.resolve(1.5));
+        if (order === "failed") setImmediate(() => price.reject(new Error("report unavailable")));
+      },
+      async endPatch() {
+        events.push("cost");
+        return { costUsd: paid.spentUsd() };
+      },
+    };
+  })({
+    journal: () => {
+      const journal = store.journal(claim);
+      const stage = journal.stage.bind(journal);
+      journal.stage = patch => {
+        if (patch.run?.state === "stopped") events.push("stage");
+        return stage(patch);
+      };
+      const commit = journal.commit.bind(journal);
+      journal.commit = (batches, ...rest) => {
+        if (batches.flat().some(part => part.value?.kind === "runner.charge")) events.push("charge");
+        return commit(batches, ...rest);
+      };
+      return journal;
+    },
+    signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor(s => s),
+  });
+  const start = loop.start(claim);
+  await Promise.race([collecting.promise, start.then(() => assert.fail("ended before report"))]);
+  if (order === "early") {
+    price.resolve(1.5);
+    assert.equal(await amended, 1.5);
+  }
+  const stop = await store.command(runId, { kind: "stop" });
+  const stopping = loop.stop({ kind: "command", commandId: stop.id });
+  await Promise.all([start, stopping]);
+  const billed = order === "early" || (order === "late" && drainReports);
+  assert.equal((await store.runs.get(runId)).state, "stopped");
+  if (billed) {
+    assert.equal(await amended, 1.5);
+    assert.ok(events.includes("charge") && events.indexOf("charge") < events.indexOf("cost"), events.join());
+    assert.ok(events.indexOf("charge") < events.indexOf("stage"), events.join());
+  }
+  const entries = await records(store);
+  assert.equal(entries.filter(e => e.kind === "runner.charge").length, Number(billed));
+  const lines = await usage(store, clock, live ? billed : undefined);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].usd, billed ? 1.5 : null);
+  assert.equal(lines[0].absorbed, !billed && !live ? "cut_unpriced" : undefined);
+}
+
+for (const by of ["mcp", "fal"]) {
+  test("stop waits for an accepted " + by + " price before reading cost and staging the end",
+    { timeout: 30_000 }, t => stopDuringReport(t, { by }));
+}
+test("a charge already written before stop is billed once", t => stopDuringReport(t, { order: "early" }));
+test("a failed report keeps live usage incomplete across refreshes", t => stopDuringReport(t, { order: "failed" }));
+test("without live usage a stop still absorbs a report that loses the race", t => stopDuringReport(t, { live: false }));
+test("opting in to the wait alone bills a late MCP report once", t => stopDuringReport(t, { live: false, drainReports: true }));
+for (const live of [true, false]) {
+  test("a missing report bounds the stop, live usage " + live, { timeout: END_MARK_WAIT_MS + 20_000 },
+    t => stopDuringReport(t, { live, drainReports: true, order: "missing" }));
+}
+
+// Leave the first claim at the settle append, or refuse that write and
+// lose the runner on the reopened session's cut. Only its journal survives.
+async function retryEnd(t, live, mode) {
+  const { store, file, clock, claim } = await claimed(t, live);
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  const sessions = journalSessions(harness, ctx, store);
+  const writer = await sessions.open(TOOL_SESSION);
+  const tools = runCap({ ...cap, sessions });
+  const paid = await tools.tools(writer);
+  await paid.admit({ ...job("A", "fal", 2.6), pending: true });
+  await paid.rememberCharge("A", { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 });
+  if (mode === "mixed") {
+    await paid.admit({ ...job("B", "other", 1), pending: true });
+    await paid.admit({ ...job("C", "estimate", 1), pending: true, pendingEstimate: true });
+    await paid.rememberCharge("C", { key: "unpriced" });
+  }
+  const stop = await store.command(runId, { kind: "stop" });
+  await store.retry(claim, stop.id);
+  const gate = Promise.withResolvers(), reached = Promise.withResolvers();
+  const append = writer.append.bind(writer);
+  let reopening = false;
+  writer.append = async rows => {
+    if (rows.some(row => row.kind === "runner.turn")) {
+      if (mode === "reopen" && !reopening) throw new Error("settle refused");
+      reached.resolve();
+      await gate.promise;
+    }
+    return append(rows);
+  };
+  if (mode === "committed") gate.resolve();
+  let late = paid.settle("A", mode === "committed" ? 1.5 : 2.6);
+  if (mode === "reopen") {
+    await assert.rejects(late, /settle refused/);
+    reopening = true;
+    late = tools.tools(writer);
+  }
+  await Promise.race([reached.promise, late]);
+  if (mode === "committed") await late;
+  clock.now += 60_001;
+  const second = await storeOn(t, { file, clock, role: "runner" });
+  const ended = Promise.withResolvers();
+  let starts = 0;
+  const runner = startRunner({ store: second.store, name: "second", pollMs: 20,
+    createLoop() { starts++; throw new Error("unexpected loop"); },
+    onEvent(event) {
+      if (event.type === "error") ended.reject(new Error(event.message));
+      if (event.type === "ended") ended.resolve();
+    },
+  });
+  try {
+    await ended.promise;
+    assert.equal(starts, 0);
+    assert.equal((await store.runs.get(runId)).state, "stopped");
+    gate.resolve();
+    if (mode !== "committed") await assert.rejects(late, /no longer|fenced/i);
+    const turns = (await records(store)).filter(e => e.kind === "runner.turn");
+    const expected = mode === "committed" ? 1.5 : 2.6;
+    assert.deepEqual(turns.map(e => e.data.usd), live ? [expected] : []);
+    const lines = await usage(store, clock, live ? mode !== "mixed" : undefined);
+    const line = lines.find(row => row.provider === "fal");
+    assert.equal(line.usd, live ? expected : null);
+    assert.equal(line.absorbed, live ? undefined : "cut_unpriced");
+    if (mode === "mixed") {
+      assert.equal(lines.length, 3);
+      for (const other of lines.filter(row => row !== line)) {
+        assert.equal(other.usd, null);
+        assert.equal(other.absorbed, undefined);
+      }
+    }
+  } finally {
+    gate.resolve();
+    await late.catch(() => {});
+    await harness.close(ctx).catch(() => {});
+    await runner.close();
+  }
+}
+
+for (const live of [true, false]) for (const mode of ["settle", "reopen"]) {
+  test("retry stop after losing the " + mode + " write, live usage " + live,
+    { timeout: 20_000 }, t => retryEnd(t, live, mode));
+}
+test("retry stop preserves a previously committed figure", { timeout: 20_000 }, t => retryEnd(t, true, "committed"));
+test("retry stop books only priced receipts and leaves bare holds unknown",
+  { timeout: 20_000 }, t => retryEnd(t, true, "mixed"));
