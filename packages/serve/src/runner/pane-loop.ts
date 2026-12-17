@@ -117,19 +117,30 @@ const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): No
 /** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
  *  adapter loop books a headless run's host tool calls: `ledgerOf(callId)` is the call's ledger, undefined before the
  *  pane's cap is set, where a paid request is refused unsent. */
-export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => {
-  const run = <T>(tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, callId: string): Promise<T> => {
-    if (!under) return bookedIn(ledgerOf(callId), () => tool(signal));
-    if (under.ending.aborted) return Promise.reject(new Error("The run is ending: no web request is sent."));
-    const call = bookedIn(ledgerOf(callId), () => tool(AbortSignal.any([signal, under.ending])));
-    under.calls.add(call);
-    void call.finally(() => under.calls.delete(call)).catch(() => undefined);
-    return call;
-  };
-  return {
-    web_search: (args, signal, callId) => run((each) => web.web_search(args, each, callId), signal, callId),
-    web_fetch: (args, signal, callId) => run((each) => web.web_fetch(args, each, callId), signal, callId),
-  };
+export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => ({
+  web_search: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "web request", (each) => web.web_search(args, each, callId), signal),
+  web_fetch: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "web request", (each) => web.web_fetch(args, each, callId), signal),
+});
+
+/** The agent's MCP servers served on the pane with each call booked on the run's one ledger under that call, as bookedWeb
+ *  books the web tools: the claim's gateway holds a priced tool's price there before it leaves and settles it once it
+ *  left, a price of 0 included, as it does for a headless run. `ledgerOf(callId)` undefined (before the pane's cap is
+ *  set): a priced tool is refused unsent, an unpriced one runs as before. */
+export const bookedServers = (servers: readonly PaneServer[], ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): PaneServer[] =>
+  servers.map((server) => ({
+    ...server,
+    tools: server.tools.map((tool) => ({ ...tool, call: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "MCP call", (each) => tool.call(args, each, callId), signal) })),
+  }));
+
+/** One call of the pane's on `ledger` (paid-calls.ts bookedIn). With `under`: refused unsent once the run is ending, and
+ *  stopped by it and waited for while under way. */
+const bookedCall = <T>(ledger: Ledger | undefined, under: WebUnder | undefined, what: string, tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> => {
+  if (!under) return bookedIn(ledger, () => tool(signal));
+  if (under.ending.aborted) return Promise.reject(new Error(`The run is ending: no ${what} is sent.`));
+  const call = bookedIn(ledger, () => tool(AbortSignal.any([signal, under.ending])));
+  under.calls.add(call);
+  void call.finally(() => under.calls.delete(call)).catch(() => undefined);
+  return call;
 };
 
 /** The run's hold on the pane's web calls (bookedWeb): `ending` stops each under way (its provider's request aborted, so
@@ -340,11 +351,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Each sandbox's claim, whose settle books its time since its last stretch and lets its hold go: run before the
           // run's cost is read (settlePaid), so the end's cost holds the sandboxes' time, as a headless run's beforeRelease.
           const boxClaims: { readonly settle?: () => Promise<void> }[] = [];
-          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at what
-          // each was sent for). The
-          // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
-          // most it may have cost), before it books the run's cost: a stop never leaves a paid request out of that cost,
-          // nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
+          // The pane's web calls and agent's MCP calls under way, and the paid requests admitted on the ledger and not yet
+          // settled (by id, at what each was sent for). The run's end stops the calls and waits for them to settle, then
+          // settles any request still open at its hold (the most it may have cost), before it books the run's cost: a stop
+          // never leaves a paid request out of that cost, nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
@@ -647,6 +657,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // server, a person's command) and its TUIs attached. The sandbox goes once nothing has worked for its idle time;
             // the pane parks once, besides, no TUI has been attached for idleMs.
             const clock = activityClock();
+            // A web call's and an agent's MCP call's ledger: the run's one, under that call, once the pane's cap is set.
+            const paneLedger = (callId: string): Ledger | undefined => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined);
+            const paneUnder: WebUnder = { ending: webEnding.signal, calls: webCalls };
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
               // In Mode 2 the session's sandbox mounts the agent's disk exclusively while it lives: a command on the disk waits
@@ -657,9 +670,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, mountCheckOf(live)), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
+              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), paneLedger, paneUnder),
               gate: paneGated,
-              ...(servers.length ? { servers } : {}),
+              ...(servers.length ? { servers: bookedServers(servers, paneLedger, paneUnder) } : {}),
               // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
               // read-only (workspace/desk-write.ts).
               ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),

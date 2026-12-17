@@ -1917,9 +1917,9 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
 });
 
 /** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,
- *  pinned as a save pins it, with `body` beside (unattended by default: its calls need no person's approval). `fake.log`
- *  holds what reached it. */
-async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
+ *  pinned as a save pins it (with the owner's `prices`, when given), with `body` beside (unattended by default: its calls
+ *  need no person's approval). `fake.log` holds what reached it. */
+async function agentMcp(t, name = "calc", body = { approvals: "never" }, prices) {
   const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
   const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
   const token = `not-a-secret-${"pane-agent-mcp-bearer"}`;
@@ -1929,9 +1929,9 @@ async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
     const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
     registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
     t.after(() => registry.close());
-    await registry.save(name, { url: fake.url, auth: { type: "bearer", token } });
+    await registry.save(name, { url: fake.url, auth: { type: "bearer", token }, ...(prices ? { prices } : {}) });
     const row = await server.mcp.server(name);
-    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })) } };
+    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })), ...(row.prices ? { prices: row.prices } : {}) } };
     return { body: { tools: [`mcp:${name}/add`], ...body }, mcpPin };
   };
   const calls = () => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
@@ -2004,6 +2004,49 @@ test("a Codex pane's calls of an agent's MCP tool count against the run's tool q
   assert.match(answer, /tool quota of at most/);
   assert.equal(sent, 0, "nothing sent");
   assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+/** A capped Codex pane whose session calls the agent's server's add, its owner's price `price`: what the call answered,
+ *  how many calls reached the server, the call's journal records and id, the paid requests booked on the run's ledger, and
+ *  the run read's tool spend once the pane has stopped. */
+async function pricedMcpCall(t, price) {
+  const { revised, calls } = await agentMcp(t, "calc", { approvals: "never" }, { add: price });
+  const { server, entries, logged } = await paneRun(t, { revised, launched: { max_cost_usd: 5 }, hosted: { mcpLoopback: true } });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  return {
+    answer: told.add,
+    sent: calls().length,
+    callId: start?.data.callId,
+    statuses: journal.filter((e) => e.data?.callId === start?.data.callId).map((e) => e.data.status ?? "started"),
+    booked: journal.filter((e) => e.kind === "runner.request" && e.data?.paid === true),
+    parts: await paidPartsOverStore(server, RUN),
+  };
+}
+
+test("a Codex pane's call of an agent's MCP tool priced at $0 runs, booked on the run's ledger under its call at $0: never refused for want of a run", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, callId, statuses, booked, parts } = await pricedMcpCall(t, 0);
+  assert.equal(answer, "5", "the server's answer, not a refusal");
+  assert.equal(sent, 1);
+  assert.deepEqual(statuses, ["started", "done"]);
+  assert.equal(booked.length, 1, `one paid request booked: ${JSON.stringify(booked.map((e) => e.data))}`);
+  assert.equal(booked[0].data.call, callId, "under the pane's call that sent it");
+  assert.equal(parts.tools_usd, 0, `nothing spent: ${JSON.stringify(parts)}`);
+});
+
+test("a Codex pane's call of an agent's priced MCP tool is booked on the run's ledger under its call at its price, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, callId, statuses, booked, parts } = await pricedMcpCall(t, 0.05);
+  assert.equal(answer, "5");
+  assert.equal(sent, 1);
+  assert.deepEqual(statuses, ["started", "done"]);
+  assert.equal(booked.length, 1, `one paid request booked: ${JSON.stringify(booked.map((e) => e.data))}`);
+  assert.equal(booked[0].data.call, callId);
+  assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - 0.05) < 1e-9, `tools_usd is the tool's price: ${JSON.stringify(parts)}`);
 });
 
 /** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
