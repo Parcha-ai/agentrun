@@ -596,6 +596,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               const kept = base.awaiting?.[key];
               const raise = amount !== undefined && kept && kept.reported === undefined ? Math.max(0, micro(amount * (kept.rate ?? 1)) - kept.usd) : 0;
               const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise,
+                ...(kept.by && { by: { ...base.by, [kept.by]: (base.by?.[kept.by] ?? 0) + raise } }),
                 ...(kept.ledgerId && kept.turnId && { charges: { ...base.charges, [kept.ledgerId]: { turnId: kept.turnId, micros: kept.usd + raise } } }),
                 ...(base.turn && base.turn.id === kept.turnId && { turn: { ...base.turn, settled: base.turn.settled + raise } }) } : base;
               await persist(next);
