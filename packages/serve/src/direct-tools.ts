@@ -5,7 +5,7 @@ import { canonical } from "./store/agent-body.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
 import type { Claim } from "./store/store.js";
-import type { PaidBooking, bookToolDecision } from "./paid-calls.js";
+import { recoverToolBooking, type PaidBooking, type bookToolDecision } from "./paid-calls.js";
 import { type Admission, admitTool, deliverToolOutcomes, flushToolOutcomes, ownsDispatch } from "./tool-admission.js";
 
 export type DirectTools = Omit<Admission, "signal" | "paid"> & {
@@ -59,10 +59,11 @@ export async function dispatchTool<T>(tools: DirectTools, paid: PaidBooking, sig
       await journal.record(observation(saved, "uncertain"));
       await flushDirect(tools);
     }
+    await recoverToolBooking({ ...tools, paid }, saved, key.claim_epoch, false);
     return replay(saved);
   }
   if (prior?.state === "unsent" && prior.decision?.decision === "allow") {
-    await tools.runner.releaseUnusedTool?.(prior.candidate.decision_id + ":0");
+    await recoverToolBooking({ ...tools, paid }, prior.candidate, key.claim_epoch, true);
   }
   // Only request fresh terms after positive evidence. An unanswered assessment
   // must instead reuse its entire saved request, including the quote expiry.
@@ -82,7 +83,8 @@ export async function dispatchTool<T>(tools: DirectTools, paid: PaidBooking, sig
   if ("result" in answer) return answer.result!;
   const d = answer.decision;
   if (prior?.state === "ready" && d.decision === "retry" && d.dispatch_state === "unsent") {
-    await tools.runner.releaseUnusedTool?.(prior.candidate.decision_id + ":0");
+    await deliverToolOutcomes(journal, host, key, signal, [action.call_id]);
+    await recoverToolBooking({ ...tools, paid }, prior.candidate, key.claim_epoch, true);
   }
   if (d.decision === "pause_balance" || d.decision === "pause_budget") await tools.stop(d);
   if (d.decision === "allow" && saved) return replay(saved);

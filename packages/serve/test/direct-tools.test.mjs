@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { reportedTurns } from "@parcha/agentrun-kernel";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { usageLinesOf } from "../dist/run-usage.js";
+import { toolLedger } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { call, read, scenario } from "./tool-admission-support.mjs";
 import { calls, KEY } from "./fixtures/faux-monid.mjs";
@@ -106,7 +110,7 @@ test("a held CLI call reads back the original Monid receipt after a missing look
   const { setHeld } = await import("../dist/runner/held.js");
   const { monidWhereHeld } = await import("../dist/runner/monid-run.js");
   const { carriedLedger } = await import("../dist/paid-calls.js");
-  const { toolLedger, paidBookings } = await import("./support.mjs");
+  const { paidBookings } = await import("./support.mjs");
   const { attempts } = await import("./fixtures/faux-monid-receipt.mjs");
   const { store, direct, events, assessed } = await fixture(t);
   const pin = { [fixed]: { usd: 0.003, description: "Read.", input: { type: "object" } } };
@@ -367,8 +371,18 @@ test("a protected unpriced web reply missing its expected bill remains uncertain
   assert.equal(booked.some(b => b.amount !== undefined), false);
 });
 
+async function reclaimTools(first) {
+  const cap = runCap({ sessions: first.store, capUsd: () => 1, modelOf: () => undefined });
+  const paid = await cap.tools(await first.store.open(TOOL_SESSION));
+  return { paid, usage: async () => {
+    const entries = [{ conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 9 } },
+      ...reportedTurns(await first.records()).map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
+    return usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true });
+  } };
+}
+
 test("priced web holds and local charge fallbacks cannot stand in for a provider bill", async t => {
-  const { direct, paid, events, booked } = await fixture(t);
+  const { direct, paid, events, booked, reclaim } = await fixture(t);
   const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
   const { parallelExtract, PARALLEL_SEARCH_URL, PARALLEL_EXTRACT_URL } = await import("../../web/dist/providers/parallel.js");
   const web = {};
@@ -384,6 +398,15 @@ test("priced web holds and local charge fallbacks cannot stand in for a provider
   assert.deepEqual(events.map(e => e.outcome), ["uncertain", "uncertain", "uncertain"]);
   assert.ok(events.every(e => e.actual_provider_micros === undefined));
   assert.equal(booked.some(b => b.amount !== undefined), false);
+  const search = await toolLedger(1);
+  await bookedIn({ call: "advance", paid: search }, () => parallel.post(PARALLEL_SEARCH_URL, { mode: "advanced" }));
+  await reclaim();
+  const recovered = await reclaimTools(search);
+  assert.equal(recovered.paid.spentUsd(), 0.005);
+  assert.equal((await search.records()).find(row => row.kind === "runner.turn").data.usd, null);
+  const { lines, total } = await recovered.usage();
+  assert.equal(total.usd, null);
+  assert.equal(lines.some(line => line.billable), false);
 });
 
 test("web uses provider costs before the local multiple and hold clamp", async t => {
@@ -401,34 +424,41 @@ test("web uses provider costs before the local multiple and hold clamp", async t
   assert.deepEqual(booked.filter(b => b.amount !== undefined).map(b => b.amount), [0.2, 0.05]);
 });
 
-for (const consumed of [false, true]) test(`restart with a ${consumed ? "consumed" : "ready"} decision reconciles the hold`, async t => {
-  const { direct, paid, events, store, reclaim, restart } = await fixture(t);
+for (const state of ["ready", "unsent", "consumed"]) test(`restart with ${state === "unsent" ? "an" : "a"} ${state} decision reconciles the hold`, async t => {
+  const { direct, events, store, reclaim, restart } = await fixture(t);
   const { dispatchTool } = await import("../dist/direct-tools.js");
   const { bookToolDecision } = await import("../dist/paid-calls.js");
   const { request, response, cases } = await import("./tool-admission-support.mjs");
-  const action = { ...request("equality"), route: "direct" };
+  const first = await toolLedger(1);
+  const action = { ...request("equality"), route: "direct", carrier: "web", provider: "parallel", operation: "/v1/search" };
   const { candidate } = await direct.journal.begin(action, read);
   const allow = { ...response("equality"), decision_id: candidate.decision_id };
   await direct.journal.decide(candidate, allow);
-  await bookToolDecision(direct.runner, paid, candidate, allow);
-  if (consumed) assert.ok((await direct.journal.claim(candidate, read, () => allow.room_revision)).won);
+  await bookToolDecision(direct.runner, first, candidate, allow);
+  if (state === "consumed") assert.ok((await direct.journal.claim(candidate, read, () => allow.room_revision)).won);
   const epoch = await reclaim();
+  const { paid, usage } = await reclaimTools(first);
   direct.key = { ...key, claim_epoch: epoch };
   direct.journal = await restart();
   direct.runner = runnerLedger(store, { ...claim, epoch }, undefined);
+  if (state === "unsent") await direct.journal.retire(candidate, epoch, "unused");
   const before = await direct.runner.spentUsd();
   assert.ok(before > 0);
   let posts = 0;
-  const replay = () => dispatchTool(direct, paid, new AbortController().signal, action, assert.fail, async () => posts++, async () => "saved");
-  if (consumed) {
+  const quote = state === "unsent" ? async () => { throw new Error("quote unavailable"); } : assert.fail;
+  const replay = () => dispatchTool(direct, paid, new AbortController().signal, action, quote, async () => posts++, async () => "saved");
+  if (state === "consumed") {
     await replay();
     await replay();
     assert.deepEqual({ new_posts: posts, retain_exposure: await direct.runner.spentUsd() === before, may_resend: posts > 0 }, cases.uncertain.expect);
+    assert.equal(paid.spentUsd(), 0.192);
     assert.deepEqual(events, [{ ...request("uncertain"), decision_id: candidate.decision_id, record_id: events[0]?.record_id }]);
   } else {
-    await assert.rejects(replay(), /retry/);
+    await assert.rejects(replay(), state === "unsent" ? /quote unavailable/ : /retry/);
     assert.equal(await direct.runner.spentUsd(), 0);
     assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
+    assert.deepEqual((await usage()).lines, []);
+    assert.equal(paid.spentUsd(), 0);
   }
 });
 
@@ -553,8 +583,6 @@ test("an estimate cannot authorize a partial reservation on the direct route", a
 });
 
 test("reclaimed Monid receipts wait for both ledgers after a crash between remember and awaiting", async t => {
-  const { toolLedger } = await import("./support.mjs");
-  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
   const { bookToolDecision } = await import("../dist/paid-calls.js");
   const { observation } = await import("../dist/direct-tools.js");
   const { receipts } = await import("../dist/runner/monid-direct.js");
@@ -576,7 +604,7 @@ test("reclaimed Monid receipts wait for both ledgers after a crash between remem
   direct.key = { ...key, claim_epoch: epoch };
   direct.runner = runnerLedger(store, { ...claim, epoch }, undefined);
   direct.journal = await restart();
-  const child = await runCap({ sessions: paid.store, capUsd: () => 1, modelOf: () => undefined }).tools(await paid.store.open(TOOL_SESSION));
+  const { paid: child } = await reclaimTools(paid);
   const client = { async lookup(runId) { assert.equal(runId, id); return { runId, cost: { value: 0.002 } }; } };
   const recover = ledger => receipts(direct, ledger, client, new AbortController().signal).replay(c);
   await recover({ ...child, amend: async () => undefined });
@@ -702,7 +730,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const { Channel } = await import("../dist/runner/run-channel.js");
     const { setHeld } = await import("../dist/runner/held.js");
     const { carriedLedger } = await import("../dist/paid-calls.js");
-    const { toolLedger, scratch, withEnv } = await import("./support.mjs");
+    const { scratch, withEnv } = await import("./support.mjs");
     const { approvalCardDigest } = await import("../dist/approval-card.js");
     const { TOOLS } = await import("../dist/tools.js");
     const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
