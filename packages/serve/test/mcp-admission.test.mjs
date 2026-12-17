@@ -414,7 +414,10 @@ for (const mode of ["unsent", "unacknowledged", "uncertain", "resolver unavailab
     assert.equal(records.filter(e => e.kind === "runner.charge").length, mode === "unsent" || mode === "resolver unavailable" ? 2 : 0);
     const entries = [{ conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 9 } },
       ...reportedTurns(records).map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
-    assert.equal(usageLinesOf(entries).total.usd, cost);
+    const lines = usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true }).lines;
+    if (mode === "resolver unavailable") assert.deepEqual(lines, []);
+    else if (mode === "unsent") assert.deepEqual(lines.map(l => [l.quantity, l.usd]), [[2, 0.02]]);
+    else assert.equal(lines.some(l => l.billable), false);
   });
 }
 

@@ -348,3 +348,26 @@ for (const row of RATED) {
     near9((await open()).capSpentUsd(), row.lowered * row.rate, "a third claim");
   });
 }
+
+for (const carrier of ["mcp", "web"]) {
+  for (const outcome of ["unknown", "unsent", "reported"]) {
+    test("a keyed pending cut separates cap exposure and cost: " + carrier + " " + outcome, async () => {
+      const sessions = memorySessionStore();
+      const claim = async () => runCap({ sessions, capUsd: () => 0.03, modelOf: () => undefined })
+        .tools(await sessions.open(TOOL_SESSION));
+      const key = "decision:0";
+      const first = await claim();
+      await first.admit({ id: "original", name: carrier, basis: "catalog", pending: true, holdUsd: 0.02, pendingReceiptKey: key });
+      const next = await claim();
+      assert.equal(next.spentUsd(), 0.02);
+      const step = { id: "retry", name: carrier, holdUsd: 0.02, basis: "catalog" };
+      await assert.rejects(next.admit(step), /spend_cap_reached/);
+      const read = async () => sessionSpendOf(await sessions.read(TOOL_SESSION));
+      assert.equal((await read()).cost.usd, null);
+      const amount = outcome === "unsent" ? 0 : outcome === "reported" ? 0.007 : undefined;
+      assert.equal(await next.amend(key, () => amount), amount);
+      assert.equal((await claim()).spentUsd(), amount ?? 0.02);
+      assert.equal((await read()).cost.usd, amount ?? null);
+    });
+  }
+}
