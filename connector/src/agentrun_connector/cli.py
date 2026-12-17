@@ -41,6 +41,10 @@ ERROR_MESSAGES = {
     "credential_origin_mismatch": "The credential file belongs to a different API origin.",
     "authentication_failed": "Authentication failed. Supply a fresh credential for this destination.",
     "permission_denied": "The credential cannot manage this workspace or connector.",
+    "scope_denied": "The credential lacks the required API scope. Sign in again or supply an API key with the needed scope.",
+    "workspace_denied": "This account or credential does not have access to the selected workspace. Check the signed-in account and --workspace-id.",
+    "role_denied": "Your team role in this workspace does not permit managing connectors. Ask a workspace admin for a member, builder, or admin role.",
+    "request_blocked": "The request was blocked before it reached AgentRun (HTTP 403), likely by a proxy or network filter. Check your network, VPN, or proxy settings and retry.",
     "service_unavailable": "The destination is unavailable. Retry later; pending metadata is retained.",
     "redirect_refused": "The destination redirected the request. Verify the API origin; credentials were not forwarded.",
     "not_connected": "Connect and explicitly select sources before starting observation.",
@@ -69,13 +73,38 @@ ERROR_MESSAGES = {
 }
 
 
+API_PERMISSION_CODES = frozenset({"scope_denied", "workspace_denied", "role_denied"})
+
+
 def safe_error(error):
     code = str(error) if isinstance(error, ValueError) and str(error) in ERROR_MESSAGES else "request_failed"
+    required_scope = None
     if isinstance(error, APIError):
-        code = ("authentication_failed" if error.status == 401 else "permission_denied" if error.status == 403 else
-                "redirect_refused" if 300 <= error.status < 400 else
-                "service_unavailable" if error.status == 429 or error.status >= 500 else "request_failed")
-    return {"error": code, "message": ERROR_MESSAGES[code]}
+        if error.status == 401:
+            code = "authentication_failed"
+        elif error.status == 403:
+            if error.is_api_permission_denial():
+                api_code, scope = error.permission_denial_detail()
+                code = api_code if api_code in API_PERMISSION_CODES else "permission_denied"
+                if code == "scope_denied":
+                    required_scope = scope
+            else:
+                code = "request_blocked"
+        elif 300 <= error.status < 400:
+            code = "redirect_refused"
+        elif error.status == 429 or error.status >= 500:
+            code = "service_unavailable"
+        else:
+            code = "request_failed"
+    message = ERROR_MESSAGES[code]
+    if code == "scope_denied" and required_scope:
+        message = f"The credential lacks the required API scope ({required_scope}). Sign in again or supply an API key with {required_scope}."
+    payload = {"error": code, "message": message}
+    if required_scope:
+        payload["required_scope"] = required_scope
+    if isinstance(error, APIError) and code == "request_blocked":
+        payload["http_status"] = error.status
+    return payload
 
 
 def capture_enrollment_environment(args):
@@ -236,7 +265,7 @@ def _connect(args, state):
             print("Plain selection mode: interactive navigation requires a capable terminal on stdin and stdout.")
             for index, candidate in enumerate(candidates, 1):
                 print(f"{index}. {candidate.label} ({candidate.harness}) — {candidate.project_label}; project:{candidate.project_id}")
-            print("Numbers select only existing sessions. project:ID or harness:claude / harness:codex also include future matching sessions.")
+            print(f"Numbers select only existing sessions. project:ID or harness:NAME ({', '.join(ALL_HARNESSES)}) also include future matching sessions.")
             choice = input("Select comma-separated sessions/subscriptions, or none to cancel: ").strip()
             if not choice or choice.lower() in {"none", "cancel"}:
                 return {"status": "cancelled"}

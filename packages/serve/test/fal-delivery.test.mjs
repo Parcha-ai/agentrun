@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { FalDelivery } from "../dist/runner/fal-delivery.js";
@@ -16,10 +17,14 @@ import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { falTool } from "../dist/fal-gateway.js";
+import { FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 after(closeOpenSessions);
 const model = "fal-ai/video/example";
@@ -74,6 +79,8 @@ async function job(t, ready, mode = "ok", child) {
       wait: async () => { now = Math.min(ready * 1000, 600_000); },
       fetch: async (url, { method, signal }) => {
         signal.throwIfAborted();
+        // fal's pricing route answers no price, so the job is held at the operator price; the rows count job reads only.
+        if (new URL(url).pathname === FAL_PRICING_PATH) return new Response(null, { status: 404 });
         trace(method);
         calls.push({ epoch: claim.epoch, method, url });
         if (method === "POST") return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.35" } });

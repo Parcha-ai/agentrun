@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AppliedMigrationChanged, migrate, migrateMode, migrationsIn, openPostgresStore, openStore, SchemaVersionUnknown, StoreAwaitsMigration } from "../dist/store/index.js";
+import { concurrentIndex } from "../dist/store/postgres/concurrent-index.js";
+import { statements } from "../dist/store/postgres/migration-lint.js";
 import { rollbackEvidence } from "../dist/store/postgres/migration-rollback.js";
 import { fileOf, VALIDATED_AT_OPEN, validateChecks } from "../dist/store/postgres/migrate.js";
 import { answerMs, migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
@@ -411,6 +413,11 @@ test("an explicit review only covers registered constraints, never arbitrary SQL
     const file = migration(KNOWN + 1, "example", sql, preflight);
     return rollbackEvidence(file, [...SHIPPED, file], VALIDATED_AT_OPEN);
   };
+  const index = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch);";
+  assert.ok(evidence(index));
+  assert.equal(evidence(index, "SELECT 'missing' AS refusal FROM runs WHERE id IS NULL LIMIT 1"), null);
+  assert.equal(evidence(index.replace("INDEX", "UNIQUE INDEX")), null);
+  assert.equal(evidence(index + " DELETE FROM runs"), null);
   assert.ok(evidence(header + check));
   assert.ok(evidence(header + check, SHIPPED.find(m => m.version === 46).check));
   assert.equal(evidence(header + check, "SELECT 'missing' AS refusal FROM runs WHERE setval('probe', 2) IS NULL LIMIT 1"), null);
@@ -532,12 +539,16 @@ test("JSON plan names a refusing file without the preflight's row values, and om
 
 test("migrate --json reports incomplete validation after commit and retries with zero pending files even with off", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  // Through 0047, whose column on run_attempts waits on the lock this test holds there (ACCESS EXCLUSIVE, as any ADD
-  // COLUMN takes): the files applied under the lock are the ones after it.
-  const before47 = SHIPPED.findIndex((m) => m.version > 47);
-  const upTo = before47 === -1 ? SHIPPED.length : before47;
+  // Apply through 0047's ALTER and any concurrent index before locking run_attempts. A check
+  // deferred before an index stops the migration, whereas this case tests final validation.
+  const upTo = Math.max(47, SHIPPED.findLastIndex(concurrentIndex) + 1);
   await migrate(sql, schema, at, SHIPPED.slice(0, upTo));
   const pending = ["run_attempts_died_check", "run_attempts_fault_check"].map((name) => ({ table: "run_attempts", name }));
+  for (const { name } of pending) {
+    const { rows } = await sql.query("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = $1::regclass AND conname = $2 AND convalidated",
+      [`${schema}.run_attempts`, name]);
+    if (rows.length) await sql.query(`ALTER TABLE ${schema}.run_attempts DROP CONSTRAINT ${name}, ADD CONSTRAINT ${name} ${rows[0].def} NOT VALID`);
+  }
   const env = { AGENTRUN_MIGRATE: "off", AGENTRUN_STORE_MIGRATION_LOCK_MS: "150" };
   const apply = () => main(t, schema, ["--json"], env);
   const holder = await client();
@@ -593,7 +604,9 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
   assert.ok(planLines(schema, fresh).includes(`Checks not run, the store not set up yet (no table has a row to refuse): ${checks.join(", ")}.`), "the plan says which checks it did not run");
   assert.equal(empty.queries[0], "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
   assert.equal(empty.queries.at(-1), "ROLLBACK");
-  assert.ok(!empty.queries.some((text) => /CREATE|ALTER|INSERT|UPDATE|DELETE|pg_advisory/.test(text)), empty.queries.join("\n"));
+  // The index catalog read compares a quoted CREATE INDEX definition. Check the executed tokens.
+  const words = empty.queries.flatMap(statements).flatMap(statement => statement.words);
+  assert.ok(!words.some(word => /^(CREATE|ALTER|INSERT|UPDATE|DELETE)$|^pg_advisory/i.test(word)), empty.queries.join("\n"));
   assert.deepEqual((await sql.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rows, [], "no schema made");
 
   // A schema this build's server left, on a ledger before the floor's column: three pending, each check run.
@@ -620,11 +633,11 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
     `the Postgres schema ${schema} is at migration ${KNOWN}; this build knows ${KNOWN + 3}.`,
     "Pending (3):",
     ...extra.map((m) => `  ${fileOf(m)}`),
-    `Not checked: ${String(KNOWN + 2).padStart(4, "0")}_writes_in_check.check.sql: ${plan.unchecked[0].why}. migrate runs it after the files before it, and refuses then, applying nothing.`,
-    `Not checked: ${String(KNOWN + 3).padStart(4, "0")}_reads_later_table.check.sql: ${plan.unchecked[1].why}. migrate runs it after the files before it, and refuses then, applying nothing.`,
+    `Not checked: ${String(KNOWN + 2).padStart(4, "0")}_writes_in_check.check.sql: ${plan.unchecked[0].why}. migrate checks it after the preceding files.`,
+    `Not checked: ${String(KNOWN + 3).padStart(4, "0")}_reads_later_table.check.sql: ${plan.unchecked[1].why}. migrate checks it after the preceding files.`,
     `Refused: ${fileOf(extra[0])}: run-1 holds a row this cannot take: end it first`,
     `Refused: ${fileOf(extra[0])}: and a second reason`,
-    "2 refusals: agentrun-serve migrate would apply nothing. 2 checks not run: this plan cannot say agentrun-serve migrate applies these.",
+    "2 refusals: resolve before applying. 2 checks not run: this plan cannot say agentrun-serve migrate applies these.",
   ]);
   // The migration policy's refusal too, as migrate makes it, before anything is applied.
   const linted = await planMigrations(sql, schema, [...SHIPPED, migration(KNOWN + 1, "drops", "DROP TABLE runs CASCADE;")]);

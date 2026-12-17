@@ -5,9 +5,9 @@ import sys
 import time
 from http.client import HTTPException
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
 
-from .network import NoRedirect
+from .network import NoRedirect, http_request
 
 
 def emit(endpoint):
@@ -35,7 +35,7 @@ def emit(endpoint):
             {"key": "event.name", "value": {"stringValue": "agentrun.session." + activity}},
         ]}
         data = json.dumps({"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}).encode()
-        request = Request(endpoint, data=data, method="POST", headers={"Content-Type": "application/json"})
+        request = http_request(endpoint, data=data, method="POST", headers={"Content-Type": "application/json"})
         with build_opener(ProxyHandler({}), NoRedirect).open(request, timeout=0.5):
             pass
     except (OSError, HTTPException, ValueError, TypeError, RecursionError):
