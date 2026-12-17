@@ -6136,9 +6136,9 @@ key for it and hands the operator no compute provider key.
    workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
    `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the
    push's git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it
-   goes to the pane's CLI process, argv, a file or the workspace. A Codex pane's commands are handed no token. A Pi or
-   Claude Code pane's commands run through the pane's tool bridge, which hands each one the token in its own
-   environment, as a headless run's commands are (items 1 to 6). Where the region runs no command on its own, the clone
+   goes to the pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool
+   bridge (today pi, Claude Code and agy) has each command handed the token in its own environment, as a headless
+   run's commands are (items 1 to 6). A Codex pane's commands don't run through the bridge and are handed no token. Where the region runs no command on its own, the clone
    runs in a sandbox the claim starts from the run's own computer, and that sandbox's git is handed the token for the
    clone. It is the same token the run's commands would be handed, held and revoked the same way: once, when the claim
    lets the run go, not after each use. Its permissions are whatever the hook's host minted. What the server does with
