@@ -367,3 +367,97 @@ test("fal safety on a durable submission logs the run once across wakes", async 
   assert.deepEqual(posts, [{ prompt: "a pine tree" }]);
   assert.deepEqual(lines, ["event=moderation_safety_override_stripped run=example endpoint=fal-ai/flux/schnell keys=disable_safety_checker"]);
 });
+
+test("a priced durable submit reconciled at an unknown cost is never booked $0 by a result with no price evidence", async () => {
+  const f = fixture();
+  const store = memorySessionStore();
+  const open = async () => runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const send = f.job.gateway.fetch;
+  f.job.gateway.fetch = async (url, init) => {
+    const response = await send(url, init);
+    if (init.method === "POST") throw new Error("interrupted");
+    if (url.includes("/media-receipts/")) return Response.json({ ...await response.json(), usd: null });
+    return response;
+  };
+  f.job.paid = await open();
+  await f.claim();
+  assert.equal((await store.read(TOOL_SESSION)).find((e) => e.kind === "runner.turn").data.usd, null, "reconciled at an unknown cost");
+  const held = f.job.paid.spentUsd();
+  assert.ok(held > 0, `its hold is counted: ${held}`);
+  for (const at of [9000, 12000]) {
+    f.job.paid = await open();
+    await f.claim(at);
+  }
+  assert.deepEqual((await store.read(TOOL_SESSION)).filter((e) => e.kind === "runner.charge").map((e) => e.data.usd), [], "no $0 for a job priced at $0.25");
+  assert.equal(f.job.paid.spentUsd(), held, "still unknown, counted at its hold");
+});
+
+// A durable step on the gateway whose status says COMPLETED, but whose result reads answer that the result is not ready
+// yet: each parks the step, keeping its receipt open, and the result a later claim reads books it once. `reads`: how many
+// not-ready answers come first (a durable step fails after 5 ordinary failed reads in a row, and pending ones are not
+// failures). The submit states $0 (no price), so the result's 0.2 books it; the envelope's 0.98 never does.
+const BIG = 4 * 1024 * 1024 + 1;
+const NOT_READY = {
+  "a 202 IN_PROGRESS": () => Response.json({ status: "IN_PROGRESS", usage: { cost: 0.98 } }, { status: 202 }),
+  "an empty 202": () => new Response(null, { status: 202 }),
+  "a 202 whose body is cut": () => new Response(new ReadableStream({ pull(c) { c.error(new Error("cut")); } }), { status: 202 }),
+  "a 202 past the answer limit": () => new Response("a".repeat(BIG), { status: 202 }),
+  "a 200 IN_PROGRESS envelope": () => Response.json({ status: "IN_PROGRESS", usage: { cost: 0.98 } }),
+  "a 200 IN_QUEUE envelope": () => Response.json({ status: "IN_QUEUE", usage: { cost: 0.98 } }),
+};
+function notReadyStep(first, reads) {
+  const f = fixture();
+  const store = memorySessionStore();
+  const open = async () => runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const g = f.job.gateway;
+  delete g.prices;
+  g.estimate = false;
+  g.lengths = { sizeFor: async () => ({ why: "no default" }) };
+  const send = g.fetch;
+  let n = 0;
+  g.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+    if (url.endsWith(request_id)) return n++ < reads ? first() : Response.json({ seed: 17, usage: { cost: n > reads + 1 ? 0.9 : 0.2 } });
+    const answer = await send(url, init);
+    return init.method === "POST" ? Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0" } }) : answer;
+  };
+  return { f, store, open };
+}
+for (const [what, first] of Object.entries(NOT_READY)) {
+  for (const reads of what.includes("envelope") || what.includes("limit") ? [1] : [1, 6]) {
+    test(`a durable step whose result read is ${what} (${reads} in a row) parks, and a later claim books its result once, one submit`, async () => {
+      const { f, store, open } = notReadyStep(first, reads);
+      f.job.paid = await open();
+      assert.equal((await f.claim()).state, "parked");
+      const step = f.prior().step;
+      assert.ok(step);
+      let parked = { wakeAt: 7000 };
+      for (let k = 0; k < reads; k++) {
+        f.job.paid = await open();
+        parked = await f.claim(parked.wakeAt);
+        assert.equal(parked.state, "parked", `read ${k + 1}: no result yet, no failure`);
+      }
+      assert.equal(f.prior().step, step);
+      assert.equal(f.job.paid.spentUsd(), 1, "still unknown, counted at its hold");
+      assert.equal((await store.read(TOOL_SESSION)).filter((e) => e.kind === "runner.charge").length, 0);
+      f.job.paid = await open();
+      const done = await f.claim(parked.wakeAt);
+      assert.equal(done.state, "complete");
+      assert.equal(done.answer.result.seed, 17, "the result, not an envelope");
+      f.job.paid = await open();
+      await f.claim(parked.wakeAt + 5000);
+      const records = await store.read(TOOL_SESSION);
+      assert.deepEqual(records.filter((e) => e.kind === "runner.charge").map((e) => e.data.usd), [0.2], "once, at the result's cost");
+      assert.equal(f.events.filter((e) => e === "submit").length, 1);
+      assert.equal(sessionSpendOf(records).spentUsd, 0.2);
+    });
+  }
+}
+
+test("a durable step whose result is a 200 past the answer limit still fails: a size error, not a result not ready", async () => {
+  const { f, open } = notReadyStep(() => new Response("a".repeat(BIG), { status: 200 }), 1);
+  f.job.paid = await open();
+  assert.equal((await f.claim()).state, "parked");
+  f.job.paid = await open();
+  await assert.rejects(f.claim(7000), /Media collection failed/);
+});

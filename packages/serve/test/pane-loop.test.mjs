@@ -52,7 +52,8 @@ const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { KINDS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
-const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { momentOverStore, paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { raiseCap } = await import("../dist/runs-over-store.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
@@ -131,7 +132,7 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
 
 // A pane's session works in the agent's workspace, and its one budget is its cap, which every model request is judged by:
 // what its loop never applies is refused at the start in words, never taken and ignored.
-test("a pane start refuses what a pane never applies: uploads (file_ids), budgets beside the cap (limits), cap_pricing and ceiling_usd", () => {
+test("a pane start takes a ceiling beside its cap and still refuses uploads, split budgets and expected pricing", () => {
   const on = { [CODEX_TUI_FLAG]: "1" };
   const refused = (body) => paneIssues({ pane: "codex", max_cost_usd: 5, ...body }, on).map((i) => [i.field, i.reason]);
   assert.deepEqual(refused({ file_ids: ["file_1"] }), [["file_ids", "not_an_option"]], "an upload is never put in the agent's workspace");
@@ -139,9 +140,9 @@ test("a pane start refuses what a pane never applies: uploads (file_ids), budget
   assert.deepEqual(refused({ limits: { time_usd: 1, other_usd: 2, allowances: [{ provider: "openrouter", usd: 2 }] } }), [["limits", "not_an_option"]], "allowances");
   assert.deepEqual(refused({ limits: { time_usd: 4, other_usd: 1, rates: { openrouter: 1.5 } } }), [["limits", "not_an_option"]], "rates");
   assert.deepEqual(refused({ cap_pricing: "expected" }), [["cap_pricing", "not_an_option"]]);
-  assert.deepEqual(refused({ ceiling_usd: 10 }), [["ceiling_usd", "not_an_option"]]);
+  assert.deepEqual(refused({ ceiling_usd: 10 }), [], "the ceiling bounds raises of the cap");
   assert.deepEqual(refused({}), [], "the cap alone");
-  for (const issue of paneIssues({ pane: "codex", file_ids: ["file_1"], limits: {}, cap_pricing: "expected", ceiling_usd: 10 }, on)) assert.ok(issue.fix, `${issue.field} says what to do`);
+  for (const issue of paneIssues({ pane: "codex", file_ids: ["file_1"], limits: {}, cap_pricing: "expected" }, on)) assert.ok(issue.fix, `${issue.field} says what to do`);
   assert.deepEqual(paneIssues({ file_ids: ["file_1"], limits: {}, cap_pricing: "expected" }, on), [], "a run that is no pane is not judged here");
 });
 
@@ -591,19 +592,21 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
-  const dir = scratch(t, "pane-run");
-  const server = await storeOpen({ dataDir: dir, role: "server" });
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+  const dir = started?.data ?? scratch(t, "pane-run");
+  const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
   t.after(async () => {
     await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    if (!started) await server.close().catch(() => {});
   });
-  // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
-  const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  // A run started through the public API has its own revision, launch and seal in this same store.
+  if (!started) {
+    const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
+    await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+    const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
+    await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  }
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
   await setup?.(server);
 
@@ -656,7 +659,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
       : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
-  const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  const entries = async () => (await journalEntries(server.readJournal(started?.runId ?? RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   return { server, store, sandbox, logged, requests, entries, runner, dir };
 }
 
@@ -1968,9 +1971,9 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
 });
 
 /** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,
- *  pinned as a save pins it, with `body` beside (unattended by default: its calls need no person's approval). `fake.log`
- *  holds what reached it. */
-async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
+ *  pinned as a save pins it (with the owner's `prices`, when given), with `body` beside (unattended by default: its calls
+ *  need no person's approval). `fake.log` holds what reached it. */
+async function agentMcp(t, name = "calc", body = { approvals: "never" }, prices) {
   const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
   const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
   const token = `not-a-secret-${"pane-agent-mcp-bearer"}`;
@@ -1980,9 +1983,9 @@ async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
     const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
     registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
     t.after(() => registry.close());
-    await registry.save(name, { url: fake.url, auth: { type: "bearer", token } });
+    await registry.save(name, { url: fake.url, auth: { type: "bearer", token }, ...(prices ? { prices } : {}) });
     const row = await server.mcp.server(name);
-    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })) } };
+    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })), ...(row.prices ? { prices: row.prices } : {}) } };
     return { body: { tools: [`mcp:${name}/add`], ...body }, mcpPin };
   };
   const calls = () => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
@@ -2023,6 +2026,88 @@ test("a Codex pane of an agent with an MCP server: Codex is given the server und
   assert.ok(!JSON.stringify(journal).includes(token), "nor the run's journal");
 });
 
+test("mcp_grants on a server-token start reach the Codex pane with the run's credential and the definition's limits", { timeout: 120_000 }, async (t) => {
+  const { agent, serve, withEnv } = await import("./support.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const boxKey = "fake-pane-computer";
+  withEnv(t, {
+    [CODEX_TUI_FLAG]: "1", AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64"),
+    AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: boxKey, E2B_API_KEY: boxKey,
+  }, ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const { api, data, store } = await serve(t, { runner: false });
+  const saved = await startFakeMcp();
+  const listing = "fake-listing-credential";
+  const credential = "fake-personal-pane-credential";
+  let expected = listing;
+  const extra = await startFakeMcp({ token: (value) => value === `Bearer ${expected}` });
+  t.after(() => Promise.all([saved.close(), extra.close()]));
+  const save = async (name, url, auth, prices) => {
+    const reply = await api("PUT", `/settings/mcp-servers/${name}`, { url, auth, prices });
+    assert.equal(reply.status, 200, JSON.stringify(reply.body.error));
+  };
+  const auth = { type: "per_run", headers: { authorization: `Bearer ${listing}` } };
+  await save("shared", saved.url, { type: "none" });
+  await save("blocked", saved.url, { type: "none" });
+  await save("personal", extra.url, auth, { paid: 0, delete_thing: 0.01 });
+  await save("disconnected", extra.url, auth);
+  expected = credential;
+  const made = await api("POST", "/agents", agent("coder", {
+    approvals: "never", computer: { kind: "sandbox", provider: "e2b" }, tools: ["mcp:shared/slow_write"],
+  }));
+  assert.equal(made.status, 201, JSON.stringify(made.body.error));
+  const start = await api("POST", "/agents/coder/runs", {
+    input: { content: "" }, pane: "codex",
+    mcp_grants: [
+      { server: "shared" }, // The definition's narrower grant wins.
+      { server: "personal", tools: ["add", "add"] },
+      { server: "personal", tools: ["paid", "add"] },
+      { server: "blocked" },
+      { server: "disconnected" },
+    ],
+    mcp_auth: { personal: { headers: { authorization: `Bearer ${credential}` } } },
+    tool_settings: { "mcp:blocked/add": { permission: "deny" } },
+  }, { "AgentRun-Caller": "reader" });
+  assert.equal(start.status, 202, JSON.stringify(start.body.error));
+  const runId = start.body.run_id;
+  const launch = (await store.runs.launch(runId)).body;
+  assert.ok(!JSON.stringify(launch).includes(credential));
+  assert.ok(!JSON.stringify(launch).includes(listing));
+  assert.deepEqual(launch.pane_mcp_pin.personal.prices, { paid: 0 }, "the selected tools keep even a zero price");
+  assert.deepEqual(Object.keys((await store.mcp.pin(runId)).body), ["shared"], "the revision pin is unchanged");
+  const unauthenticated = await api("POST", "/agents/coder/runs", {
+    input: { content: "" }, pane: "codex", mcp_grants: [{ server: "personal" }],
+  }, { authorization: `Bearer ${credential}` });
+  assert.deepEqual([unauthenticated.status, unauthenticated.body.error?.code], [401, "unauthenticated"], "the run's key cannot start a pane");
+
+  // A refresh between start and claim must not widen even a whole-server grant.
+  saved.tools.later = saved.tools.add;
+  const refreshed = await api("POST", "/settings/mcp-servers/blocked/refresh");
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual(refreshed.body.added, ["later"]);
+  const { entries, logged, runner } = await paneRun(t, { started: { data, store, runId }, hosted: { mcpLoopback: true } });
+  try {
+    const servers = await until(async () => {
+      const lines = (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const listed = lines.filter((line) => line.server);
+      return listed.length >= 3 && listed;
+    }, "Codex listed the agent's server and both connected extra servers");
+    const byName = Object.fromEntries(servers.map((line) => [line.server, line]));
+    assert.deepEqual(Object.keys(byName).sort(), ["blocked", "personal", "shared"]);
+    assert.deepEqual(byName.shared.tools, ["slow_write"]);
+    assert.deepEqual(byName.personal.tools, ["add", "paid"]);
+    assert.equal(byName.personal.add, "5");
+    assert.deepEqual(byName.blocked.tools, ["add", "delete_thing", "paid", "slow_write"]);
+    assert.match(byName.blocked.add, /mcp:blocked\/add/);
+    assert.equal(saved.log.filter((row) => row.method === "tools/call").length, 0, "a run deny still gates the extra server");
+    assert.equal(extra.log.filter((row) => row.method === "tools/call" && row.authorization).length, 1);
+    assert.ok(logged.some((line) => line.includes("disconnected")), "the server without mcp_auth was left out");
+    const shown = JSON.stringify([start.body, await entries(), logged]);
+    assert.ok(!shown.includes(credential) && !shown.includes(listing));
+  } finally {
+    await runner.close();
+  }
+});
+
 /** A Codex pane of an agent with an MCP server (agentMcp's `body`) whose session calls its add, on `launched`: what the call
  *  answered, how many calls reached the server, and the call's journal records. */
 async function agentMcpCall(t, body, launched = {}) {
@@ -2055,6 +2140,49 @@ test("a Codex pane's calls of an agent's MCP tool count against the run's tool q
   assert.match(answer, /tool quota of at most/);
   assert.equal(sent, 0, "nothing sent");
   assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+/** A capped Codex pane whose session calls the agent's server's add, its owner's price `price`: what the call answered,
+ *  how many calls reached the server, the call's journal records and id, the paid requests booked on the run's ledger, and
+ *  the run read's tool spend once the pane has stopped. */
+async function pricedMcpCall(t, price) {
+  const { revised, calls } = await agentMcp(t, "calc", { approvals: "never" }, { add: price });
+  const { server, entries, logged } = await paneRun(t, { revised, launched: { max_cost_usd: 5 }, hosted: { mcpLoopback: true } });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  return {
+    answer: told.add,
+    sent: calls().length,
+    callId: start?.data.callId,
+    statuses: journal.filter((e) => e.data?.callId === start?.data.callId).map((e) => e.data.status ?? "started"),
+    booked: journal.filter((e) => e.kind === "runner.request" && e.data?.paid === true),
+    parts: await paidPartsOverStore(server, RUN),
+  };
+}
+
+test("a Codex pane's call of an agent's MCP tool priced at $0 runs, booked on the run's ledger under its call at $0: never refused for want of a run", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, callId, statuses, booked, parts } = await pricedMcpCall(t, 0);
+  assert.equal(answer, "5", "the server's answer, not a refusal");
+  assert.equal(sent, 1);
+  assert.deepEqual(statuses, ["started", "done"]);
+  assert.equal(booked.length, 1, `one paid request booked: ${JSON.stringify(booked.map((e) => e.data))}`);
+  assert.equal(booked[0].data.call, callId, "under the pane's call that sent it");
+  assert.equal(parts.tools_usd, 0, `nothing spent: ${JSON.stringify(parts)}`);
+});
+
+test("a Codex pane's call of an agent's priced MCP tool is booked on the run's ledger under its call at its price, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, callId, statuses, booked, parts } = await pricedMcpCall(t, 0.05);
+  assert.equal(answer, "5");
+  assert.equal(sent, 1);
+  assert.deepEqual(statuses, ["started", "done"]);
+  assert.equal(booked.length, 1, `one paid request booked: ${JSON.stringify(booked.map((e) => e.data))}`);
+  assert.equal(booked[0].data.call, callId);
+  assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - 0.05) < 1e-9, `tools_usd is the tool's price: ${JSON.stringify(parts)}`);
 });
 
 /** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
@@ -2648,6 +2776,109 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
   await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
   assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
+});
+
+// Await the command's own receipt. A refusal also has a takenAt, but no raise entry.
+async function paneRaise(server, body) {
+  const command = await sendCommand(server, RUN, { kind: "raise", body });
+  return until(async () => (await server.commands(RUN, 0)).find((row) => row.id === command.id && row.takenAt !== null), "the pane answered the raise");
+}
+
+/** Ask the stand-in CLI for another turn on the same live connection. */
+async function paneClient(t, server) {
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  const ws = new WebSocket(`ws://127.0.0.1:${handover.port}`, { headers: { authorization: `Bearer ${handover.token}` } });
+  t.after(() => ws.terminate());
+  const messages = [];
+  ws.on("message", (data) => messages.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  let seq = 0;
+  const ask = async (method, params) => {
+    const id = ++seq;
+    ws.send(JSON.stringify({ id, method, params }));
+    const reply = await until(() => messages.find((message) => message.id === id), `${method} answered`);
+    assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+    return reply.result;
+  };
+  await ask("initialize", { clientInfo: { name: "test", version: "1" } });
+  return async () => (await ask("turn/start", { threadId: "thread", input: [{ type: "text", text: "continue" }] })).answer;
+}
+
+test("a pane spends only the current cap, continues after a raise in the same session and stops sending at its ceiling", { timeout: 120_000 }, async (t) => {
+  // The route charges $1 per million input tokens and $4 per million output tokens. Each answer costs $0.0161.
+  // At either cap the remaining $0.0019 or less cannot cover a second request's minimum output.
+  const answer = (res, n) => {
+    const id = `r${n}`;
+    const events = [
+      { type: "response.created", response: { id, object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id, object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 4000 } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  };
+  const { server, requests, entries, logged } = await paneRun(t, { answer, launched: { max_cost_usd: 0.018, ceiling_usd: 0.034 } });
+  const turn = await paneClient(t, server);
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn);
+  await until(async () => (await turns()).length === 1, "the first turn was booked");
+  assert.equal(requests.length, 1);
+  assert.match(await turn(), /^400 /, "the ceiling is no permission to spend");
+  assert.match(logged.join("\n"), /spend_cap_reached/);
+  assert.equal(requests.length, 1, "the proxy refused the second request before dispatch");
+
+  // Use the same writer as PATCH and let the runner consume its command without reconnecting.
+  const deps = { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY };
+  const moment = await momentOverStore(server, RUN, deps);
+  assert.equal(moment.paneCeilingUsd, 0.034);
+  const result = await raiseCap(server, moment, 0.034);
+  assert.match(result.note, /new requests/);
+  const raised = await until(async () => (await server.commands(RUN, 0)).find((row) => row.kind === "raise" && row.takenAt !== null), "the runner took the raise");
+  assert.equal(raised.refused, null);
+  assert.match(await turn(), /^200 /, "a fresh turn fits after the raise");
+  await until(async () => (await turns()).length === 2, "the new turn was booked");
+  const view = await viewOverStore(server, RUN, deps);
+  assert.equal(view.cost.cap_usd, 0.034);
+  assert.equal(view.cost.usd, 0.0322);
+  assert.match(await turn(), /^400 /, "the next turn cannot fit at the ceiling");
+  assert.equal(requests.length, 2);
+  assert.match((await paneRaise(server, { capUsd: 1 })).refused, /ceiling/);
+  assert.match(await turn(), /^400 /);
+  assert.equal(requests.length, 2, "a refused raise has no effect on admission");
+  const raises = (await entries()).filter((e) => e.kind === KINDS.raise);
+  assert.deepEqual(raises.map((e) => e.data), [{ capUsd: 0.034, ceilingUsd: 0.034, takes: [raised.id] }]);
+});
+
+test("the pane runner refuses a raise above the ceiling even when a command skips HTTP validation", { timeout: 120_000 }, async (t) => {
+  const { server, entries } = await paneRun(t, { launched: { max_cost_usd: 1, ceiling_usd: 3 } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the pane is live");
+  for (const body of [{ capUsd: 4 }, { capUsd: 4, ceilingUsd: 4 }, { capUsd: 2, ceilingUsd: 4 }, { capUsd: 2, ceilingUsd: 1 }, { capUsd: 2, ceilingUsd: "3" }]) {
+    const row = await paneRaise(server, body);
+    assert.match(row.refused, /ceiling/, JSON.stringify(body));
+  }
+  assert.equal((await entries()).some((e) => e.kind === KINDS.raise), false);
+  assert.equal((await paneRaise(server, { capUsd: 2 })).refused, null);
+  assert.equal((await paneRaise(server, { capUsd: 2 })).refused, null, "a retry changes nothing");
+  assert.match((await paneRaise(server, { capUsd: 4 })).refused, /ceiling/, "omitting the ceiling never clears it");
+  assert.equal((await paneRaise(server, { capUsd: 3 })).refused, null, "the ceiling itself is allowed");
+  const raises = (await entries()).filter((e) => e.kind === KINDS.raise);
+  assert.deepEqual(raises.map((e) => [e.data.capUsd, e.data.ceilingUsd]), [[2, 3], [2, 3], [3, 3]]);
+});
+
+test("a pane keeps the raised cap and the ceiling when a new claim restores the session", { timeout: 120_000 }, async (t) => {
+  const { server, requests, entries } = await paneRun(t, { idleMs: 1_500, launched: { max_cost_usd: 0.000001, ceiling_usd: 5 } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), "the pane finished its first request");
+  assert.equal(requests.length, 0, "the launch cap applied");
+  assert.equal((await paneRaise(server, { capUsd: 1, ceilingUsd: 3 })).refused, null);
+  assert.equal((await paneRaise(server, { capUsd: 2 })).refused, null, "an omitted ceiling keeps the tighter bound");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", "the pane parked");
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }));
+  await until(() => requests.length === 1, "the next claim uses the raised cap");
+  const moment = await momentOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(moment.paneCeilingUsd, 3, "the server sees the same restored ceiling as the runner");
+  assert.match((await paneRaise(server, { capUsd: 4 })).refused, /ceiling/);
+  assert.equal((await paneRaise(server, { capUsd: 3 })).refused, null);
+  const view = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(view.cost.cap_usd, 3);
 });
 
 test("a pane's model request its client stopped part way (the CLI gone mid-answer) is booked at a figure, at most its hold, never an unknown that would refuse every later request of a capped pane", { timeout: 120_000 }, async (t) => {

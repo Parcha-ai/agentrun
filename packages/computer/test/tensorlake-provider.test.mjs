@@ -594,11 +594,11 @@ function countedSsh2(ssh2) {
 const reached = (fake) => ({ tunnels: fake.ws.opened.length, connections: fake.sshd.state.connections, logins: fake.sshd.state.logins, commands: fake.sshd.commands.length });
 const NONE = { tunnels: 0, connections: 0, logins: 0, commands: 0 };
 
-test("the pin in SshExec: a pinned SshExec with no host key refuses before any byte reaches the sandbox (no tunnel, connection, ssh2 client, login, command or upload); so the flag reaches SshExec from Tensorlake", async (t) => {
+test("an explicitly pinned SSH login with no host key refuses before opening a tunnel or creating a client", async (t) => {
 	const { SshExec } = await import("../dist/hosted/ssh-exec.js");
 	const { tunnelOf: wsTunnel } = await import("../dist/hosted/ws-tunnel.js");
 	const SSH_REASON = /names no host key \(SHA256:\.\.\.\) to pin/;
-	// Straight: SshExec over the proxy's tunnel to the fake sshd, the way Tensorlake's host builds it.
+	// Exercise the explicit pin option without a certificate.
 	const { fake, host } = await setup(t);
 	const { id } = await host.create(request(), CTX);
 	const counted = countedSsh2(fake.options.ssh2);
