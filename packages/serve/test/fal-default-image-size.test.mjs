@@ -63,14 +63,18 @@ const list = { unit: "megapixels", unitPrice: 0.003 };
 test("a fixed admission sends the original input and the gateway prices Schnell at its OpenAPI default", async () => {
   const base = baseOf();
   const book = ledger();
-  const schema = lengths({ size: "landscape_4_3" });
+  // Admission and collection can query the same default independently of the gateway's quote.
+  const declared = { size: "landscape_4_3" };
+  const gatewaySchema = lengths(declared);
+  const runnerSchema = lengths(declared);
   const input = { prompt: "a red bicycle" };
   const posts = [];
   const fetch = async (url, init = {}) => {
+    if (String(url).startsWith(base + FAL_PRICING_PATH)) return new Response(null, { status: 503 });
     if (init.method === "POST") {
       const sent = JSON.parse(init.body);
       posts.push(sent);
-      const quote = await falQuote(schnell, sent, list, { lengths: schema.rules, estimate: true });
+      const quote = await falQuote(schnell, sent, list, { lengths: gatewaySchema.rules, estimate: true });
       const cost = "unpriceable" in quote || quote.words.startsWith("estimated:") ? 0 : quote.usd;
       return Response.json({ request_id: REQ }, { headers: { "x-litellm-response-cost": String(cost) } });
     }
@@ -80,13 +84,13 @@ test("a fixed admission sends the original input and the gateway prices Schnell 
   };
   const answer = await bookedIn({ call: "render", paid: book.paid }, () => falJob({ model: schnell, input }, {
     base, key: () => KEY, wait: async () => {}, fetch, work: work(), models: [schnell],
-    prices: { prices: new Map([[schnell, 0.003]]) }, lengths: schema.rules,
+    prices: { prices: new Map([[schnell, 0.003]]) }, lengths: runnerSchema.rules,
   }));
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(posts, [{ prompt: "a red bicycle" }]);
   assert.equal(book.admits[0].holdUsd, 0.003);
   assert.equal(answer.usd, 0.003);
-  assert.deepEqual(schema.asked, [schnell]);
+  assert.deepEqual(gatewaySchema.asked, [schnell]);
 });
 
 test("the size fallback neither repairs a bad count nor overrides another unit or an explicit size", async () => {
