@@ -170,6 +170,7 @@ export interface components {
     budgets: {
       limits: boolean;
       ceiling?: boolean;
+      pane_ceiling?: boolean;
       rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
@@ -694,6 +695,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      durable_answer?: boolean;
       durable_follow_up?: boolean;
       durable_steer?: boolean;
       said?: boolean;
@@ -743,6 +745,7 @@ export interface components {
     github_operator?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
     caller_run_id?: boolean;
@@ -1265,6 +1268,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
+      limit?: "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;
@@ -1504,6 +1508,10 @@ export interface components {
       permission: "deny";
     }>;
     pane?: "codex" | "pi" | "claude" | "agy";
+    mcp_grants?: {
+      server: string;
+      tools?: string[];
+    }[];
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1860,6 +1868,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
+      limit?: "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;

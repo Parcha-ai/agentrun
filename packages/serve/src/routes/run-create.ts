@@ -39,6 +39,9 @@ function cutStart(body: Json, values: readonly string[]): Json {
   if (!isDeepStrictEqual(cut.host_scope, body.host_scope)) {
     throw invalid([{ field: "host_scope", reason: "not_allowed", message: "Use a host scope independent of the run's credentials." }]);
   }
+  if (!isDeepStrictEqual(cut.mcp_grants, body.mcp_grants)) {
+    throw invalid([{ field: "mcp_grants", reason: "not_allowed", message: "Use MCP server and tool names independent of the run's credentials." }]);
+  }
   return cut;
 }
 
@@ -126,8 +129,15 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
 
-  async function runBody(req: IncomingMessage): Promise<Json> {
+  async function runBody(req: IncomingMessage, agent: "saved" | "inline"): Promise<Json> {
     const body = await bodyOf(req);
+    // Check the caller before idempotency, including on a retry. A server token can act for a named person.
+    if (isObject(body) && body.mcp_grants !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set mcp_grants.");
+      if (agent !== "saved" || body.pane === undefined || body.trigger_firing !== undefined) {
+        throw invalid([{ field: "mcp_grants", reason: "not_allowed", message: "Only a pane start on a saved agent takes mcp_grants." }]);
+      }
+    }
     if (isObject(body) && body.operator_system !== undefined) {
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
       if (typeof body.operator_system !== "string" || !body.operator_system.length) {
@@ -145,7 +155,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
 
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await runBody(req);
+    const raw = await runBody(req, "saved");
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -215,7 +225,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
+    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();

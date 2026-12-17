@@ -1264,6 +1264,7 @@ __all__ = [
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
@@ -4265,6 +4266,7 @@ class _RunSummaryPending3Required(TypedDict):
 
 
 class RunSummaryPending3(_RunSummaryPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -7964,6 +7966,7 @@ class _RunPending3Required(TypedDict):
 
 
 class RunPending3(_RunPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -10600,6 +10603,7 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -10675,6 +10679,14 @@ class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
 
 class RunCreateToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+class _RunCreateMcpGrantsItemRequired(TypedDict):
+    server: str
+
+
+class RunCreateMcpGrantsItem(_RunCreateMcpGrantsItemRequired, total=False):
+    tools: list[str]
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -11305,6 +11317,7 @@ class Features(_FeaturesRequired, total=False):
     github_operator: bool
     operator_system: bool
     egress_open: bool
+    run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
     caller_run_id: bool
@@ -11355,6 +11368,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool
     said: bool
@@ -11568,6 +11582,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    pane_ceiling: bool
     rates: bool
     cap_pricing: bool
     raises: bool

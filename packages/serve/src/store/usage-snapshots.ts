@@ -93,6 +93,10 @@ export interface UsageExposure {
   readonly reservedProviderMicros: number | null;
 }
 
+/** Private evidence attached only to the journal replacement that booked it. */
+export type LedgerProof = { count: number; hash: string; after?: string };
+export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+
 export interface PinnedUsageCut extends UsageHead {
   readonly validUntil: string;
   readonly hostScope: HostScope;
@@ -100,6 +104,8 @@ export interface PinnedUsageCut extends UsageHead {
   readonly complete: boolean;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerProof?: LedgerProof;
+  readonly ledgerCharges?: readonly LedgerCharge[];
 }
 
 export interface UsageTurnBoundary {
@@ -121,6 +127,8 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerProof?: LedgerProof;
+  readonly ledgerCharges?: readonly LedgerCharge[];
 };
 export type CoverageOwner = "tools" | "gateway";
 type Correction = Pick<UsageCutLine, "turnId" | "sourceLineId"> & {
@@ -151,8 +159,12 @@ type Evidence = {
   complete: boolean;
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
+  ledgerProof?: LedgerProof;
+  ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
+  /** Agentless journal, tools and gateway are structurally empty through this boundary. */
+  heldThrough?: string;
   live?: boolean;
   closed?: boolean;
   head: UsageHead;
@@ -168,19 +180,29 @@ function save(tx: Pick<SqliteExecutor, "run">, value: Saved) {
   return tx.run("INSERT INTO usage_cuts (run_id, sequence, body) VALUES (?, ?, ?)", runId, sequence, JSON.stringify(value));
 }
 
+// A computer held without an agent cannot run a model, tool or gateway call.
+// These sources need no producer or refresh. Time always needs real evidence.
+const nonparticipant = (value: Saved, source: Source) =>
+  value.heldThrough !== undefined && source !== "compute_time" && source !== "browser_time";
+
 /** Called by the single launch writer. Initial identity and the launch commit together. */
-export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: string, body: unknown): Promise<unknown> {
+export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: string, body: unknown, at: number): Promise<unknown> {
   if (!body || typeof body !== "object" || !("host_scope" in body)) return body;
   const hostScope = hostScopeOf(body.host_scope);
   if (!hostScope) throw new UsageCutUnavailable(runId);
   const turnId = "turn_id" in body && typeof body.turn_id === "string" && body.turn_id ? body.turn_id : randomUUID();
   const features = "features" in body ? body.features : undefined;
   const turnBudgetV1 = !!features && typeof features === "object" && "turn_budget_v1" in features && features.turn_budget_v1 === true;
-  await save(tx, {
+  const value: Saved = {
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
     live: !!features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true,
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
-  });
+  };
+  if (value.live && hostScope.kind === "held_computer" && "held_usage_digest" in body &&
+      "hold" in body && body.hold && typeof body.hold === "object" && "agent" in body.hold && body.hold.agent === false) {
+    value.heldThrough = new Date(at).toISOString();
+  }
+  await save(tx, value);
   return { ...body, turn_id: turnId };
 }
 
@@ -216,7 +238,7 @@ function pinned(value: Saved): PinnedUsageCut {
   const corrections = new Map(parts.flatMap(p => p.proof?.corrections ?? []).map(c => [identity(c), c.providerMicros]));
   const through = parts.map(p => Date.parse(p.observedThrough));
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
-  const complete = sources.every(source => value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
+  const complete = sources.every(source => nonparticipant(value, source) || value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
   return {
     ...value.head, hostScope: value.hostScope, complete,
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),
@@ -226,6 +248,8 @@ function pinned(value: Saved): PinnedUsageCut {
       return corrected === undefined ? line : { ...line, providerMicros: corrected };
     }),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
+    ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
 }
 
@@ -248,9 +272,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
+  const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(ledgerProof && { ledgerProof }),
+    ...(ledgerCharges?.length && { ledgerCharges }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
@@ -273,6 +301,7 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   if (run.purged_at !== null && source !== "tools" && source !== "gateway") return "stale";
   const value = await requireSaved(tx, runId);
   if (value.head.turnId !== sample.turnId) return "stale";
+  if (nonparticipant(value, source)) return "stale";
   const previous = value.evidence[source];
   if (previous?.proof && !proof) throw new Error("A certified source needs an adapter checkpoint.");
   const digest = sampleDigest(sample);
@@ -289,6 +318,9 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   const sameEnd = end !== undefined && value.completedTurn === end;
   if (!sameEnd) delete value.closed;
   value.head = { ...value.head, sequence: revision };
+  if (value.heldThrough && Date.parse(sample.observedThrough) > Date.parse(value.heldThrough)) {
+    value.heldThrough = sample.observedThrough;
+  }
   const cut = pinned(value);
   const known = new Set(value.turns.map(t => t.turnId));
   if (cut.lines.some(l => !known.has(l.turnId)) || cut.unmatched.some(u => !known.has(u.turnId)) ||
@@ -296,16 +328,17 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
       new Set(cut.unmatched.map(u => JSON.stringify([u.turnId, u.callId]))).size !== cut.unmatched.length) {
     throw new Error("Usage evidence has duplicate or unknown attribution.");
   }
-  // Only a journal read taken after the end can certify its epoch, even if the
-  // last running sample has the same millisecond timestamp as the end.
+  // An agentless launch has no journal producer. Its interval observation
+  // under the ended run lock certifies the empty journal for that epoch.
   if (!end) delete value.completedTurn;
-  else if (source === "journal") value.completedTurn = end;
-  // Each complete source includes everything through observedThrough. Once all
-  // cover the fixed end, a journal read can seal it without extending live deadlines.
+  else if (source === "journal" || value.heldThrough) value.completedTurn = end;
+  // A fixed end can be sealed once all sources cover it, even if their reports
+  // arrived more than a live freshness window apart.
   const endRead = value.live === true && source === "journal" && end !== undefined;
-  const recut = endRead && sources.every(key => {
+  const recut = (endRead || (value.heldThrough !== undefined && end !== undefined)) && sources.every(key => {
+    if (nonparticipant(value, key)) return true;
     const part = value.evidence[key];
-    return part?.complete && Date.parse(part.observedThrough) <= Date.parse(sample.observedThrough);
+    return part?.complete && Date.parse(part.observedThrough) <= Date.parse(value.heldThrough ?? sample.observedThrough);
   });
   const closed = run.ended_at !== null && value.completedTurn === end && (cut.complete || recut) &&
     Date.parse(cut.observedThrough) >= run.ended_at &&
@@ -436,12 +469,57 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
     observedThrough, validUntil, complete, unmatched, lines: prior?.lines ?? [] }, { revision, digest, ids, bookings: [...bookings.values()], corrections: [...corrections.values()] });
 }
 
+/** A final cut covers this exact end. Its live deadlines need not keep moving after release. */
+export function isUsageFinal(run: { epoch: number; endedAt: number | null }, cut: PinnedUsageCut, completedTurn?: string): boolean {
+  return run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt && cut.complete &&
+    Date.parse(cut.observedThrough) >= run.endedAt && !cut.unmatched.length &&
+    !cut.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null));
+}
+
+export class UsageNotFinal extends Error {
+  constructor(readonly runs: string[], readonly missingSources: string[]) {
+    super("Usage is not final for " + runs.join(", "));
+    this.name = "UsageNotFinal";
+  }
+}
+
+/** Preflight the whole delete before cleanup, then repeat for each tombstone under the same
+ * run lock as publish and reportCoverage. Only an API-only server erasing another system's
+ * run may discard its content before release. Ownership comes from the stored agent. */
+export async function requireFinalUsage(tx: Tx, ids: readonly string[], apiOnly = false): Promise<void> {
+  const runs: string[] = [];
+  const missing = new Set<Source>();
+  for (const id of ids) {
+    const value = await saved(tx, id);
+    // Launch writes the initial cut atomically. Legacy and local runs have no live contract.
+    if (!value?.live) continue;
+    const row = await tx.get<{ epoch: number; ended_at: number | null; external_ref: string | null }>(
+      `SELECT r.epoch, r.ended_at, a.external_ref FROM runs r LEFT JOIN agents a ON a.id = r.agent_id
+       WHERE r.id = ? AND r.purged_at IS NULL`, id);
+    if (!row || (apiOnly && row.external_ref !== null)) continue;
+    const cut = pinned(value);
+    if (isUsageFinal({ epoch: row.epoch, endedAt: row.ended_at }, cut, value.completedTurn)) continue;
+    runs.push(id);
+    if (row.ended_at === null || value.completedTurn !== row.epoch + "." + row.ended_at) missing.add("journal");
+    const latest = Math.max(...Object.values(value.evidence).map(part => Date.parse(part.observedThrough)));
+    for (const source of sources) {
+      const part = value.evidence[source];
+      if (!part?.complete || Date.parse(part.observedThrough) < (row.ended_at ?? 0) ||
+          (!cut.complete && Date.parse(part.validUntil) <= latest) || part.unmatched.length ||
+          part.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null))) missing.add(source);
+    }
+  }
+  if (runs.length) throw new UsageNotFinal(runs, sources.filter(source => missing.has(source)));
+}
+
 export function usageSnapshots(db: StoreConnection) {
   const publish = (sample: Sample) => db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", sample.runId, "update");
     return recordUsageSample(tx, sample);
   }, { full: true });
   return {
+    checkPurge: (ids: readonly string[], apiOnly = false) =>
+      db.transaction(tx => requireFinalUsage(tx, ids, apiOnly), { read: true }),
     reportCoverage: (owner: CoverageOwner, report: CoverageReport) => db.transaction(async tx => {
       await tx.dialect.lockRow(tx, "runs", "id", report.runId, "update");
       return reportCoverage(tx, owner, report);
@@ -454,14 +532,18 @@ export function usageSnapshots(db: StoreConnection) {
       const value = await requireSaved(tx, runId);
       const cut = pinned(value);
       const missing = sources.filter(source => {
+        if (nonparticipant(value, source)) return false;
         const part = value.evidence[source];
         return !part?.complete || now >= Date.parse(part.validUntil);
       });
       const coverage = sources.flatMap(source => {
+        if (nonparticipant(value, source)) {
+          return [{ source, revision: value.head.sequence, observed_through: value.heldThrough! }];
+        }
         const part = value.evidence[source];
         return part?.complete ? [{ source, revision: part.proof?.revision ?? part.revision, observed_through: part.observedThrough }] : [];
       });
-      return { cut, missing, coverage, completedTurn: value.completedTurn, closed: value.closed === true, live: value.live === true,
+      return { cut, missing, coverage, held: value.heldThrough !== undefined, completedTurn: value.completedTurn, closed: value.closed === true, live: value.live === true,
         calls: value.evidence.tools?.proof?.ids ?? [], gateway: value.evidence.gateway?.proof?.ids ?? [] };
     }, { read: true }),
     head: (runId: string) => db.transaction(tx => readUsageHead(tx, runId), { read: true }),
