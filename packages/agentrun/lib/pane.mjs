@@ -110,7 +110,8 @@ export async function call(cli, target, io, method, path, value, { signal } = {}
       const answer = parsed(bytes);
       // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
       const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
-      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
+      // `json`: the body was JSON, a server's own answer, not a proxy's page (noRoute).
+      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}`, json: answer !== undefined };
       return 1;
     },
   };
@@ -195,10 +196,10 @@ export const againCommand = (say, values, runId) =>
   values.pane !== undefined ? `${say}${values.agent !== undefined ? ` --agent ${values.agent}` : ""} --pane ${values.pane}` : `${say} --run ${runId}`;
 
 /** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
- *  that is no JSON error of the server's (a proxy's) or is its router's "no route". Not a 404 for an agent or a pane it
- *  does not have. */
+ *  whose body is not JSON (a proxy's page) or is serve's router's "no route". A JSON 404 otherwise is the server's own
+ *  answer about an agent or a pane it does not have. */
 export const noRoute = (refused) =>
-  refused.status === 405 || refused.status === 501 || (refused.status === 404 && (refused.code === "http_404" || /^no route /.test(refused.message)));
+  refused.status === 405 || refused.status === 501 || (refused.status === 404 && (refused.json !== true || /^no route /.test(String(refused.message))));
 
 /** The panes of `agent` (GET /agents/{agent_id}/panes): `{ panes, max }` (`max` null for no maximum), `{ unsupported }`
  *  when the server has no such route (noRoute), or `{ refused }`. */
