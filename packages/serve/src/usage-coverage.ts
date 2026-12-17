@@ -103,7 +103,7 @@ export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal
       if (!turns.length || signal.aborted) return;
       await Promise.all(turns.map(async key => {
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
-        await flushToolOutcomes(journal, host, key, deadline, failed, "mcp");
+        await flushToolOutcomes(journal, host, key, deadline, console.warn, "mcp");
       }));
       after = turns[turns.length - 1]!;
     }
