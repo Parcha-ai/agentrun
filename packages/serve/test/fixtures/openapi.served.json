@@ -68743,6 +68743,12 @@
                   "kind": {
                     "const": "budget"
                   },
+                  "limit": {
+                    "enum": [
+                      "user",
+                      "guard"
+                    ]
+                  },
                   "cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -71146,6 +71152,12 @@
                 "properties": {
                   "kind": {
                     "const": "budget"
+                  },
+                  "limit": {
+                    "enum": [
+                      "user",
+                      "guard"
+                    ]
                   },
                   "cap_usd": {
                     "type": "number",

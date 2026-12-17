@@ -256,19 +256,23 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, mediaOutcomeHost, limits, grants, defaultTools, code = twice } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, guarded = false, admission, mediaOutcomeHost, limits, grants, defaultTools, code = twice } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
   const origin = "https://gateway.example";
   const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
   const body = launchBody({
-    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits, defaultTools,
-    ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
+    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd: maxCostUsd ?? undefined, limits, defaultTools,
+    ...(admission ? { features: { tool_admission_v1: true, ...(guarded ? { turn_budget_v1: true } : {}) }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code },
   });
   const launch = readLaunchBody(body);
+  if (guarded && !admission) {
+    launch.features = { ...launch.features, turn_budget_v1: true };
+    store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+  }
   assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
   assert.deepEqual(body.media_place, { mode: "runner" });
   assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
@@ -276,7 +280,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   assert.equal(launch.mediaProgram.code, code);
   assert.equal(readLaunchBody({ ...body, media_program: { ...body.media_program, version: 0 } }), undefined);
   await store.agents.create({ id: agentId, name: "Edit" }, { id: revisionId, kind: "agentic", body: {
-    instructions: "Edit.", tools: grants ?? ["fal"], toolSettings: { fal: { models: [model.id] } },
+    instructions: "Edit.", ...(guarded ? { maxCostUsd: 5 } : {}), tools: grants ?? ["fal"], toolSettings: { fal: { models: [model.id] } },
   } });
   await store.runs.create({ id, agentId, revisionId }, {
     body, sealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
@@ -326,6 +330,9 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: first.promise, signal: controller.signal,
     });
+    if (guarded && !admission) for (const row of await store.commands(id, 0)) {
+      if (row.kind === "raise" && row.takenAt === null) await loop.command(row);
+    }
     if (beforeStart) await beforeStart(loop);
     const answer = loop.start(claim);
     if (deliver) await deliver(loop);
@@ -335,11 +342,15 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   }
   async function release(end) {
     assert.equal(end.state, "parked", JSON.stringify({ end, calls }));
-    assert.equal(end.again, true);
+    if (!guarded || end.wakeAt !== undefined) assert.equal(end.again, true);
     await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
-    clock.now = end.wakeAt + 1;
+    if (end.wakeAt !== undefined) clock.now = end.wakeAt + 1;
   }
   return { start, release, calls, steps, clock, store, file, abort: () => controller.abort(),
+    async raise(capUsd) {
+      await store.release(claim, { state: "parked" });
+      await store.command(id, { kind: "raise", body: { capUsd } });
+    },
     reopen: () => store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } }, {
       launchSealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
     }), queue: () => { queued = true; }, complete: () => { queued = false; },
@@ -1439,5 +1450,203 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
     assert.deepEqual(delivered.map(e => e.record_id), permanent ? ["accept"] : ["accept", "meter", "credit"]);
     assert.deepEqual(f.calls, reads);
     assert.deepEqual([sent.length, lookups, setups], [1, 2, 2]);
+  });
+}
+
+test("protected media retries an unsent job when a fresh usage cut arrives", async t => {
+  const { UsageCutUnavailable } = await import("../dist/store/usage-snapshots.js");
+  const f = await durable(t, 1, { guarded: true });
+  const error = new UsageCutUnavailable("run-1");
+  const failures = [error, Object.assign(new Error(error.message), { name: error.name })];
+  t.mock.method(f.store.runs, "turnBudget", async () => { throw failures.shift(); }, { times: 2 });
+  for (let i = 0; i < 2; i++) {
+    const wait = await f.start();
+    assert.equal(wait.state, "parked");
+    assert.ok(wait.wakeAt);
+    assert.equal(f.steps.length, 0);
+    await f.release(wait);
+  }
+  assert.equal((await f.start()).state, "parked");
+  assert.equal(f.steps.length, 1);
+});
+
+test("an abort during admission interrupts protected media without a budget pause", async t => {
+  const f = await durable(t, 0.15, { guarded: true });
+  await f.release(await f.start());
+  const read = f.store.runs.turnBudget;
+  f.store.runs.turnBudget = async () => { f.abort(); return read(); };
+  assert.equal((await f.start()).state, "interrupted");
+  assert.equal((await f.entries()).some(e => e.kind === "agentrun.budget"), false);
+  assert.equal(f.steps.length, 1);
+});
+
+test("protected media waits for a raise and rechecks only the proven unsent job", async (t) => {
+  const f = await durable(t, 0.15, { guarded: true });
+  await f.release(await f.start());
+  const pause = await f.start();
+  assert.equal(pause.state, "parked", JSON.stringify(pause));
+  assert.equal(f.steps.length, 1);
+  const mark = (await f.entries()).find(e => e.kind === "agentrun.budget");
+  assert.equal(mark.data.pending.limit, "user");
+  assert.equal(mark.data.pending.spent_usd, 0.125);
+  await f.raise(0.30);
+  const raise = (await f.store.commands("run-1", 0)).find(c => c.kind === "raise");
+  await f.release(await f.start(false, loop => loop.command(raise)));
+  assert.equal((await f.entries()).filter(e => e.kind === "agentrun.raise").length, 1);
+  assert.equal((await f.start()).state, "ended");
+  assert.equal(new Set(f.steps).size, 2);
+  assert.equal(f.steps.length, 2);
+  assert.equal((await f.row()).costUsd, 0.25);
+});
+
+for (const mode of ["cap", "cap then provider", "provider", "balance", "cash", "old turn", "paid refusal", "guard", "lookup", "receipt"]) {
+  test("keyed media with a turn budget: " + mode, async t => {
+    const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+    const { readTurnLimits } = await import("../dist/store/turn-limits.js");
+    const sent = [], assessed = [], log = [];
+    const mediaOutcomeHost = { async toolOutcome(e) {
+      if (mode === "receipt") throw new Error("temporarily unavailable");
+      return { call_id: e.call_id, sequence: e.sequence };
+    } };
+    const runId = "run-1", turnId = "first";
+    const cap = mode === "guard" ? null : ["provider", "paid refusal", "lookup", "receipt"].includes(mode) ? 1 : 0.1;
+    const limits = cap === null ? undefined : { timeUsd: 0, otherUsd: cap, allowances: [], rates: { fal: 1 } };
+    const f = await durable(t, cap, { guarded: true, limits, mediaOutcomeHost, log: line => log.push(line),
+      async admission(store, claim, launch, clock) {
+        const key = { host_scope: launch.hostScope, run_id: runId, claim_epoch: claim.epoch, turn_id: turnId };
+        const until = new Date(clock.now + 60000).toISOString();
+        const usage = store.usageSnapshots;
+        for (const source of ["journal", "gateway", "tools", "compute_time", "browser_time"]) {
+          const sample = { runId, turnId, claimEpoch: claim.epoch, revision: (await usage.head(runId)).sequence + 1,
+            source, observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [] };
+          if (source.endsWith("_time")) await usage.recordTimeSample(sample);
+          else {
+            const line = { turnId, provider: "fal", charged_by: "fal", meter: "tools" };
+            const lines = source === "gateway" ? [{ ...line, sourceLineId: "charged", billable: true, providerMicros: mode === "guard" ? 999930000 : 30000 }] : [];
+            const unmatched = source === "tools" ? [{ ...line, callId: "other", reservedProviderMicros: 20000 }] : [];
+            assert.equal(await usage.recordSource({ ...sample, lines, unmatched }), "stored");
+          }
+        }
+        const runner = runnerLedger(store, claim, cap ?? undefined, undefined, undefined, () => store.runs.turnBudget(claim));
+        if (mode === "paid refusal" && !assessed.length) {
+          const paid = runner.over();
+          await paid.admit({ id: "earlier", name: "earlier", holdUsd: 0.9, basis: "quote" });
+          await paid.settle("earlier", 0.9);
+        }
+        return {
+          key, journal: store.toolAdmissions, read: readTurnLimits, roomRevision: () => 1, now: () => clock.now, runner,
+          adapter: {
+            async preflight(k, model, input) {
+              assert.equal(input.prompt, "one");
+              return { call_id: k.call_id, carrier: "fal", provider: "fal", route: "gateway", operation: model,
+                input_digest: "a".repeat(64), quote_id: "quote-" + claim.epoch, quote_basis: "live",
+                provider_micros: 125000, estimated: false, valid_until: until };
+            },
+            async dispatchTool(c) {
+              sent.push(c);
+              if (mode === "lookup") throw new Error("lost after dispatch");
+              const event = { ...key, call_id: c.call_id, decision_id: c.decision_id, input_digest: c.input_digest, quote_id: c.quote_id };
+              if (mode === "receipt") return [{ ...event, outcome: "unsent", reason: "stale_quote", billable: false,
+                record_id: "fal:" + c.decision_id + ":unsent" }];
+              return [{ ...event, outcome: "accepted", record_id: "accept", provider_request_id: "provider-01" }];
+            },
+          },
+          host: { ...mediaOutcomeHost, async assessTool(c) {
+            assessed.push(c);
+            if (mode === "cap" && assessed.length === 1) {
+              // A later cut cannot replace the figures the decision used.
+              await usage.recordSource({ runId, turnId, claimEpoch: claim.epoch, revision: c.usage_sequence + 1,
+                source: "tools", observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [], unmatched: [] });
+            }
+            const blocked = Math.min(c.cap_remaining_micros ?? Infinity, c.guard_remaining_micros) < 125000 ||
+              mode.includes("provider") && assessed.length < (mode === "provider" ? 2 : 3);
+            return { decision_id: c.decision_id, room_revision: 1, valid_until: until,
+              coverage_status: mode === "balance" ? "empty" : mode === "cash" ? "positive_shortfall" : "fit",
+              rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
+              provider_ceiling_micros: blocked ? 0 : 125000, reserved_provider_micros: blocked ? 0 : 125000 };
+          } },
+        };
+      } });
+    const first = await f.start();
+    const entries = async kind => (await f.entries()).filter(e => e.kind === "agentrun." + kind);
+    if (mode === "lookup" || mode === "receipt") {
+      assert.equal(sent.length, 1);
+      assert.equal(first.state, "parked", log.join(" "));
+      assert.equal(first.wakeAt, f.clock.now + 5000);
+      assert.equal((await entries("budget")).length, 0);
+      assert.equal((await entries("media.wait")).at(-1).data.reason, mode);
+      return;
+    }
+    assert.equal(sent.length, 0);
+    if (mode === "cash") {
+      assert.equal(first.state, "failed");
+      assert.equal((await entries("budget")).length, 0);
+      return;
+    }
+    assert.equal(first.state, "parked", log.join(" "));
+    if (mode === "balance" || mode === "provider") {
+      assert.equal((await entries("budget")).length, 0);
+      assert.equal((await entries("media.wait")).at(-1).data.reason, mode === "balance" ? "pause_balance" : "pause_budget");
+      assert.equal(first.wakeAt, mode === "balance" ? undefined : f.clock.now + 5000);
+      return;
+    }
+    assert.equal(first.wakeAt, undefined);
+    assert.equal((await entries("media.wait")).length, 0);
+    const marks = await entries("budget");
+    assert.equal(marks.length, 1);
+    const pending = marks[0].data.pending;
+    const spent = mode === "guard" ? 999.93 : mode === "paid refusal" ? 0.93 : 0.03;
+    assert.deepEqual([pending.spent_usd, pending.held_usd, pending.needs_usd], [spent, 0.02, 0.125]);
+    if (mode === "guard") {
+      assert.equal(pending.limit, "guard");
+      return;
+    }
+    await f.release(first);
+    const body = { capUsd: 2, ceilingUsd: 4, limits: { time_usd: 0, other_usd: 2, rates: { fal: 1 } } };
+    const { epoch, state } = await f.row();
+    const raise = await f.store.command(runId, { kind: "raise", body }, {
+      turnRaise: { expectedTurnId: turnId, epoch, state,
+        key: { scope: "turn." + runId, key: "raise", lifetimeMs: null, fingerprint: "raise" },
+        acknowledge: () => ({ status: 200, body: {} }) },
+    });
+    if (mode === "old turn") {
+      const head = await f.store.usageSnapshots.head(runId);
+      t.mock.method(f.store.usageSnapshots, "head", async () => ({ ...head, turnId: "second" }));
+      assert.equal((await f.start(false, loop => loop.command(raise))).state, "failed");
+      assert.match(log.join(" "), /Media (turn binding changed|pause does not match the unsent intent)/);
+      assert.equal(sent.length, 0);
+      assert.equal((await entries("raise")).length, 0);
+      return;
+    }
+    let retry = await f.start(false, async loop => {
+      for (const amount of [0.01, 6, 1.0000001]) {
+        const invalid = { ...body, capUsd: amount, limits: { ...body.limits, other_usd: amount } };
+        assert.ok("refused" in await loop.command({ ...raise, body: invalid }));
+      }
+      assert.ok("refused" in await loop.command({ ...raise, body: { ...body, limits: { ...body.limits, rates: { fal: 2 } } } }));
+      assert.deepEqual(await loop.command(raise), { taken: true });
+      await loop.command(raise);
+    });
+    if (mode === "cap then provider") {
+      assert.equal(retry.wakeAt, f.clock.now + 5000);
+      assert.equal(sent.length, 0);
+      await f.release(retry);
+      retry = await f.start();
+    }
+    assert.equal(retry.state, "parked", log.join(" "));
+    assert.equal((await entries("budget")).length, 1);
+    const taken = await entries("raise");
+    assert.equal(taken.length, 1);
+    assert.equal(taken[0].data.pause, String(marks[0].id));
+    assert.equal(taken[0].data.ceilingUsd, 4);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].cap_remaining_micros, 1950000);
+    assert.equal(sent[0].call_id, assessed[0].call_id);
+    assert.notEqual(sent[0].decision_id, assessed[0].decision_id);
+    await f.release(retry);
+    const after = await f.start(false, async loop => assert.deepEqual(await loop.command(raise), { taken: true }));
+    assert.equal(after.state, "parked");
+    assert.equal((await entries("raise")).length, 1);
+    assert.equal(sent.length, 1);
   });
 }
