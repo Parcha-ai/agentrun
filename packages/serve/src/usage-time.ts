@@ -1,0 +1,142 @@
+// Full source replacements. A reading covers the run from launch, including
+// earlier turns, so it survives a claim handoff without a process-local offset.
+import { createHash } from "node:crypto";
+import { browserPrice, BROWSER_CHARGED, BROWSER_SESSION_OPEN } from "./browser-cost.js";
+import { browserSessionsOf } from "./browser-sessions.js";
+import { attemptTags, type AttemptTag } from "./run-usage.js";
+import { unheldBrowserTag } from "./cap.js";
+import { COMPUTE_UNITS, computeRate, resourcesOf, SECONDS_PER_MONTH, unmetered } from "./compute-cost.js";
+import type { ComputeHold } from "./store/time-evidence.js";
+import type { ComputerIntervalRow, RunAttemptRow } from "./store/store.js";
+import type { UsageTimeLine, UsageTimeSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
+import type { EntryLike } from "./timeline/index.js";
+
+interface History {
+  readonly through: number;
+  readonly env: NodeJS.ProcessEnv;
+  readonly turns: readonly UsageTurnBoundary[];
+  readonly attempts: readonly RunAttemptRow[];
+}
+
+type Evidence = Pick<UsageTimeSample, "complete" | "lines" | "openBrowsers">;
+type Group = Pick<UsageTimeLine, "provider" | "unit" | "resource" | "gpuType" | "attempt" | "turnId" | "billable" | "absorbed">;
+
+function origin(history: History, tag: AttemptTag) {
+  const turnId = tag.attempt === null ? history.turns[0]?.turnId : tag.turnId;
+  if (!turnId) throw new Error("No usage turn covers the observation.");
+  return { ...tag, turnId };
+}
+
+// Fixed point with 18 decimal places. Keep the price and quantity separate
+// until a group's full provider cost can be rounded once, half up.
+const scale = 10n ** 18n;
+const round = (n: bigint, d: bigint) => (n + d / 2n) / d;
+function decimal(n: number) {
+  if (!Number.isFinite(n) || n < 0) throw new Error("Invalid time measurement.");
+  const [mantissa, exponent = "0"] = String(n).split("e");
+  const [integer, fraction = ""] = mantissa!.split(".");
+  const power = Number(exponent) + 18 - fraction.length;
+  return round(BigInt(integer + fraction) * 10n ** BigInt(Math.max(power, 0)), 10n ** BigInt(Math.max(-power, 0)));
+}
+function text(n: bigint | null) {
+  if (n === null) return null;
+  const fraction = String(n % scale).padStart(18, "0").replace(/0+$/, "");
+  return String(n / scale) + (fraction ? "." + fraction : "");
+}
+
+function groups() {
+  type Sum = { group: Group; quantity: bigint | null; unheld: bigint | null; cost: bigint | null; open: number };
+  const sums = new Map<string, Sum>();
+  let complete = true;
+  return {
+    gap() { complete = false; },
+    add(group: Group, quantity: bigint | null, cost: bigint | null, unheld: bigint | null = 0n, open = false) {
+      const id = createHash("sha256").update(JSON.stringify([group.turnId, group.attempt, group.provider,
+        group.unit, group.resource, group.gpuType, group.absorbed])).digest("hex");
+      const sum: Sum = sums.get(id) ?? { group, quantity: 0n, unheld: 0n, cost: 0n, open: 0 };
+      if (cost === null || (quantity === null && !unmetered(group.provider))) complete = false;
+      sum.quantity = sum.quantity === null || quantity === null ? null : sum.quantity + quantity;
+      sum.unheld = sum.unheld === null || unheld === null ? null : sum.unheld + unheld;
+      sum.cost = sum.cost === null || cost === null ? null : sum.cost + cost;
+      if (open) sum.open++;
+      sums.set(id, sum);
+    },
+    result(): Evidence {
+      const lines: UsageTimeLine[] = [];
+      for (const [sourceLineId, { group, quantity, unheld, cost, open }] of sums) {
+        const providerMicros = cost === null ? null : Number(round(cost * 1_000_000n, scale * scale));
+        if (providerMicros !== null && !Number.isSafeInteger(providerMicros)) throw new Error("Time charge exceeds range.");
+        lines.push({ ...group, sourceLineId, quantity: text(quantity), providerMicros,
+          basis: providerMicros === null ? "unpriced" : "estimate",
+          ...(group.resource ? { unheldQuantity: text(unheld), openComputers: open } : {}) });
+      }
+      return { complete, lines };
+    },
+  };
+}
+
+type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: number | null };
+
+// Meter stretches, not ledger settlements, delimit custody. Keep the same
+// lifetime allocation across attempts as the final usage read. Never extend
+// an abandoned meter past the claim that actually observed it.
+function idleMs(history: ComputeHistory, row: ComputerIntervalRow, holds: ComputeHold[], end: number): number | undefined {
+  if (unmetered(row.provider) || end === row.startedAt) return 0;
+  // The creating claim must have metered this computer. Later claims may skip
+  // a kept computer entirely, for example when the provider refuses reattachment.
+  const creator = history.attempts.findLast(a => a.claimedAt <= row.startedAt) ?? history.attempts[0];
+  if (creator && !holds.some(h => h.epoch === creator.epoch)) return undefined;
+  let cursor = row.startedAt, idle = 0;
+  for (const { epoch, from, to } of holds) {
+    if (to === undefined && (epoch !== history.activeEpoch || row.endedAt !== null)) return undefined;
+    // The provider can confirm deletion while the claim is still winding down.
+    const until = to === undefined ? end : Math.min(to, row.endedAt ?? to);
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from < cursor || until < from || until > end) return undefined;
+    idle += from - cursor;
+    cursor = until;
+  }
+  return idle + (end - cursor);
+}
+
+export function computeTime(history: ComputeHistory, rows: readonly ComputerIntervalRow[]): Evidence {
+  const sums = groups();
+  const tags = attemptTags(history.attempts, history.turns);
+  // Custody may survive a failed interval insert. Never publish a complete
+  // zero for a computer whose size or lifetime is missing.
+  if (history.holds.some(h => !rows.some(r => h.provider === r.provider && h.providerId === r.providerId))) sums.gap();
+  for (const row of rows) {
+    const end = row.endedAt ?? history.through;
+    const lifetime = end - row.startedAt;
+    if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
+    const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
+      .sort((a, b) => a.from - b.from);
+    const unheld = idleMs(history, row, holds, end);
+    if (unheld === undefined) sums.gap();
+    // The creating run owns the whole provider interval, including a park.
+    // Keep the meter's rate until the next attachment sets a new one. Neither
+    // a restart nor a changed price setting can reprice an earlier stretch.
+    for (let i = 0; i < Math.max(1, holds.length); i++) {
+      const prices = holds[i]?.prices;
+      const from = i === 0 ? row.startedAt : holds[i]!.from;
+      const to = holds[i + 1]?.from ?? end;
+      if (from > to || from < row.startedAt || to > end) { sums.gap(); continue; }
+      const windows = tags.spans(from, to);
+      for (const window of windows) {
+        const { ms } = window;
+        const at = origin(history, window.at);
+        for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
+          const rate = prices ? prices.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null
+            : computeRate(row.provider, resource, gpuType, history.env);
+          const quantity = perSecond === null ? null : resource === "disk"
+            ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
+            : round(decimal(perSecond) * BigInt(ms), 1000n);
+          const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
+          const cost = unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
+          sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
+            quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
+        }
+      }
+    }
+  }
+  return sums.result();
+}
