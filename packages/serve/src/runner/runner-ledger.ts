@@ -62,6 +62,13 @@ export interface RunnerLedger {
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
   releaseUnusedTool?(id: string): Promise<void>;
+  /** Waits for every change and write of this claim's ledger asked for so far (a settle's write is never waited for by
+   *  the settle), for `boundMs` at most: true once each has landed or failed (a failed one logged as it fails), false when
+   *  the bound ran out first, said on the log. The claim's release asks it before the run is given back, so the run's next
+   *  claim reads what this claim settled: a write still on its way then would be refused under the next claim, and a
+   *  receipt it carried lost. One the bound cuts leaves the store as a crash does: the step open at its hold, which the
+   *  next claim counts. No timer when nothing is waiting. */
+  flush(boundMs: number): Promise<boolean>;
 }
 
 const micro = (usd: number): number => Math.round(usd * 1e6);
@@ -98,8 +105,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   const refs = new Set<string>();
   /** Every change runs in turn, so a check and the hold it takes have nothing between them. */
   let queue: Promise<unknown> = Promise.resolve();
+  /** How many changes and writes are asked for and not yet done (flush). */
+  let pending = 0;
+  const done = () => void (pending -= 1);
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    pending += 1;
     const next = queue.then(work, work);
+    next.then(done, done);
     queue = next.catch(() => undefined);
     return next;
   };
@@ -107,7 +119,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   /** Writes go one at a time, each the whole row as it stood when it was asked for, in the order asked. */
   let writes: Promise<unknown> = Promise.resolve();
   const persist = (next: Row): Promise<void> => {
+    pending += 1;
     const turn = writes.then(() => write(next));
+    turn.then(done, done);
     writes = turn.catch(() => undefined);
     return turn;
   };
@@ -386,6 +400,27 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       await writes;
       const at = row ?? (await load());
       return spentOf(at) / 1e6;
+    },
+    async flush(boundMs) {
+      if (pending === 0) return true;
+      let timer: NodeJS.Timeout | undefined;
+      const cut = new Promise<false>((resolve) => {
+        timer = setTimeout(resolve, boundMs, false);
+        timer.unref?.();
+      });
+      try {
+        // A change in its turn may ask for a write, and a write's answer may come after the change is done: wait until
+        // none is left.
+        while (pending > 0) {
+          if (!(await Promise.race([Promise.all([queue, writes]).then(() => true), cut]))) {
+            log(`level=error event=runner_ledger_unflushed run=${claim.runId} epoch=${claim.epoch} pending=${pending} bound_ms=${boundMs}`);
+            return false;
+          }
+        }
+        return true;
+      } finally {
+        clearTimeout(timer);
+      }
     },
   };
 }

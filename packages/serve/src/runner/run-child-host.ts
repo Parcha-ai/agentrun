@@ -887,6 +887,9 @@ interface ClaimReads {
   /** Mode 2's Archil claim of the run (archilClaimFor), begun by the runner with the claim's other steps: the one the
    *  claim's inputs, its process and its computer use. None: begun at its first use. */
   readonly archil?: EarlyArchilClaim;
+  /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
+   *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
+  readonly ledgerFlushMs?: number;
 }
 
 interface EarlyArchilClaim {
@@ -1579,11 +1582,18 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
-      projectReleased = true; projectGate?.close();
-      await projectSettled();
-      let failed = false;
-      for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
-      if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
+      try {
+        projectReleased = true; projectGate?.close();
+        await projectSettled();
+        let failed = false;
+        for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
+        if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
+      } finally {
+        // The ledger's writes land before the run is given back (the claim's end awaits this release on every path: a
+        // release, a park, a hand-back, a stop, a lost claim), after every release above, which may settle a computer's
+        // time on it: the next claim's first read then sees this claim's last settle.
+        await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
+      }
     })(),
     ...(projectGate ? { projectEnd: async () => {
       if (projectCapture && !projectCaptureDone) projectStop.abort(new Error("The project host is ending."));
@@ -2284,7 +2294,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
