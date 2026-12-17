@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { gpuDecision, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
+import { gpuDecision, h100Variants, lambdaH100, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
 import type { releaseStart } from "../balance-release.js";
 import { canonical } from "./agent-body.js";
 import { storeNow, type StoreNow } from "./fence.js";
@@ -20,8 +20,7 @@ const unpriced = (r: Resource) => !r.gpuType?.trim() || !Number.isSafeInteger(r.
 function matchesModel(resource: Resource, requested: string) {
   const model = resource.gpuType?.trim().toLowerCase();
   const wanted = requested.trim().toLowerCase();
-  return model === wanted || (resource.provider === "lambda" && wanted === "h100" &&
-    (model === "h100-sxm" || model === "h100-pcie"));
+  return model === wanted || (lambdaH100(resource.provider, wanted) && h100Variants.includes(model ?? ""));
 }
 
 function devices(r: Resource, state: "starting" | "open"): GpuRoomRequest["resources"] {
@@ -36,7 +35,7 @@ type Alarm = { id: string; at: number };
 type Saved = Alarm & {
   releasedAt?: number;
   turnId: string; claimEpoch: number; sequence: number; revision: number;
-  resources: Resource[]; candidate?: Candidate & { admissionId: string; providerId?: string; startedAt?: number }; state: "pending" | "armed" | "released" | "ready";
+  resources: Resource[]; substitutions?: string[]; candidate?: Candidate & { holdMicros?: number; admissionId: string; providerId?: string; startedAt?: number }; state: "pending" | "armed" | "released" | "ready";
 };
 type Result = { refreshAfter?: number; alarm?: Alarm; request?: GpuRoomRequest; released?: true; allowed?: boolean; legacy?: true };
 type Update = { request: GpuRoomRequest; room: GpuRoomReading };
@@ -108,19 +107,25 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const arrived = starting?.providerId && sameOwner && added.length === 1 &&
     added.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
       r.gpuCount === starting.count && matchesModel(r, starting.type));
-  if (expected && (!sameOwner || (added.length && !arrived))) return {};
+  const delivered = starting?.providerId && added.find(r => r.provider === starting.provider && r.providerId === starting.providerId);
+  const unexpected = delivered && lambdaH100(starting!.provider, starting!.type) &&
+    (!matchesModel(delivered, starting!.type) || delivered.gpuCount !== starting!.count)
+    ? { provider: delivered.provider, id: delivered.providerId, hold: starting!.holdMicros ?? 0 } : undefined;
+  if (!unexpected && expected && (!sameOwner || (added.length && !arrived))) return {};
   if (candidate && (candidate.epoch !== claimEpoch || at >= Number(row.claimed_until) ||
       saved?.state === "released")) return {};
   const pending = sameOwner && !arrived ? starting : undefined;
   const release = async (deadline: Saved, onlyNew = false): Promise<Result> => {
     const { enqueueRelease } = await import("./balance-control.js");
-    if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew)) return {};
+    if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew, unexpected)) return {};
+    if (unexpected) console.warn("Unexpected GPU variant. Releasing immediately. The provider minimum may exceed the admission hold.");
     // If a create was interrupted before an interval opened, keep its class for
     // the next admission check. Never send the request ID to the provider.
     const targets = deadline.candidate ? [...deadline.resources, requested(deadline.candidate)] : deadline.resources;
     await write({ ...deadline, resources: targets, candidate: undefined, state: "released", sequence, releasedAt: at });
     return { released: true };
   };
+  if (unexpected && saved) return release({ ...saved, turnId, claimEpoch, resources, candidate: undefined });
   // A committed create consumes room before the provider replies. Until its
   // interval appears, no second candidate may spend against that generation.
   if (saved?.candidate && (!sameOwner || at >= saved.at || row.ended_at !== null || missingUsage)) {
@@ -144,12 +149,16 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     if (saved) await tx.run("DELETE FROM settings WHERE key = ?", key);
     return {};
   }
+  // A known substitution keeps the ceiling that funded the generic
+  // request, including after a restart. Its measured cost uses the actual model.
+  const substitutions = resources.filter(r => saved?.substitutions?.includes(canonical(r)) ||
+    (arrived && r === delivered && lambdaH100(r.provider, starting!.type))).map(r => canonical(r));
   if ((resources.length || pending) && (!sameOwner || !sameSet)) {
     const shared = resources.some(r => known.has(canonical(r)));
     // Retain the authorized instant for the same hardware across a handoff.
     // An unexpected generation must obtain a price within the lookup bound.
     const carry = saved && (arrived || !added.length);
-    saved = await write({ id: randomUUID(), resources, claimEpoch, turnId, candidate: pending,
+    saved = await write({ id: randomUUID(), resources, substitutions, claimEpoch, turnId, candidate: pending,
       at: carry ? saved!.at : Math.min(at + 2000, shared ? saved!.at : Infinity),
       state: carry ? "armed" : "pending", revision: saved?.revision ?? -1, sequence: saved?.sequence ?? -1 });
   }
@@ -191,16 +200,17 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const decision = gpuDecision(request, room, {
     now: at, observedAt, committedStart: !!pending, sequence: limits.usageSequence, complete: limits.complete, validUntil: Date.parse(limits.validUntil),
     cap: limits.capRemainingMicros, guard: limits.guardRemainingMicros,
+    ...(substitutions.length && saved ? { substitutionDeadline: saved.at } : {}),
     previous: saved && { revision: saved.revision, sequence: saved.sequence,
       at: saved.state === "released" || saved.state === "ready" ? Infinity : saved.at },
   });
   if (!decision.changed || decision.at === undefined) return retained;
   // A complete cut can still omit the time of an unrecorded paid start.
-  if (pending?.providerId && saved && decision.at > saved.at) return retained;
+  if (pending && saved && decision.at > saved.at) return retained;
   const id = randomUUID();
   const next: Saved = { turnId, claimEpoch, id, sequence, revision: room.room_revision,
     resources: replacement ? saved!.resources : resources, releasedAt: replacement ? saved!.releasedAt : undefined,
-    candidate: candidate ? { ...candidate, admissionId: id } : pending,
+    substitutions, candidate: candidate ? { ...candidate, admissionId: id, holdMicros: decision.holdMicros } : pending,
     at: replacement ? Math.min(decision.at, Date.parse(cut.validUntil), Date.parse(room.valid_until)) : decision.at,
     state: replacement ? "ready" : "armed" };
   if (decision.action === "release") return release(next);

@@ -17,6 +17,7 @@ type Limits = {
   now: number; observedAt: number; sequence: number; complete: boolean; validUntil: number;
   cap: number | null; guard?: number | null;
   committedStart?: boolean;
+  substitutionDeadline?: number;
   previous?: { at: number; revision: number; sequence: number };
 };
 
@@ -26,25 +27,49 @@ const WINDOW_SECONDS = 5 + 15 + 15 + 5 + 10;
 
 const micros = (v: number) => Number.isSafeInteger(v) && v >= 0;
 
-// Align all decimal rates to a common denominator. Divide and floor once,
-// including the other runs drawing against this payer's room.
-export function gpuDeadline(observedAt: number, room: number, rates: readonly string[], other = "0"): number {
-  const terms = [...rates, other].map(rate => {
-    if (typeof rate !== "string" || !/^\d+(?:\.\d+)?$/.test(rate)) throw new Error("Invalid GPU rate.");
-    const [whole, fraction = ""] = rate.split(".");
-    return { amount: BigInt(whole + fraction), scale: 10n ** BigInt(fraction.length) };
+export const lambdaH100 = (provider: string, model: string) => provider === "lambda" && model.trim().toLowerCase() === "h100";
+export const h100Variants = ["h100", "h100-sxm", "h100-pcie"];
+
+function term(rate: string) {
+  if (typeof rate !== "string" || !/^\d+(?:\.\d+)?$/.test(rate)) throw new Error("Invalid GPU rate.");
+  const [whole, fraction = ""] = rate.split(".");
+  return { amount: BigInt(whole + fraction), scale: 10n ** BigInt(fraction.length) };
+}
+
+// All possible substitutions must be priced before create. Compare the
+// exact decimals, including prices less than one micro per second.
+function aliasRate(reading: Extract<GpuRoomReading, { status: "ok" }>) {
+  const prices = h100Variants.map(model => {
+    const matches = reading.rates.filter(rate => rate.class.trim().toLowerCase() === model);
+    if (matches.length !== 1) throw new Error("Missing or ambiguous Lambda GPU price.");
+    const price = term(matches[0]!.rated_micros_per_second);
+    if (!price.amount) throw new Error("Unpriced Lambda GPU.");
+    return price;
   });
-  if (!micros(observedAt) || !micros(room) || !rates.length || terms.slice(0, -1).some(t => !t.amount)) {
+  return prices.reduce((a, b) => a.amount * b.scale >= b.amount * a.scale ? a : b);
+}
+
+// Align the decimal rates once. Both the alarm and the admission hold
+// use the same funded interval, including the release window. A previously
+// substituted device can impose an earlier deadline on the combined set.
+function funded(observedAt: number, room: number, rates: ReturnType<typeof term>[], other: string, ceiling = Infinity) {
+  const terms = [...rates, term(other)];
+  if (!micros(observedAt) || !micros(room) || !rates.length || rates.some(t => !t.amount)) {
     throw new Error("Unpriced GPU deadline.");
   }
   const scale = terms.reduce((max, t) => t.scale > max ? t.scale : max, 1n);
   const burn = terms.reduce((sum, t) => sum + t.amount * (scale / t.scale), 0n);
-  const at = Number(BigInt(observedAt) + 1000n * (BigInt(room) * scale / burn - BigInt(WINDOW_SECONDS)));
+  const seconds = BigInt(room) * scale / burn;
+  const at = Math.min(ceiling, Number(BigInt(observedAt) + 1000n * (seconds - BigInt(WINDOW_SECONDS))));
   if (!Number.isSafeInteger(at)) throw new Error("GPU deadline outside clock range.");
-  return at;
+  return { at, fundedMs: BigInt(at) - BigInt(observedAt) + BigInt(1000 * WINDOW_SECONDS) };
 }
 
-type Decision = { action: "allow" | "refuse_step" | "keep" | "release"; at?: number; changed: boolean };
+export function gpuDeadline(observedAt: number, room: number, rates: readonly string[], other = "0"): number {
+  return funded(observedAt, room, rates.map(term), other).at;
+}
+
+type Decision = { action: "allow" | "refuse_step" | "keep" | "release"; at?: number; changed: boolean; holdMicros?: number };
 
 export function gpuDecision(request: GpuRoomRequest, reading: GpuRoomReading, cut: Limits): Decision {
   const start = !cut.committedStart && request.resources.some(r => r.state === "starting");
@@ -61,9 +86,12 @@ export function gpuDecision(request: GpuRoomRequest, reading: GpuRoomReading, cu
   try {
     const byClass = new Map(reading.rates.map(r => [r.class, r.rated_micros_per_second]));
     if (byClass.size !== reading.rates.length || typeof reading.other_runs_rated_micros_per_second !== "string") return unchanged;
-    const rates = request.resources.map(r => byClass.get(r.class) ?? "");
-    const at = gpuDeadline(cut.observedAt, room, rates, reading.other_runs_rated_micros_per_second);
-    if (start) return { action: at > cut.now ? "allow" : "refuse_step", at, changed: at > cut.now };
+    const aliases = request.resources.filter(r => r.state === "starting" && lambdaH100(r.provider, r.class));
+    const max = aliases.length ? aliasRate(reading) : undefined;
+    const rates = request.resources.map(r => max && aliases.includes(r) ? max : term(byClass.get(r.class) ?? ""));
+    const { at, fundedMs } = funded(cut.observedAt, room, rates, reading.other_runs_rated_micros_per_second, cut.substitutionDeadline);
+    if (start) return { action: at > cut.now ? "allow" : "refuse_step", at, changed: at > cut.now,
+      ...(max && { holdMicros: Number(max.amount * BigInt(aliases.length) * fundedMs / (1000n * max.scale)) }) };
     return { action: at > cut.now ? "keep" : "release", at, changed: true };
   } catch {
     return unchanged;

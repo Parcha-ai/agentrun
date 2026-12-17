@@ -58,6 +58,14 @@ export async function browserEntries(store: Store, runId: string) {
   return result;
 }
 
+// The release record owns the admitted amount. Never infer it again
+// from the delivered model, a later room reading or the provider bill.
+async function exceptions(store: Store, runId: string) {
+  return (await store.commands(runId, 0)).flatMap(command =>
+    command.kind === "resource_release" || command.kind === "balance_pause"
+      ? ((command.body as ReleaseRecord).resources ?? []).filter(r => r.unexpected_variant) : []);
+}
+
 async function publish(store: Reader, runId: string, source: TimeSource, now: () => number, env: NodeJS.ProcessEnv, epoch?: number) {
   const { browserTime, computeTime } = await import("./usage-time.js");
   for (let tries = 0; tries < 3; tries++) {
@@ -74,7 +82,7 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
       const attempts = await snapshot.runAttempts.forRun(runId);
       const history = { attempts, turns, through, env };
       const evidence = source === "compute_time"
-        ? computeTime({ ...history, holds: await snapshot.usageSnapshots.computeHolds(runId),
+        ? computeTime({ ...history, exceptions: await exceptions(snapshot, runId), holds: await snapshot.usageSnapshots.computeHolds(runId),
           activeEpoch: run.claimedUntil != null && run.claimedUntil >= through ? run.epoch : null },
           await snapshot.computerIntervals.forRun(runId))
         : browserTime(history, await browserEntries(snapshot, runId));

@@ -15,7 +15,7 @@ import { advanceUsageControl, readUsageCut, readUsageHead, releaseIdentity, type
 
 export type Resource = {
   provider: string; kind: string; id: string; startedAt: number;
-  closedAt?: number; elapsedMs?: number;
+  closedAt?: number; elapsedMs?: number; unexpected_variant?: true; admitted_hold_micros?: number;
 };
 type Start = { startedAt: number; processId: string; tick: number };
 export type ReleaseRecord = Start & {
@@ -162,7 +162,8 @@ export function unfinished(d: Tx["dialect"]) {
 
 /** Caller holds the run update lock and verifies the deadline generation
  * and claim in this same transaction. Only signalRelease after commit. */
-export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }, onlyNew = false) {
+export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }, onlyNew = false,
+  unexpected?: { provider: string; id: string; hold: number }) {
   const { runId, turnId, releaseId, ...start } = input;
   const release_id = "local:" + releaseId;
   if (await tx.get(`SELECT id FROM commands WHERE run_id = ? AND kind = 'resource_release'
@@ -171,6 +172,24 @@ export async function enqueueRelease(tx: Tx, input: Start & { runId: string; tur
   if (!run || (await releaseIdentity(tx, runId)).turnId !== turnId) throw new TurnConflict();
   const release: ReleaseRecord = { ...start, release_id, turn_id: turnId, resources: [] };
   await capture(tx, runId, release);
+  if (unexpected) {
+    const mark = (record: ReleaseRecord) => {
+      const target = record.resources.find(r => r.kind !== "browser" && r.provider === unexpected.provider && r.id === unexpected.id);
+      if (!target) return false;
+      target.unexpected_variant = true;
+      target.admitted_hold_micros = unexpected.hold;
+      return true;
+    };
+    // A simultaneous stop may already own this handle. Keep its original
+    // cleanup command and add the evidence there, without issuing another delete.
+    if (!mark(release)) {
+      const owners = await tx.all<Row>(`SELECT id, body FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId);
+      for (const owner of owners) {
+        const record: ReleaseRecord = JSON.parse(owner.body);
+        if (mark(record)) await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), owner.id);
+      }
+    }
+  }
   if (onlyNew && !release.resources.length) return;
   if (!run.runner) {
     await tx.run("UPDATE runs SET state = 'parked' WHERE id = ? AND ended_at IS NULL", runId);

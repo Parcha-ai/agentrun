@@ -7486,6 +7486,15 @@
                               "null"
                             ]
                           },
+                          "unexpected_variant": {
+                            "type": "boolean",
+                            "const": true
+                          },
+                          "admitted_hold_micros": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Maximum rated charge for this unexpected GPU delivery, in millionths of a dollar."
+                          },
                           "on_model_key": {
                             "const": true,
                             "description": "On `tools`: these charges were sent through the model gateway on the run's own model key (`model_key`): a job of the built-in `fal` tool, held at fal's list price for its input (or the operator's price for its model where AGENT_FAL_PRICES names one) and booked at what the gateway's answer says it charged the key (x-litellm-response-cost), else at that hold. The gateway bills that key for them beside the run's model requests, so a caller that bills the key's spend at its gateway has billed them already. Booked on the run's ledger (its cap holds them) and in `total` and `cost.usd`, never in `cost.tools_usd`; a line of its own beside the same charger's other calls. Absent on every other line.",

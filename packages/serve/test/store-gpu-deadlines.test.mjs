@@ -726,6 +726,7 @@ for (const [provider, type, match] of [
   ["example", "H100-SXM", false], ["lambda", "H100-other", false],
 ]) test("a requested H100 and a delivered " + type + " from " + provider, async t => {
   const { store, claim, watch, host, timer, commands } = await setup(t, { count: 0 });
+  if (provider === "lambda") host.readRoom = async request => lambdaQuote(request);
   const watcher = await watch();
   const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: "made" } }) }, store, claim, provider);
   assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "start" })).ok);
@@ -800,4 +801,136 @@ test("two concurrent starts cannot both consume one room revision", async t => {
   assert.equal(reads, 2);
   assert.equal(sends, 1);
   assert.equal(results.filter(r => r.ok).length, 1);
+});
+
+test("deadline recovery requires release support even without a new GPU host", async t => {
+  const { serve, startServe, scratch, FAUX } = await import("./support.mjs");
+  const fresh = await serve(t, { runner: false });
+  assert.equal(await fresh.store.gpuDeadlines.recovering(), false);
+  const { store, watch, clock, commands } = await setup(t);
+  await (await watch()).stop();
+  clock.now += 55000;
+  await assert.rejects(startServe({ data: await scratch(t), port: 0, faux: FAUX, openStore: async () => new Proxy(store, {
+    get(target, key) {
+      if (key === "close") return async () => {};
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) }).then(server => server.close()), /GPU deadlines require confirmed provider release/);
+  await watch();
+  assert.deepEqual(await commands(), ["resource_release"]);
+});
+
+test("a complete observation during boot may shorten but never extend the deadline", async t => {
+  const { store, claim, host, watch, observe, tx, open } = await setup(t, { count: 0 });
+  const watcher = await watch();
+  const deadline = async () => JSON.parse((await tx.get("SELECT value FROM settings WHERE key = ?", "gpu-deadline." + runId)).value).at;
+  const boot = Promise.withResolvers(), started = Promise.withResolvers();
+  const guarded = gpuGuard({ create: () => { started.resolve(); return boot.promise; } }, store, claim, "example");
+  const create = guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "boot" });
+  await started.promise;
+  const initial = await deadline();
+  const revise = async cash => {
+    host.readRoom = async request => reading(request, cash);
+    await observe();
+    await watcher.refresh(runId);
+    return deadline();
+  };
+  assert.equal(await revise(500000), initial);
+  assert.ok(await revise(200000) < initial);
+  boot.resolve({ ok: true, value: { id: "made" } });
+  assert.equal((await create).ok, true);
+  await open("made");
+  assert.ok(await revise(500000) > initial);
+});
+
+function lambdaQuote(request) {
+  return { ...reading(request, 400090, "1000"), other_runs_rated_micros_per_second: "1000",
+    rates: [["h100", "1000"], ["h100-sxm", "3000.875"], ["h100-pcie", "2000"]]
+      .map(([name, rate]) => ({ class: name, rated_micros_per_second: rate })) };
+}
+
+for (const missing of ["h100-sxm", "h100-pcie"]) test("no dispatch when the alias lacks " + missing, async t => {
+  const { store, claim, host, watch } = await setup(t, { count: 0 });
+  host.readRoom = async request => {
+    const quote = lambdaQuote(request);
+    quote.rates = quote.rates.filter(rate => rate.class !== missing);
+    return quote;
+  };
+  await watch();
+  let calls = 0;
+  const guarded = gpuGuard({ create: async () => { calls++; return { ok: true, value: { id: "made" } }; } }, store, claim, "lambda");
+  const result = await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" });
+  assert.equal(calls, 0);
+  assert.equal(result.error.code, "refused");
+});
+
+for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"], ["H100-other", "0.005"]]) {
+  test("a generic Lambda hold covers delivery of " + type, async t => {
+    const { sampleTime } = await import("../dist/usage-sampler.js");
+    const { liveUsageOverStore } = await import("../dist/run-usage.js");
+    const { computePriceEnvOf } = await import("../dist/compute-cost.js");
+    const { store, claim, host, clock, watch, tx, commands, observe } = await setup(t, { count: 0 });
+    host.readRoom = async request => lambdaQuote(request);
+    const watcher = await watch();
+    const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: "private-machine" } }) }, store, claim, "lambda");
+    const result = await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" });
+    assert.ok(result.ok);
+    const deadline = async () => JSON.parse((await tx.get("SELECT value FROM settings WHERE key = ?", "gpu-deadline." + runId)).value).at;
+    const at = await deadline();
+    // 100 funded seconds, including 50 seconds to release. The other run uses 1000/s.
+    assert.equal(at, T0 + 50000);
+    assert.ok(((at - T0) / 1000 + 50) * (3000.875 + 1000) <= 400090);
+    const providerId = result.value.id;
+    const warning = t.mock.method(console, "warn", () => {});
+    const unexpected = type === "H100-other";
+    await store.computerIntervals.opened({ provider: "lambda", providerId, runId, startedAt: T0,
+      kind: "sandbox", gpuType: type, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
+    assert.deepEqual(await commands(), unexpected ? ["resource_release"] : []);
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0);
+    clock.now += 2000;
+    await observe();
+    host.readRoom = async request => ({ ...reading(request, 1000000), rates: [{ class: type, rated_micros_per_second: "1000" }] });
+    await watcher.refresh(runId);
+    assert.deepEqual(await commands(), unexpected ? ["resource_release"] : []);
+    if (unexpected) {
+      assert.match(warning.mock.calls.flatMap(call => call.arguments).join(" "), /unexpected GPU variant/i);
+      const resource = (await store.commands(runId, 0))[0].body.resources.find(r => r.id === providerId);
+      assert.equal(resource.unexpected_variant, true);
+      assert.equal(resource.admitted_hold_micros, 300087);
+    } else assert.equal(await deadline(), at);
+    const env = { [computePriceEnvOf("gpu", "lambda", type)]: rate,
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_LAMBDA: "0", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_LAMBDA: "0" };
+    const read = async () => {
+      await sampleTime(store, runId, () => clock.now, env, claim.epoch);
+      const usage = await liveUsageOverStore(store, runId, clock.now, true);
+      return usage.lines.find(l => l.resource === "gpu");
+    };
+    const line = await read();
+    assert.equal(line.provider_micros, Math.round(Number(rate) * 2000000));
+    assert.equal(line.unexpected_variant, unexpected || undefined);
+    assert.equal(line.admitted_hold_micros, unexpected ? 300087 : undefined);
+    assert.ok(!JSON.stringify(line).includes(providerId));
+    assert.deepEqual(await read(), line);
+  });
+}
+
+test("a second alias shares the earlier deadline when computing its own hold", async t => {
+  const { store, claim, host, clock, watch, observe } = await setup(t, { count: 0 });
+  host.readRoom = async request => ({ ...lambdaQuote(request),
+    available_rated_micros: request.resources.length === 1 ? 400090 : 5000000 });
+  await watch();
+  const start = async (id, gpuType) => {
+    const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id } }) }, store, claim, "lambda");
+    assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: id })).ok);
+    await store.computerIntervals.opened({ provider: "lambda", providerId: id, runId, startedAt: clock.now,
+      kind: "sandbox", gpuType, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
+  };
+  await start("first", "h100-sxm");
+  clock.now += 10000;
+  await observe();
+  await start("second", "unexpected");
+  const [release] = await store.commands(runId, 0);
+  const second = release.body.resources.find(r => r.id === "second");
+  assert.equal(second.admitted_hold_micros, 270078); // floor(90 seconds at 3000.875)
 });

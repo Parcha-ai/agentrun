@@ -13,6 +13,11 @@ export interface GpuHost {
 
 type Admission = (runId: string, candidate: Candidate) => Promise<{ id: string; ms: number; signal: AbortSignal; done(): void } | undefined>;
 const admissions = new Map<string, Admission>();
+const deliveries = new Map<string, (runId: string) => Promise<void>>();
+
+export async function gpuDelivered(where: string, runId: string) {
+  await deliveries.get(where)?.(runId);
+}
 
 /** Guard initial launches, retries and replacements at their shared provider boundary.
  * Never let a disconnected runner treat unavailable room as a free GPU. */
@@ -155,6 +160,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
     }
   }
 
+  const delivered = (runId: string) => run(async () => { await inspect(runId); });
   const refresh = async (runId: string) => { await evaluate(runId); };
   async function scan() {
     for (const runId of await deadlines.runs()) {
@@ -170,6 +176,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
   const stop = async () => {
     if (signal.aborted) return;
     control.abort();
+    if (deliveries.get(store.where) === delivered) deliveries.delete(store.where);
     if (admissions.get(store.where) === evaluate) admissions.delete(store.where);
     if (poll !== undefined) time.clearTimeout(poll);
     for (const { timer } of alarms.values()) time.clearTimeout(timer);
@@ -183,6 +190,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
     if (host) await Promise.all(ids.map(id => run(() => refresh(id))));
     poll = time.setTimeout(tick, 5000);
     if (host) admissions.set(store.where, evaluate);
+    deliveries.set(store.where, delivered);
     return { refresh, stop };
   } catch (error) {
     await stop();

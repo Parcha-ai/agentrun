@@ -1420,8 +1420,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
-  if (options.gpuHost && !options.balanceHost?.releaseResource) throw new Error("GPU deadlines require confirmed provider release.");
   const recover = options.balanceHost || await store.gpuDeadlines.recovering();
+  if ((options.gpuHost || recover) && !options.balanceHost?.releaseResource) throw new Error("GPU deadlines require confirmed provider release.");
   const stopReleases = recover ? watchReleases(store, options.balanceHost?.releaseResource.bind(options.balanceHost)) : undefined;
   if (stopReleases) stops.unshift(stopReleases);
   const gpu = recover ? await watchGpuDeadlines(store, options.gpuHost) : undefined;

@@ -3245,6 +3245,12 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run(sql, ...fields, prior?.startedAt ?? row.startedAt, prior?.closedAt ?? null);
           if (prior?.closedAt !== undefined) await requireTimeSample(tx, d, row.runId, "compute_time", now());
         }, { full: true });
+        // Match a substitution as soon as its interval commits, before the
+        // first poll. The watcher takes the command and run locks in order.
+        if (row.provider === "lambda") {
+          const { gpuDelivered } = await import("../../gpu-deadline.js");
+          await gpuDelivered(this.where, row.runId);
+        }
       },
       kept: async (provider, providerId) => {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);

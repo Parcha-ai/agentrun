@@ -3056,6 +3056,8 @@ const LIVE_USAGE = closedWith({
   }, {
     model: liveLine.model, tokens: liveLine.tokens, charged_by_fallback: liveLine.charged_by_fallback,
     resource: liveLine.resource, gpu_type: liveLine.gpu_type, unheld_quantity: LIVE_DECIMAL,
+    unexpected_variant: { type: "boolean", const: true },
+    admitted_hold_micros: { type: "integer", minimum: 0, description: "Maximum rated charge for this unexpected GPU delivery, in millionths of a dollar." },
     on_model_key: liveLine.on_model_key, absorbed: liveLine.absorbed, not_metered_calls: liveLine.not_metered_calls,
     open_computers: liveLine.open_computers, measured_to: liveLine.measured_to,
   }) },
