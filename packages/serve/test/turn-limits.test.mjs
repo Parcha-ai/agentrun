@@ -171,7 +171,7 @@ test("a runner adds new settlements to the cut across claims until the journal p
   }
 });
 
-function ledgerFixture(initial, cap, rateOf, limits, commands = []) {
+function ledgerFixture(initial, cap, rateOf, limits, commands = [], toolAdmissions) {
   let row = initial;
   const settings = {
     get: async () => row,
@@ -179,7 +179,7 @@ function ledgerFixture(initial, cap, rateOf, limits, commands = []) {
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
   const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
-  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, commands: async () => commands }, { runId: "r", epoch },
+  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, toolAdmissions, commands: async () => commands }, { runId: "r", epoch },
     cap, undefined, rateOf, readTurn, limits);
   return { turn, claim, read: () => row };
 }
@@ -513,6 +513,32 @@ test("operator Jev keeps its admitted booking id through two reclaims and an unp
   assert.equal(read().by.typesafe, 100000);
   assert.equal(read().turn.settled, 300000);
   assert.equal(read().settled, 300000);
+});
+
+for (const reclaim of [false, true]) test(`MCP replay credits the rated provider once before operator Jev admission (reclaim=${reclaim})`, async () => {
+  const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] };
+  const meters = new Map();
+  const { claim, read } = ledgerFixture(undefined, 1, p => p === "parallel" ? 2 : 1, limits, [],
+    { mcpMeters: async () => meters });
+  const first = claim(1);
+  await first.over().admit(jevStep("prior", 0.1));
+  await first.over().settle("prior", 0.1);
+  const paid = first.over({ admit: async () => {} }, new Map([["extra", 100000], ["sponsored", 40000]]));
+  for (const id of ["extra", "sponsored"]) await paid.admit({ ...job(id, 0.05), chargedBy: "parallel" });
+  const { extra, sponsored } = read().open;
+  meters.set("extra", { quote: 50000, actual: 80000 });
+  meters.set("sponsored", { quote: 50000, actual: 40000 });
+  const next = reclaim ? claim(2) : first;
+  await assert.rejects(next.over().admit(jevStep("reserved", 0.500001)), { name: "CapRefusal" });
+  assert.deepEqual(read().by, { typesafe: 100000, parallel: 200000 });
+  assert.equal(read().charges[extra.ledgerId].micros, 160000);
+  assert.equal(read().charges[sponsored.ledgerId].micros, 40000);
+  assert.equal(read().turn.settled, 300000);
+  await next.over().admit(jevStep("fits", 0.5));
+  await next.over().settle("fits", 0.5);
+  assert.equal(await next.spentUsd(), 0.8);
+  assert.equal(await claim(3).spentUsd(), 0.8);
+  assert.deepEqual(read().by, { typesafe: 600000, parallel: 200000 });
 });
 
 test("a fold preserves provider spend and protects exactly the undrawn allowance from operator Jev", async () => {
