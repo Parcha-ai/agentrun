@@ -93,3 +93,100 @@ test("an operator records missing browser duration once and the tombstone keeps 
   assert.equal(after.lines.find(l => l.meter === "browser_time").provider_micros, null);
   assert.equal(after.lines.find(l => l.meter === "tools").provider_micros, 12000);
 });
+
+test("a late vendor duration during acknowledgement invalidates the approval and permits ordinary purge", async t => {
+  const service = await setup(t, async item => {
+    assert.equal(await service.browser(7400), "stored");
+    await service.journal();
+    return approve(item);
+  });
+  const { operator, store, read, api } = service;
+  const { digest } = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, digest), /evidence changed/);
+  assert.equal(await operator.audit(id, digest), undefined);
+  assert.ok(await store.runs.launch(id));
+  const priced = await read();
+  assert.equal(priced.final, true);
+  assert.equal(priced.lines.find(l => l.meter === "browser_time").provider_micros, 7400);
+  assert.equal(await operator.inspect(id), undefined);
+  await answered(api("DELETE", path), 204);
+});
+
+test("a price committed after recording drift still wins the tombstone lock", async t => {
+  const service = await setup(t, approve, async step => {
+    if (step === "run_forgotten") assert.equal(await service.browser(2500), "stored");
+  });
+  const { operator, store, read } = service;
+  const { digest } = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, digest), /evidence changed/);
+  assert.equal((await operator.audit(id, digest)).purgedAt, undefined);
+  assert.equal((await store.runs.get(id)).purgedAt, null);
+  assert.equal((await read()).lines.find(l => l.meter === "browser_time").provider_micros, 2500);
+  await assert.rejects(operator.purge(id, digest), /evidence changed/);
+});
+
+test("an acknowledgement cannot purge a reopened run", async t => {
+  const { operator, store } = await setup(t, async item => {
+    await store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } });
+    return approve(item);
+  });
+  const { digest } = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, digest), /evidence changed/);
+  assert.equal(await operator.audit(id, digest), undefined);
+  assert.equal((await store.runs.get(id)).state, "running");
+});
+
+test("denied, mismatched and incomplete acknowledgements leave the journal and files alone", async t => {
+  const steps = [];
+  let response;
+  const { operator, store, api } = await setup(t, () => {
+    if (!response) throw new Error("Operator refused");
+    return response;
+  }, step => steps.push(step));
+  const item = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, item.digest), /Operator refused/);
+  for (const patch of [{ custody: undefined }, { acknowledgement: "" }, { digest: "wrong" }, { operator: null }, { evidence: "" }]) {
+    response = { ...approve(item), ...patch };
+    await assert.rejects(operator.purge(id, item.digest), /Incomplete usage acknowledgement/);
+  }
+  assert.deepEqual(steps, []);
+  assert.equal(await operator.audit(id, item.digest), undefined);
+  assert.ok(await store.runs.launch(id));
+  await answered(api("DELETE", path), 409);
+});
+
+test("a failed cleanup reuses its durable acknowledgement and cannot replace evidence", async t => {
+  let calls = 0, interrupted = false;
+  const { operator, store, api } = await setup(t, item => { calls++; return approve(item); }, step => {
+    if (step === "run_forgotten" && !interrupted) {
+      interrupted = true;
+      throw new Error("Interrupted");
+    }
+  });
+  const item = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, item.digest), /Interrupted/);
+  const audit = await operator.audit(id, item.digest);
+  assert.equal(audit.purgedAt, undefined);
+  await answered(api("DELETE", path), 409);
+  await assert.rejects(store.usageSnapshots.recordDrift(id, item.digest, { ...approve(item), evidence: "other" }), /Conflicting/);
+  const [one, two] = await Promise.all([operator.purge(id, item.digest), operator.purge(id, item.digest)]);
+  assert.deepEqual(one, two);
+  assert.deepEqual(one, { ...audit, purgedAt: (await store.runs.get(id)).purgedAt });
+  assert.equal(calls, 1);
+});
+
+test("a partial observation after an empty sample retains the browser gap and an uncertain hold separately", async t => {
+  const { sample, browser, operator, turnId } = await setup(t);
+  await sample("browser_time");
+  await browser(null);
+  await sample("tools", [], true, [{ turnId, callId: "pending", meter: "tools", provider: "example",
+    charged_by: "example", reservedProviderMicros: 192000 }]);
+  const item = await operator.inspect(id);
+  const receipt = await operator.purge(id, item.digest);
+  const [hold, race] = receipt.item.gaps;
+  assert.equal(hold.reason, "unmatched");
+  assert.equal(hold.heldMicros, 192000);
+  assert.equal(race.reason, "create_race");
+  assert.equal(race.providerMicros, null);
+  assert.ok(race.lineHash);
+});
