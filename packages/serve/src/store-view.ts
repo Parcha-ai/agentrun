@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { nonBillableUsdOf, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -393,8 +393,8 @@ interface StoreRun {
   readonly lookingBack?: true;
   /** What its view's learning_work reads of the run's own learning (learning-work.ts learningWorkOf), from the reads above. */
   readonly ownLearning: OwnLearning;
-  /** While the run is at work: what its absorbed usage lines cost (absorbedOfRecords), read from the same journal records
-   *  as its cost's `usd`, so the run read's `billable_usd` subtracts only time that `usd` holds. Undefined once it ended. */
+  /** While the run is at work: the non-billable part of its cost (nonBillableOfRecords), read from the same journal records
+   *  as its cost's `usd`, so the run read's `billable_usd` subtracts only costs that `usd` holds. Undefined once it ended. */
   readonly absorbedAtWork?: number | null;
 }
 
@@ -534,7 +534,7 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await store.commands(runId, 0);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
-  if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
+  if (!FINAL_STATES.includes(stored.state) && store.runAttempts) await store.runAttempts.forRun(runId);
   const launch = await launchOf(store, runId);
   await store.agents.revision(read.revision);
   await store.agents.revisions(read.agent);
@@ -575,7 +575,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const commandsNow = async () => (commandRows ??= await store.commands(runId, 0));
   // A run looking back after its job ended is that end, as every reader serves it (lookingBackOf).
   const lookingBack = await lookingBackOf(stored, records.entries, commandsNow);
-  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await absorbedOfRecords(store, runId, records);
+  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await nonBillableOfRecords(store, runId, records);
   const runRow: RunRow = lookingBack ? { ...stored, state: lookingBack.state, summary: lookingBack.summary ?? null, outcome: lookingBack.outcome ?? null, endedAt: lookingBack.endedAt } : stored;
   const row: typeof read = lookingBack ? keptRead(read, runRow) : read;
   const launch = await launchOf(store, runId);
@@ -914,11 +914,9 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
 
-/** Two parts of run `runId`'s `usd` from its journal: `tools_usd` (toolsUsdOverStore) and `absorbed_usd`, what its
- *  absorbed lines cost (run-usage.ts absorbedUsdOf: the infrastructure's, booked in `usd` and never billed), the part the
- *  run read's `billable_usd` leaves out. `absorbed_usd` is null only when an absorbed line's cost is unknown (and for an
- *  unknown run): while the run is at work it is what its journal has absorbed so far, and an imported, native or SDK run
- *  books no paid call, so it absorbed nothing (0). `tools_usd` is null in both, and while the run is at work. */
+/** The job's tool cost and its non-billable cost. The internal absorbed_usd includes every line
+ *  with billable false, including retries without an absorbed tag. An unknown excluded cost makes
+ *  the deduction unknown. Imported, native and SDK runs have no such lines. */
 export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null): Promise<{ tools_usd: number | null; absorbed_usd: number | null }> {
   const runRow = await store.runs.get(runId);
   if (!runRow) return { tools_usd: null, absorbed_usd: null };
@@ -931,7 +929,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await absorbedOfRecords(store, runId, records, ended);
+  const absorbed_usd = await nonBillableOfRecords(store, runId, records, ended);
   if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
@@ -947,20 +945,17 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
   return records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as unknown as EntryLike[];
 }
 
-/** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its journal `records`' job entries,
- *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
- *  none): 0 with none, null while one's cost is unknown. */
-async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false): Promise<number | null> {
-  const entries = jobEntriesOf(records);
-  const attempts = holdsAbsorbed(entries, ended) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  return absorbedUsdOf(entries, attempts, ended);
+/** Read the attempts in the same snapshot as the job entries. A later attempt on the same turn
+ *  determines whether to exclude the cost of an unfinished request. */
+async function nonBillableOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false): Promise<number | null> {
+  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
+  return nonBillableUsdOf(jobEntriesOf(records), attempts, ended);
 }
 
-/** The run read's `cost.billable_usd`: its `usd` less `absorbed` (paidPartsOverStore's `absorbed_usd`), what a caller
- *  bills. Null only when `usd` is null or an absorbed line's cost is unknown; with nothing absorbed, `usd` itself. */
-export function billableUsdOf(usd: unknown, absorbed: number | null): number | null {
-  if (typeof usd !== "number" || absorbed === null) return null;
-  return absorbed === 0 ? usd : Math.max(0, Math.round((usd - absorbed) * 1e12) / 1e12);
+/** Deduct each non-billable line once. An unknown split leaves the bill unknown. */
+export function billableUsdOf(usd: unknown, nonBillable: number | null): number | null {
+  if (typeof usd !== "number" || nonBillable === null) return null;
+  return nonBillable === 0 ? usd : Math.max(0, Math.round((usd - nonBillable) * 1e12) / 1e12);
 }
 
 /** Run `runId`'s costs as GET /runs/{id} reads them (server.ts allInViewOf): its path and figures (`all`,
@@ -1097,7 +1092,7 @@ export async function statusOverStore(store: Store, runId: string, deps: ViewDep
   return typeof view?.status === "string" ? (view.status as Status) : undefined;
 }
 
-/** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
+/** viewOverStore's answer with, while the run is at work, the non-billable cost as that read found it
  *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
  *  can't be read back here), so nothing of its learning is said beside it. */
 export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null } | undefined> {

@@ -769,7 +769,7 @@ export type RunBrowserSession = BrowserSessionLine & AttemptTag;
 /** Whether `entries` hold anything absorbed: a charge, or a paid step, of a browser a create race left running that the
  *  run never held (its tag, cap.ts unheldBrowserTag), or, of an ended run (`ended`), a paid call with no figure
  *  (unpricedPaidCalls). Most runs hold none, so their readers skip the line rule below. */
-export function holdsAbsorbed(entries: readonly EntryLike[], ended = false): boolean {
+function holdsAbsorbed(entries: readonly EntryLike[], ended = false): boolean {
   return entries.some((e) => (e.kind === BROWSER_CHARGED || e.kind === RUNNER_RECORDS.request) && unheldBrowserTag((e.data as { tag?: unknown } | undefined)?.tag)) || (ended && unpricedPaidCalls(entries).size > 0);
 }
 
@@ -805,19 +805,13 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
   return entries.filter((e) => !((e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) && Number(e.conversationId) === paidConv && keyed.has(turnOf(e))));
 }
 
-/** What the absorbed lines of a run whose journal is `entries` cost, the run read's absorbed part of `usd`
- *  (`cost.billable_usd` is `usd` less this): the sum of its `absorbed` lines' `usd` as GET /runs/{run_id}/usage serves
- *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
- *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). */
-export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false): number | null {
-  if (!holdsAbsorbed(entries, ended)) return 0;
-  let sum = 0;
-  for (const line of usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
-    if (!line.absorbed) continue;
-    if (line.usd === null) return null;
-    sum += line.usd;
-  }
-  return Math.round(sum * 1e12) / 1e12;
+/** The job costs excluded from the run's bill. An unfinished request redone on a later attempt has
+ *  billable false even without an absorbed tag. Use the same line classification and sum as /usage. */
+export function nonBillableUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false): number | null {
+  // A retry needs two attempts. In a single attempt only absorbed entries can be non-billable.
+  if (attempts.length < 2 && !holdsAbsorbed(entries, ended)) return 0;
+  const { lines } = usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts, entries, { ended });
+  return infraUsdOf(lines);
 }
 
 /** The sum of the lines no customer is charged for (`billable: false`): null when one of them has no known figure. */

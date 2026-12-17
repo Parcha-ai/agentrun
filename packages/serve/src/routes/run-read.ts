@@ -52,10 +52,9 @@ export function runReadRoutes({
    *  `shadow_usd`, `check_usd`, `share_usd`): the figures the agent's cost page gives the run (learn/ledger.ts figuresOf, one formula).
    *  A cost known only as a bound keeps its bound, and all-in is unknown.
    *  `tools_usd`: the part of `usd` its paid tool calls cost (store-view.ts toolsUsdOverStore), read with `usd` at one
-   *  moment (store-view.ts runCostOverStore). `billable_usd`: `usd` less its absorbed lines' cost (the infrastructure's,
-   *  run-usage.ts absorbedUsdOf), what a caller bills: `usd` itself with none, null only when `usd` is or an absorbed
-   *  line's cost is unknown. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
-   *  work (store-view.ts runViewOverStore), so a run at work subtracts only time its `usd` holds. */
+   *  moment (store-view.ts runCostOverStore). The bill excludes every non-billable usage line.
+   *  An unknown total or deduction leaves the bill unknown. A bound stays a bound. While the run
+   *  is at work, `atWork` supplies the deduction from the same snapshot as the total. */
   const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
     const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
