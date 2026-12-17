@@ -1,14 +1,17 @@
 name: Attestation
 
 # attestation-current passes when an approval from a reviewer with write access still describes this pull request's own
-# change: the approved commit and the head have the same diff id (.github/attestation/attestation_current.py). Merging main
-# into the branch keeps an approval current; a push that changes what the pull request does needs a new approval. It
+# change: the approved commit's own change, replayed onto the head's merge base, is exactly the head
+# (.github/attestation/attestation_current.py). Merging main into the branch keeps an approval current; a push that changes
+# what the pull request does needs a new approval. It
 # fails until the pull request is approved, and on any doubt (a commit it cannot fetch, no single merge base, an API error).
 #
 # It runs on every head (pull_request), again whenever a review is submitted, edited or dismissed (pull_request_review),
 # and on each merge-queue candidate (merge_group), where it checks the queued pull request's head the same way. It reads
-# git objects and the reviews API only: it never builds or runs the pull request's code. To see a branch's diff id before
-# asking for a review: python3 .github/attestation/attestation_current.py diff-id origin/main HEAD
+# git objects and the reviews API only: it never builds or runs the pull request's code, and the checker script comes from
+# the base branch commit, not from the pull request. (This workflow file itself still comes from the pull request on
+# pull_request events; pinning it needs a ruleset-level required workflow.) To list the files of a branch's own change
+# locally: python3 .github/attestation/attestation_current.py diff-id origin/main HEAD
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -32,10 +35,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Only the checker's directory; the script fetches the base branch and the commits it compares without blobs, and
-      # git reads the blobs of the changed files on demand.
+      # Only the checker's directory, at the base commit (never the pull request's copy); the script fetches the base branch
+      # and the commits it compares without blobs, and git reads the blobs of the changed files on demand.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: .github/attestation

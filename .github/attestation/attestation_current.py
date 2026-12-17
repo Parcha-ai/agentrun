@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
 """attestation-current: does an approval still describe the pull request's own change?
 
-A pull request's own diff is the diff from its merge base with the base branch to the commit. Merging the base branch into
-the pull request moves that merge base and leaves the diff as it was, so a main merge keeps an approval current; a push that
-changes what the pull request does changes the diff and makes every earlier approval stale.
+A pull request's own change is the diff from its merge base with the base branch to the commit. Merging the base branch into
+the pull request moves that merge base and leaves the change as it was, so a main merge keeps an approval current; a push that
+changes what the pull request does makes every earlier approval stale.
 
-The diff is reduced to a diff id, which ignores what a main merge may legitimately change around the pull request's lines:
-  - text files: the zero-context diff, without blob ids and hunk line numbers (a hunk moved by main's edits elsewhere in the
-    file is the same change);
-  - files named in keyed.json (generated or merged-by-key JSON: locale catalogs, served API snapshots): the set of
-    (key path, old value, new value) changes, so key order, formatting, a trailing comma and keys main added do not count,
-    while any key the pull request adds, removes or rewords does;
-  - binary files: the old and new blob ids;
-  - file modes, additions and deletions always count. Renames count as a deletion plus an addition.
-An approval also stays current when merging the approved commit into the base branch's tip and merging the head into it
-give the same tree, both without conflicts: the head lands exactly what the approved commit would. That covers a branch
-whose own diff shrank because part of it reached main another way (a stacked base pull request squash-merged, the same fix
-landed separately), which the diff id alone counts as a change.
+An approval on commit A stays current for head H when A's own change, replayed onto H's merge base, is exactly H:
+  - the replay is a three-way merge (git merge-tree --merge-base) of A onto H's merge base with A's merge base as the
+    common ancestor, so every approved edit is placed by its surrounding lines. A main merge that moved the edits keeps
+    them; the same lines edited somewhere else, an extra edit inside a merge commit, or a conflict resolved differently
+    are a different tree. Part of the change reaching main another way (a stacked base squash-merged) replays cleanly;
+  - files named in keyed.json (generated or merged-by-key JSON: locale catalogs, served API snapshots) are compared by
+    their (key path, old value, new value) changes, so key order, formatting and keys main added do not count, while any
+    key the pull request adds, removes or rewords does. A keyed file that conflicts only on main's neighbouring keys passes;
+  - every other difference counts: text, binary content, modes, additions, deletions. A conflicted non-keyed path always
+    counts, because the head's resolution of it was not reviewed.
 
 `ci` mode (GitHub Actions, pull_request, pull_request_review and merge_group events) passes only when, among reviewers with
 write access to the repository (permission admin, maintain or write, read from the collaborator permission API: a review's
 author_association hides private org membership), one reviewer's latest decisive review (APPROVED, CHANGES_REQUESTED or
-DISMISSED; COMMENTED does not decide) is APPROVED on a commit that lands the same tree or has the head's diff id. Every doubt fails: no approval, a commit
-that cannot be fetched, no single merge base, a merge-queue ref that names no open pull request, any git or API error.
+DISMISSED; COMMENTED does not decide) is APPROVED on a commit whose replayed change is exactly the head.
+Every doubt fails: no approval, a commit that cannot be fetched, no single merge base, a merge-queue ref that names no open pull request, any git or API error.
 
-`diff-id` mode prints a commit's diff id against a base ref, for checking locally before asking for a review:
+`diff-id` mode prints a location-free summary id of a commit's own change against a base ref (a quick local look; the
+check itself compares replayed trees):
     python3 .github/attestation/attestation_current.py diff-id origin/main HEAD
 Standard library only.
 """
@@ -129,15 +128,48 @@ def components(base_tip, commit, keyed, cwd=None):
     return out
 
 
-def merged_tree(base_tip, commit, cwd=None):
-    """Tree id of `commit` merged into `base_tip`, or None when that merge conflicts."""
-    p = subprocess.run(['git', 'merge-tree', '--write-tree', '--no-messages', base_tip, commit], cwd=cwd, capture_output=True,
-                       text=True, timeout=600)
-    if p.returncode == 1:
-        return None
-    if p.returncode != 0:
-        raise Doubt(f'git merge-tree {commit[:10]}: {p.stderr.strip()[-300:]}')
-    return p.stdout.split()[0]
+def replay(base_tip, approved, head, cwd=None):
+    """The approved commit's own change replayed onto the head's merge base: (old base, new base, tree, conflicted paths).
+
+    A three-way merge of the approved commit onto the head's merge base, with the approved commit's merge base as the
+    common ancestor. It places every approved edit by its surrounding lines, so a main merge that moved the edits keeps
+    them where they were, and an edit moved to other lines is a different tree."""
+    old, new = merge_base(base_tip, approved, cwd), merge_base(base_tip, head, cwd)
+    p = subprocess.run(['git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', f'--merge-base={old}', new, approved],
+                       cwd=cwd, capture_output=True, text=True, timeout=600)
+    if p.returncode not in (0, 1) or not p.stdout.strip():
+        raise Doubt(f'git merge-tree {approved[:10]} onto {new[:10]}: {p.stderr.strip()[-300:]}')
+    out = p.stdout.split('\n')
+    return old, new, out[0].strip(), sorted({line for line in out[1:] if line} if p.returncode == 1 else set())
+
+
+def stale_paths(base_tip, approved, head, keyed, cwd=None):
+    """(new base, paths where the head differs from the approved change replayed onto its merge base).
+
+    A path in keyed.json differs only when its key-level change does (old base to approved against new base to head), so a
+    regenerated locale catalog or snapshot after a main merge does not count. A conflicted path always differs: the head's
+    resolution of it was not reviewed."""
+    old, new, tree, conflicted = replay(base_tip, approved, head, cwd)
+    raw = git('diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', '-z', tree, head + '^{tree}', cwd=cwd).split('\0')
+    differing = {}
+    for i in range(0, len(raw) - 1, 2):
+        if not raw[i].startswith(':'):
+            raise Doubt(f'unexpected git diff-tree output near {raw[i + 1]!r}')
+        old_mode, new_mode = raw[i][1:].split(' ')[:2]
+        differing[raw[i + 1]] = old_mode == new_mode or '000000' in (old_mode, new_mode)
+    bad = set(conflicted)
+    for path, same_mode in differing.items():
+        if same_mode and path not in conflicted and any(fnmatch.fnmatchcase(path, g) for g in keyed):
+            a = keyed_component(blob(old, path, cwd), blob(approved, path, cwd))
+            if a is not None and a == keyed_component(blob(new, path, cwd), blob(head, path, cwd)):
+                continue
+        bad.add(path)
+    for path in conflicted:
+        if any(fnmatch.fnmatchcase(path, g) for g in keyed):
+            a = keyed_component(blob(old, path, cwd), blob(approved, path, cwd))
+            if a is not None and a == keyed_component(blob(new, path, cwd), blob(head, path, cwd)):
+                bad.discard(path)         # a keyed file conflicts on main's neighbouring keys; its own key changes match
+    return new, sorted(bad)
 
 
 def diff_id(comps):
@@ -160,23 +192,16 @@ def verdict(base_tip, head, reviews, keyed, is_writer, cwd=None):
     approvals = current_approvals(reviews, is_writer)
     if not approvals:
         return False, ['No current approval from a reviewer with write access: nothing to keep current yet.']
-    head_comps = components(base_tip, head, keyed, cwd)
-    want = diff_id(head_comps)
-    lines = [f'Head {head[:10]}: diff id {want[:16]}, {len(head_comps)} file(s) in its own diff.']
-    head_tree = None
+    lines = [f'Head {head[:10]}.']
     for login, commit in approvals.items():
         if commit == head:
             return True, lines + [f'Approved by {login} on the head itself.']
-        head_tree = head_tree or merged_tree(base_tip, head, cwd) or ''
-        if head_tree and merged_tree(base_tip, commit, cwd) == head_tree:
-            return True, lines + [f'Approved by {login} on {commit[:10]}, which lands the same tree on {base_tip} as the head ({head_tree[:16]}).']
-        comps = components(base_tip, commit, keyed, cwd)
-        got = diff_id(comps)
-        if got == want:
-            return True, lines + [f'Approved by {login} on {commit[:10]}, whose own diff is the same change (diff id {got[:16]}).']
-        changed = sorted(p for p in set(comps) | set(head_comps) if comps.get(p) != head_comps.get(p))
-        lines.append(f'Approval by {login} on {commit[:10]} is stale: its own diff (diff id {got[:16]}) differs in '
-                     f'{len(changed)} file(s): ' + ', '.join(changed[:20]) + (' ...' if len(changed) > 20 else ''))
+        new, bad = stale_paths(base_tip, commit, head, keyed, cwd)
+        if not bad:
+            return True, lines + [f'Approved by {login} on {commit[:10]}: its own change, replayed onto the head\'s merge base '
+                                  f'{new[:10]}, is exactly the head (keyed files compared by key).']
+        lines.append(f'Approval by {login} on {commit[:10]} is stale: replayed onto the head\'s merge base {new[:10]}, it differs '
+                     f'from the head in {len(bad)} file(s): ' + ', '.join(bad[:20]) + (' ...' if len(bad) > 20 else ''))
     return False, lines + ['The pull request changed after its approval: it needs a new approval on this head.']
 
 
@@ -222,7 +247,11 @@ def fetch(base_ref, commits):
     """Base branch and the needed commits, without blobs (they come on demand); deepen to full history only if needed."""
     since = f'--shallow-since={HISTORY_DAYS} days ago'
     refspec = f'+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}'
-    git('fetch', '--no-tags', '--filter=blob:none', since, 'origin', refspec, *sorted(set(commits)))
+    try:
+        git('fetch', '--no-tags', '--filter=blob:none', since, 'origin', refspec, *sorted(set(commits)))
+    except Doubt:                         # every tip older than the cutoff: git refuses a date-limited fetch
+        git('fetch', '--no-tags', '--filter=blob:none', 'origin', refspec, *sorted(set(commits)))
+        return
     try:
         for c in commits:
             merge_base(f'origin/{base_ref}', c)

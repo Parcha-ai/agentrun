@@ -129,7 +129,7 @@ class Changes(Base):
         self.assertNotIn('app/money.py', ac.components('main', head, KEYED, cwd=self.r.dir))
         passed, lines = self.check(head)
         self.assertTrue(passed, lines)
-        self.assertIn('same tree', lines[-1])
+        self.assertIn('replayed onto', lines[-1])
 
     def test_a_clean_main_merge_that_carries_an_extra_edit_fails(self):
         self.main_moves(app__other_py='A = 2\n')
@@ -154,6 +154,21 @@ class Changes(Base):
         self.main_moves(app__money_py=SRC.replace('sum(r.amount', 'sum(r.value'))
         head = self.r.merge_main(resolve={'app/money.py': SRC.replace('sum(r.amount', 'sum(r.value_cents')})
         self.assertFalse(self.check(head)[0])
+
+    def test_an_approved_edit_moved_to_other_identical_lines_fails(self):
+        # two functions share a guard; the approval changes the first, a later push restores it and changes the second.
+        # Both zero-context diffs are the same lines, so a location-free diff id would carry the approval over.
+        guard = 'def read(x):\n    if not x:\n        return False\n    return True\n\n\ndef write(x):\n    if not x:\n        return False\n    return True\n'
+        self.main_moves(app__guard_py=guard)
+        self.r.merge_main()
+        approved = self.r.commit('read guard', app__guard_py=guard.replace('return False', 'return True', 1))
+        moved = guard[::-1].replace('return False'[::-1], 'return True'[::-1], 1)[::-1]
+        head = self.r.commit('write guard instead', app__guard_py=moved)
+        self.assertEqual(ac.components('main', approved, KEYED, cwd=self.r.dir)['app/guard.py'],
+                         ac.components('main', head, KEYED, cwd=self.r.dir)['app/guard.py'])
+        passed, lines = self.check(head, [review(approved)])
+        self.assertFalse(passed)
+        self.assertIn('app/guard.py', '\n'.join(lines))
 
     def test_whitespace_counts(self):
         head = self.r.commit('ws', app__money_py=SRC.replace('sum(r.amount', 'sum( r.amount_cents'))
