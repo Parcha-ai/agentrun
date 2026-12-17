@@ -63,7 +63,8 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { endedBy, PaneUnprepared, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -457,7 +458,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const sessionHomeReal = await realpath(sessionHome);
             // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
             // the repository cloned (it needs neither).
-            const prepared = driver.prepare ? driver.prepare(host) : Promise.resolve(undefined);
+            // Its failure is the CLI not put in place (PaneUnprepared), never the CLI's own error nor its model's.
+            const prepared = driver.prepare ? driver.prepare(host).catch((error: unknown) => Promise.reject(new PaneUnprepared(error))) : Promise.resolve(undefined);
             prepared.catch(() => undefined);
 
             // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
@@ -1187,6 +1189,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Drained only behind a stop that held: a session whose stop failed may still be writing.
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
+            // A step before its session (its CLI fetched or installed) whose process a machine's stop ended while its runner
+            // closes, or as it begins to (RUN_GONE_CLOSE_WAIT_MS): the stop signals every process at once and the step's end
+            // is heard first. Handed back as a CLI that ends so is (runner.ts closesUnder), for the next claim to start;
+            // never failed for the machine's stop. A person's stop wins, one that lands in that wait too.
+            if (!session && !stop.snapshot.reason && stopSignalled(error) && (await deps.closesUnder?.())) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
             await paneSlot?.release();
             await settleStopped().catch(() => undefined);

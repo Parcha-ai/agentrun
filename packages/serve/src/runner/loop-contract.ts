@@ -171,6 +171,17 @@ export class ClaimRefused extends Error {
   }
 }
 
+/** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
+ *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
+ *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
+ *  the step's own; `cause` is what the step threw. */
+export class PaneUnprepared extends Error {
+  override name = "PaneUnprepared";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
 /** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
  *  memory-pressure.ts memoryEnder): its loop throws this once its processes are gone, and the run ends failed in these
  *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
