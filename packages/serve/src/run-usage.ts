@@ -376,7 +376,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[] } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   const conversation = (key: string) => entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === key)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(conversation(TOOL_SESSION)?.conversation ?? Number.NaN);
   const conv = (e: EntryLike) => Number(e.conversationId);
@@ -445,6 +445,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A decision Parallel answered on its own API (chargedByParallel) is a paid call Parallel charged at its list price, on
   // Parallel's `tools` line beside its web tools' calls, not a model's tokens: it is on one line, never on both.
   const groups = new Map<string, Group>();
+  const claimAt = options.operator && lastAtOrBelow(attempts.toSorted((a, b) => a.epoch - b.epoch), row => row.journalFrom);
   const reported = new Set<string>();
   const estimated = new Set<string>();
   // A decision's tokens are its receipt's: its booking keeps its cost, with no usage (the cap books it at none).
@@ -482,6 +483,16 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const upstream = upstreamOf(model, launch);
       const chargedBy = chargedByOf(model, upstream, servedHosts.get(turnOf(e)), launch);
       groups.set(turnOf(e), { meter: "tokens", name: model, provider: upstream, ...(chargedBy ? { chargedBy } : {}), at: at(e) });
+    }
+    // Attribute the journal copy before grouping. Two claims can have the same attempt
+    // number and different payers, for example after a change to the server's absorption list.
+    const epoch = claimAt?.(Number(e.id))?.epoch;
+    const operator = epoch === undefined ? undefined : options.operator?.[epoch];
+    const group = groups.get(turnOf(e));
+    if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
+        (group.provider === "jev" && named(d.model)?.startsWith("decision:")))) {
+      group.at = { ...group.at, billable: group.at.billable && operator.billable };
+      if (group.meter === "tokens") group.chargedBy = { provider: "typesafe", fallback: false };
     }
     if (d.reported === true) reported.add(turnOf(e));
   }
@@ -917,28 +928,28 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
-  const groups = new Map<string, AttemptTag & { calls: number; usd: number }>();
+  const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; tools?: RunUsageLine }>();
+  const byEpoch = new Map(attempts.map(row => [row.epoch, row.attempt]));
   for (const [epoch, cost] of Object.entries(decisions)) {
-    const attempt = attempts.find(row => row.epoch === Number(epoch))?.attempt ?? null;
+    const attempt = byEpoch.get(Number(epoch)) ?? null;
     const turnId = boundaries?.findLast(boundary => boundary.afterEpoch < Number(epoch))?.turnId;
-    const key = JSON.stringify([turnId, attempt, cost.billable]);
-    const group = groups.get(key) ?? { attempt, ...(turnId && { turnId }), billable: cost.billable, calls: 0, usd: 0 };
-    group.calls += cost.calls;
-    group.usd += cost.usd;
+    const tag = { attempt, ...(turnId && { turnId }), billable: cost.billable };
+    const key = attemptKey(tag);
+    const group = groups.get(key) ?? { tag, missing: 0, balance: 0 };
+    group.missing += cost.calls;
+    group.balance += cost.usd;
     groups.set(key, group);
   }
-  for (const { calls, usd, ...tag } of groups.values()) {
-    let missing = calls, balance = usd;
-    let tools: RunUsageLine | undefined;
-    for (const line of booked.lines) {
-      if (line.attempt !== tag.attempt || (line as AttemptTag).turnId !== tag.turnId || line.absorbed) continue;
-      if (line.meter === "tokens" && line.provider === "jev") line.charged_by = "typesafe";
-      else if (line.meter === "tools" && line.charged_by === "typesafe") tools = line;
-      else continue;
-      line.billable &&= tag.billable;
-      missing -= line.requests ?? line.quantity ?? 0;
-      balance -= usageParts(line)?.known ?? 0;
-    }
+  for (const line of booked.lines) {
+    if (line.charged_by !== "typesafe" || line.absorbed) continue;
+    const group = groups.get(attemptKey(line));
+    if (!group) continue;
+    if (line.meter === "tools") group.tools = line;
+    else if (line.meter !== "tokens" || line.provider !== "jev") continue;
+    group.missing -= line.requests ?? line.quantity ?? 0;
+    group.balance -= usageParts(line)?.known ?? 0;
+  }
+  for (const { tag, missing, balance, tools } of groups.values()) {
     const extra = Math.round(balance * 1e12) / 1e12;
     if (extra <= 0) continue;
     const part = usageParts({ usd: extra });
@@ -974,8 +985,9 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
-  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges });
-  includeOperatorDecisions(booked, await operatorDecisions(snapshot, runId), attempts, boundaries);
+  const operator = await operatorDecisions(snapshot, runId);
+  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, operator });
+  includeOperatorDecisions(booked, operator, attempts, boundaries);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
