@@ -51,10 +51,13 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   if (!row || stopped) throw new Fenced(claim.runId, claim.epoch);
   if (!head.turnBudgetV1 || !cut.complete || !(Number(row.at) < Date.parse(cut.validUntil))) throw new UsageCutUnavailable(claim.runId);
   const rate = rateOfLimits(limits);
+  const compute = cut.lines.filter(line => line.meter === "compute_time");
+  const time = ratedTurn({ ...cut, lines: compute, unmatched: [] }, limits);
   const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId).map(one =>
     [one.callId, one.reservedProviderMicros! * (rate?.(one.charged_by ?? one.provider ?? undefined) ?? 1) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
+    compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),
     ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
       turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate?.(charge.provider ?? undefined) ?? 1)),

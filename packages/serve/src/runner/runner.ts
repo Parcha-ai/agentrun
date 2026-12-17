@@ -343,6 +343,8 @@ export interface RunnerOptions {
   /** For tests: schedule only the background search for released resources.
    *  The claim deadline and active usage sampling keep their own timers. */
   releasedTimeTimer?: BoundTimer;
+  /** The same provider price settings the computer and browser meters use. */
+  usageEnv?: NodeJS.ProcessEnv;
   /** For tests: how often the runner sweeps again for a gone runner's pending end repairs (end-repair.ts). Default
    *  RUNNER_STALE_MS. */
   endRepairSweepMs?: number;
@@ -1193,7 +1195,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const usageClock = { now, ...REAL_TIMER };
   const stopSampling = new AbortController();
   const releasedTimer = options.releasedTimeTimer ?? REAL_TIMER;
-  const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, undefined,
+  const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, options.usageEnv,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
@@ -1470,15 +1472,24 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  const sampleClaim = (claim: Claim, liveUsage: boolean) => {
+    if (!liveUsage || !store.usageSnapshots) return;
+    const failed = (error: unknown) => emit({ type: "error", runId: claim.runId, step: "usage time", message: message(error) });
+    return startTimeSampler(store, claim, usageClock, options.usageEnv, failed, stopSampling.signal).catch(failed);
+  };
+
   /** A claim of a run whose stopped end was refused (its untaken stop row has tries): it only ends the run, with no loop,
    *  so no turn, model request or tool runs on a run that is stopping. `booked`: a learning child past its deadline, which
    *  an earlier claim's loop may have spent on before its runner went (its spend booked in its journal): its end stores
    *  that booking as its cost (bookedOf), so what it spent stays its run's, never an unknown no read heals. */
-  const endRetried = async (claim: Claim, stop: Command, booked = false) => {
+  const endRetried = async (claim: Claim, stop: Command, booked: boolean, liveUsage: boolean) => {
     // Renewed with the held claims (renewAll) until its end lands: its end waits for the run's census too.
     const only: EndOnly = { claim, landed: false, renewing: false };
     endOnly.add(only);
+    // Even a queued cancellation can inherit resources from an earlier turn.
+    const sampling = sampleClaim(claim, liveUsage);
     try {
+      if (sampling) await within(sampling, 1000);
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
       const cost = booked ? await bookedOf(claim) : undefined;
@@ -1487,6 +1498,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "end (fenced)" : "end", message: message(error) });
     } finally {
       endOnly.delete(only);
+      if (sampling) await within(sampling.then(sampler => sampler?.finish()), 1000);
     }
   };
 
@@ -1926,13 +1938,12 @@ export function startRunner(options: RunnerOptions): Runner {
     const settled = after?.then(() => undefined, () => undefined);
     held.done = (async () => {
       if (settled) await settled;
-      const samplingFailed = (error: unknown) => emit({ type: "error", runId: claim.runId, step: "usage time", message: message(error) });
       // Start the loop without yielding to the sampler. A memory stop can
       // reach it as soon as the claim is announced.
-      const sampling = liveUsage && store.usageSnapshots
-        ? startTimeSampler(store, claim, usageClock, undefined, samplingFailed, stopSampling.signal).catch(samplingFailed)
-        : undefined;
-      if (sampling) fence.initialSample = sampling;
+      const sampling = sampleClaim(claim, liveUsage);
+      // A pool wait can outlive the transaction deadline. Give the opening
+      // observation a head start without making a final journal write depend on it.
+      if (sampling) fence.initialSample = within(sampling, 1000);
       let end: LoopEnd;
       let threw = false;
       try {
@@ -1991,7 +2002,7 @@ export function startRunner(options: RunnerOptions): Runner {
       ({ end, threw } = computerRefusedBack(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
       // Finish the first observation under this claim before giving it back.
-      const sampler = sampling && await sampling;
+      if (fence.initialSample) await fence.initialSample;
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);
       try {
@@ -2004,7 +2015,7 @@ export function startRunner(options: RunnerOptions): Runner {
         handing.delete(claim.runId);
         // Finish may have committed an end, parked, or released the claim.
         // All three need a new read under the epoch left by the transition.
-        if (sampler) await sampler.finish();
+        if (sampling) await within(sampling.then(sampler => sampler?.finish()), 1000);
       }
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row
@@ -2213,7 +2224,7 @@ export function startRunner(options: RunnerOptions): Runner {
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {
           const key = `${claim.runId}:${claim.epoch}`;
           endingClaims.add(key);
-          const ending = endRetried(claim, stop, overdue);
+          const ending = endRetried(claim, stop, overdue, liveUsage.has(claim.runId));
           endings.add(ending);
           void ending.finally(() => {
             endings.delete(ending);

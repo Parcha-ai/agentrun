@@ -985,8 +985,8 @@ async function followUp(t, f) {
   await f.reopen();
 }
 
-for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balance_during_budget", "wrong_turn", "follow_up"]) {
-  const balanceDuringBudget = status === "balance_during_budget";
+for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balance_before_claim", "balance_during_budget", "wrong_turn", "follow_up"]) {
+  const balanceDuringBudget = status === "balance_during_budget" || status === "balance_before_claim";
   const raising = status === "raise" || status === "raise_limits";
   const scenario = status === "fit" ? "pause_budget until room returns" : status;
   test("protected media loop keeps the original input through " + scenario, async t => {
@@ -1068,8 +1068,18 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
       if (balanceDuringBudget) {
         assert.equal(end.wakeAt, f.clock.now + 5000);
         await f.release(end);
-        await f.store.command("run-1", { kind: "balance_pause", body: { pause_id: "pause", turn_id: "first" } });
-        funding = await f.start();
+        const pause = () => f.store.command("run-1", { kind: "balance_pause", body: { pause_id: "pause", turn_id: "first" } });
+        if (status === "balance_before_claim") {
+          const due = await f.store.claim("run-1", "due", { leaseMs: 60_000 });
+          assert.ok(due, "the budget poll permits a fresh claim before the stop");
+          await f.store.release(due, { state: "parked", wakeAt: f.clock.now });
+          await pause();
+          assert.equal(await f.store.claim("run-1", "next", { leaseMs: 60_000 }), null);
+          assert.deepEqual([decisions.length, sends.length], [1, 0]);
+          return;
+        }
+        // A pause can also land between acquiring the claim and retrying the intent.
+        funding = await f.start(false, pause);
         assert.equal(funding.state, "parked");
         assert.deepEqual([decisions.length, sends.length], [1, 0]);
       }
@@ -1447,6 +1457,33 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
   });
 }
 
+test("protected media retries an unsent job when a fresh usage cut arrives", async t => {
+  const { UsageCutUnavailable } = await import("../dist/store/usage-snapshots.js");
+  const f = await durable(t, 1, { guarded: true });
+  const error = new UsageCutUnavailable("run-1");
+  const failures = [error, Object.assign(new Error(error.message), { name: error.name })];
+  t.mock.method(f.store.runs, "turnBudget", async () => { throw failures.shift(); }, { times: 2 });
+  for (let i = 0; i < 2; i++) {
+    const wait = await f.start();
+    assert.equal(wait.state, "parked");
+    assert.ok(wait.wakeAt);
+    assert.equal(f.steps.length, 0);
+    await f.release(wait);
+  }
+  assert.equal((await f.start()).state, "parked");
+  assert.equal(f.steps.length, 1);
+});
+
+test("an abort during admission interrupts protected media without a budget pause", async t => {
+  const f = await durable(t, 0.15, { guarded: true });
+  await f.release(await f.start());
+  const read = f.store.runs.turnBudget;
+  f.store.runs.turnBudget = async () => { f.abort(); return read(); };
+  assert.equal((await f.start()).state, "interrupted");
+  assert.equal((await f.entries()).some(e => e.kind === "agentrun.budget"), false);
+  assert.equal(f.steps.length, 1);
+});
+
 test("protected media waits for a raise and rechecks only the proven unsent job", async (t) => {
   const f = await durable(t, 0.15, { guarded: true });
   await f.release(await f.start());
@@ -1457,7 +1494,9 @@ test("protected media waits for a raise and rechecks only the proven unsent job"
   assert.equal(mark.data.pending.limit, "user");
   assert.equal(mark.data.pending.spent_usd, 0.125);
   await f.raise(0.30);
-  await f.release(await f.start());
+  const raise = (await f.store.commands("run-1", 0)).find(c => c.kind === "raise");
+  await f.release(await f.start(false, loop => loop.command(raise)));
+  assert.equal((await f.entries()).filter(e => e.kind === "agentrun.raise").length, 1);
   assert.equal((await f.start()).state, "ended");
   assert.equal(new Set(f.steps).size, 2);
   assert.equal(f.steps.length, 2);
@@ -1608,5 +1647,10 @@ for (const mode of ["cap", "cap then provider", "provider", "balance", "cash", "
     assert.equal(sent[0].cap_remaining_micros, 1950000);
     assert.equal(sent[0].call_id, assessed[0].call_id);
     assert.notEqual(sent[0].decision_id, assessed[0].decision_id);
+    await f.release(retry);
+    const after = await f.start(false, async loop => assert.deepEqual(await loop.command(raise), { taken: true }));
+    assert.equal(after.state, "parked");
+    assert.equal((await entries("raise")).length, 1);
+    assert.equal(sent.length, 1);
   });
 }

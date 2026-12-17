@@ -6,7 +6,7 @@ import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, r
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
-import { lookupMedia, submitMedia, type MediaTools } from "../media-tools.js";
+import { lookupMedia, submitMedia, MediaWait, type MediaTools } from "../media-tools.js";
 import { MediaProblem } from "./media-failure.js";
 
 // `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
@@ -25,6 +25,10 @@ export class MediaBudget extends MediaProblem {
   constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number) {
     super({ kind: "budget", hold, available });
   }
+}
+
+export class MediaUsageWait extends MediaWait {
+  constructor(readonly unsent: string) { super("retry", "Waiting for current usage."); }
 }
 
 export interface MediaJob {
@@ -191,12 +195,14 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   // Hold the existing settlement until the gateway can supply a lost receipt. The admission
   // and booking ID are the original ones, including when the reported amount exceeds the hold.
   let settlement: Parameters<PaidBooking["settle"]> | undefined;
-  let budget: MediaProblem | undefined;
+  let budget: MediaProblem | MediaUsageWait | undefined;
   const paid: PaidBooking = {
     async admit(request) {
       try {
         return await job.paid.admit(request);
       } catch (error) {
+        // The runner channel preserves the error name, not its prototype.
+        if (error instanceof Error && error.name === "UsageCutUnavailable") budget = new MediaUsageWait(step);
         // Capture only the ledger's numbers before paidStep turns the refusal into tool text.
         const refusal = roomOf(error);
         const figures = refusal?.figures;
