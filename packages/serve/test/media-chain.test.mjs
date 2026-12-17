@@ -256,14 +256,14 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, mediaOutcomeHost, limits, grants, code = twice } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, mediaOutcomeHost, limits, grants, defaultTools, code = twice } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
   const origin = "https://gateway.example";
   const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
   const body = launchBody({
-    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits,
+    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits, defaultTools,
     ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code },
@@ -319,7 +319,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     const first = Promise.withResolvers();
     const deps = { store, data: dir, sealKey, env,
       ...(admission ? { mediaOutcomeHost, mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}), ...runner };
-    const factory = grants && claim.epoch > 1
+    const factory = (grants || defaultTools) && claim.epoch > 1
       ? await (await import("../dist/runner/harness-loops.js")).resolveRunnerLoop(deps, { keysCounted: true })("pi", launch, id)
       : createMediaLoop(launch, launch.mediaProgram, deps);
     const loop = factory({
@@ -1122,7 +1122,7 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
   assert.ok(!(await f.entries()).some(e => e.data?.type === "job"));
 });
 
-for (const mode of ["extra grants", "sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
+for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
     "rejection", "reject-poll", "cancel-timeout", "cancel-unsent"]) {
   test("protected media recovery after dispatch: " + mode, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
@@ -1141,6 +1141,7 @@ for (const mode of ["extra grants", "sink", "sink-retry", "tools", "refusal", "n
     });
     const f = await durable(t, 1, {
       grants: mode === "extra grants" ? ["fal", "web_search"] : undefined,
+      defaultTools: mode === "default web" ? ["web_search", "web_fetch"] : undefined,
       code: denied ? twice : 'return (await media.run({model:"demo/edit",input:{prompt:"one"}})).data.text',
       log: line => logs.push(line), mediaOutcomeHost: { toolOutcome },
       admission(store, claim, launch, clock) {

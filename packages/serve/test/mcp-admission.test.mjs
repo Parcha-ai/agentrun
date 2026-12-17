@@ -115,6 +115,22 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
+for (const unsafe of [false, true]) {
+  test("quoted MCP overage uses the booking rate: " + (unsafe ? "unsafe" : "double"), async t => {
+    const { bridge, invoke, sent, receipts, assessed } = await setup(t, "equality");
+    const actual = unsafe ? Number.MAX_SAFE_INTEGER : 384000;
+    bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+    assert.equal((await invoke({ a: 4, b: 3 })).content[0].text, "7");
+    assert.equal(sent.length, 1);
+    assert.equal(assessed[0].provider_micros, 192000);
+    assert.equal(await bridge.runner.spentUsd(), unsafe ? 0.384 : 0.768);
+    assert.equal(bridge.paid.spentUsd(), unsafe ? 0.192 : 0.384);
+    assert.equal(receipts[0].outcome, unsafe ? "uncertain" : "metered");
+    assert.equal(receipts[0].actual_provider_micros, actual);
+    assert.equal(await bridge.journal.hasUnpricedMcp(key.run_id), unsafe);
+  });
+}
+
 for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", Number.MAX_SAFE_INTEGER], ["absent", undefined]]) {
   test("unknown MCP meter settles only with a safe price: " + mode, async t => {
     const { bridge, invoke, sent, assessed, receipts, store, clock } = await setup(t, "unknown", true);
