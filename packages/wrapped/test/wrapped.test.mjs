@@ -128,6 +128,13 @@ test("role rules use their settled first-match order and skip unavailable aggreg
   for (const [name, overrides, expected] of cases) await t.test(name, () => {
     assert.equal(deriveWrappedSummary(eligible(overrides)).work_style.role.id, expected);
   });
+
+  const openEndedMedian = deriveWrappedSummary(eligible({
+    total_prompts: 200,
+    session_prompt_buckets: promptBuckets({ seven_plus: 10 }),
+  }));
+  assert.equal(openEndedMedian.work_style.role.basis.median_prompts_per_session, null);
+  assert.equal(openEndedMedian.work_style.role.id, "general");
 });
 
 test("copy passes card limits and the share payload contains only both ids and allowlisted counts", () => {

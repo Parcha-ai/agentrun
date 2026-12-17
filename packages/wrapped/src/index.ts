@@ -246,16 +246,19 @@ const bucketTotal = (buckets: Record<string, number> | null): number | null => b
 const medianPrompts = (buckets: WrappedSessionPromptBuckets | null, sessions: number): number | null => {
   if (!buckets || bucketTotal(buckets) !== sessions || sessions === 0) return null;
   const counts = [buckets.zero, buckets.one, buckets.two, buckets.three, buckets.four, buckets.five, buckets.six, buckets.seven_plus];
-  const at = (index: number): number => {
+  const at = (index: number): number | null => {
     let seen = 0;
     for (let value = 0; value < counts.length; value++) {
       seen += counts[value]!;
-      if (index < seen) return value;
+      if (index < seen) return value === counts.length - 1 ? null : value;
     }
-    return 7;
+    return null;
   };
   const upper = Math.floor(sessions / 2);
-  return sessions % 2 ? at(upper) : (at(upper - 1) + at(upper)) / 2;
+  if (sessions % 2) return at(upper);
+  const lowerValue = at(upper - 1);
+  const upperValue = at(upper);
+  return lowerValue === null || upperValue === null ? null : (lowerValue + upperValue) / 2;
 };
 
 function workStyleBasisOf(counts: WrappedSummaryCounts, observed: WrappedDayWindow | null): { shift: WrappedShiftBasis; role: WrappedRoleBasis } {
