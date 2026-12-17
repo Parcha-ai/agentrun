@@ -4,7 +4,7 @@ import { reportedTurns } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
-import { bookToolDecision } from "../dist/paid-calls.js";
+import { bookToolDecision, pendingToolSteps, recoverMcpCuts } from "../dist/paid-calls.js";
 import { admitTool } from "../dist/tool-admission.js";
 import { usageJournalSample, usageLinesOf } from "../dist/run-usage.js";
 import { call, read, response, scenario } from "./tool-admission-support.mjs";
@@ -93,3 +93,43 @@ test("a metered MCP overage counts against the turn guard after a crash without 
   assert.deepEqual(saved.charges[id], { turnId, micros: 768000 });
   assert.equal(await ledger(await reclaim()).spentUsd(), 0.768);
 });
+
+for (const mode of ["once", "again", "failed write"]) {
+  test("recover the child MCP meter without repeating the call: " + mode, async t => {
+    const { openToolSession, finishUsage } = await import("./tool-admission-support.mjs");
+    const { store, journal, clock, reclaim } = await scenario(t, true, true);
+    const runId = call.run_id;
+    const ledger = epoch => runnerLedger(store, { runId, epoch, runner: "runner" }, 1, undefined, () => 2);
+    const { candidate: c } = await journal.begin({ ...call, carrier: "mcp", call_id: "mcp-cut", route: "mcp" }, read);
+    const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+    await journal.decide(c, decision);
+    const first = await openToolSession(store, runId, 3);
+    await bookToolDecision(ledger(3), first.paid, c, decision);
+    assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
+    await journal.ack(await journal.record({ ...c, record_id: "meter", outcome: "metered", actual_provider_micros: 384000 }));
+    await first.close(); // Receipt durable, neither ledger settled.
+    for (let left = mode === "again" ? 2 : 1; left; left--) {
+      const epoch = await reclaim(), runner = ledger(epoch);
+      const { sessions, paid, close } = await openToolSession(store, runId, epoch);
+      const failed = mode === "failed write";
+      const child = failed ? { ...paid, async amend() { throw new Error("lost write"); } } : paid;
+      const recover = async () => recoverMcpCuts({ runner, paid: child, journal, key: { ...call, claim_epoch: epoch } },
+        pendingToolSteps(await sessions.read(TOOL_SESSION)));
+      try {
+        if (failed) await assert.rejects(recover(), /lost write/);
+        else await recover();
+        assert.equal(await runner.spentUsd(), 0.768);
+        assert.equal(paid.spentUsd(), failed ? 0.192 : 0.384);
+        assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, failed ? 0 : 1);
+      } finally { await close(); }
+      if (left > 1) continue;
+      const live = await finishUsage(store, clock, epoch, paid.spentUsd());
+      assert.equal(live.final, !failed);
+      assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), failed ? [] : [384000]);
+      if (!failed) {
+        const { runUsageOverStore } = await import("../dist/run-usage.js");
+        assert.equal((await runUsageOverStore(store, runId)).total.usd, 0.384);
+      }
+    }
+  });
+}

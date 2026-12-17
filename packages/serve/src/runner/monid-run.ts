@@ -416,6 +416,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
   if (!monid) return mcp;
   return {
     tools: [...(mcp?.tools ?? []), ...monid.tools],
+    ...(mcp?.recoverCuts && { recoverCuts: mcp.recoverCuts }),
     unconnected: mcp?.unconnected ?? [],
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),

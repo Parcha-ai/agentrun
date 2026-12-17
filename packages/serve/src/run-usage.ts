@@ -54,6 +54,7 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
+import { pendingToolSteps } from "./paid-calls.js";
 import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
@@ -918,7 +919,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
-async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[]): Promise<RunUsage | undefined> {
+async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[]): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
@@ -930,6 +931,13 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const turns = reflectRanges(records.submissions ?? [], records.entries);
   const reports = await usageReports(snapshot, runId, records.entries);
   const entries = reportedTools(records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[], reports);
+  if (pending) {
+    const paid = entries.find(e => e.kind === KINDS.sessionKey && (e.data as { key?: string })?.key === TOOL_SESSION);
+    if (paid) {
+      const id = Number((paid.data as { conversation: number }).conversation);
+      for (const step of pendingToolSteps(entries.filter(e => Number(e.conversationId) === id))) pending.push(step);
+    }
+  }
   // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
   const receipts = booksDecisions(entries) ? new Map((await decisionsOverStore(snapshot, runId, BACKGROUND_CONTEXT)).map((receipt) => [receiptIdOf(receipt), receipt])) : undefined;
   // Its computers in the same snapshot, an open one's time counted up to now; a store that keeps none (a test's) reads
@@ -1044,9 +1052,10 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     if (!head || !run || run.purgedAt !== null) return undefined;
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const ledgerCharges: LedgerCharge[] = [];
-    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges);
+    const pending: string[] = [];
+    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined);
     let complete = !!usage?.lines;
-    if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId)) complete = false;
+    if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId, pending)) complete = false;
     const lines: UsageCutLine[] = [];
     for (const line of usage?.lines ?? []) {
       if (line.meter !== "tokens" && line.meter !== "tools") continue;

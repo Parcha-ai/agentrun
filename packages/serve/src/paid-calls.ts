@@ -304,6 +304,38 @@ export function decisionLedger(runner: RunnerLedger, paid: PaidBooking) {
 
 export const toolReceiptKey = (step: string) => "tool-booking:" + step;
 
+/** One paid session, with its charge reports folded. The pending key survives
+ * a lost claim even before bookCut adds the turn with an unknown charge. */
+export function pendingToolSteps(records: readonly { kind: string; data?: unknown }[]) {
+  const pending = new Map<number, string>();
+  for (const { kind, data } of records) {
+    const d = data as { turn?: number; usd?: number | null; awaitingCharge?: { key?: string } } | null;
+    if (typeof d?.turn !== "number") continue;
+    const key = d.awaitingCharge?.key;
+    if ((kind === "runner.pending" || (kind === "runner.turn" && d.usd === null)) &&
+        typeof key === "string" && key.startsWith(toolReceiptKey(""))) {
+      pending.set(d.turn, key.slice(toolReceiptKey("").length));
+    }
+    if (kind === "runner.turn" && d.usd !== null) pending.delete(d.turn);
+  }
+  return [...pending.values()];
+}
+
+/** Restore the runner first, then the original paid session. Never ask the
+ * model to repeat a tool call to collect its committed meter. */
+export async function recoverMcpCuts(tools: Pick<import("./mcp-admission.js").McpTools, "key" | "journal" | "runner" | "paid">,
+  steps: readonly string[]) {
+  await tools.runner.spentUsd();
+  const meters = await tools.journal.mcpMeters(tools.key.run_id, steps);
+  const seen = new Set<string>();
+  for (const id of steps) {
+    const meter = meters.get(id);
+    if (!meter || meter.uncertain || seen.has(meter.candidate.decision_id)) continue;
+    seen.add(meter.candidate.decision_id);
+    await recoverToolBooking(tools, meter.candidate, tools.key.claim_epoch, false);
+  }
+}
+
 /** Correct an earlier claim's cut on the original child turn. A receipt
  * is bound to a decision and ordinal, never just to a reusable call id. */
 export async function recoverToolBooking(options: { journal: ToolAdmissions; paid: PaidBooking; runner: RunnerLedger },

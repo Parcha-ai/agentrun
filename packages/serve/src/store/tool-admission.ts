@@ -282,7 +282,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
   // A call can have several generations. Only the exact decision and
   // ordinal that booked a step can supply its meter on a later claim.
   async function mcpMeters(runId: string, open: readonly string[]) {
-    const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
+    const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean }>();
     const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
     // Limit the lookup to outstanding decisions. Page the bind parameters
     // even when a long run accumulates many unresolved steps.
@@ -303,7 +303,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
           && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
         if (index >= 0) meters.set(c.decision_id + ":" + index, {
-          quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+          candidate: c, quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
         });
       }
     }
@@ -602,7 +602,11 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
-    async hasUnsettledTools(runId: string) {
+    async hasUnsettledTools(runId: string, childSteps: readonly string[] = []) {
+      if (childSteps.length) {
+        const meters = await mcpMeters(runId, childSteps);
+        if (childSteps.some(id => meters.has(id))) return true;
+      }
       // A closed decision proves the meter arrived, not that its cost
       // reached the runner ledger. Do not publish a final cut in that gap.
       const ledger = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", runnerLedgerKey(runId));

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { reportedTurns } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
@@ -69,7 +70,7 @@ async function setup(t, name = "batch", live = false) {
       { signal, callId: "model-call", ...options });
     return Object.assign(invoke, { settleOpen: () => gateway.settleOpen() });
   }
-  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
+  return { sessions, open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
 }
 
 test("one assessment and one RPC bind the entire ordered group, including identical members", async t => {
@@ -151,7 +152,7 @@ for (const check of ["final", "admission"]) test("MCP settle throws after the du
 
 for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
   test("a committed MCP meter survives a crash before settlement: " + mode, async t => {
-    const { bridge, invoke, store, reclaim, sent } = await setup(t, mode === "unknown" ? "unknown" : "equality");
+    const { bridge, invoke, store, reclaim, sent, sessions, fake } = await setup(t, mode === "unknown" ? "unknown" : "equality");
     const actual = mode === "unsafe" ? Number.MAX_SAFE_INTEGER : mode === "sponsored" ? 180000 : 384000;
     const assess = bridge.host.assessTool;
     if (mode === "sponsored") {
@@ -168,6 +169,12 @@ for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
     const restart = async () => runnerLedger(store, { runId: key.run_id, epoch: await reclaim(), runner: "runner" },
       0.8, undefined, () => 3);
     const next = await restart();
+    const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    const { pendingToolSteps } = await import("../dist/paid-calls.js");
+    const { child } = await claimBridge(t, store, fake, { ...bridge, runner: next, paid }, 4);
+    await child.recoverCuts(pendingToolSteps(reportedTurns(await sessions.read(TOOL_SESSION))));
+    assert.equal(sent.length, 1);
+    assert.equal(paid.spentUsd(), mode === "unsafe" ? 0.192 : actual / 1e6);
     const ask = () => next.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 });
     if (mode === "sponsored") {
       await ask();
@@ -471,27 +478,32 @@ test("a confirmed zero charge releases that member from both ledgers", async t =
   assert.equal(await bridge.runner.spentUsd(), 0);
 });
 
-test("the claim and held runner use one final gateway even with the switch drained", async t => {
+async function claimBridge(t, store, fake, bridge, epoch) {
   const { randomBytes } = await import("node:crypto");
   const { sealMcpCredential } = await import("../dist/store/index.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");
   const { claimMetering, claimMcpOfHeld, heldMcpOf, mcpForClaim } = await import("../dist/runner/mcp-run.js");
-  const { bridge, store, fake, assessed, receipts } = await setup(t, "unknown");
   const sealKey = randomBytes(32);
   const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: "Bearer fixture" } }, fake.url);
   await store.mcp.put({ name: "fake", url: fake.url, auth: "bearer", sealed,
     tools: [{ name: "add", description: "Add", input_schema: { type: "object" } }] });
   await store.agents.pinOnce("revision", { fake: { url: fake.url, tools: [{ name: "add", inputSchema: { type: "object" } }] } });
   const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
-  const claim = { runId: key.run_id, epoch: 3, runner: "runner" };
+  const claim = { runId: key.run_id, epoch, runner: "runner" };
   const turns = [];
   const mcp = await mcpForClaim({ claim, store, sealKey, loopback: true, grants: ["mcp:fake/add"],
     harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected"),
     ...claimMetering({ env: {}, mcpTools: async (_, turn) => { turns.push(turn);
-      return { ...bridge, key: { ...key, turn_id: turn }, read: async () => ({ ...await read(), turnId: turn }) }; } }, undefined, launch) });
+      return { ...bridge, key: { ...key, claim_epoch: epoch, turn_id: turn }, read: async () => ({ ...await read(), turnId: turn }) }; } }, undefined, launch) });
   assert.ok(mcp);
   t.after(() => mcp.release());
   const child = claimMcpOfHeld(heldMcpOf(mcp, keepText));
+  return { mcp, child, turns };
+}
+
+test("the claim and held runner use one final gateway even with the switch drained", async t => {
+  const { bridge, store, fake, assessed, receipts } = await setup(t, "unknown");
+  const { mcp, child, turns } = await claimBridge(t, store, fake, bridge, 3);
   assert.equal(child.admissionVersion, 1);
   const args = { a: 1, b: 2 };
   const context = { signal, callId: "held" };
