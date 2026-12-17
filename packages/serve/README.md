@@ -6734,8 +6734,9 @@ stays in every total.
     set to `"stopped"` or `"transferred"`. The host attests that resources have stopped or that it has taken
     over reconciliation. Never include run content, personal data or credentials. Throw to refuse.
   - The server records the acknowledgement before cleanup and checks the evidence again when writing the
-    tombstone. A new charge or a reopened run invalidates the old approval. `audit(runId, digest)` returns
-    the recorded decision. Only a record with `purgedAt` confirms completion. Retry interrupted cleanup with
+    tombstone. A new charge, a resource release awaiting measurement or a reopened run invalidates the
+    old approval. `audit(runId, digest)` returns the recorded decision. Its `purgedAt` confirms the
+    tombstone commit. File removal follows that commit. Retry interrupted cleanup with
     the same digest if the evidence is unchanged. Purging this way neither certifies a final price nor releases
     a host reservation. The host remains responsible for settling known charges and reconciling the difference.
     Deleting the external agent removes the run and its audit, so the host must keep its own acknowledgement record.
@@ -6751,8 +6752,9 @@ stays in every total.
   operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
   An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
   owner's record. A removed owner's record still identifies the account when no current owner remains.
-- `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
-  `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
+- A `503 unavailable` while removing an Archil folder means the next `DELETE` must finish cleanup. On runs
+  with live usage the tombstone can already be committed. The server keeps the folder location for the retry.
+  Other runs keep the launch record until the folder is gone.
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
   - **SQLite:** every store connection writes with `secure_delete` on, which zeroes the bytes a write frees, and a run's
     or an agent's purge checkpoints the WAL once it commits. So the purged content is in neither `store.sqlite` nor

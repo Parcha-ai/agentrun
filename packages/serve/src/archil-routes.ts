@@ -321,6 +321,28 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return region;
   }
 
+  // A live purge checks ownership before committing its tombstone. Check
+  // again when removing the folder, including on a retry after a crash.
+  async function runFolderOwner(agentId: string, runId: string, diskId: string) {
+    let owner: string | undefined;
+    // A region identifies the account, not who may delete files there. Check every
+    // owner before using a pin. Prefer a live owner's row over a removed agent's.
+    const owners = await agentsOnDisk(store, diskId);
+    const workspace = owners.length ? await store.runs.workspace(runId) : undefined;
+    for (const id of owners) {
+      const held = await store.agents.workspace(id);
+      if (held === undefined) {
+        owner ??= id;
+        continue;
+      }
+      if (held !== workspace) {
+        throw new ApiError("forbidden", `Cannot delete agent ${agentId} or purge run ${runId}. The Archil disk ${diskId} belongs to an agent in another workspace. Ask the server operator to verify disk ownership and correct the workspace assignment before retrying.`);
+      }
+      owner = id;
+    }
+    return owner;
+  }
+
   /** Delete agents/<agent>/runs/<run> and everything under it (the work folder and exec spill).
    *  On a workspace disk the rest belongs to the users. Elsewhere remove empty parent folders too,
    *  and on a caller's disk scrub legacy learning. A missing folder or a disk Archil confirms
@@ -333,24 +355,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     // account says nothing about a disk whose owner row names another region.
     async function folderRegion(defaultRegion: string): Promise<string> {
       if (!regional) return region ?? defaultRegion;
-      let owner = whose === "agent" ? agentId : undefined;
-      if (whose === "launch") {
-        // A region identifies the account, not who may delete files there. Check every
-        // owner before using a pin. Prefer a live owner's row over a removed agent's.
-        const owners = await agentsOnDisk(store, diskId);
-        const workspace = owners.length ? await store.runs.workspace(runId) : undefined;
-        for (const id of owners) {
-          const held = await store.agents.workspace(id);
-          if (held === undefined) {
-            owner ??= id;
-            continue;
-          }
-          if (held !== workspace) {
-            throw new ApiError("forbidden", `Cannot delete agent ${agentId} or purge run ${runId}. The Archil disk ${diskId} belongs to an agent in another workspace. Ask the server operator to verify disk ownership and correct the workspace assignment before retrying.`);
-          }
-          owner = id;
-        }
-      }
+      const owner = whose === "agent" ? agentId : whose === "launch" ? await runFolderOwner(agentId, runId, diskId) : undefined;
       if (region) return region;
       const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
         : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, defaultRegion, true);
@@ -459,7 +464,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, runFolderOwner, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;

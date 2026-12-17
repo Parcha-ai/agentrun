@@ -3231,6 +3231,28 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Step 2 of DELETE /agents/{id}, and DELETE /agents/{id}/learning: the learning module's delete of the agent's
    *  learning rows (learn/delete.ts). */
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
+  async function runCleanup(agentId: string, runId: string, alone: boolean) {
+    const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+    // Only a regional pane can supersede its launch's disk at claim time.
+    const disk = launch?.pane && archilRegions
+      ? await runDiskKept(store, runId, launch)
+      : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
+    const live = launch?.features?.live_usage_v1 === true;
+    if (live && archilRegions && disk?.kind === "launch") await archil.runFolderOwner(agentId, runId, disk.diskId);
+    return { live, disk };
+  }
+  async function forgetLocal(agentId: string, runId: string, alone: boolean) {
+    const again = alone ? RUN_AGAIN : AGAIN;
+    // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
+    // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
+    // folder in it for a link while this runs, and the removal follows none.
+    for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
+    // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
+    // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
+    await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
+      throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
+    });
+  }
   /** What DELETE /agents/{id} does outside the store's rows, on this server (agent-delete.ts AgentDeleteHost). */
   const agentDeleteHost: AgentDeleteHost = {
     apiOnly: options.apiOnly === true,
@@ -3274,30 +3296,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // Archil's failure (424), a live run of another agent on the disk (412) or no key (503): each is retried by the next DELETE.
       await notYetWith(() => archil.removeAgentDisk({ id: agentId, archived: true, external: true, liveOn: (diskId: string) => liveRunsOnDisk(store.runs, agentId, diskId) }), ["upstream_failed", "precondition_failed", "unavailable"]);
     },
-    forgetRun: async (agentId, runId, alone) => {
+    runCleanup, forgetLocal,
+    forgetRun: async (agentId, runId, alone, plan) => {
       const again = alone ? RUN_AGAIN : AGAIN;
-      // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
-      // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
-      // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
-      // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
-      const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      // Only a regional pane can supersede its launch's disk at claim time.
-      const disk = launch?.pane && archilRegions
-        ? await runDiskKept(store, runId, launch)
-        : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
+      const { disk } = plan ?? await runCleanup(agentId, runId, alone);
       if (disk && (alone || disk.kind !== "agent")) {
         await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
       }
-      // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
-      // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
-      // folder in it for a link while this runs, and the removal follows none.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
-      // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
-      // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
-      await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
-        throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
-      });
-      // Keep the removals sequential. A failed write stops here before the tombstone, and the next
+      if (!plan) await forgetLocal(agentId, runId, alone); // Hard deletion has no tombstone to retry from.
+      // Keep the removals sequential. A failed write stops here, and the next
       // DELETE starts again at the inbox. endLearningWork has already cancelled any live children.
       // Its kept computer's row (workspace/computer-kept.ts) is left to the janitor, which deletes the computer of a run no
       // longer there and then the row: removed here, the computer would have nothing left to reach it.

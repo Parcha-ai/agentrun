@@ -2358,7 +2358,7 @@ class SqliteStore implements Store, LeaseStore {
         )).map((row) => row.id);
         return [...new Set([...(await launchedFrom(db, runId)), ...learning])].sort();
       },
-      purge: (runId, kept, apiOnly, driftDigest) =>
+      purge: (runId, kept, apiOnly, driftDigest, cleanup) =>
         this.#purging(() => db.transaction(async (tx) => {
           // Held as a run's end holds it: a write under a claim of it is either in before this, or finds it final.
           await d.lockRow(tx, "runs", "id", runId, "update");
@@ -2375,6 +2375,8 @@ class SqliteStore implements Store, LeaseStore {
           const purgedAt = now();
           if (driftDigest !== undefined) await finishDrift(tx, inspectDrift, runId, driftDigest, purgedAt);
           else await requireFinalUsage(tx, [runId], apiOnly);
+          if (cleanup) await tx.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            cleanup.key, json(cleanup), purgedAt);
           await dropRunContent(tx, runId, purgedAt, true);
           // What names it, let go: a trigger's last run, the firing that started it (its key and status kept, so it never
           // fires again; the event it was given, its payload and attributes, gone), a firing's wait behind it (the
@@ -3267,6 +3269,11 @@ class SqliteStore implements Store, LeaseStore {
       },
       ended: async (provider, providerId, at) => {
         const ended = await db.transaction(async tx => {
+          // Serialize the close and its release marker with the purge's final evidence check.
+          const owner = await tx.get<{ run_id: string }>(
+            "SELECT run_id FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL", provider, providerId);
+          if (!owner) return;
+          await d.lockRow(tx, "runs", "id", owner.run_id, "update");
           const row = await tx.get<{ run_id: string }>(
             "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id",
             at, provider, providerId);

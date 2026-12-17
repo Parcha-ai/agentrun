@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
+import { acknowledgeTime, pending as pendingTimeKey, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
 import type { StoreNow } from "./fence.js";
 import { usageDrift } from "./usage-drift.js";
@@ -304,6 +304,23 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  // Partial observations can still settle individual lines. A new amount
+  // replaces the previous observation of that line, never adds to it.
+  let measured = lines;
+  let gaps: UsageGap[] | undefined;
+  if (keep) {
+    const previousLines = new Map(keep.lines.map(line => [identity(line), line]));
+    const observed = new Set(lines.map(identity));
+    const priced = new Set(lines.filter(l => l.providerMicros !== null)
+      .map(l => identity({ turnId: l.turnId, sourceLineId: sha256(l.sourceLineId) })));
+    measured = [
+      ...keep.lines.filter(line => !observed.has(identity(line))),
+      ...lines.map(line => line.providerMicros === null ? previousLines.get(identity(line)) ?? line : line),
+    ];
+    const prior = (keep.gaps ?? []).filter(g => g.reason === "unmatched" || !g.turnId || !g.lineHash ||
+      !priced.has(identity({ turnId: g.turnId, sourceLineId: g.lineHash })));
+    gaps = distinctGaps(prior, unresolved(sample.source, lines, unmatched));
+  }
   const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
@@ -311,13 +328,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
-    ...(keep && { gaps: distinctGaps(keep.gaps ?? [], unresolved(sample.source, lines, unmatched)) }),
+    ...(gaps && { gaps }),
     ...(journalThrough && { journalThrough }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.
     ...(keep && sample.source === "journal" && { falCostUnknown: lines.some(missingFalCost) }),
-    lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
+    lines: measured, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
 
@@ -620,7 +637,12 @@ async function driftCandidate(tx: Tx, run: End) {
   if (!gaps.length) throw new UsageCutUnavailable(run.id);
   const { runId, turnId, sequence, hostScope } = cut;
   const pin = { runId, epoch, endedAt, turnId, sequence, hostScope, gaps };
-  return { ...pin, digest: sha256(canonical({ pin, value })) };
+  // A close is durable before its time sample. Invalidate an approval of
+  // the open interval even while the sampler has yet to advance the cut.
+  const releases = await tx.all<{ key: string; value: string }>(
+    "SELECT key, value FROM settings WHERE key IN (?, ?) ORDER BY key",
+    pendingTimeKey(runId, "compute_time"), pendingTimeKey(runId, "browser_time"));
+  return { ...pin, digest: sha256(canonical({ pin, value, releases })) };
 }
 
 export type UsageDrift = NonNullable<Awaited<ReturnType<typeof driftCandidate>>>;

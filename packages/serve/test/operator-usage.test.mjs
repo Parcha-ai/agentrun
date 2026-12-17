@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { usageOperator } from "../dist/agent-delete.js";
 import { runFolder } from "../dist/workspace/paths.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -297,4 +298,32 @@ test("a refused tombstone reports its storage error and preserves the run", asyn
   assert.equal((await store.runs.get(id)).purgedAt, null);
   assert.equal((await operator.audit(id, item.digest)).purgedAt, undefined);
   assert.equal(await readFile(file, "utf8"), "saved");
+});
+
+test("a lost tombstone response leaves file cleanup retryable without another acknowledgement", async t => {
+  let calls = 0;
+  const acknowledge = item => { calls++; return approve(item); };
+  const { operator, store, data } = await setup(t, acknowledge);
+  const folder = runFolder(data, "agent-1", id);
+  await mkdir(folder, { recursive: true });
+  const file = join(folder, "result.txt");
+  await writeFile(file, "saved");
+  const { digest } = await operator.inspect(id);
+  // Lose the reply on a separate handle. The server that retries has
+  // only the persisted tombstone and cleanup record.
+  const first = usageOperator({ store, madeFrom: async () => [], kept: async () => ({}),
+    forgetRun: assert.fail, forgetCopies: assert.fail }, { acknowledge }, (_, work) => work());
+  const purge = store.runs.purge;
+  const lost = t.mock.method(store.runs, "purge", async (...args) => {
+    await purge(...args);
+    throw new Error("Lost response");
+  });
+  await assert.rejects(first.purge(id, digest), /Lost response/);
+  lost.mock.restore();
+  const audit = await operator.audit(id, digest);
+  assert.ok(audit.purgedAt);
+  assert.equal(await readFile(file, "utf8"), "saved");
+  assert.deepEqual(await operator.purge(id, digest), audit);
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  assert.equal(calls, 1);
 });

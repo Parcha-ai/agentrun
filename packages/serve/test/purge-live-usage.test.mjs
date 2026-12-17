@@ -200,3 +200,16 @@ test("a price alone cannot release missing time sources, an open computer or a p
   assert.equal((await read()).final, true);
   await answered(api("DELETE", path), 204);
 });
+
+test("a reopen before ordinary purge keeps a local run's folder", async t => {
+  const { api, store, data } = await start(t, { body: local, at: async step => {
+    if (step === "run_forgotten") await store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } });
+  } });
+  const folder = runFolder(data, "example", id);
+  await mkdir(folder, { recursive: true });
+  const file = join(folder, "result.txt");
+  await writeFile(file, "saved");
+  await answered(api("DELETE", path), 409);
+  assert.equal((await store.runs.get(id)).purgedAt, null);
+  assert.equal(await readFile(file, "utf8"), "saved");
+});
