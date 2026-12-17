@@ -7,10 +7,20 @@ import { join } from "node:path";
 
 const made = (prefix) => `${prefix}_${randomBytes(12).toString("hex")}`;
 
+/** A real pane command over the fixture, and what the CLI should have available to write to its thread. */
+export function encodedOutput(fx) {
+  const encodings = ["base64", "base64url", "hex"];
+  const program = `for (const key of ["OP_SERVICE_ACCOUNT_TOKEN", "GH_TOKEN"]) for (const form of ${JSON.stringify(encodings)}) console.log(Buffer.from(process.env[key]).toString(form))`;
+  const command = `agentrun-secret exec --keys GH_TOKEN -- "${process.execPath}" -e '${program}'`;
+  const masked = [fx.token, fx.values.github].flatMap((value) => encodings.map((form) => "*".repeat(Buffer.from(value).toString(form).length))).join("\n") + "\n";
+  return { command, masked };
+}
+
 /** A fixture file in `dir`: two vaults the token reads (Panes, Shared) and one it can't (Ops), an Environment it reads
  *  and one it can't. `values` holds each value by what names it. */
-export function onePasswordFixture(dir) {
-  const token = made("ops_fake");
+export function onePasswordFixture(dir, { distinctEncodings = false } = {}) {
+  // Printable bytes whose standard base64 has both '+' and '/' and ends in padding, unlike base64url.
+  const token = made(distinctEncodings ? "ops_fake_??>???" : "ops_fake");
   const values = {
     linear: made("lin_api"),
     github: made("ghp_fake"),

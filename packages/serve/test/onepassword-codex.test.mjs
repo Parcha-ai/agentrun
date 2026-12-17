@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -20,7 +20,7 @@ import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
-import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { encodedOutput, onePasswordFixture } from "./fixtures/onepassword.mjs";
 
 const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
@@ -48,8 +48,8 @@ const THREAD = randomUUID();
 
 /** Pane keys over the fake 1Password and a settings row of `grants`. `lease` is the claim's: `next()` starts the next
  *  claim's, as a new claim reads 1Password again. */
-async function paneKeys(t, grants = GRANTS, { readMs = () => 0, tokenInBox } = {}) {
-  const fx = onePasswordFixture(scratch(t));
+async function paneKeys(t, grants = GRANTS, { readMs = () => 0, tokenInBox, distinctEncodings } = {}) {
+  const fx = onePasswordFixture(scratch(t), { distinctEncodings });
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
@@ -273,6 +273,65 @@ test("a Codex process/start gets the pane token only in env, including non-shell
   await relay.inbound(JSON.stringify({ id: 2, method: "process/read", params: { processId: "p1" } }));
   const read = JSON.parse(relay.outbound(JSON.stringify({ id: 2, result: { chunks } })));
   assert.equal(read.result.chunks.map(decode).join(""), stars(fx.token), "late output stays masked");
+});
+
+/** Run the front's command with only its granted environment. Keep the two streams as the front receives them. */
+function localFront(secrets) {
+  const run = secretRun(({ argv, env }) => new Promise((resolve, reject) => {
+    execFile(argv[0], argv.slice(1), { env }, (error, stdout, stderr) =>
+      error ? reject(error) : resolve({ stdout, stderr, exitCode: 0, timedOut: false }));
+  }), secrets);
+  return (command) => run({ argv: ["/bin/bash", "-c", command] });
+}
+
+test("a Codex front command cannot expose the token when the front joins stdout and stderr", async (t) => {
+  const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  const split = 'printf %s "${OP_SERVICE_ACCOUNT_TOKEN:0:7}"; printf %s "${OP_SERVICE_ACCOUNT_TOKEN:7}" >&2';
+  const { stdout, stderr } = await localFront(secrets)(split);
+  assert.equal(stdout.length, 7);
+  assert.equal(stderr, stars(fx.token.slice(7)));
+  assert.ok(!(stdout + stderr).includes(fx.token));
+});
+
+for (const streams of ["stdout and stderr", "stdout interrupted by stderr"]) {
+  test(`Codex relay masks a token split across ${streams} in notifications and readbacks`, async (t) => {
+    const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+    const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+    const relay = codexRelay(secrets);
+    await relay.inbound(JSON.stringify(startFrame(1, "job", "true", "/tmp")));
+    const interrupted = streams.includes("interrupted");
+    const parts = interrupted
+      ? [["stdout", fx.token.slice(0, 12)], ["stderr", "note"], ["stdout", fx.token.slice(12)]]
+      : [["stdout", fx.token.slice(0, 7)], ["stderr", fx.token.slice(7)]];
+    const chunks = parts.map(([stream, text], seq) => ({ stream, seq, chunk: Buffer.from(text).toString("base64") }));
+    const decode = (one) => Buffer.from(one.chunk, "base64").toString();
+    const pushed = chunks.map((one) => JSON.parse(relay.outbound(JSON.stringify({ method: "process/output", params: { processId: "job", ...one } }))).params);
+    const expected = interrupted ? [stars(fx.token.slice(0, 12)), "note", stars(fx.token.slice(12))] : [fx.token.slice(0, 7), stars(fx.token.slice(7))];
+    assert.deepEqual(pushed.map(decode), expected);
+    await relay.inbound(JSON.stringify({ id: 2, method: "process/read", params: { processId: "job" } }));
+    const read = JSON.parse(relay.outbound(JSON.stringify({ id: 2, result: { chunks } })));
+    assert.deepEqual(read.result.chunks.map(decode), expected);
+  });
+}
+
+test("a Codex viewer sees encoded tokens and named grants masked on both streams", async (t) => {
+  const { secrets, fx } = await paneKeys(t, GRANTS, { tokenInBox: new AbortController().signal, distinctEncodings: true });
+  const { command, masked } = encodedOutput(fx);
+  const run = localFront(secrets);
+  assert.equal((await run(command)).stdout, masked);
+  assert.equal((await run(command + " >&2")).stderr, masked);
+});
+
+test("the Codex relay masks encoded tokens and named grants before the CLI keeps its thread", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { secrets, fx } = await paneKeys(t, GRANTS, { tokenInBox: new AbortController().signal, distinctEncodings: true });
+  const codex = await relayed(t, secrets);
+  const { command, masked } = encodedOutput(fx);
+  const result = await codex.run(command);
+  const thread = join(scratch(t), "rollout.txt");
+  writeFileSync(thread, result.output);
+  assert.equal(result.exitCode, 0);
+  assert.equal(readFileSync(thread, "utf8"), masked);
+  assert.equal(await codex.read(result.processId), masked);
 });
 
 test("a Codex command failure cannot reflect the connection into a view or a refusal's argv", async (t) => {

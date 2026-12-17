@@ -69,6 +69,23 @@ test("a command's output as bytes: a value's UTF-8 bytes put as *s, other bytes 
   assert.equal(byteMask(() => [value])(binary), binary, "the same buffer, when nothing is cut");
 });
 
+test("live masks recognize distinct base64 alphabets, padding and mixed-case hex across chunks", () => {
+  const value = "??>??/" + made() + "!";
+  const raw = Buffer.from(value);
+  const b64 = raw.toString("base64");
+  const url = raw.toString("base64url");
+  assert.match(b64, /[+/].*=$/);
+  assert.match(url, /[-_]/);
+  const mixed = raw.toString("hex").replace(/[a-c]/g, (ch) => ch.toUpperCase());
+  for (const form of [b64, url, mixed]) {
+    const bytes = byteMask(() => [value]);
+    const cut = [form.slice(0, 13), form.slice(13)].map((part) => bytes(Buffer.from(part)));
+    assert.equal(Buffer.concat(cut).toString(), stars(form));
+    assert.equal(streamMask(() => [value])(form), stars(form));
+    assert.equal(JSON.parse(lineMask(() => [value])(JSON.stringify({ text: form }))).text, stars(form));
+  }
+});
+
 test("a command masks both a value divided between streams and a split value interrupted by the other stream", () => {
   const a = made();
   const b = made();
@@ -169,6 +186,23 @@ test("a person's answer to a dialog that went out masked goes back with what the
   const typed = { type: "extension_ui_response", id: "d4", value: stars(value) };
   assert.equal(dialogAnswer(input, typed, [value]), typed);
   assert.equal(dialogAnswer("not json", typed, [value]), typed);
+});
+
+test("pi's editor restores the exact encoded prefill and never substitutes a raw value of the same length", () => {
+  const value = "??>??/" + made();
+  const bytes = Buffer.from(value);
+  for (const form of [bytes.toString("base64"), bytes.toString("base64url"), bytes.toString("hex").toUpperCase()]) {
+    const prefill = `key=${form}`;
+    const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill });
+    const shown = JSON.parse(lineMask(() => [value])(request)).prefill;
+    assert.equal(shown, `key=${stars(form)}`);
+    assert.equal(dialogAnswer(request, { value: shown + " edited" }, [value]).value, prefill + " edited");
+    const other = "x".repeat(form.length);
+    const both = JSON.stringify({ method: "editor", prefill: `${prefill} other=${other}` });
+    const answer = { value: JSON.parse(lineMask(() => [value, other])(both)).prefill };
+    assert.equal(dialogAnswer(both, answer, [value, other]), answer);
+    assert.equal(dialogAnswer(both.replace(other, stars(form)), answer, [value]), answer);
+  }
 });
 
 test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {

@@ -11,7 +11,7 @@
 // patch writes back what it read, and a cut there would write `*`s over the key.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneSecrets } from "./pane-secrets.js";
-import { byteMask, lineMask, streamMask } from "./screen-mask.js";
+import { byteMask, commandMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
@@ -78,31 +78,32 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
   const maskError = lineMask(values);
   // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
-  // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
-  // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
-  const streams = new Map<string, { mask: (chunk: Buffer) => Buffer; last: number; cut: Map<number, string> }>();
+  // Match each stream and their interleaving once per process. Replay a notification's cut bytes on a read
+  // without feeding them to either matcher twice.
+  const history = () => ({ last: -Infinity, cut: new Map<number, string>() });
+  const output = () => ({ mask: commandMask(values), stdout: history(), stderr: history() });
+  const processes = new Map<string, ReturnType<typeof output>>();
   const cut = (processId: string, stream: unknown, seq: unknown, chunk: string): string => {
-    const key = `${processId}\0${String(stream)}`;
-    let held = streams.get(key);
-    if (!held) streams.set(key, (held = { mask: byteMask(values), last: -Infinity, cut: new Map() }));
+    let process = processes.get(processId);
+    if (!process) processes.set(processId, (process = output()));
+    const channel = stream === "stderr" ? "stderr" : "stdout";
+    const held = process[channel];
     const bytes = Buffer.from(chunk, "base64");
     // No seq (not exec-server's frame): cut in the order it came, with nothing to answer again.
-    if (typeof seq !== "number") return held.mask(bytes).toString("base64");
+    if (typeof seq !== "number") return process.mask(bytes, channel).toString("base64");
     const kept = held.cut.get(seq);
     if (kept !== undefined) return kept;
     // A chunk older than one already cut, its cut form no longer kept: all `*`s, since a value split across it and the
     // chunk before can't be found without that chunk.
     if (seq <= held.last) return Buffer.alloc(bytes.length, "*").toString("base64");
     held.last = seq;
-    const out = held.mask(bytes).toString("base64");
+    const out = process.mask(bytes, channel).toString("base64");
     held.cut.set(seq, out);
     if (held.cut.size > KEPT) held.cut.delete(held.cut.keys().next().value!);
     return out;
   };
   const closed = (processId: string) => {
-    setTimeout(() => {
-      for (const key of streams.keys()) if (key.startsWith(`${processId}\0`)) streams.delete(key);
-    }, KEPT_MS).unref();
+    setTimeout(() => processes.delete(processId), KEPT_MS).unref();
   };
   return {
     async inbound(frame) {
@@ -176,7 +177,11 @@ export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): Fron
       secrets?.tokenInBox?.throwIfAborted();
       const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
       if (!values().length) return ran;
-      return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
+      // The front sends each stream to command/exec and joins stdout then stderr for a !command.
+      const mask = commandMask(values);
+      const stdout = mask(Buffer.from(ran.stdout), "stdout").toString();
+      const stderr = mask(Buffer.from(ran.stderr), "stderr").toString();
+      return { ...ran, stdout, stderr };
     } catch (error) {
       // Preserve typed failures such as CommandOutcomeUnknown unless the message itself needs masking.
       const message = error instanceof Error ? error.message : String(error);

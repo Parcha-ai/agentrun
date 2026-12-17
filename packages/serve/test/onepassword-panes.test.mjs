@@ -14,7 +14,7 @@ import { checkGrants, grantedTo, readGrants, SECRET_GRANTS_KEY } from "../dist/o
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE, secretAsk } from "../dist/onepassword/secret-command.js";
-import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { encodedOutput, onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -25,7 +25,7 @@ const { sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 
 /** Claude Code's whole invocation around the model's command, as its shell prefix is handed it. */
-const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
+const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| claude-cwd`;
 
 test("agentrun-secret is found in a command's text as pi sends it and inside Claude Code's wrapped invocation; any other use is refused with the usage", () => {
   assert.equal(secretAsk("gh api user"), undefined);
@@ -99,8 +99,8 @@ async function bridged(t, secrets, wrap = (client) => client) {
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
-async function paneKeys(t, grants, events = [], more = {}) {
-  const fx = onePasswordFixture(await scratch(t));
+async function paneKeys(t, grants, events = [], { distinctEncodings, ...more } = {}) {
+  const fx = onePasswordFixture(await scratch(t), { distinctEncodings });
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
@@ -161,6 +161,29 @@ test("opted-in pi, Claude and bash commands get the connection only in env, mask
   end.abort();
   assert.equal((await sh(print)).code, 2);
   assert.equal(starts.length, 4, "a refused grant and an ended pane send no command");
+});
+
+test("Claude's bridge masks a seven-byte split across stdout and stderr and a split inside stdout", async (t) => {
+  const { secrets, fx } = await paneKeys(t, [], [], { tokenInBox: new AbortController().signal });
+  const { call } = await bridged(t, secrets);
+  const split = 'printf %s "${OP_SERVICE_ACCOUNT_TOKEN:0:7}"; printf %s "${OP_SERVICE_ACCOUNT_TOKEN:7}" >&2';
+  const run = (command) => call("/exec", { command: claudeWrapped(command) });
+  const both = await run(split);
+  assert.equal(Buffer.concat(both.output).toString(), fx.token.slice(0, 7) + "*".repeat(fx.token.length - 7));
+  const one = await run('printf %s "${OP_SERVICE_ACCOUNT_TOKEN:0:12}"; sleep 0.3; printf %s "${OP_SERVICE_ACCOUNT_TOKEN:12}"');
+  assert.ok(one.output.length >= 2);
+  assert.equal(Buffer.concat(one.output).toString(), "*".repeat(fx.token.length));
+});
+
+test("Claude's bridge masks encoded tokens and named grants before the CLI keeps its thread", async (t) => {
+  const { secrets, fx } = await paneKeys(t, GRANTS, [], { tokenInBox: new AbortController().signal, distinctEncodings: true });
+  const { sh } = await bridged(t, secrets);
+  const { command, masked } = encodedOutput(fx);
+  const { code, out } = await sh(claudeWrapped(command));
+  const thread = join(await scratch(t), "conversation.txt");
+  writeFileSync(thread, out);
+  assert.equal(code, 0);
+  assert.equal(readFileSync(thread, "utf8"), masked);
 });
 
 test("a bridge masks the token across interleaved stdout and stderr, and in sandbox failures", async (t) => {
