@@ -1,3 +1,4 @@
+import { subagentsSettingOf } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
@@ -1442,6 +1443,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its GitHub token from its operator's launch hook (RunCreate `github`, checked with the body's fields): every claim
     // and turn of the run reads it here (runner/operator-github.ts).
     ...(body.github === "operator" ? { github: "operator" as const } : {}),
+    // Its sub-agents setting (RunCreate `subagents`, checked with the body's fields), over its revision's at each claim.
+    ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),

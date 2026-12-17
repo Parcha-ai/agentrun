@@ -15,7 +15,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { ROLLOUT } = await import("../dist/runner/pane-drivers.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-const { mcpCallName, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
+const { codexThreadOf, mcpCallName, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
 const T0 = Date.UTC(2026, 0, 1);
@@ -119,6 +119,74 @@ test("a Codex pane's timeline shows its thread's rollout", async (t) => {
   assert.deepEqual(said(rows), ["user_message Say hi", "final_answer Hi."]);
 });
 
+/** The rows of a sub-agent nested under call `callId`: its own conversation's, each naming that call as its parent. */
+const nestedUnder = (rows, callId) => rows.filter((row) => row.parent_tool_use_id === callId && row.kind !== "usage");
+
+test("a Claude Code pane's sub-agent is nested under the Agent call that started it: its own conversation, each row naming the call", async (t) => {
+  const child = (uuid, s, content, role = "user") => ({ ...claudeBase(s), isSidechain: true, agentId: "a1", type: role, uuid, message: { role, content } });
+  const parent = lines([
+    claudeUser("u1", 1, "Count the files, with a helper"),
+    claudeAnswer("a1", 2, "m1", { type: "tool_use", id: "toolu_agent", name: "Agent", input: { description: "Count files", prompt: "Count the files in /workspace." } }),
+    claudeUser("u2", 9, [{ type: "tool_result", tool_use_id: "toolu_agent", content: [{ type: "text", text: "Two files." }, { type: "text", text: "agentId: a1 (use SendMessage with to: 'a1' to continue this agent)" }] }]),
+    claudeAnswer("a2", 10, "m2", { type: "text", text: "The helper counted two files." }),
+  ]);
+  const sub = lines([
+    child("c1", 3, "Count the files in /workspace."),
+    { ...child("c2", 4, [{ type: "tool_use", id: "toolu_ls", name: "Bash", input: { command: "ls" } }], "assistant"), requestId: "r-c2", message: { id: "mc2", role: "assistant", model: "claude-x", content: [{ type: "tool_use", id: "toolu_ls", name: "Bash", input: { command: "ls" } }], usage: { input_tokens: 5, output_tokens: 1 } } },
+    child("c3", 5, [{ type: "tool_result", tool_use_id: "toolu_ls", content: "a.txt b.txt" }]),
+    { ...child("c4", 6, [], "assistant"), requestId: "r-c4", message: { id: "mc4", role: "assistant", model: "claude-x", content: [{ type: "text", text: "Two files." }], usage: { input_tokens: 5, output_tokens: 1 } } },
+  ]);
+  const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-a1.jsonl", sub)]))();
+  const top = rows.filter((row) => row.parent_tool_use_id === undefined && row.kind !== "usage");
+  assert.deepEqual(top.map((row) => row.kind), ["user_message", "tool_use", "tool_result", "subagent_started", "subagent_completed", "final_answer"], "the parent's own rows, the sub-agent opened and closed under its call");
+  const inner = nestedUnder(rows, "toolu_agent");
+  assert.deepEqual(inner.map((row) => `${row.kind}${row.tool_name ? ` ${row.tool_name}` : ""}`), ["user_message", "tool_use Bash", "tool_result Bash", "final_answer"]);
+  assert.equal(new Set(inner.map((row) => row.conversation_id)).size, 1, "one conversation of its own");
+  assert.notEqual(inner[0].conversation_id, top[0].conversation_id, "never the parent's");
+  assert.equal(rows.find((row) => row.kind === "subagent_started").summary, "Subagent: Count the files in /workspace.");
+});
+
+test("a Claude Code sub-agent no answered call names is left out, never shown as the person's words", async (t) => {
+  const parent = lines([claudeUser("u1", 1, "Count the files"), claudeAnswer("a1", 2, "m1", { type: "tool_use", id: "toolu_agent", name: "Agent", input: { prompt: "Count the files in /workspace." } })]);
+  const sub = lines([{ ...claudeUser("c1", 3, "Count the files in /workspace."), isSidechain: true }]);
+  const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-a1.jsonl", sub)]))();
+  assert.deepEqual(said(rows).slice(0, 2), ["user_message Count the files", "tool_use Agent"]);
+  assert.equal(rows.filter((row) => row.kind === "user_message").length, 1, "while its call has no result, the child's prompt is not shown as a message");
+  assert.equal(new Set(rows.map((row) => row.conversation_id)).size, 1, "no conversation of the child's");
+  assert.equal(rows.some((row) => row.kind === "subagent_started"), false);
+});
+
+test("a Codex pane's child thread is nested under the parent's spawn_agent call, found by its session_meta's parent link and task path", async (t) => {
+  const parent = lines([
+    { type: "session_meta", timestamp: at(0), payload: { id: "thread-1", cwd: "/workspace", model_provider: "openai" } },
+    { type: "turn_context", timestamp: at(1), payload: { model: "gpt-x", cwd: "/workspace" } },
+    { type: "response_item", timestamp: at(2), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Count with a helper" }] } },
+    { type: "response_item", timestamp: at(3), payload: { type: "function_call", name: "spawn_agent", namespace: "collaboration", call_id: "call_spawn", arguments: JSON.stringify({ task_name: "counter", message: "Count the files." }) } },
+    { type: "response_item", timestamp: at(4), payload: { type: "function_call_output", call_id: "call_spawn", output: JSON.stringify({ task_name: "/root/counter" }) } },
+    { type: "response_item", timestamp: at(9), payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Two files." }] } },
+  ]);
+  // Codex 0.172's thread_spawn source: the parent thread, the depth and the child's task path.
+  const childThread = lines([
+    { type: "session_meta", timestamp: at(5), payload: { id: "thread-2", cwd: "/workspace", model_provider: "openai", source: { subagent: { thread_spawn: { parent_thread_id: "thread-1", depth: 1, agent_path: "/root/counter", agent_nickname: "Ada", agent_role: null } } } } },
+    { type: "turn_context", timestamp: at(5), payload: { model: "gpt-x", cwd: "/workspace" } },
+    { type: "response_item", timestamp: at(6), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Count the files." }] } },
+    { type: "response_item", timestamp: at(7), payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Two." }] } },
+  ]);
+  const rows = await (await paneTimeline(t, "codex", [rollout(3, "2026/01/01/rollout-2026-01-01T00-00-00-thread-1.jsonl", parent), rollout(4, "2026/01/01/rollout-2026-01-01T00-00-05-thread-2.jsonl", childThread)]))();
+  const inner = nestedUnder(rows, "call_spawn");
+  assert.deepEqual(inner.map((row) => `${row.kind} ${row.text ?? ""}`.trim()), ["user_message Count the files.", "final_answer Two."]);
+  const top = rows.filter((row) => row.parent_tool_use_id === undefined && row.kind !== "usage");
+  assert.deepEqual(top.map((row) => `${row.kind}${row.tool_name ? ` ${row.tool_name}` : ""}`), ["user_message", "tool_use spawn_agent", "tool_result spawn_agent", "subagent_started", "subagent_completed", "final_answer"]);
+  assert.notEqual(inner[0].conversation_id, top[0].conversation_id);
+});
+
+test("a Codex rollout's thread is read from its session_meta: its id, its parent and its task path", () => {
+  assert.deepEqual(codexThreadOf(`${JSON.stringify({ type: "session_meta", payload: { id: "t2", source: { subagent: { thread_spawn: { parent_thread_id: "t1", agent_path: "/root/x" } } } } })}\n{}`), { id: "t2", parent: "t1", path: "/root/x" });
+  assert.deepEqual(codexThreadOf(JSON.stringify({ type: "session_meta", payload: { id: "t3", parent_thread_id: "t1" } })), { id: "t3", parent: "t1" }, "an older rollout's top-level parent");
+  assert.deepEqual(codexThreadOf(JSON.stringify({ type: "session_meta", payload: { id: "t1" } })), { id: "t1" });
+  assert.deepEqual(codexThreadOf("not json"), {});
+});
+
 test("a pane that mirrored nothing its CLI's reader reads (an agy pane's is its stores, not a transcript), or a run that is no pane, shows the journal's rows as before", async (t) => {
   for (const pane of ["agy", undefined]) {
     const rows = await (await paneTimeline(t, pane, CLAUDE_JOURNAL))();
@@ -138,8 +206,9 @@ test("a pane's sessions are kept once per file, its newest read alone, and a pur
   const timeline = await paneTimeline(t, "claude", CLAUDE_JOURNAL);
   await timeline(CLAUDE_JOURNAL.slice(0, 1));
   await timeline();
-  // The file grew between the two reads: one entry for it, not one per size it had. (The subagent's file is not read.)
-  assert.deepEqual(paneTranscriptsKept(timeline.store), ["run-1\0-workspace/s1.jsonl"]);
+  // The file grew between the two reads: one entry for it, not one per size it had. (The subagent's file is read, and left
+  // out of the timeline: no call of its parent's started it.)
+  assert.deepEqual(paneTranscriptsKept(timeline.store), ["run-1\0-workspace/s1.jsonl", "run-1\0-workspace/s1/subagents/agent-a.jsonl"]);
   forgetServed(timeline.store, "run-1");
   assert.deepEqual(paneTranscriptsKept(timeline.store), [], "a purged run's conversation stays in no memory");
   // Read again after the purge, it is read from the journal again, whole.

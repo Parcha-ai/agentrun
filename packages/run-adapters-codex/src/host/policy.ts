@@ -20,7 +20,8 @@
 // tools among them: host tools like any other); an MCP server's namespace of Codex's own (`mcp__<server>`) never passes.
 // A code-mode model's request carries Codex's own `exec` and `wait` in an `additional_tools` item; those pass, and nothing else in
 // the item does (the sub-agent and user-input tools it also lists are dropped), so the model is offered exactly the
-// host's tools, called from `exec` as nested ones.
+// host's tools, called from `exec` as nested ones. A session that runs Codex's sub-agents itself (`collaboration`: a pane,
+// whose every thread's tools run in its sandbox) also keeps the item's `collaboration` namespace, its recorded tools alone.
 //
 // Usage is read from the stream's `response.completed` (or `response.incomplete`, a paid response cut at its output
 // limit), each `data:` line parsed as JSON on its own, never matched as text. OpenAI counts cached and cache-write tokens
@@ -115,6 +116,10 @@ export interface CodexPolicyOptions {
   tools: readonly string[];
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
+  /** Codex's own sub-agents, run by the session itself: a code-mode request keeps its `collaboration` namespace
+   *  (COLLABORATION_TOOLS). Only where every thread's tools run where the parent's do (a pane's sandbox), never headless,
+   *  whose harness mirrors one thread alone. Default off: the namespace is dropped. */
+  collaboration?: boolean;
   /** Codex's own web search, live: the live search tool the pinned CLI sends passes, and a `tool_choice` naming it. Each
    *  response's usage then carries the searches it ran (`webSearches`), which `withWebSearches` prices. Default off. */
   webSearch?: "live";
@@ -340,18 +345,27 @@ function cellRunning(input: readonly unknown[]): boolean {
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
  *  refused. Other input items pass as they are. */
 const CODE_MODE_TOOLS = new Map([["exec", "custom"], ["wait", "function"]]);
-function codeModeCarrier(item: unknown, offerExec: boolean): unknown {
+function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = false): unknown {
   if (!isPlain(item) || item.type !== "additional_tools") return item;
   if (!Array.isArray(item.tools)) throw new ProxyRefusal(400, "an additional_tools item has no tools list");
   const kept: unknown[] = [];
   for (const namespace of item.tools) {
     if (!isPlain(namespace) || namespace.type !== "namespace" || !Array.isArray(namespace.tools)) throw new ProxyRefusal(400, "an additional_tools item holds something other than a namespace");
+    if (collaboration && namespace.name === "collaboration") {
+      kept.push({ ...namespace, tools: namespace.tools.filter((tool) => isPlain(tool) && tool.type === "function" && typeof tool.name === "string" && COLLABORATION_TOOLS.includes(tool.name)) });
+      continue;
+    }
     if (namespace.name !== "functions") continue;
     const own = namespace.tools.filter((tool) => isPlain(tool) && typeof tool.name === "string" && CODE_MODE_TOOLS.get(tool.name) === tool.type && (offerExec || tool.name !== "exec"));
     kept.push({ ...namespace, tools: own });
   }
   return { ...item, tools: kept };
 }
+
+/** Codex's sub-agent tools in a code-mode request's `collaboration` namespace, as the pinned pane CLI (0.172.0) offers them
+ *  to a multi-agent V2 model with `[agents] enabled = true` (recorded with `codex debug prompt-input`), and the V1 names a
+ *  classic model's request carries as plain tools (test/tool-off.test.mjs). Kept only with `collaboration`. */
+export const COLLABORATION_TOOLS: readonly string[] = Object.freeze(["followup_task", "interrupt_agent", "list_agents", "send_message", "spawn_agent", "wait_agent", "send_input", "close_agent", "resume_agent"]);
 
 /** An event that is not whole by this many characters is not read: the answer is then reported as not watched. */
 const EVENT_CAP = 4 * 1024 * 1024;
@@ -563,7 +577,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);
-      out.input = out.input.map((item) => codeModeCarrier(item, offerExec));
+      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true));
       // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a code-mode request that allows
       // parallel calls is refused, and one that says nothing is sent with them off. A classic request is as the CLI sent it.
       if (out.parallel_tool_calls !== undefined && typeof out.parallel_tool_calls !== "boolean") throw new ProxyRefusal(400, "parallel_tool_calls is not a boolean");

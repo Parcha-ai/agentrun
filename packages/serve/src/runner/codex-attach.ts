@@ -42,6 +42,7 @@ import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import { heldRedactor, keepText } from "./redact.js";
 import { proxyLogLine } from "./proxy-log.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -108,6 +109,9 @@ export type CodexAttachOptions = {
   readonly jail?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
+  /** Whether the session's Codex may start sub-agents, and how many (pane-drivers.ts PaneCommon.subagents). Absent or
+   *  off: none, its config and policy as before the setting. */
+  readonly subagents?: SubagentPolicy;
   /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
    *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
    *  how work leaves it. */
@@ -457,7 +461,7 @@ export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remo
 
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -481,12 +485,18 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "[analytics]",
     "enabled = false",
     "",
-    // No sub-agents: the policy offers none of the collaboration tools (attachPolicy), and Codex sends a model its catalog
-    // marks V2 (luna, sol) a developer message saying it can spawn them unless agents are off. As the headless harness's
-    // config (run-adapters-codex config.ts) sets it.
+    // Sub-agents, as the run's setting says (subagents-setting.ts). On: every thread is this app-server's, on the run's one
+    // model proxy (booked on its ledger, under its cap) and the box's one exec-server (environments.toml has no local
+    // environment), and its rollout is a file under sessions/ the pane mirrors whole; the policy keeps the collaboration
+    // tools (attachPolicy's `collaboration`). max_depth bounds a V1 model's tree; Codex 0.172 ignores it for a V2 model
+    // (its doctor says so, and a V2 model is told its sub-agents may spawn their own), whose bound is the thread cap:
+    // max_concurrent_threads_per_session is the most sub-agents at once, the root not counted (0.172 tells a V2 model
+    // N + 1 slots "including you"). Off, or no setting: none, and the policy offers none of the tools, as the headless
+    // harness's config (run-adapters-codex config.ts) sets it; Codex then tells no V2 model (luna, sol) it can spawn any.
     "[agents]",
-    "enabled = false",
-    "max_depth = 0",
+    ...(opts.subagents?.enabled
+      ? ["enabled = true", `max_depth = ${opts.subagents.maxDepth}`, `max_concurrent_threads_per_session = ${opts.subagents.maxThreads}`]
+      : ["enabled = false", "max_depth = 0"]),
     "",
     "[model_providers.agentrun]",
     'name = "AgentRun model proxy"',
@@ -674,7 +684,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const collaboration = opts.subagents?.enabled === true;
+    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) }));
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
@@ -698,7 +709,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
-    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
+    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(

@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
@@ -140,6 +140,28 @@ test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks agai
   const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
   assert.equal(policy.header("anthropic-beta", retry), retry);
   assert.throws(() => policy.header("anthropic-beta", `${retry},server-side-fallback-2026-06-01`), /not one the pinned CLI sends/, "the fallback to another model stays refused");
+});
+
+test("a Claude pane honours its sub-agents setting: off drops Agent from its --tools and its proxy's offer; on keeps it and bounds the pinned CLI's depth and concurrency", async () => {
+  const off = { enabled: false, maxDepth: 1, maxThreads: 4 };
+  const on = { enabled: true, maxDepth: 1, maxThreads: 3 };
+  assert.deepEqual(claudePaneBuiltins(undefined), CLAUDE_PANE_BUILTINS, "no setting: as before it");
+  assert.deepEqual(claudePaneBuiltins(on), CLAUDE_PANE_BUILTINS);
+  assert.deepEqual(claudePaneBuiltins(off), CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent"));
+  assert.ok(CLAUDE_PANE_BUILTINS.includes("Agent") && !claudePaneBuiltins(off).includes("Agent"));
+  assert.ok(!claudeOffered(["read"], "sandbox", undefined, claudePaneBuiltins(off)).includes("Agent"));
+  assert.deepEqual(claudeSubagentEnv(on), { CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "3" });
+  assert.deepEqual(claudeSubagentEnv(off), {}, "off: no Agent to bound");
+  assert.deepEqual(claudeSubagentEnv(undefined), {});
+  const sent = (offered) => ({ model: MODEL, max_tokens: 100, messages: [{ role: "user", content: "hi" }], tools: ["Bash", "Agent"].map((name) => ({ name, description: name, input_schema: { type: "object" } })) });
+  const kept = async (subagents) => {
+    const offered = claudeOffered(["read"], "sandbox", undefined, claudePaneBuiltins(subagents));
+    const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, offered);
+    const out = await policy.apply(sent(offered), { method: "POST", path: "/v1/messages" }, {});
+    return out.tools.map((tool) => tool.name);
+  };
+  assert.deepEqual(await kept(on), ["Bash", "Agent"]);
+  assert.deepEqual(await kept(off), ["Bash"], "the proxy never offers the model an Agent the CLI was not given");
 });
 
 test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {

@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-harness-codex
+kind: feature
+---
+Codex and Claude Code panes now run sub-agents by default, controlled by a new `subagents: { enabled, max_depth, max_threads }` setting. A run's start, an agent's definition and the server's default (`AGENTRUN_SUBAGENTS_DEFAULT=off` turns it off) each set it, read field by field in that order. The default is on, depth 1, four at once. `capabilities.features.subagents` gives the default, the bounds and which pane CLIs honour it. Bad values get 422s at the field: `wrong_type`, `not_allowed` or `not_an_option`.
+With sub-agents on, a Codex pane writes `[agents] enabled = true` with `max_depth` and `max_concurrent_threads_per_session`, and its proxy keeps Codex's collaboration tools, code-mode models included (`codexPolicy({ collaboration: true })`). A Claude Code pane keeps `Agent` and caps the CLI's nesting and concurrency. With sub-agents off, a Codex pane is unchanged from before and a Claude Code pane drops `Agent`. A pane's timeline now nests each child transcript (a Codex child thread, a Claude Code `subagents/` file) under the call that started it, once that call has a result. Headless harnesses are unchanged.

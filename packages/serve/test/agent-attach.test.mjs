@@ -662,8 +662,32 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
 });
 
-test("the session's config turns Codex's sub-agents off, so a V2 model is never told it can spawn agents the policy never offers", () => {
+test("the session's config turns Codex's sub-agents off with no setting or one that says off, so a V2 model is never told it can spawn agents the policy never offers", () => {
   assert.match(sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K" }), /^\[agents\]\nenabled = false\nmax_depth = 0$/m);
+  const off = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: false, maxDepth: 1, maxThreads: 4 } });
+  assert.match(off, /^\[agents\]\nenabled = false\nmax_depth = 0\n$/m);
+  assert.doesNotMatch(off, /max_concurrent_threads_per_session/);
+});
+
+test("the session's config turns Codex's sub-agents on from the setting: depth and Codex 0.172's thread cap (sub-agents at once, the root not counted)", () => {
+  const on = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: true, maxDepth: 1, maxThreads: 3 } });
+  assert.match(on, /^\[agents\]\nenabled = true\nmax_depth = 1\nmax_concurrent_threads_per_session = 3\n$/m);
+  assert.equal(on.match(/^\[agents\]$/gm).length, 1, "one agents table");
+});
+
+test("the attach policy keeps Codex's collaboration tools only when the session's sub-agents are on, for a code-mode model too", async () => {
+  const { codexPolicy } = await import("@parcha/agentrun-harness-codex");
+  const carrier = { type: "additional_tools", id: "at_1", role: "developer", tools: [
+    { type: "namespace", name: "functions", description: "", tools: [{ type: "custom", name: "exec", format: { type: "text" } }, { type: "function", name: "wait", parameters: {} }] },
+    { type: "namespace", name: "collaboration", description: "", tools: ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"].map((name) => ({ type: "function", name, parameters: {} })) },
+  ] };
+  const body = { model: "gpt-6.1-sol", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }, carrier], tools: [{ type: "function", name: "spawn_agent", parameters: {} }], stream: true };
+  const namespaces = (collaboration) => {
+    const out = attachPolicy((tools) => codexPolicy({ model: "gpt-6.1-sol", tools: [...tools], ...(collaboration ? { collaboration } : {}) })).apply(body, { method: "POST", path: "/v1/responses" }, undefined);
+    return out.input.find((item) => item.type === "additional_tools").tools.map((namespace) => [namespace.name, namespace.tools.map((tool) => tool.name)]);
+  };
+  assert.deepEqual(namespaces(false), [["functions", ["exec", "wait"]]], "off: as before, exec and wait alone");
+  assert.deepEqual(namespaces(true), [["functions", ["exec", "wait"]], ["collaboration", ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"]]]);
 });
 
 

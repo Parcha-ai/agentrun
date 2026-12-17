@@ -20,13 +20,13 @@ const completed = (usage, extra = {}) => ({ type: 'response.completed', response
 
 /** A proxy on the Codex policy whose provider answers each request with `answer()` (a Response). With `webSearch`, the
  *  price adds each search, as the session's machine wires it. */
-async function proxy({ tools = ['lookup'], announce, webSearch, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
+async function proxy({ tools = ['lookup'], announce, webSearch, collaboration, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
   const forwarded = [];
   const asked = [];
   const reports = [];
   const tokens = (_model, u) => (u.input + u.output + u.cacheRead) / 1e6;
   const p = await startModelProxy({
-    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}) }),
+    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}), ...(collaboration ? { collaboration } : {}) }),
     hooks: hooks ?? { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async (u) => { reports.push(u); } },
     model,
     origin: 'https://provider.invalid',
@@ -369,6 +369,23 @@ test("a code-mode request passes with Codex's exec and wait and nothing else of 
   // A top-level carrier is not the session's tool either: it is dropped, so no code-mode runtime is offered.
   assert.equal((await send(p.url, { body: { ...RECORDED_REQUEST, tools: [{ type: 'custom', name: 'exec' }, { type: 'function', name: 'wait' }, { type: 'function', name: 'lookup' }] } })).status, 200);
   assert.deepEqual(forwarded.at(-1).body.tools.map((t) => t.name), ['lookup']);
+});
+
+test("with collaboration (a pane whose sub-agents are on) a code-mode request also keeps its collaboration namespace, its recorded tools alone", async () => {
+  const { p, forwarded } = await proxy({ collaboration: true });
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: [
+    ...['followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent'].map((name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })),
+    { type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } },
+    { type: 'custom', name: 'spawn_agent' },
+  ] }, { type: 'namespace', name: 'clock', description: '', tools: [{ type: 'function', name: 'sleep', parameters: {} }] }] };
+  const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] } });
+  assert.equal(r.status, 200, r.text);
+  const kept = forwarded[0].body.input.find((item) => item.type === 'additional_tools');
+  assert.deepEqual(kept.tools.map((t) => [t.name, t.tools.map((x) => `${x.type}:${x.name}`)]), [
+    ['functions', ['custom:exec', 'function:wait']],
+    ['collaboration', ['function:followup_task', 'function:interrupt_agent', 'function:list_agents', 'function:send_message', 'function:spawn_agent', 'function:wait_agent']],
+  ], 'a tool name not recorded, or of another type, is dropped; another namespace is dropped as ever');
+  assert.equal(forwarded[0].body.parallel_tool_calls, false, 'still one exec at a time');
 });
 
 test("a code-mode request has parallel tool calls off: written false when the CLI says nothing, false kept, true refused; a classic request is as sent", async () => {

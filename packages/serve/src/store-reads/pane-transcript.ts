@@ -10,6 +10,9 @@
 // request's cost is the run's booking (runner.request and runner.turn), never the transcript's figure. The transcript's
 // entries are placed among the journal's by time. An agy pane keeps its conversation in a SQLite store, not a
 // transcript: the runner keeps a copy of agy's stores in the journal (PANE_STATE), read here (agy-conversation.ts).
+//
+// A sub-agent's transcript (a Codex child thread's rollout, a Claude Code subagents/ file) is a conversation of its own,
+// nested under the parent's call that started it once that call has its result (paneChildren), as a pi sub-agent's is.
 import { createHash } from "node:crypto";
 import { memoryFile, readSession, type Turn } from "@parcha/agentrun-import";
 import { AGY_CLI, CLAUDE_CLI, CODEX_CLI, PI_CLI } from "../attach-clis.js";
@@ -30,9 +33,92 @@ const SOURCE_OF: Readonly<Record<string, string>> = { [CODEX_CLI]: "codex", [PI_
 const ID_BASE = 2 ** 44;
 const PER_FILE = 2 ** 24;
 
-/** Whether the file at `path` (under the CLI's sessions folder) is a conversation the run's timeline shows: a Claude Code
- *  subagent's (<session>/subagents/...) is not, as its parent's call that started it shows it. */
-const shown = (cli: string, path: string): boolean => cli !== CLAUDE_CLI || !path.includes("/subagents/");
+/** The conversation id a sub-agent's file is shown under: one per file, past any the journal gives, in the order the
+ *  journal first names the file, so each child's rows keep their ids as the transcript grows. */
+const CHILD_BASE = 2 ** 40;
+
+/** One mirrored file: its path under the CLI's sessions folder, its whole text, and what its reader read of it. */
+type PaneFile = { readonly path: string; readonly text: string; readonly session: Conversation | null };
+/** A sub-agent's file (by its index), with the file and call that started it when they are found. */
+type ChildLink = { readonly parent?: number; readonly callId?: string };
+
+const objectOf = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+const jsonOf = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+/** A Codex rollout's thread, from its first line (session_meta): its id, and, for a sub-agent's thread, its parent thread
+ *  (`source.subagent.thread_spawn.parent_thread_id`, or the older top-level `parent_thread_id`) and its task path (a
+ *  multi-agent V2 thread's `agent_path`, which the parent's spawn_agent answered with as `task_name`). */
+export function codexThreadOf(text: string): { id?: string; parent?: string; path?: string } {
+  const first = text.slice(0, text.indexOf("\n") >= 0 ? text.indexOf("\n") : text.length);
+  const meta = objectOf(jsonOf(first));
+  const payload = meta?.type === "session_meta" ? objectOf(meta.payload) : undefined;
+  if (!payload) return {};
+  const spawn = objectOf(objectOf(objectOf(payload.source)?.subagent)?.thread_spawn);
+  const str = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+  const parent = str(spawn?.parent_thread_id) ?? str(payload.parent_thread_id);
+  const path = str(spawn?.agent_path);
+  return { ...(str(payload.id) ? { id: str(payload.id)! } : {}), ...(parent ? { parent } : {}), ...(path ? { path } : {}) };
+}
+
+/** The sub-agents among a pane's files and the call that started each (CLI `cli`), by file index. Codex: a rollout whose
+ *  session_meta names a parent thread, nested under that thread's spawn_agent call whose answer names it (V2: its
+ *  `task_name` is the child's agent_path; V1: the child's thread id). Claude Code: a file under <session>/subagents/,
+ *  nested under the Agent (or Task) call whose result names its agent id (`agentId: <id>`, the file's agent-<id>.jsonl),
+ *  else the answered one whose prompt is the child's first message. Each found call has its result, which is what nests
+ *  the child (timeline.ts adopt); a child with no such call yet (its call not answered, or none names it) has no
+ *  `callId` and is left out of the timeline, as every sub-agent's file was before, never shown as the person's words. */
+export function paneChildren(cli: string, files: readonly PaneFile[]): Map<number, ChildLink> {
+  const out = new Map<number, ChildLink>();
+  const calls = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "assistant" ? turn.calls : []));
+  const results = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "toolResult" ? [turn] : []));
+  const taken = new Set<string>();
+  const link = (child: number, parent: number | undefined, callId: string | undefined) => {
+    if (callId) taken.add(`${parent}:${callId}`);
+    out.set(child, { ...(parent !== undefined ? { parent } : {}), ...(callId ? { callId } : {}) });
+  };
+  if (cli === CODEX_CLI) {
+    const threads = files.map((file) => codexThreadOf(file.text));
+    const spawn = (name: string) => name === "spawn_agent" || name.endsWith(".spawn_agent");
+    threads.forEach((thread, child) => {
+      if (!thread.parent) return;
+      const parent = threads.findIndex((other, i) => i !== child && other.id === thread.parent);
+      const named = (text: string) => {
+        const answer = objectOf(jsonOf(text));
+        return (thread.path !== undefined && answer?.task_name === thread.path) || (thread.id !== undefined && text.includes(thread.id));
+      };
+      const call = parent < 0 ? undefined : results(parent).find((result) => spawn(result.name) && !taken.has(`${parent}:${result.callId}`) && named(result.text));
+      link(child, parent < 0 ? undefined : parent, call?.callId);
+    });
+  } else if (cli === CLAUDE_CLI) {
+    files.forEach((file, child) => {
+      const at = file.path.indexOf("/subagents/");
+      if (at < 0) return;
+      const session = file.path.slice(0, at);
+      const agent = /(?:^|\/)agent-([A-Za-z0-9_-]+)\.jsonl$/.exec(file.path)?.[1];
+      const prompt = file.session?.turns.find((turn) => turn.role === "user")?.text;
+      // The session's own file, then its other sub-agents' (a sub-agent's own Agent call is in its file).
+      const candidates = files.map((other, i) => ({ other, i })).filter(({ other, i }) => i !== child && (other.path === `${session}.jsonl` || other.path.startsWith(`${session}/subagents/`)));
+      const agentCall = (name: string) => name === "Agent" || name === "Task";
+      for (const { i } of candidates) {
+        const byId = agent ? results(i).find((result) => agentCall(result.name) && !taken.has(`${i}:${result.callId}`) && new RegExp(`agentId: ${agent}\\b`).test(result.text)) : undefined;
+        if (byId) return link(child, i, byId.callId);
+      }
+      for (const { i } of candidates) {
+        const answered = new Set(results(i).map((result) => result.callId));
+        const byPrompt = prompt === undefined ? undefined : calls(i).find((call) => agentCall(call.name) && answered.has(call.id) && !taken.has(`${i}:${call.id}`) && typeof call.arguments.prompt === "string" && call.arguments.prompt.trim() === prompt.trim());
+        if (byPrompt) return link(child, i, byPrompt.id);
+      }
+      link(child, undefined, undefined);
+    });
+  }
+  return out;
+}
 
 /** The `server.tool` a transcript's call of an MCP tool names, as the runner journals it (pane-mcp.ts): Claude Code and
  *  pi name it `mcp__server__tool`, Codex `server__tool` or `server.tool`. undefined for a name of no such shape. */
@@ -179,12 +265,12 @@ async function agySessions(store: Store, runId: string, records: readonly StateR
 
 /** The sessions the pane's CLI `cli` wrote, each file's (null where its reader read nothing), in the order the journal
  *  first names them, and the conversation of the journal's first entry that holds them. */
-async function paneSessions(store: Store, runId: string, entries: readonly EntryLike[], cli: string): Promise<{ files: (Conversation | null)[]; conversationId?: number }> {
+async function paneSessions(store: Store, runId: string, entries: readonly EntryLike[], cli: string): Promise<{ files: PaneFile[]; conversationId?: number }> {
   if (cli === AGY_CLI) {
     const states = entries.filter((entry) => entry.kind === PANE_STATE);
     if (states.length === 0) return { files: [] };
     const read = await agySessions(store, runId, states.map((entry) => (entry.data ?? {}) as StateRecord));
-    return { files: read.map(([, session]) => session), conversationId: states[0]!.conversationId };
+    return { files: read.map(([path, session]) => ({ path, text: "", session })), conversationId: states[0]!.conversationId };
   }
   const source = SOURCE_OF[cli];
   const rollouts = entries.filter((entry) => entry.kind === ROLLOUT);
@@ -192,13 +278,16 @@ async function paneSessions(store: Store, runId: string, entries: readonly Entry
   const files = new Map<string, string[]>();
   for (const entry of rollouts) {
     const { path, text } = (entry.data ?? {}) as { path?: unknown; text?: unknown };
-    if (typeof path !== "string" || typeof text !== "string" || !shown(cli, path)) continue;
+    if (typeof path !== "string" || typeof text !== "string") continue;
     const pieces = files.get(path) ?? [];
     pieces.push(text);
     files.set(path, pieces);
   }
-  const read: (Conversation | null)[] = [];
-  for (const [path, pieces] of files) read.push(await transcriptSession(store, runId, source, path, pieces.join("")));
+  const read: PaneFile[] = [];
+  for (const [path, pieces] of files) {
+    const text = pieces.join("");
+    read.push({ path, text, session: await transcriptSession(store, runId, source, path, text) });
+  }
   return { files: read, conversationId: rollouts[0]!.conversationId };
 }
 
@@ -216,13 +305,24 @@ export async function withPaneTranscripts(store: Store, runId: string, entries: 
   if (sessions.files.length === 0) return entries;
   const journaled = new Set(entries.flatMap((entry) => (entry.kind === KINDS.callStart && typeof (entry.data as { tool?: unknown } | undefined)?.tool === "string" ? [(entry.data as { tool: string }).tool] : [])));
   const conversationId = sessions.conversationId;
+  // A sub-agent's file is a conversation of its own, its rows nested under the call that started it: that call's result
+  // names the child's conversation (`details.conversationId`), which the timeline adopts as a subagent's (timeline.ts).
+  const children = paneChildren(String(cli), sessions.files);
+  const conversationOf = (file: number) => (children.has(file) ? CHILD_BASE + file : conversationId);
+  const spawned = new Map<string, number>();
+  for (const [child, link] of children) if (link.parent !== undefined && link.callId) spawned.set(`${link.parent}:${link.callId}`, CHILD_BASE + child);
   const said: EntryLike[] = [];
-  let file = 0;
-  for (const session of sessions.files) {
-    const base = ID_BASE + file++ * PER_FILE;
-    if (!session) continue;
-    entriesOf({ ...session, turns: ownTurns(session.turns, journaled, String(cli) === AGY_CLI ? agyCallKey : mcpCallKeyOf) }).forEach((entry, i) => said.push({ ...entry, id: base + i, ...(conversationId !== undefined ? { conversationId } : {}) }));
-  }
+  sessions.files.forEach(({ session }, file) => {
+    const base = ID_BASE + file * PER_FILE;
+    if (!session || (children.has(file) && !children.get(file)!.callId)) return;
+    const conv = conversationOf(file);
+    entriesOf({ ...session, turns: ownTurns(session.turns, journaled, String(cli) === AGY_CLI ? agyCallKey : mcpCallKeyOf) }).forEach((entry, i) => {
+      const message = entry.model?.[0] as { role?: string; toolCallId?: string; details?: unknown } | undefined;
+      const child = message?.role === "toolResult" && message.toolCallId ? spawned.get(`${file}:${message.toolCallId}`) : undefined;
+      const model = child === undefined ? entry.model : [{ ...message, details: { ...objectOf(message!.details), conversationId: child } }, ...(entry.model ?? []).slice(1)];
+      said.push({ ...entry, ...(model ? { model: model as EntryLike["model"] } : {}), id: base + i, ...(conv !== undefined ? { conversationId: conv } : {}) });
+    });
+  });
   if (said.length === 0) return entries;
   // By time, each file's in its own order where two say the same time.
   const pending = said.map((entry, i) => ({ entry, i, at: atOf(entry) ?? 0 })).sort((a, b) => a.at - b.at || a.i - b.i);

@@ -314,6 +314,11 @@ export type DefinitionInput = {
     answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   max_requests?: number;
 };
 
@@ -1224,6 +1229,11 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -1340,6 +1350,11 @@ export type RunCreate = {
       usd: number;
     }>;
     rates?: Record<string, number>;
+  };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
   };
   github?: "operator";
   cap_pricing?: "expected";
@@ -1808,6 +1823,17 @@ export type Features = {
   operator_system?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
+  subagents?: {
+    default: {
+      enabled: boolean;
+      max_depth: number;
+      max_threads: number;
+    };
+    max_depth: number;
+    max_threads: number;
+    panes: Array<string>;
+    harnesses: Array<string>;
+  };
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
