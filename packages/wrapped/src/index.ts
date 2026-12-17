@@ -506,18 +506,38 @@ export function validateWrappedSummary(value: unknown): string[] {
   }
   fail("summary.work_style", record(value.work_style) && value.work_style.rule_version === "work-style/2");
   if (record(value.work_style)) {
-    const part = (entry: unknown, ids: readonly string[], path: string) => {
+    exact(value.work_style, ["shift", "role", "rule_version", "window"], "summary.work_style");
+    const part = (entry: unknown, ids: readonly string[], path: string, basisKeys: readonly string[], countKeys: readonly string[], nullableCountKeys: readonly string[], shareKeys: readonly string[], nullableShareKeys: readonly string[]) => {
       fail(path, record(entry));
       if (!record(entry)) return;
+      exact(entry, ["id", "reason", "basis"], path);
       fail(`${path}.id`, entry.id === null || ids.includes(String(entry.id)));
       fail(`${path}.reason`, ["eligible", "not_enough_activity", "time_unknown"].includes(String(entry.reason)));
       fail(`${path}.basis`, record(entry.basis));
+      if (!record(entry.basis)) return;
+      exact(entry.basis, basisKeys, `${path}.basis`);
+      for (const key of countKeys) fail(`${path}.basis.${key}`, finiteCount(entry.basis[key]));
+      for (const key of nullableCountKeys) fail(`${path}.basis.${key}`, entry.basis[key] === null || finiteCount(entry.basis[key]));
+      for (const key of shareKeys) fail(`${path}.basis.${key}`, finiteCount(entry.basis[key]) && Number(entry.basis[key]) <= 1);
+      for (const key of nullableShareKeys) fail(`${path}.basis.${key}`, entry.basis[key] === null || (finiteCount(entry.basis[key]) && Number(entry.basis[key]) <= 1));
     };
-    part(value.work_style.shift, ["night", "early", "weekend", "burst", "steady", "day"], "summary.work_style.shift");
-    part(value.work_style.role, ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"], "summary.work_style.role");
+    const shiftKeys = ["qualifying_sessions", "active_days", "total_requests", "timed_requests", "weekday_timed_requests", "untimed_requests", "untimed_share", "night_requests", "night_share", "early_requests", "early_share", "weekend_requests", "weekend_share", "busiest_fifth_days", "busiest_fifth_requests", "busiest_fifth_share", "calendar_weeks", "active_weeks", "active_week_share"];
+    part(value.work_style.shift, ["night", "early", "weekend", "burst", "steady", "day"], "summary.work_style.shift", shiftKeys, ["qualifying_sessions", "active_days", "total_requests", "busiest_fifth_days", "busiest_fifth_requests", "calendar_weeks", "active_weeks"], ["timed_requests", "weekday_timed_requests", "untimed_requests", "night_requests", "early_requests", "weekend_requests"], ["busiest_fifth_share", "active_week_share"], ["untimed_share", "night_share", "early_share", "weekend_share"]);
+    const roleKeys = ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions", "dominant_harness_share", "total_prompts", "total_requests", "requests_per_prompt", "long_sessions", "long_session_share", "short_prompt_sessions", "short_prompt_session_share"];
+    part(value.work_style.role, ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"], "summary.work_style.role", roleKeys, ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions", "total_requests"], ["total_prompts", "requests_per_prompt", "long_sessions", "short_prompt_sessions"], ["dominant_harness_share"], ["long_session_share", "short_prompt_session_share"]);
     checkWindow(value.work_style.window, "summary.work_style.window");
   }
   fail("summary.cards", record(value.cards) && ["year", "toolkit", "work_style", "share"].every((key) => record(value.cards) && record(value.cards[key])));
+  if (record(value.cards)) {
+    exact(value.cards, ["year", "toolkit", "work_style", "share"], "summary.cards");
+    for (const key of ["year", "toolkit", "work_style", "share"]) {
+      const card = value.cards[key];
+      if (!record(card)) continue;
+      exact(card, ["eligible", "reason"], `summary.cards.${key}`);
+      fail(`summary.cards.${key}.eligible`, typeof card.eligible === "boolean");
+      fail(`summary.cards.${key}.reason`, typeof card.reason === "string" && card.reason.length > 0);
+    }
+  }
   return errors;
 }
 
@@ -541,6 +561,7 @@ const roleShareBasis = (id: WrappedRoleId, basis: WrappedRoleBasis): WrappedRole
 
 /** Build the public payload from an explicit allowlist. No field is copied wholesale from the summary. */
 export function buildWrappedSharePayload(summary: WrappedSummary, choices: WrappedShareChoices): WrappedSharePayload | null {
+  if (validateWrappedSummary(summary).length) return null;
   const shift = summary.work_style.shift;
   const role = summary.work_style.role;
   if (!shift.id || !role.id || !summary.cards.share.eligible) return null;

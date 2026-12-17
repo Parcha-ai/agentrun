@@ -118,12 +118,13 @@ export type WrappedRead = { wrapped: Wrapped; unread: number };
 
 /** `read` (one year's read, on the server's import worker), each year's shared: a read still going, or waiting its turn,
  *  is shared however long it takes; once it ends, a year already over when its read began is kept until the server stops
- *  (its requests were all in), and any other (this year's, or one that ended while it was read) for a minute. One read at
+ *  (its requests were all in), and any other (this year's, one that ended while it was read, or an incomplete source
+ *  snapshot) for a minute. One read at
  *  a time: each is a worker holding a year's sessions, so a year asked while another is read waits for it to end. A read
  *  that fails frees the turn and is kept for a minute too, whatever its year: an ask within it gets the same failure, not
  *  another read of a home that fails it (one past the worker's heap would fail each one). One per server. */
 export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: number) => Promise<WrappedRead> {
-  type Entry = { read: Promise<WrappedRead>; began?: number; at?: number; failed?: boolean };
+  type Entry = { read: Promise<WrappedRead>; began?: number; at?: number; failed?: boolean; incomplete?: boolean };
   const kept = new Map<number, Entry>();
   // The read whose turn it is or the last one given a turn, until it ends: the next starts after it.
   let turn: Promise<void> | undefined;
@@ -142,7 +143,7 @@ export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: 
   return (year) => {
     const held = kept.get(year);
     const now = Date.now();
-    if (held && (held.at === undefined || (!held.failed && year < held.began!) || now - held.at < KEEP_MS)) return held.read;
+    if (held && (held.at === undefined || (!held.failed && !held.incomplete && year < held.began!) || now - held.at < KEEP_MS)) return held.read;
     const entry: Entry = {} as Entry;
     entry.read = inTurn(() => {
       entry.began = new Date(Date.now()).getFullYear();
@@ -150,8 +151,9 @@ export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: 
     });
     kept.set(year, entry);
     entry.read.then(
-      () => {
+      ({ wrapped }) => {
         entry.at = Date.now();
+        entry.incomplete = wrapped.coverage?.some((source) => source.status !== "read" && source.status !== "not_found") ?? false;
       },
       () => {
         entry.at = Date.now();

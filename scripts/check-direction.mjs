@@ -1,7 +1,8 @@
 // Imports follow the layer direction. Each workspace package has one layer (LAYERS) and may reach only the layers below
 // it (MAY): protocols reach nothing; the kernel reaches protocols; plug-ins reach protocols and the kernel; subsystems
-// reach protocols, the kernel and (for now) each other; the server reaches anything; surfaces and the API client reach
-// no workspace package. A host extension uses the API client and subsystem libraries, never server internals or surfaces.
+// reach protocols, the kernel and (for now) each other; shared libraries reach nothing; the server reaches anything;
+// surfaces and the API client reach only shared libraries. A host extension uses the API client, shared and subsystem
+// libraries, never server internals or surfaces.
 // Surfaces, API clients and host extensions do not read the server's own data files. An edge is a manifest dependency, or a quoted string in source
 // that names a workspace package (an import, export-from, import(), require, import.meta.resolve, or a constant passed to
 // one) or a relative path that lands in another package, or, in a surface, the name of one of the server's own data files.
@@ -21,6 +22,7 @@ export const LAYERS = {
   // None yet: the wire protocols (run control, the computer daemon) and the DecisionProvider interface land here as they
   // move out of the packages below.
   protocol: [],
+  shared: ['packages/wrapped'],
   kernel: ['packages/run-adapters'],
   'plug-in': ['packages/run-adapters-claude-agent', 'packages/run-adapters-codex', 'packages/run-adapters-acp', 'packages/computer', 'packages/decisions', 'packages/jev'],
   // Libraries to be folded into the kernel, a plug-in or the server. packages/dsl is the workflow language and its engine.
@@ -43,10 +45,10 @@ export const MAY = {
   'plug-in': ['protocol', 'kernel'],
   subsystem: ['protocol', 'kernel', 'subsystem'],
   server: Object.keys(LAYERS),
-  surface: [],
-  'api-client': [],
-  'host-extension': ['api-client', 'subsystem'],
-  'ui-library': ['subsystem'],
+  surface: ['shared'],
+  'api-client': ['shared'],
+  'host-extension': ['api-client', 'shared', 'subsystem'],
+  'ui-library': ['shared', 'subsystem'],
 };
 
 const KERNEL_DSL = ['the kernel takes the workflow types and parameter check from the DSL', 'run workflows as a harness on the kernel, so the kernel names no workflow type'];

@@ -163,4 +163,9 @@ test("copy passes card limits and the share payload contains only both ids and a
   for (const secret of ["/private/home", "private prompt", "private title", "private project", "private id", "cost_usd"]) {
     assert.equal(text.includes(secret), false, secret);
   }
+
+  const malformed = structuredClone(summary);
+  delete malformed.work_style.shift.basis;
+  assert.ok(validateWrappedSummary(malformed).includes("summary.work_style.shift.basis"));
+  assert.equal(buildWrappedSharePayload(malformed, { variant: "type_led" }), null, "an invalid boundary value cannot crash sharing");
 });

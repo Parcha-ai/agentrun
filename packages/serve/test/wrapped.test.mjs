@@ -249,19 +249,19 @@ test("a Codex rollout Codex compressed (rollout-*.jsonl.zst) counts in the year;
   assert.equal(JSON.stringify(body).includes(spoilt), false, "no path or id");
 });
 
-test("the import worker's Wrapped read names its threads and read-ahead: the cores less one, at most 8, and a quarter of the import heap", { timeout: 120_000 }, async (t) => {
+test("the import worker's Wrapped read names its bounds and counts timed-out files as unread", { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wrapped-worker-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
   const stub = join(dir, "stub.mjs");
-  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs }) => ({ threads, readAhead, sourceTimeoutMs });\nexport const withRetired = (catalog) => catalog;\n");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs }) => ({ threads, readAhead, sourceTimeoutMs, coverage: [{ unreadFiles: 3 }] });\nexport const withRetired = (catalog) => catalog;\n");
   const hooks = join(dir, "hooks.mjs");
   await writeFile(hooks, `import { registerHooks } from "node:module";
 registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });
 `);
   const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
   const [answer] = await once(worker, "message");
-  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 10_000 }, unread: 0 });
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 10_000, coverage: [{ unreadFiles: 3 }] }, unread: 3 });
 });
 
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
@@ -379,6 +379,20 @@ test("keptReads keeps a year already over until the server stops, and reads each
   assert.equal(kept(2025), past);
   kept(2024);
   assert.deepEqual(calls.map((call) => call.year), [2025, 2024]);
+});
+
+test("keptReads retries an incomplete past-year snapshot after a minute", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1).getTime() });
+  const { calls, kept } = keptOver();
+  const partial = kept(2025);
+  calls[0].resolve({ wrapped: { coverage: [{ status: "timed_out" }] }, unread: 3 });
+  await partial;
+  await settled();
+  t.mock.timers.tick(59_000);
+  assert.equal(kept(2025), partial, "the partial answer is shared within the retry window");
+  t.mock.timers.tick(2_000);
+  assert.notEqual(kept(2025), partial, "a transient source timeout cannot freeze an incomplete past year until restart");
+  assert.deepEqual(calls.map((call) => call.year), [2025, 2025]);
 });
 
 test("keptReads keeps a read that failed for a minute, as it keeps one that read: the next ask gets its failure, not a second read", async (t) => {
