@@ -31,18 +31,21 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     let actual: number | null = 0;
     let admitted = false;
     let ledgerId: string | undefined;
+    let sent = false;
+    let failure: DecisionProviderError | undefined;
     try {
       const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
       if (admission && typeof admission === "object" && "ledgerId" in admission && typeof admission.ledgerId === "string") ledgerId = admission.ledgerId;
       admitted = true;
       signal.throwIfAborted();
       actual = null;
+      sent = true;
       const result = await invoke();
       actual = cost(result);
       return result;
     } catch (error) {
       if (admitted && error instanceof Error) {
-        const failure = error as DecisionProviderError;
+        failure = error as DecisionProviderError;
         if (failure.code === "payment_required" || failure.code === "auth") blocked = true;
         if (failure.unsent || unbilled.has(failure.code)) actual = 0;
         else if (typeof failure.costUsd === "number") actual = failure.costUsd;
@@ -50,9 +53,16 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       throw error;
     } finally {
       try {
-        if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
-      } finally {
-        await settle(actual, guard ? undefined : !!paid, ledgerId);
+        try {
+          if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
+        } finally {
+          await settle(actual, guard ? undefined : !!paid, ledgerId);
+        }
+      } catch (error) {
+        if (guard || !sent) throw error;
+        log(`level=error event=operator_jev_settlement_failed run_id=${claim.runId}`);
+        if (failure?.code === "outcome_unknown" || failure?.unsent || (failure && unbilled.has(failure.code))) throw failure;
+        throw new DecisionProviderError("outcome_unknown", "The operator decision was sent but its settlement could not be confirmed.", { costUsd: actual });
       }
     }
   }
