@@ -264,6 +264,9 @@ test('a pinned client completes requests while it starts short-lived tools', { s
   // Keep each response in flight until the client has started its tool.
   const launched = Array.from({ length: 20 }, () => Promise.withResolvers());
   let turn = 0;
+  // The proxy's peer lines: a refused request is reported with the check's step, its child checks and its rescans, which
+  // the failure prints, so a refusal on a loaded runner says which branch of the check refused.
+  const verdicts = [];
   const proxy = await startModelProxy({
     policy: {
       id: 'test', routes: [{ method: 'POST', path: '/v1/test' }],
@@ -274,6 +277,7 @@ test('a pinned client completes requests while it starts short-lived tools', { s
     credential: () => 'fixture-provider-key',
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     peers: { mode: 'enforce' },
+    log: (message, detail) => { if (detail?.event === 'model_proxy.peer') verdicts.push(detail); },
     fetch: async () => {
       await launched[turn++].promise;
       return Response.json({ ok: true });
@@ -299,5 +303,6 @@ test('a pinned client completes requests while it starts short-lived tools', { s
   const samples = JSON.parse(out);
   assert.equal(samples.length, 20);
   t.diagnostic(`spawn durations ms: ${JSON.stringify(samples.map(({ ms }) => ms))}`);
-  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]));
+  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]),
+    `peer verdicts: ${JSON.stringify(verdicts)}`);
 });

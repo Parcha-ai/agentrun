@@ -563,7 +563,7 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
 /** Only the web tool, location and window come from the child. The claim owns the identity. */
 export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
   const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
-  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+  if (!tool || !["web_search", "web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
       typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
   const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
   const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
@@ -1477,7 +1477,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
-          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+          ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };
       }
       return got;
     }),
