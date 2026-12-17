@@ -1071,6 +1071,14 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
       if (live) {
+        // Its computer's egress is fixed at its start, and checked first: the reads below take a failed read for no launch,
+        // where this one is a retryable 503 (heldEgressOf), never a refusal in other words. A start that asks open joins only
+        // a pane whose launch recorded open, whatever this server's setting was or is now. A pane that recorded open is
+        // joined by a server token's start alone (refuseOpenRun): a caller that could not open it drives no open computer.
+        if (launch.egress === RUN_EGRESS_OPEN && (await heldEgressOf(store.runs, error.runId, `The live pane's launch (run ${error.runId}) could not be read just now to check its egress: start again.`)) !== RUN_EGRESS_OPEN) {
+          throw new ApiError("agent_not_runnable", `The live pane's computer did not record open egress, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "open".`);
+        }
+        if (!serverToken) await refuseOpenRun(store.runs, error.runId);
         const cli = await joinablePaneCli(store, error.runId, launch.paneMcpPin);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
@@ -1084,15 +1092,6 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
-        // Its computer's egress is fixed at its start. A start that asks open joins only a pane whose launch recorded open,
-        // whatever this server's setting was or is now. A pane that recorded open is joined by a server token's start
-        // alone (refuseOpenRun): a caller that could not open it drives no open computer.
-        // Read again through heldEgressOf, not the read above, which takes a failed read for no launch: a pane that cannot
-        // be read now is a retryable 503, never told it recorded no open egress.
-        if (launch.egress === RUN_EGRESS_OPEN && (await heldEgressOf(store.runs, error.runId, `The live pane's launch (run ${error.runId}) could not be read just now to check its egress: start again.`)) !== RUN_EGRESS_OPEN) {
-          throw new ApiError("agent_not_runnable", `The live pane's computer did not record open egress, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "open".`);
-        }
-        if (!serverToken) await refuseOpenRun(store.runs, error.runId);
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
         const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
@@ -1415,6 +1414,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
   const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);
+  // Nor has an agent whose computer resolves to none (its definition's, else its place's): egress opens a computer's
+  // network, and its claim makes none.
+  if (body.egress !== undefined && setting.kind === "none") throw invalid([{ field: "egress", reason: "not_allowed", message: "This agent's run has no computer (its computer resolves to none), so egress opens nothing: egress opens the run's computer's network.", fix: "Remove egress, or give the agent a computer." }]);
   const hold = holdOf(body, setting.kind);
   const heldNetwork = agentless && setting.kind !== "none" ? deps.heldNetwork?.(setting.kind, setting.provider) : undefined;
   if (hold !== undefined && "field" in hold) throw invalid([hold]);

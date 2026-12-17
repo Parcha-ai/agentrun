@@ -182,8 +182,10 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");
       }
       // Its egress is its first start's: a second start that asks another is told so, never answered the run as if it held it.
-      // A launch that cannot be read now is no mismatch: the start is answered retryably, to be sent again.
-      if (run.replayed && runEgressOf(body.egress) !== (await heldEgressOf(store.runs, run.run_id, `This firing's run (${run.run_id}) could not be read just now to check its egress: send the start again.`))) {
+      // Checked on every answer, not a replay's alone: a start that raced another server's for the same firing is answered
+      // that server's run, not marked replayed. A launch that cannot be read now is no mismatch: the start is answered
+      // retryably, to be sent again.
+      if (runEgressOf(body.egress) !== (await heldEgressOf(store.runs, run.run_id, `This firing's run (${run.run_id}) could not be read just now to check its egress: send the start again.`))) {
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different egress.");
       }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };

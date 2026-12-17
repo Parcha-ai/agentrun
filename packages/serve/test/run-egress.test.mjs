@@ -23,14 +23,16 @@ const saved = "/agents/writer/runs";
 const input = { content: "Install the packages." };
 const inline = {
   external: { source: "example", kind: "writer", id: "one", version: "1" },
-  definition: { name: "Writer", instructions: "Answer.", skills: [], tools: [] },
+  definition: { name: "Writer", instructions: "Answer.", skills: [], tools: [], computer: { kind: "desktop", provider: "faux-desktop" } },
 };
+/** A computer for the writer (--faux's desktop, which needs no key): egress opens a run's computer, and one with none is refused it. */
+const desk = { computer: { kind: "desktop", provider: "faux-desktop" } };
 const FAKE_DOCKER = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
 const launchOf = async (store, runId) => readLaunchBody((await store.runs.launch(runId)).body);
 
 test("a server token opens one run's egress on either create route, kept on its launch and its read; without it the run keeps the server's list", async (t) => {
   const { api, store } = await serve(t, { runner: false });
-  assert.equal((await api("POST", "/agents", agent("writer"))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("writer", desk))).status, 201);
   for (const [path, extra] of [[saved, {}], ["/runs", inline]]) {
     // Named for a caller or not, a server token is the host.
     for (const headers of [{}, { "AgentRun-Caller": "reader" }]) {
@@ -51,6 +53,13 @@ test("a server token opens one run's egress on either create route, kept on its 
       assert.deepEqual(wrong.body.error.fields.map((one) => [one.field, one.reason]), [["egress", "not_an_option"]]);
     }
   }
+  // An agent whose run has no computer (none resolved) is refused it by name; its plain start is as ever.
+  assert.equal((await api("POST", "/agents", agent("bare"))).status, 201);
+  const bare = await api("POST", "/agents/bare/runs", { input, egress: "open" });
+  assert.equal(bare.status, 422, JSON.stringify(bare.body));
+  assert.deepEqual(bare.body.error.fields.map((one) => [one.field, one.reason]), [["egress", "not_allowed"]]);
+  assert.match(bare.body.error.fields[0].message, /no computer/);
+  assert.equal((await api("POST", "/agents/bare/runs", { input })).status, 202);
   // An agent's definition takes no egress: it is a run's, and the host's.
   assert.equal((await api("POST", "/agents", agent("other", { egress: "open" }))).status, 422);
 });
@@ -64,7 +73,7 @@ test("a console key or session, a workspace member's credential, is refused egre
   const session = client(server.baseUrl, null);
   const made = await session("POST", "/settings/api-keys", { name: "member" }, headers);
   assert.equal(made.status, 201);
-  assert.equal((await server.api("POST", "/agents", agent("writer"))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("writer", desk))).status, 201);
   const before = (await server.api("GET", "/runs")).body.runs.length;
   for (const auth of [headers, { authorization: `Bearer ${made.body.api_key}` }]) {
     for (const [path, extra] of [[saved, {}], ["/runs", inline]]) {
@@ -96,7 +105,7 @@ test("a trigger's run has open egress only when the launch hook's host sends it 
   });
   const server = await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
   api = server.api;
-  assert.equal((await api("POST", "/agents", agent("writer", { max_cost_usd: 0.5 }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("writer", { max_cost_usd: 0.5, ...desk }))).status, 201);
   const target = { kind: "start_run", agent_id: "writer", input: { content: "Say hello." }, max_cost_usd: 0.5 };
   const carried = await api("POST", "/triggers", { name: "carried", source: { kind: "schedule", every_s: 86_400 }, target: { ...target, egress: "open" } });
   assert.equal(carried.status, 422, `a trigger's target is no way to open a run: ${JSON.stringify(carried.body)}`);
@@ -166,18 +175,24 @@ test("a native job and a workflow run take no egress (422 not_allowed): neither 
 });
 
 test("capabilities.features.egress_open is true only where open can be honoured: a list, not none, and a provider set up here that makes open through its proxy", async (t) => {
-  const providers = [{ id: "docker", network: ["none", "open", "allow"] }, { id: "orgo", network: ["none"] }, { id: "browserbase", network: ["open"] }];
-  const viewOf = (...ready) => ({ kinds: [{ providers: providers.map((one) => ({ id: one.id, ready: ready.includes(one.id), runs_refused: null })) }] });
-  const refused = { kinds: [{ providers: [{ id: "docker", ready: true, runs_refused: "this server's runner runs apart, and no relay reaches it" }] }] };
-  for (const [boxAllow, view, want, row] of [
-    [["pypi.org"], viewOf("docker"), true, "a list, and Docker set up"],
-    ["none", viewOf("docker"), false, "AGENTRUN_BOX_ALLOW=none"],
-    [undefined, viewOf("docker"), false, "no setting read"],
-    [["pypi.org"], viewOf(), false, "a list, and no provider set up"],
-    [["pypi.org"], viewOf("orgo"), false, "a list, and only a provider with no open network"],
-    [["pypi.org"], viewOf("browserbase"), false, "a list, and only a vendor whose own network is open with or without the field"],
-    [["pypi.org"], refused, false, "a list, and the one provider that makes open set up but refused every run here"],
-  ]) assert.equal(egressOpenHere(boxAllow, view, providers), want, row);
+  const providers = [{ id: "docker", network: ["none", "open", "allow"] }, { id: "orgo", network: ["none"] }, { id: "browserbase", network: ["open"] }, { id: "local-chrome", network: ["open", "allow"] }];
+  // Each provider ready or not, in the kind it is offered for: a kind's computer under the default list may be open already.
+  const viewOf = (kind, ...ready) => ({ kinds: [{ kind, providers: providers.map((one) => ({ id: one.id, ready: ready.includes(one.id), runs_refused: null })) }] });
+  const refused = { kinds: [{ kind: "sandbox", providers: [{ id: "docker", ready: true, runs_refused: "this server's runner runs apart, and no relay reaches it" }] }] };
+  for (const [boxAllow, set, view, want, row] of [
+    [["pypi.org"], false, viewOf("sandbox", "docker"), true, "the default list, and a Docker sandbox: the field opens it"],
+    [["pypi.org"], true, viewOf("sandbox", "docker"), true, "the operator's list, and a Docker sandbox"],
+    [["pypi.org"], false, viewOf("desktop", "docker"), false, "the default list, and only a Docker desktop: open already"],
+    [["pypi.org"], true, viewOf("desktop", "docker"), true, "the operator's list, and a Docker desktop: the field opens it"],
+    [["pypi.org"], false, viewOf("browser", "local-chrome"), false, "the default list, and only Local Chrome: open already"],
+    [["pypi.org"], true, viewOf("browser", "local-chrome"), true, "the operator's list, and Local Chrome"],
+    ["none", true, viewOf("sandbox", "docker"), false, "AGENTRUN_BOX_ALLOW=none"],
+    [undefined, false, viewOf("sandbox", "docker"), false, "no setting read"],
+    [["pypi.org"], true, viewOf("sandbox"), false, "a list, and no provider set up"],
+    [["pypi.org"], true, viewOf("sandbox", "orgo"), false, "a list, and only a provider with no open network"],
+    [["pypi.org"], true, viewOf("browser", "browserbase"), false, "a list, and only a vendor whose own network is open with or without the field"],
+    [["pypi.org"], true, refused, false, "a list, and the one provider that makes open set up but refused every run here"],
+  ]) assert.equal(egressOpenHere(boxAllow, set, view, providers), want, row);
   // A server: under none it says false; with a list and Docker set up (a fake docker on PATH) it says true.
   const dir = await scratch(t);
   await mkdir(join(dir, "bin"));
@@ -382,6 +397,9 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   // A server token's start that asks open is told so too, never that the pane recorded no open egress.
   const tokenOpen = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
+  // So is one for another CLI: the egress is checked before the CLI, whose read takes a failed read for no pane.
+  const otherCli = await api("POST", "/agents/open-pane/runs", { ...paneBody, pane: "pi", egress: "open" });
+  assert.deepEqual([otherCli.status, otherCli.body.error?.code], [503, "unavailable"], JSON.stringify(otherCli.body));
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
   assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
   assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");
