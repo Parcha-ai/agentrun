@@ -14,7 +14,7 @@ import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
 import { ed25519PublicOf, newEd25519 } from "./hosted/ssh-key.js";
 import { epochOf, EPOCH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
-import type { ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import type { AvailabilityContext, AvailabilityRow, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import { packLabels, unpackLabels } from "./hosted/values.js";
 import { failFor } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
@@ -52,13 +52,31 @@ function model(name: string) {
 	return raw.replace(/_sxm\d*$/, "").replace("rtx_6000", "rtx6000").toUpperCase();
 }
 
+// Discovery shows every GPU row. A launch, including a generic GPU alias
+// or a retry after a capacity race, must still match a declared shape.
+function startable(kind: string | undefined, count: number) {
+	return LAMBDA.gpuShapes.some((s) => s.type === kind && s.count === count);
+}
+
+function freshChoice(req: MachineRequest, now: number) {
+	const hint = req.choice;
+	if (!hint || hint.expires <= now) return;
+	const { row } = hint;
+	const kind = model(row.type);
+	const region = row.regions_with_capacity?.[0];
+	if (row.startable === false || !region || !kind || !req.gpu || !startable(kind, req.gpu.count) || row.gpu?.type !== kind || row.gpu.count !== req.gpu.count ||
+		!(kind === req.gpu.type || (req.gpu.type === "H100" && kind.startsWith("H100-"))) ||
+		(row.cpus ?? 0) < (req.cpus ?? 0) || (row.memory_gb ?? 0) * 1024 < (req.memoryMb ?? 0) || row.usd_per_hour === undefined) return;
+	return { type: row.type, region, arch: arch(kind), usdPerHour: row.usd_per_hour };
+}
+
 /** Inspect one catalog response. A lost race excludes the entire region on the one fresh read. */
 export function capacity(types: Catalog, gpu: GpuSpec, exclude?: string, need?: Pick<MachineRequest, "cpus" | "memoryMb">) {
 	const available: string[] = [];
 	const choices = [];
 	for (const { instance_type: type, regions_with_capacity_available: regions } of Object.values(types)) {
 		const kind = model(type.name);
-		if (!kind || !Number.isSafeInteger(type.price_cents_per_hour) || type.price_cents_per_hour < 0) continue;
+		if (!kind || !startable(kind, type.specs.gpus) || !Number.isSafeInteger(type.price_cents_per_hour) || type.price_cents_per_hour < 0) continue;
 		for (const { name: region } of regions) {
 			if (!region || region === exclude) continue;
 			const { gpus, vcpus, memory_gib } = type.specs;
@@ -234,6 +252,26 @@ class LambdaHost implements MachineHost {
 		return out;
 	}
 
+	async available(ctx: AvailabilityContext): Promise<AvailabilityRow[]> {
+		const { data } = await this.#api<Catalog>("/instance-types", { signal: ctx.signal, timeoutMs: Math.max(1, ctx.deadline - Date.now()) });
+		if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid instance catalog");
+		const rows: AvailabilityRow[] = [];
+		for (const { instance_type: type, regions_with_capacity_available: regions } of Object.values(data)) {
+			const { gpus, vcpus, memory_gib } = type.specs;
+			if (gpus === 0) continue;
+			const kind = model(type.name);
+			if (!Number.isSafeInteger(gpus) || gpus < 1 || !Number.isSafeInteger(type.price_cents_per_hour) || type.price_cents_per_hour < 0 ||
+				!(vcpus > 0 && memory_gib > 0) || !regions.every((r) => typeof r.name === "string" && r.name)) throw new Error("Invalid instance catalog");
+			rows.push({
+				type: type.name, gpu: { type: kind ?? type.name, count: gpus }, ...(kind?.startsWith("H100-") ? { aliases: ["H100"] } : {}),
+				...(startable(kind, gpus) ? {} : { startable: false }),
+				cpus: vcpus, memory_gb: memory_gib, arch: arch(kind ?? type.name), regions_with_capacity: regions.map((r) => r.name),
+				usd_per_hour: type.price_cents_per_hour / 100, billing: LAMBDA.billing,
+			});
+		}
+		return rows;
+	}
+
 	async create(req: MachineRequest, ctx: HostCall) {
 		const refusal = this.check(req)[0];
 		if (refusal) throw new HostError("refused", refusal.message);
@@ -247,7 +285,7 @@ class LambdaHost implements MachineHost {
 		};
 		const gpu = req.gpu!;
 		const read = async () => (await this.#api<Catalog>("/instance-types", left())).data;
-		let choice = capacity(await read(), gpu, undefined, req);
+		let choice = freshChoice(req, this.#now()) ?? capacity(await read(), gpu, undefined, req);
 		const { registrations } = this.#slots;
 		const { secrets } = this.#options;
 		let registration = registrations.get(secrets);
@@ -278,7 +316,7 @@ class LambdaHost implements MachineHost {
 			catch (again) {
 				if (!(again instanceof HostError) || again.message !== lost) throw again;
 				const others = Object.values(types).flatMap(({ instance_type: t, regions_with_capacity_available: regions }) =>
-					regions.filter((r) => r.name !== previous && r.name !== choice.region || model(t.name) !== model(choice.type))
+					regions.filter((r) => startable(model(t.name), t.specs.gpus) && ((r.name !== previous && r.name !== choice.region) || model(t.name) !== model(choice.type)))
 						.map((r) => `${t.specs.gpus}x ${model(t.name)} in ${r.name}`));
 				throw new HostError("refused", `Lambda capacity changed for ${gpu.count}x ${gpu.type}. Other capacity: ${others.join(", ") || "none"}.`);
 			}
@@ -419,6 +457,30 @@ class LambdaHost implements MachineHost {
 				req.pipe(upstream);
 			}).catch(fail);
 		});
+		// Upgrades bypass the HTTP request handler. Authenticate before opening
+		// a channel, then leave the handshake and frames to the guest server.
+		server.on("upgrade", (req, socket, head) => {
+			socket.on("error", () => socket.destroy());
+			const refuse = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+			if (req.headers[auth.header] !== auth.value) return refuse("403 Forbidden");
+			if (req.method !== "GET" || req.headers.upgrade?.toLowerCase() !== "websocket") return refuse("400 Bad Request");
+			const stop = new AbortController();
+			socket.once("close", () => stop.abort());
+			this.#ssh.forward(id, port, { timeoutMs: ctx.timeoutMs, signal: stop.signal }).then((channel) => {
+				if (socket.destroyed) return channel.destroy();
+				socket.once("close", () => channel.destroy());
+				channel.on("error", () => socket.destroy());
+				channel.once("close", () => socket.destroy());
+				const lines = [`GET ${req.url} HTTP/${req.httpVersion}`];
+				for (let i = 0; i < req.rawHeaders.length; i += 2) {
+					const name = req.rawHeaders[i]!;
+					if (name.toLowerCase() !== auth.header) lines.push(`${name}: ${req.rawHeaders[i + 1]}`);
+				}
+				channel.write(lines.join("\r\n") + "\r\n\r\n", "latin1");
+				if (head.length) channel.write(head);
+				socket.pipe(channel).pipe(socket);
+			}, () => { if (!socket.destroyed) refuse("502 Bad Gateway"); });
+		});
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
 		const at = server.address();
@@ -450,6 +512,8 @@ export class LambdaProvider extends HostedProvider {
 		};
 		this.#arm = new HostedProvider(arm, options);
 	}
+
+	available(ctx: AvailabilityContext) { return this.machines.available(ctx); }
 
 	hostFor(gpu?: GpuSpec) { return gpu && arch(gpu.type) === "arm64" ? this.#arm.host : this.host; }
 

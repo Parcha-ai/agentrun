@@ -1394,6 +1394,12 @@ export const COMMANDS = [
         "description": ""
       },
       {
+        "name": "live",
+        "type": "boolean",
+        "required": false,
+        "description": "Read current vendor capacity where supported. This reserves nothing."
+      },
+      {
         "name": "gpu_type",
         "type": "string",
         "required": false,

@@ -95,6 +95,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */
 	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
 	readonly billing?: string;
+	/** Scope of a vendor capacity read, or the strongest non-stock evidence. */
+	readonly availability?: "gpu" | "machine" | "quota" | "catalog";
 	/** Minimum start window for a slow boot, still bounded by the caller's cap. */
 	readonly startMs?: number;
 	/**

@@ -67,9 +67,9 @@ export function traceClaim(t, computer = sandbox) {
     check: () => [],
     prepareImage: async () => ok("prepared"),
     list: async () => (mark("list"), ok([])),
-    async create(spec, { requestId }) {
+    async create(spec, { requestId, choice }) {
       mark("create", requestId);
-      const refusal = await hooks.create?.(spec);
+      const refusal = await hooks.create?.(spec, choice);
       if (refusal) return refusal;
       const id = `c${++made}`;
       return ok({ id, name: id });

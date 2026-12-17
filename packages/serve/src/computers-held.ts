@@ -80,6 +80,7 @@ import { type Dispatch, HELD_SOURCE } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
+import { type Availability, type CapacityProvider, capacityFit, capacityResolver, saveChoice, sweepChoices } from "./computer-availability.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
 import { type NetworkPolicy, networkPolicy } from "./computer-network.js";
@@ -106,6 +107,8 @@ export interface ComputersDeps {
   readonly boxAllow?: "none" | readonly string[];
   readonly explicitNetwork?: boolean;
   readonly launchNetwork?: (runId: string) => Promise<NetworkPolicy | undefined>;
+  readonly capacityProvider?: CapacityProvider;
+  readonly capacityDeadline?: number;
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly ready: (setting: { readonly kind: string; readonly provider: string }) => Promise<{ readonly ok: true } | { readonly refused: string }>;
   readonly table: readonly RouteRow[];
@@ -279,12 +282,14 @@ const sizeNeeds = (size: unknown, cpus: unknown, memoryGb: unknown): Pick<Needs,
 const sortedVolumes = (volumes: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(volumes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 /** What GET /computers/providers asks: its query, checked (422 by parameter). No kind: each held kind. */
-export function providersAsk(query: URLSearchParams): { kinds: readonly string[]; single: boolean; prefer: Prefer; region?: string; needs: Needs } {
+export function providersAsk(query: URLSearchParams): { live?: true; kinds: readonly string[]; single: boolean; prefer: Prefer; region?: string; needs: Needs } {
   const get = (name: string): string | undefined => query.get(name) ?? undefined;
+  const live = get("live");
   const [kind, prefer, region, image, isolation, gpuType, gpuCount, size, cpusParam, memoryParam, volumes] = ["kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"].map(get);
   const count = gpuCount === undefined ? undefined : /^[1-9][0-9]{0,5}$/.test(gpuCount) ? Number(gpuCount) : Number.NaN;
   const [cpus, memoryGb] = [numberParam(cpusParam), numberParam(memoryParam)];
   const issues = [
+    choiceIssue("live", live, ["true", "false"]),
     kind === undefined ? undefined : kindIssue("kind", kind),
     choiceIssue("prefer", prefer, PREFERS),
     textIssue("region", region),
@@ -297,7 +302,7 @@ export function providersAsk(query: URLSearchParams): { kinds: readonly string[]
   ].filter((one): one is InputIssue => one !== undefined);
   if (issues.length) throw invalid(issues);
   const needs: Needs = { ...(gpuType !== undefined && count !== undefined ? { gpu: { type: gpuType, count } } : {}), ...(image === undefined ? {} : { image }), ...(isolation === undefined ? {} : { isolation: isolation as Needs["isolation"] }), ...sizeNeeds(size, cpus, memoryGb), ...(volumes === undefined ? {} : { volumes: {} }) };
-  return { kinds: kind ? [kind] : HELD_KINDS, single: kind !== undefined, prefer: (prefer ?? "fast") as Prefer, ...(region === undefined ? {} : { region }), needs };
+  return { ...(live === "true" ? { live: true as const } : {}), kinds: kind ? [kind] : HELD_KINDS, single: kind !== undefined, prefer: (prefer ?? "fast") as Prefer, ...(region === undefined ? {} : { region }), needs };
 }
 
 /** The fields POST /computers/held takes, and its `needs` takes. */
@@ -771,7 +776,11 @@ function attemptOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs
   };
 }
 
-type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
+function canAttempt(entry: ProviderEntry, kind: string, variants: Needs[]): boolean {
+  return variants.some((needs) => !("reason" in attemptOf(entry, kind as ComputerSettingKind, needs)));
+}
+
+type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string; availability?: Availability }[] };
 
 /** The router's answer for each of `kinds`: a provider is ready when Settings → Computers (GET /v2/computers, in process)
  *  lists it, no run here is refused it (its runs_refused), and a computer of it held with no agent can be had here now
@@ -779,7 +788,8 @@ type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason
  *  unlike an agent's run, whose `ready` the view says), else its reason is why it is skipped. Only the providers of the
  *  server's registry are ranked: a person's own paired computer is no provider to route to; and of them, only those
  *  whose configuration gives `needs`. The view's refusal, when it refuses, is passed on. */
-async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly string[], prefer: Prefer, region: string | undefined, needs: Needs, variants: Needs[] = [needs]): Promise<Routed[]> {
+async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly string[], prefer: Prefer, region: string | undefined, needs: Needs, variants: Needs[] = [needs], live: boolean | "ordered" = false): Promise<Routed[]> {
+  const resolve = live ? capacityResolver(deps.capacityProvider, needs, deps.capacityDeadline) : undefined;
   const answer = await call({ method: "GET", path: "/computers" });
   if (answer.status >= 400) throw passed(answer);
   const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; runs_refused?: string | null }[] }[] };
@@ -797,15 +807,28 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
       return [one.id, "refused" in said ? said.refused : undefined];
     })));
     const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
+    const evidence = new Map<string, Availability>();
+    if (resolve) await Promise.all(providers.map(async (entry) => {
+      if (ready(entry.id) || (live === "ordered" && !canAttempt(entry, kind, variants))) return;
+      evidence.set(entry.id, await resolve(entry));
+    }));
+    const observation = (id: string) => evidence.has(id) ? { availability: evidence.get(id)! } : {};
     // Read readiness once. A start with alternatives ranks providers inside each GPU preference.
     return variants.map((needs) => {
-      const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
+      const livePrices = new Map<string, number>();
+      const skipped = new Map<string, string>();
+      if (resolve) for (const entry of providers) {
+        const { row, reason } = capacityFit(entry, evidence.get(entry.id), needs);
+        if (row?.usd_per_hour !== undefined) livePrices.set(entry.id, row.usd_per_hour);
+        if (reason) skipped.set(entry.id, reason);
+      }
+      const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready: (id) => ready(id) ?? skipped.get(id) }, deps.table, { maxAgeDays: MAX_AGE_DAYS, livePrices });
       const offers = (pick: RoutePick): Json => {
         const entry = providers.find((one) => one.id === pick.provider);
         const network = networkPolicy(kind, entry, deps.boxAllow, deps.explicitNetwork === true);
-        return { ...offersOf(entry, kind as ComputerSettingKind, needs), network, size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
+        return { ...observation(pick.provider), ...offersOf(entry, kind as ComputerSettingKind, needs), network, size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
       };
-      return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
+      return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason, ...observation(provider) })) };
     });
   }))).flat();
 }
@@ -813,7 +836,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
 /** GET /computers/providers: with a kind, {kind, picks, skipped}; without, {kinds: [...]}, one for each held kind. */
 async function providersAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
   const ask = providersAsk(query);
-  const routed = await routeOf(call, deps, ask.kinds, ask.prefer, ask.region, ask.needs);
+  const routed = await routeOf(call, deps, ask.kinds, ask.prefer, ask.region, ask.needs, [ask.needs], ask.live);
   return { status: 200, body: ask.single ? (routed[0] as unknown as Json) : { kinds: routed as unknown as Json[] } };
 }
 
@@ -1166,6 +1189,7 @@ async function sweepWalks(deps: ComputersDeps): Promise<void> {
   const now = Date.now();
   // A run gone or over; a read refused another way says nothing of the run: kept for the next sweep.
   const gone = async (runId: string): Promise<boolean> => (await deps.runOver(runId).catch(() => false)) !== false;
+  await sweepChoices(deps.walks, now);
   const rows = await deps.walks.all({ prefix: WALK_PREFIX });
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
   // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
@@ -1509,22 +1533,23 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   if (ask.order) gpuPlanLabel(ask.order, []);
   const variants = ask.order ? ask.order.map((gpu) => ({ ...ask.needs, gpu })) : [ask.needs];
   const distinct = variants.filter((one, i) => variants.findIndex((other) => sameGpu(other.gpu, one.gpu)) === i);
-  const candidates: { provider: string; why: Json | "named" | "volumes"; needs: Needs }[] = [];
+  const candidates: { provider: string; why: Json | "named" | "volumes"; needs: Needs; availability?: Availability }[] = [];
   const requested = distinct.map(needsWords).join(" or");
   if (named === "auto") {
-    const ranked = await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs, distinct);
+    const ranked = await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs, distinct, ask.order ? "ordered" : false);
     for (const [i, route] of ranked.entries()) {
       for (const pick of route.picks.slice(0, MAX_TRIES)) {
         // Once a volume has a home no fallback may mount that name on another provider.
         if (ask.needs.volumes && candidates.length && candidates[0]!.provider !== pick.provider) continue;
-        candidates.push({ provider: String(pick.provider), why: pick, needs: distinct[i]! });
+        candidates.push({ provider: String(pick.provider), why: pick, needs: distinct[i]!, ...(pick.availability ? { availability: pick.availability as Availability } : {}) });
         if (ask.needs.volumes) break;
       }
     }
     if (!candidates.length) {
       const skipped = ranked.flatMap((route) => route.skipped);
       const message = skipped.some((one) => one.reason === PHONE_IN_USE) ? PHONE_IN_USE : `no provider can give a ${ask.kind} computer${requested} here`;
-      throw new ApiError("computer_unavailable", message, { details: { skipped } });
+      const reasons = [...new Set(skipped.filter((s) => s.availability?.source === "vendor").map((s) => s.reason))];
+      throw new ApiError("computer_unavailable", [message, ...reasons].join(". "), { details: { skipped } });
     }
   } else {
     // Named: check the offer, a known session limit and the same workspace readiness as discovery. In a workspace
@@ -1533,19 +1558,26 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     const entry = (await deps.providers()).find((one) => one.id === named);
     if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const refusals: string[] = [];
-    for (const needs of distinct) {
-      const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, needs);
-      if (offered && "reason" in offered) refusals.push(offered.reason);
-      else candidates.push({ provider: named, why: home === undefined ? "named" : "volumes", needs });
-    }
-    if (!candidates.length) {
-      const reason = refusals.join(". ");
-      throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${requested}: ${reason}`, { details: { provider: named, reason } });
-    }
-    if (workspaceNow() !== undefined || entry?.ledger?.sessionLimitEnv) {
+    const resolve = ask.order && entry ? capacityResolver(deps.capacityProvider, ask.needs, deps.capacityDeadline) : undefined;
+    if (workspaceNow() !== undefined || entry?.ledger?.sessionLimitEnv || resolve) {
       const ready = await deps.ready({ kind: ask.kind, provider: named });
       if ("refused" in ready && ready.refused === PHONE_IN_USE) throw new ApiError("computer_unavailable", ready.refused, { details: { provider: named, reason: "capacity" } });
       if ("refused" in ready && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", ready.refused)]);
+      if ("refused" in ready && resolve) throw new ApiError("computer_unavailable", ready.refused);
+    }
+    const availability = entry && resolve && canAttempt(entry, ask.kind, distinct) ? await resolve(entry) : undefined;
+    for (const needs of distinct) {
+      const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, needs);
+      if (offered && "reason" in offered) refusals.push(offered.reason);
+      else {
+        const reason = entry && capacityFit(entry, availability, needs).reason;
+        if (reason) refusals.push(reason);
+        else candidates.push({ provider: named, why: home === undefined ? "named" : "volumes", needs, ...(availability ? { availability } : {}) });
+      }
+    }
+    if (!candidates.length) {
+      const reason = [...new Set(refusals)].join(". ");
+      throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${requested}: ${reason}`, { details: { provider: named, reason } });
     }
   }
   const first = uuidv7();
@@ -1563,7 +1595,8 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   };
   // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
   // A named provider this server has none of starts what was asked, and its run refuses it in its words.
-  const entry = (await deps.providers()).find((one) => one.id === plan[0]);
+  const registry = await deps.providers();
+  const entry = registry.find((one) => one.id === plan[0]);
   const initial = candidates[0]!.needs;
   const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, initial) : undefined;
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
@@ -1573,6 +1606,12 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // The volumes reserved for this start (keepVolumes' marks, by its first run's id), then its first create: whatever
     // fails, every mark it put is cleared (settleVolumes takes off its own alone), one that stopped part way included.
     if (ask.needs.volumes !== undefined) await keepVolumes(deps, owner, ask.needs.volumes, candidates[0]!.provider, first, deps.now().getTime());
+    if (ask.order) await Promise.all(candidates.map(async ({ provider, needs, availability }, index) => {
+      const selected = registry.find((one) => one.id === provider);
+      if (!availability || !selected?.gpuShapes) return;
+      const { row } = capacityFit(selected, availability, needs);
+      if (row) await saveChoice(deps.walks, attemptId(first, index), provider, row, availability.read_at);
+    }));
     created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   } finally {
     // Its run made (or not): it mounts the volumes from now on as a computer not ended, which a delete reads.

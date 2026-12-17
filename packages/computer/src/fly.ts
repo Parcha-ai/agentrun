@@ -18,7 +18,7 @@ import { orThrow } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import type { ComputerSpec, Refusal } from "./provider.js";
+import type { AvailabilityContext, AvailabilityRow, ComputerSpec, Refusal } from "./provider.js";
 import { ok, type Result } from "./result.js";
 
 /** One machine as the Machines API answers it (M, "Machine properties"; fly-go Machine), as far as this host reads it. */
@@ -278,6 +278,7 @@ export const conformance = () => import("./conformance/fly.js");
  * whose X server and window manager start through computerd over the socket the machine dialed.
  */
 export class FlyProvider extends HostedProvider {
+	readonly available: (context: AvailabilityContext) => Promise<AvailabilityRow[]>;
 	/**
 	 * The provider contract's prepareImage (its descriptor declares it): the box image the release publishes, by its
 	 * public registry tag (box-image.ts). No call: Fly pulls config.image at each create.
@@ -292,5 +293,23 @@ export class FlyProvider extends HostedProvider {
 		if (typeof app !== "string" || !APP.test(app)) throw new Error(`options.app is the name of the Fly app its machines live in (lowercase letters, digits and hyphens), not ${JSON.stringify(app)}`);
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
 		super(new FlyHost({ apiToken, app, fetch: fetcher }), { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
+		// https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843
+		this.available = async ({ signal, cpus, memoryGb, size }) => {
+			const defaultSize = cpus === undefined && memoryGb === undefined && size === undefined;
+			const shape = FLY.sizes.sandbox.types.find((s) => (!size || s.name === size) &&
+				s.cpus >= (cpus ?? (defaultSize ? DEFAULT_CPUS : 0)) && s.memoryGb >= (memoryGb ?? 0));
+			if (!shape) throw new Error("No matching machine size");
+			const type = `shared-cpu-${shape.cpus}x`;
+			const response = await fetcher(`${API_URL}/v1/platform/regions?size=${type}`, {
+				method: "GET", headers: { Authorization: `Bearer ${apiToken}` }, redirect: "error", signal,
+			});
+			if (!response.ok) throw new Error("Machine capacity check failed");
+			const { Regions }: { Regions: { code: string; capacity: number }[] } = await response.json();
+			if (!Regions.every((r) => typeof r.code === "string" && r.code && Number.isFinite(r.capacity))) throw new Error("Invalid regional capacity");
+			return [{
+				type, cpus: shape.cpus, memory_gb: shape.memoryGb, arch: "amd64",
+				regions_with_capacity: Regions.filter((r) => r.capacity > 0).map((r) => r.code),
+			}];
+		};
 	}
 }

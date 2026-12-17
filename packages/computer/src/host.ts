@@ -10,7 +10,7 @@
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
 import type { ImageSpec } from "./image-spec.js";
-import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import type { BulkRecoveryFilter, CapacityChoice, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -294,6 +294,7 @@ export interface HostCall {
  * its image's refuses it in its own check.
  */
 export interface MachineRequest {
+	choice?: CapacityChoice;
 	/** computer-<12 hex digits>, from the create's request id: the vendor's native name, or a label it lists by. */
 	name: string;
 	/** The image or template, as the spec names it (host.check holds it to the vendor's rule). */

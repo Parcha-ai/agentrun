@@ -432,6 +432,7 @@ Route: `GET /computers/providers`.
 - `--region STRING` (string): Where the caller is: rows measured there rank first.
 - `--image STRING` (string): An image the computer starts from: only providers that may start it are picked (a pick's `images`).
 - `--isolation container|gvisor|microvm|vm|machine` (string, one of these)
+- `--live` (boolean): Read current vendor capacity where supported. This reserves nothing.
 - `--gpu-type STRING` (string): With gpu_count: a GPU type a provider declares.
 - `--gpu-count INTEGER` (integer): With gpu_type: how many.
 - `--size STRING` (string): A sandbox's size by name: only providers that have one of that name are picked.

@@ -31,6 +31,7 @@ export const LAMBDA_SHAPES = [
 
 export const LAMBDA = defineProvider({
 	id: "lambda",
+	availability: "gpu",
 	label: "Lambda Cloud",
 	keys: [{ name: "LAMBDA_API_KEY", option: "apiKey", required: true }],
 	secrets: { option: "secrets" },

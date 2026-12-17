@@ -958,7 +958,7 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				try {
-					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
 				}
@@ -1025,7 +1025,7 @@ export class HostedProvider implements ComputerProvider {
 	 * On a host whose names are unique (HostFacts.uniqueNames) the first try lists nothing: the vendor's refusal of a
 	 * name it holds is the check, and this runs again with taken, which lists.
 	 */
-	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark, choice?: CreateContext["choice"]): Promise<Result<CreatedComputer>> {
 		const unique = this.host.facts.uniqueNames === true;
 		let at = performance.now();
 		if (unique && taken === undefined) {
@@ -1050,7 +1050,7 @@ export class HostedProvider implements ComputerProvider {
 			if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
 			if (taken) return taken;
 		}
-		const launched = await this.#launch(spec, name, signal, mark);
+		const launched = await this.#launch(spec, name, signal, mark, choice);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
 		if (this.#beside(spec)) return this.#createBeside(spec, name, ref, made, signal, mark);
@@ -1343,7 +1343,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** Everything create does up to the vendor's answer: the daemon read, the machine made, by its request. */
-	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
+	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark, choice?: CreateContext["choice"]): Promise<Result<{ ref: ComputerRef; made: Made }>> {
 		const at = performance.now();
 		let read: DaemonRead;
 		try {
@@ -1404,6 +1404,7 @@ export class HostedProvider implements ComputerProvider {
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		const request: MachineRequest = {
+			...(choice ? { choice } : {}),
 			name,
 			image: image ?? spec.image,
 			labels: stored.labels,
