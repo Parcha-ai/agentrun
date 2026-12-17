@@ -5,11 +5,29 @@ import {
   planWrappedCard,
   validateWrappedPersonaFit,
 } from "../dist/wall/index.js";
-import { deriveWrappedSummary } from "../dist/index.js";
+import { deriveWrappedSummary, WRAPPED_WORK_STYLE_COPY, wrappedWorkStyleName } from "../dist/index.js";
 
 const persona = {
   personaName: "The Graveyard Double Agent.",
   personaTagline: "Sleep is a suggestion.\nLoyal to no harness.",
+};
+
+const sharePayload = {
+  schema: "wrapped-share/1",
+  year: 2026,
+  variant: "type_led",
+  work_style: {
+    shift: { id: "night", basis: { kind: "hour_band_share", requests: 62, denominator: 100 } },
+    role: { id: "multi_harness", basis: { kind: "balanced_harnesses", harnesses: 2, qualifying_sessions: 20 } },
+  },
+  stats: {
+    active_days: 17,
+    qualifying_sessions: 20,
+    harness_mix: [
+      { harness: "codex", qualifying_sessions: 12, denominator: 20 },
+      { harness: "claude-code", qualifying_sessions: 8, denominator: 20 },
+    ],
+  },
 };
 
 test("the persona card fits four marquee lines and omits the removed credit", () => {
@@ -44,6 +62,28 @@ test("the persona validator rejects copy that cannot fit the approved marquee", 
   ]);
 });
 
+test("the persona validator rejects dashes colons and emoji before drawing", () => {
+  const result = validateWrappedPersonaFit({
+    personaName: "The Night-Shift Agent.",
+    personaTagline: "Ships fast: always. 🚀",
+  });
+  assert.deepEqual(result.reasons, ["persona_name_invalid_characters", "persona_tagline_invalid_characters"]);
+});
+
+test("every contract persona combination fits the approved marquee and two-line tagline", () => {
+  for (const [shiftId, shift] of Object.entries(WRAPPED_WORK_STYLE_COPY.shifts)) {
+    for (const [roleId, role] of Object.entries(WRAPPED_WORK_STYLE_COPY.roles)) {
+      const fit = validateWrappedPersonaFit({
+        personaName: `${wrappedWorkStyleName(shiftId, roleId)}.`,
+        personaTagline: `${shift.tagline}\n${role.tagline}`,
+      });
+      assert.equal(fit.fits, true, `${shiftId} ${roleId}: ${fit.reasons.join(", ")}`);
+      assert.equal(fit.nameLines.length <= 4, true);
+      assert.equal(fit.taglineLines.length, 2);
+    }
+  }
+});
+
 test("all direct story card inputs plan fixed portrait output without turning null into zero", () => {
   const ready = [
     planWrappedCard({ cardId: "01", format: "portrait", data: { year: 2026 } }),
@@ -76,18 +116,45 @@ test("the summary adapter names data that the current private contract does not 
     requests: 80,
     tokens: null,
     days: [
-      { day: "2026-01-03", requests: 40 },
-      { day: "2026-01-05", requests: 40 },
+      { day: "2026-01-03", requests: 16 },
+      { day: "2026-01-04", requests: 16 },
+      { day: "2026-01-05", requests: 16 },
+      { day: "2026-01-06", requests: 16 },
+      { day: "2026-01-07", requests: 16 },
     ],
     months: [],
-    harnesses: [{ harness: "codex", qualifying_sessions: 20 }],
+    harnesses: [
+      { harness: "codex", qualifying_sessions: 10 },
+      { harness: "claude-code", qualifying_sessions: 10 },
+    ],
     sources: [],
+    requests_by_local_hour: Array.from({ length: 24 }, (_, hour) => hour === 23 ? 80 : 0),
+    requests_by_local_weekday: [40, 40, 0, 0, 0, 0, 0],
+    untimed_requests: 0,
+    total_prompts: 80,
+    session_prompt_buckets: null,
+    session_active_minute_buckets: null,
   });
   const cards = adaptWrappedSummaryToStoryCards(summary);
   assert.equal(cards["01"].status, "ready");
-  assert.deepEqual(cards["02"], { status: "skipped", cardId: "02", reason: "missing_fields", fields: ["timeline.dailyActivity"] });
-  assert.deepEqual(cards["05"], { status: "skipped", cardId: "05", reason: "missing_fields", fields: ["timeline.peakHour", "timeline.hourlyHeatmap"] });
-  assert.deepEqual(cards["07"], { status: "skipped", cardId: "07", reason: "missing_fields", fields: ["work_style.shift.id", "work_style.role.id", "work_style.copy"] });
+  assert.deepEqual(cards["02"], {
+    status: "ready",
+    cardId: "02",
+    options: { cardId: "02", format: "portrait", data: { year: 2026, prompts: 80, weekendActivity: true } },
+  });
+  assert.deepEqual(cards["05"], { status: "skipped", cardId: "05", reason: "missing_fields", fields: ["metrics.requests_by_local_hour"] });
+  assert.deepEqual(cards["07"], {
+    status: "ready",
+    cardId: "07",
+    options: {
+      cardId: "07",
+      format: "portrait",
+      data: {
+        personaName: "The Graveyard Double Agent.",
+        personaTagline: "Worked while the world slept.\nSwitched toolkits with ease.",
+      },
+    },
+  });
   assert.deepEqual(cards["09"], { status: "skipped", cardId: "09", reason: "missing_fields", fields: ["timeline.dailyActivity"] });
 });
 
@@ -95,4 +162,35 @@ test("low-data cards skip instead of drawing a false zero or losing the orange c
   assert.equal(planWrappedCard({ cardId: "02", format: "portrait", data: { year: 2026, prompts: 0, weekendActivity: false } }).reason, "no_activity");
   assert.equal(planWrappedCard({ cardId: "05", format: "portrait", data: { peakHour: 0, hourlyHeatmap: Array(24).fill(0) } }).reason, "no_activity");
   assert.equal(planWrappedCard({ cardId: "09", format: "portrait", data: { year: 2026, activeDays: [] } }).reason, "no_activity");
+});
+
+test("share plans use only the public payload and support both variants and formats", () => {
+  const typePlan = planWrappedCard({ cardId: "share", format: "portrait", data: sharePayload });
+  const statsPlan = planWrappedCard({ cardId: "share", format: "square", data: { ...sharePayload, variant: "stats_led" } });
+  assert.equal(typePlan.status, "ready");
+  assert.equal(statsPlan.status, "ready");
+  assert.deepEqual([typePlan.width, typePlan.height], [1080, 1920]);
+  assert.deepEqual([statsPlan.width, statsPlan.height], [1080, 1080]);
+  for (const plan of [typePlan, statsPlan]) {
+    assert.equal(plan.renderedText.includes("The Graveyard Double Agent."), true);
+    assert.equal(plan.renderedText.includes("62% of timed requests landed after dark."), true);
+    assert.equal(plan.renderedText.includes("17 active days"), true);
+    assert.equal(plan.renderedText.includes("20 sessions"), true);
+    assert.equal(plan.renderedText.includes("agentrun.ai"), true);
+    for (const unsafe of ["username-secret", "cost-secret", "project-secret", "/private/path", "timestamp-secret"]) {
+      assert.equal(plan.renderedText.join(" ").includes(unsafe), false);
+    }
+  }
+
+  const withUnsafeExtras = {
+    ...sharePayload,
+    username: "username-secret",
+    cost: "cost-secret",
+    project: "project-secret",
+    path: "/private/path",
+    timestamp: "timestamp-secret",
+  };
+  const extraPlan = planWrappedCard({ cardId: "share", format: "portrait", data: withUnsafeExtras });
+  assert.equal(extraPlan.status, "ready");
+  assert.equal(extraPlan.renderedText.join(" ").includes("secret"), false);
 });

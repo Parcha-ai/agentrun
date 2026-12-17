@@ -1,4 +1,5 @@
-import type { WrappedSharePayload, WrappedSummary } from "../index.js";
+import { WRAPPED_WORK_STYLE_COPY, wrappedWorkStyleName } from "../index.js";
+import type { WrappedRoleId, WrappedSharePayload, WrappedShiftId, WrappedSummary } from "../index.js";
 
 export type WrappedStoryCardId = "01" | "02" | "05" | "07" | "09";
 export type WrappedCardId = WrappedStoryCardId | "share";
@@ -33,9 +34,11 @@ export type WrappedPersonaFit = {
     | "persona_name_must_start_with_the"
     | "persona_name_too_many_words"
     | "persona_name_word_too_long"
+    | "persona_name_invalid_characters"
     | "persona_tagline_required"
     | "persona_tagline_too_many_lines"
     | "persona_tagline_line_too_long"
+    | "persona_tagline_invalid_characters"
   >;
 };
 
@@ -67,6 +70,7 @@ export type WrappedStoryCardAdaptation =
 export type WrappedStoryCardAdaptations = Record<WrappedStoryCardId, WrappedStoryCardAdaptation>;
 
 const PORTRAIT = { width: 1080, height: 1920 } as const;
+const SQUARE = { width: 1080, height: 1080 } as const;
 const MAX_PERSONA_WORDS = 4;
 const MAX_PERSONA_WORD_LENGTH = 11;
 const MAX_TAGLINE_LINES = 2;
@@ -79,6 +83,44 @@ function normalizedPersonaName(value: string): string {
   return name && !/[.!?]$/.test(name) ? `${name}.` : name;
 }
 
+function workStylePersona(shift: WrappedShiftId, role: WrappedRoleId): WrappedPersonaCardData {
+  return {
+    personaName: `${wrappedWorkStyleName(shift, role)}.`,
+    personaTagline: `${WRAPPED_WORK_STYLE_COPY.shifts[shift].tagline}\n${WRAPPED_WORK_STYLE_COPY.roles[role].tagline}`,
+  };
+}
+
+function percent(value: number, denominator: number): number {
+  return denominator > 0 ? Math.round(100 * value / denominator) : 0;
+}
+
+function shareBasisFact(payload: WrappedSharePayload): string {
+  const { id, basis } = payload.work_style.shift;
+  if (basis.kind === "hour_band_share") {
+    const when = id === "night" ? "after dark" : id === "early" ? "before the day began" : "in the featured hours";
+    return `${percent(basis.requests, basis.denominator)}% of timed requests landed ${when}.`;
+  }
+  if (basis.kind === "weekend_share") return `${percent(basis.requests, basis.denominator)}% of timed requests landed on weekends.`;
+  if (basis.kind === "request_concentration") return `${percent(basis.requests, basis.denominator)}% of requests landed on the busiest days.`;
+  if (basis.kind === "active_weeks") return `Active in ${formatCount(basis.active_weeks)} of ${formatCount(basis.calendar_weeks)} weeks.`;
+  return `${formatCount(basis.active_days)} active days across ${formatCount(basis.qualifying_sessions)} sessions.`;
+}
+
+function displayHarness(value: string): string {
+  const safe = value.replace(/[-_]+/g, " ").replace(/[^A-Za-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+  return (safe || "Other").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function shareStats(payload: WrappedSharePayload): string[] {
+  const stats = payload.stats;
+  if (!stats) return [];
+  const lines: string[] = [];
+  if (stats.active_days !== undefined) lines.push(`${formatCount(stats.active_days)} active days`);
+  if (stats.qualifying_sessions !== undefined) lines.push(`${formatCount(stats.qualifying_sessions)} sessions`);
+  for (const entry of stats.harness_mix?.slice(0, 3) ?? []) lines.push(`${displayHarness(entry.harness)} ${percent(entry.qualifying_sessions, entry.denominator)}%`);
+  return lines;
+}
+
 /** Check the approved copy limits before a persona reaches the marquee. */
 export function validateWrappedPersonaFit(data: WrappedPersonaCardData): WrappedPersonaFit {
   const name = normalizedPersonaName(data.personaName);
@@ -89,9 +131,11 @@ export function validateWrappedPersonaFit(data: WrappedPersonaCardData): Wrapped
   if (words.length && words[0]?.toLowerCase() !== "the") reasons.push("persona_name_must_start_with_the");
   if (words.length > MAX_PERSONA_WORDS) reasons.push("persona_name_too_many_words");
   if (words.some((word) => word.replace(/[.!?]$/, "").length > MAX_PERSONA_WORD_LENGTH)) reasons.push("persona_name_word_too_long");
+  if (name && !/^[A-Za-z0-9 ',.!?]+$/.test(name)) reasons.push("persona_name_invalid_characters");
   if (!taglineLines.length) reasons.push("persona_tagline_required");
   if (taglineLines.length > MAX_TAGLINE_LINES) reasons.push("persona_tagline_too_many_lines");
   if (taglineLines.some((line) => line.length > MAX_TAGLINE_LINE_LENGTH)) reasons.push("persona_tagline_line_too_long");
+  if (taglineLines.some((line) => !/^[A-Za-z0-9 ',.!?]+$/.test(line))) reasons.push("persona_tagline_invalid_characters");
   return { fits: reasons.length === 0, nameLines: words, taglineLines, reasons };
 }
 
@@ -99,6 +143,20 @@ export function validateWrappedPersonaFit(data: WrappedPersonaCardData): Wrapped
 export function planWrappedCard<I extends WrappedCardId>(options: WrappedCardRenderOptions<I>): WrappedCardPlan {
   if (options.cardId !== "share" && options.format !== "portrait") {
     return { status: "skipped", cardId: options.cardId, format: options.format, reason: "unsupported_format", details: ["story cards use portrait"] };
+  }
+  if (options.cardId === "share") {
+    const data = options.data as WrappedSharePayload;
+    if (data.variant !== "type_led" && data.variant !== "stats_led") return { status: "skipped", cardId: options.cardId, format: options.format, reason: "invalid_data", details: ["variant"] };
+    const persona = workStylePersona(data.work_style.shift.id, data.work_style.role.id);
+    const fit = validateWrappedPersonaFit(persona);
+    if (!fit.fits) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "copy_does_not_fit", details: fit.reasons };
+    return {
+      status: "ready",
+      cardId: options.cardId,
+      format: options.format,
+      ...(options.format === "square" ? SQUARE : PORTRAIT),
+      renderedText: [`Unwrapped ${data.year}`, normalizedPersonaName(persona.personaName), ...fit.taglineLines, shareBasisFact(data), ...shareStats(data), "agentrun.ai"],
+    };
   }
   if (options.cardId === "07") {
     const data = options.data as WrappedPersonaCardData;
@@ -153,11 +211,19 @@ const missing = (cardId: WrappedStoryCardId, fields: string[]): WrappedStoryCard
 
 /** Map the private summary to story-card inputs without filling absent facts with zero. */
 export function adaptWrappedSummaryToStoryCards(summary: WrappedSummary): WrappedStoryCardAdaptations {
+  const requests = summary.metrics.requests.value;
+  const weekendRequests = summary.work_style.shift.basis.weekend_requests;
+  const shift = summary.work_style.shift.id;
+  const role = summary.work_style.role.id;
   return {
     "01": { status: "ready", cardId: "01", options: { cardId: "01", format: "portrait", data: { year: summary.year } } },
-    "02": missing("02", ["timeline.dailyActivity"]),
-    "05": missing("05", ["timeline.peakHour", "timeline.hourlyHeatmap"]),
-    "07": missing("07", ["work_style.shift.id", "work_style.role.id", "work_style.copy"]),
+    "02": requests === null || weekendRequests === null
+      ? missing("02", [...(requests === null ? ["metrics.requests"] : []), ...(weekendRequests === null ? ["work_style.shift.basis.weekend_requests"] : [])])
+      : { status: "ready", cardId: "02", options: { cardId: "02", format: "portrait", data: { year: summary.year, prompts: requests, weekendActivity: weekendRequests > 0 } } },
+    "05": missing("05", ["metrics.requests_by_local_hour"]),
+    "07": !summary.cards.work_style.eligible || !shift || !role
+      ? { status: "skipped", cardId: "07", reason: "ineligible", fields: [summary.cards.work_style.reason] }
+      : { status: "ready", cardId: "07", options: { cardId: "07", format: "portrait", data: workStylePersona(shift, role) } },
     "09": missing("09", ["timeline.dailyActivity"]),
   };
 }
@@ -453,6 +519,92 @@ function buildDaysWall(Wall: WallFactory, data: WrappedCardDataById["09"]): Wall
   return wall;
 }
 
+type ShareLead = { value: string; label: string };
+
+function shareLead(payload: WrappedSharePayload): ShareLead {
+  if (payload.stats?.active_days !== undefined) return { value: formatCount(payload.stats.active_days), label: "active days" };
+  if (payload.stats?.qualifying_sessions !== undefined) return { value: formatCount(payload.stats.qualifying_sessions), label: "sessions" };
+  const basis = payload.work_style.shift.basis;
+  if (basis.kind === "hour_band_share" || basis.kind === "weekend_share" || basis.kind === "request_concentration") return { value: `${percent(basis.requests, basis.denominator)}%`, label: "of requests" };
+  if (basis.kind === "active_weeks") return { value: formatCount(basis.active_weeks), label: "active weeks" };
+  return { value: formatCount(basis.active_days), label: "active days" };
+}
+
+function buildSharePersonaWall(Wall: WallFactory, payload: WrappedSharePayload, format: WrappedCardFormat): WallState {
+  const dimensions = format === "square" ? SQUARE : PORTRAIT;
+  const square = format === "square", pitch = square ? 5 : 8, columns = square ? 240 : 200, rows = square ? 310 : 386, vanishingY = square ? 520 : 810, middle = square ? 140 : 148;
+  const project = (x: number, y: number) => {
+    const unit = (x - 540) / 600, scale = 0.83 / (1 + 0.2 * unit);
+    return { x: 594 + (x - 540) * scale, y: vanishingY + (y - vanishingY) * scale, s: scale };
+  };
+  const wall = Wall({
+    W: dimensions.width,
+    H: dimensions.height,
+    pitch,
+    cols: columns,
+    rows,
+    ox: 540 - (columns - 1) * pitch / 2,
+    oy: vanishingY - middle * pitch,
+    unlitR: 0.14,
+    project,
+    calm: Wall.calmRects([
+      { x: 40, y: 230, w: 1000, h: 90, f: 32 },
+      { x: -50, y: square ? 720 : 1280, w: 1200, h: square ? 320 : 470, f: 44 },
+    ]),
+    bloom: { wide: 70, wideA: 0.7, tight: 1.1, tightA: 0.55 },
+  });
+  const persona = workStylePersona(payload.work_style.shift.id, payload.work_style.role.id);
+  const lines = marqueeLines(wall, persona.personaName);
+  const wave = Wall.waves.mul(Wall.waves.streak(6, 0.1, 0.03, 0.86, 2.2), Wall.waves.band(0.25, 110, 0.36, 0.74, 1.2));
+  const left = Math.round((columns - 130) / 2), base = middle + (square ? 0 : 5);
+  const rowOf = (index: number): number => Math.round(base + 28 * (index - (lines.length - 1) / 2));
+  const cells: Array<[number, number]> = [];
+  lines.forEach((line, index) => wall.pixelText({ text: line, c0: left, rBase: rowOf(index), wave }).cells.forEach((cell) => cells.push(cell)));
+  const lastRow = rowOf(lines.length - 1) - 1;
+  let maxColumn = 0;
+  cells.forEach(([column, row]) => { if (row === lastRow && column > maxColumn) maxColumn = column; });
+  cells.forEach(([column, row]) => { if (column >= maxColumn - 1 && row >= lastRow - 1 && row <= lastRow) wall.orange(column, row); });
+  const rail = Wall.waves.band(0, 46, 0.2, 0, 1.6), top = rowOf(0) - 29, bottom = rowOf(lines.length - 1) + 9;
+  for (const row of [top, bottom]) for (let column = 0; column < columns; column += 2) {
+    wall.set(column, row, 0.2 + 0.6 * rail(column, row));
+    wall.set(column, row + 1, 0.2 + 0.6 * rail(column, row));
+  }
+  wall.ambient(drift(wall, 12, (_column, row, x, y) => {
+    if (row > top - 20 && row < bottom + 22) return 0;
+    const point = project(x, y);
+    return Math.max(ramp(point.y, 120, 30) * ramp(point.x, 100, 500), ramp(point.y, dimensions.height - 150, dimensions.height) * ramp(point.x, 980, 500));
+  }, 0.2));
+  return wall;
+}
+
+function buildShareStatsWall(Wall: WallFactory, payload: WrappedSharePayload, format: WrappedCardFormat): WallState {
+  const dimensions = format === "square" ? SQUARE : PORTRAIT;
+  const square = format === "square", pitch = square ? 18 : 22;
+  const wall = Wall({
+    W: dimensions.width,
+    H: dimensions.height,
+    pitch,
+    calm: Wall.calmRects([
+      { x: 40, y: 230, w: 1000, h: 90, f: 32 },
+      { x: -50, y: square ? 620 : 1050, w: 1200, h: square ? 420 : 670, f: 48 },
+    ]),
+    bloom: { wide: 82, wideA: 0.52 },
+  });
+  const lead = shareLead(payload);
+  let cap = square ? 12 : 20;
+  while (cap > 7 && wall.measure(lead.value, cap * pitch / 0.71).w > 900) cap--;
+  const baseline = square ? 590 : 930;
+  const figure = wall.text({ text: lead.value, size: cap * pitch / 0.71, x: 84, y: baseline, wave: figureWave(Wall, 31, 0.7, 35, 0.28) });
+  const near = wall.moat(figure.cov, 3);
+  wall.ambient(streaks(wall, 14, (_column, _row, x, y) => y < baseline + 80 ? ramp(x, 980, 180) * ramp(y, baseline, 70) : ramp(y, dimensions.height - 180, dimensions.height), 0.55), near);
+  const orangeColumn = Math.min(wall.cols - 2, wall.col(figure.x1) + 2), orangeRow = wall.row(baseline - pitch / 2);
+  for (let dc = -1; dc <= 1; dc++) for (let dr = -2; dr <= 1; dr++) wall.set(orangeColumn + dc, orangeRow + dr, 0);
+  wall.orange(orangeColumn, orangeRow);
+  const fineRow = wall.row(square ? 620 : 1000);
+  for (let column = 4; column < Math.min(wall.cols - 4, 40); column++) wall.set(column, fineRow, column % 5 === 0 ? 0.5 : 0.2);
+  return wall;
+}
+
 function marqueeLines(wall: WallState, name: string): string[] {
   const words = normalizedPersonaName(name).split(/\s+/).filter(Boolean);
   const lines: string[] = [];
@@ -597,6 +749,75 @@ async function drawDaysType(canvas: HTMLCanvasElement, data: WrappedCardDataById
   context.fillText("Each light is a day you shipped.", 78, 1450);
 }
 
+async function drawShareHeader(canvas: HTMLCanvasElement, year: number): Promise<CanvasRenderingContext2D> {
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("this browser draws no canvas");
+  const lockup = await imageFrom(assetUrl("agentrun-lockup-on-ink.svg"));
+  context.drawImage(lockup, canvas.width - 84 - 190, 251, 190, lockup.height * (190 / lockup.width));
+  context.textBaseline = "alphabetic";
+  context.fillStyle = "#EDEBE4";
+  context.font = '500 22px "Geist Mono"';
+  setLetterSpacing(context, "1.32px");
+  context.fillText(`UNWRAPPED ${year}`, 84, 282);
+  return context;
+}
+
+function personaTypeLines(name: string): string[] {
+  const words = normalizedPersonaName(name).split(/\s+/);
+  if (words.length <= 2) return [words.join(" ")];
+  const split = Math.ceil(words.length / 2);
+  return [words.slice(0, split).join(" "), words.slice(split).join(" ")];
+}
+
+function drawShareStats(context: CanvasRenderingContext2D, stats: readonly string[], top: number, square: boolean): void {
+  context.fillStyle = "#EDEBE4";
+  context.font = `500 ${square ? 25 : 30}px "Geist Mono"`;
+  setLetterSpacing(context, square ? "0.5px" : "0.6px");
+  const columnWidth = square ? 470 : 460, lineHeight = square ? 42 : 50;
+  stats.forEach((line, index) => {
+    const column = square ? index % 2 : index % 2;
+    const row = Math.floor(index / 2);
+    context.fillText(line, 84 + column * columnWidth, top + row * lineHeight);
+  });
+}
+
+async function drawShareType(canvas: HTMLCanvasElement, payload: WrappedSharePayload): Promise<void> {
+  const context = await drawShareHeader(canvas, payload.year);
+  const square = canvas.height === SQUARE.height;
+  const persona = workStylePersona(payload.work_style.shift.id, payload.work_style.role.id);
+  const stats = shareStats(payload);
+  if (payload.variant === "type_led") {
+    context.fillStyle = "#EDEBE4";
+    context.font = `500 ${square ? 34 : 48}px Geist`;
+    setLetterSpacing(context, square ? "-1.36px" : "-1.92px");
+    drawLines(context, cleanLines(persona.personaTagline), 84, square ? 780 : 1320, square ? 38 : 54);
+    context.fillStyle = "#FAF9F5";
+    context.font = `600 ${square ? 35 : 44}px Geist`;
+    setLetterSpacing(context, square ? "-1.4px" : "-1.76px");
+    context.fillText(shareBasisFact(payload), 84, square ? 860 : 1460);
+    drawShareStats(context, stats, square ? 910 : 1550, square);
+  } else {
+    const lead = shareLead(payload);
+    context.fillStyle = "#8B8D92";
+    context.font = `500 ${square ? 24 : 30}px "Geist Mono"`;
+    setLetterSpacing(context, "0.6px");
+    context.fillText(lead.label.toUpperCase(), 84, square ? 650 : 1010);
+    context.fillStyle = "#FAF9F5";
+    context.font = `600 ${square ? 62 : 82}px Geist`;
+    setLetterSpacing(context, square ? "-3.7px" : "-5px");
+    drawLines(context, personaTypeLines(persona.personaName), 80, square ? 720 : 1170, square ? 58 : 76);
+    context.fillStyle = "#EDEBE4";
+    context.font = `500 ${square ? 30 : 40}px Geist`;
+    setLetterSpacing(context, square ? "-1.2px" : "-1.6px");
+    context.fillText(shareBasisFact(payload), 84, square ? 840 : 1350);
+    drawShareStats(context, stats, square ? 890 : 1450, square);
+  }
+  context.fillStyle = "#8B8D92";
+  context.font = '500 22px "Geist Mono"';
+  setLetterSpacing(context, "1.32px");
+  context.fillText("AGENTRUN.AI", 84, canvas.height - 66);
+}
+
 async function drawPersonaType(canvas: HTMLCanvasElement, data: WrappedPersonaCardData): Promise<void> {
   const context = await drawHeader(canvas, "Your persona", 84);
   context.font = "500 54px Geist";
@@ -612,7 +833,11 @@ export async function renderWrappedCard<I extends WrappedCardId>(canvas: HTMLCan
   const Wall = await loadWall();
   let wall: WallState;
   let drawType: () => Promise<void>;
-  if (options.cardId === "01") {
+  if (options.cardId === "share") {
+    const data = options.data as WrappedSharePayload;
+    wall = data.variant === "type_led" ? buildSharePersonaWall(Wall, data, options.format) : buildShareStatsWall(Wall, data, options.format);
+    drawType = () => drawShareType(canvas, data);
+  } else if (options.cardId === "01") {
     const data = options.data as WrappedCardDataById["01"];
     wall = buildCoverWall(Wall, data.year);
     drawType = () => drawCoverType(canvas, data);
