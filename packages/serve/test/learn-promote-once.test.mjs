@@ -583,6 +583,14 @@ test("(i) a hold whose recompile's draft failed (the stop under its own digest) 
 // learning_proposals row milliseconds later (createdAt >= stop.at, compiled.held === held.digest). When compile_after
 // new runs or a correction restart the workflow from stop.at, reviseAskedOf must not treat that stop run's own proposal
 // as the restart's revise already having been asked.
+/** Waits until the clock has moved past now: whatever is stamped next (a record's `at`, a save's, a run's start) is strictly
+ *  later than anything stamped before. A stop restarts only on evidence strictly after it (learning-end.ts restartsAfter,
+ *  correctedSince), and a fast host can stamp a stop and the next step in the same millisecond. */
+async function nextMs() {
+  const now = Date.now();
+  while (Date.now() <= now) await new Promise((settle) => setImmediate(settle));
+}
+
 test("(j) a real failed-draft recompile stop restarts after compile_after runs and on a correction, never deadlocking on its own proposal (revise_asked)", { timeout: 240_000 }, async (t) => {
   const bar = { compile_after: 2, agree_min: 0.8, alone_min: 0.7 };
   // Case 1: compile_after own runs after a real failed-draft recompile stop.
@@ -594,6 +602,7 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   await w1.start("run-1", "Question 10");
   assert.ok(revises1("run-1").length > 0, "run-1 asks the initial recompile");
   // run-2 is 1 run since the stop: still stopped.
+  await nextMs();
   await w1.start("run-2", "Question 11");
   assert.deepEqual(w1.asks.get("run-2"), [], "1 run since stop: still stopped");
   // run-3 is 2 (= compile_after) runs since the stop: must restart and ask attempt 1, not return revise_asked.
@@ -603,6 +612,7 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   await w1.start("run-4", "Question 13");
   assert.ok(revises1("run-4").length > 0, "restart's one recompile");
   // run-5 is 1 run since the second stop: stopped again.
+  await nextMs();
   await w1.start("run-5", "Question 14");
   assert.deepEqual(w1.asks.get("run-5"), [], "1 run since second stop: stopped");
 
@@ -613,6 +623,7 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
 
   await w2.start("c-run-1", "Question 20");
   assert.ok(revises2("c-run-1").length > 0, "c-run-1 asks the initial recompile and stops on failed draft");
+  await nextMs();
   const corrected = await learningCommit(learningOf(w2.server, "agent-1"), { runId: "owner-fix-2", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
   assert.equal(corrected.ok, true, JSON.stringify(corrected));
   await w2.start("c-run-2", "Question 21");
@@ -628,6 +639,7 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
 
   await w3.start("f-run-1", "Question 30");
   assert.ok(revises3("f-run-1").length > 0, "f-run-1 round 1 stops on failed draft");
+  await nextMs();
   const corrected3 = await learningCommit(learningOf(w3.server, "agent-1"), { runId: "owner-fix-3", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
   assert.equal(corrected3.ok, true, JSON.stringify(corrected3));
   refuseRevise = true;
@@ -648,7 +660,10 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   await recordPromotion(w4.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: heldAt, decided: "hold", reason: "held", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, alone: 5, agreed: 0 } }, () => true);
   // Simulate a legacy pre-upgrade round-2 stop: followUp writes round 2's proposal after a legacy unrounded stop record.
   refuseLegacy = true;
+  // Stamped after l-run-1's round 1 kept learning, and the correction after it.
+  await nextMs();
   await recordPromotion(w4.server.learning, "agent-1", { workflow: "answer", digest: draftFailedDigest("l-run-1"), at: new Date().toISOString(), decided: "hold", reason: `${DRAFT_FAILED}: no draft passed. It was the recompile, so it stops`, check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 2, n: 0, alone: 0, agreed: 0, agent_agreed: 0, of: [], stopped: true } }, () => true, { anyDigest: true });
+  await nextMs();
   const corrected4 = await learningCommit(learningOf(w4.server, "agent-1"), { runId: "owner-fix-4", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
   assert.equal(corrected4.ok, true, JSON.stringify(corrected4));
   // Round 2 writes the stop proposal on l-run-1 (matching legacy unrounded digest); a subsequent run must restart.

@@ -268,6 +268,7 @@ function hostOver(rows, turnOver, { waitMs = 5_000, flips = {} } = {}) {
     get origin() {
       return this;
     },
+    usageSnapshots: { checkPurge: async () => {} },
     // No run here started learning work (learning-work.ts learningChildrenOf): the purge has none to end first. A purged
     // run's key among its agent's asking runs goes (agent-run-learning.ts unnameRun): none is there.
     settings: { get: async () => undefined, remove: async () => {} },

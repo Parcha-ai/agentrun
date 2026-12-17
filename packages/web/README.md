@@ -225,7 +225,9 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   In shadow and warn modes the page stays readable. The next read can check the cached page again.
 - `resultGuard` controls the optional host `checkResult` independently. It defaults to `"shadow"`.
   Use `"gate"` to withhold refused reads or `"off"` to skip the host check. An absent host check leaves
-  delivery unchanged.
+  delivery unchanged. Search checks cover the final selected hits and any provider text. A refusal
+  replaces the entire result set and the receipt omits the unsifted copy. For a read with no host
+  configured, `uncheckedResult` can record the tool name.
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
 redacted title and requested content together as `text`, or the redacted snapshot or script result.

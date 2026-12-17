@@ -169,7 +169,20 @@ test("an operator's flat $0.05 hold, 1,001 characters charged $0.10, billed 1.00
   assert.equal(answer.ok, true, JSON.stringify(answer));
   near(paid.spentUsd(), 0.1, "the charge: a price read at its collect never establishes the rate it was charged at");
   assert.equal((await charges()).length, 0, "no report");
-  assert.equal(calls.filter((call) => call.url.includes("endpoint_id=")).length, 0, "no price read for its fraction");
+  const reads = calls.flatMap((call, at) => (call.url.includes("endpoint_id=") ? [at] : []));
+  const submitted = calls.findIndex((call) => call.method === "POST");
+  assert.equal(reads.length, 1, "one price read");
+  assert.ok(reads.every((at) => at < submitted), "fal's price is read before admission alone, none for its fraction");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
+});
+
+test("an operator's flat $0.05 whose quote is read before admission, billed 0.034: that read is no listed-rate evidence on its receipt, so it keeps $0.05 and counts one line", async (t) => {
+  const lines = keptLines(t);
+  const { answer, paid, charges, calls } = await falRun({ operator: 0.05, cost: "0.05", billed: "0.034" });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(calls.filter((call) => call.url.includes("endpoint_id=")).length, 1, "the quote read before admission");
+  near(paid.spentUsd(), 0.05, "the charge");
+  assert.equal((await charges()).length, 0, "no report");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });
 

@@ -64,6 +64,8 @@
 // lists as `state: "ended"` with `ended_by` for a day after (ENDED_LISTED_MS), so a client that lost its ids finds what
 // ran, how it ended, and its GPU-seconds.
 import { createHash } from "node:crypto";
+import { hostScopeOf } from "./host-scope.js";
+import { canonical } from "./store/agent-body.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { PHONE_IN_USE } from "./computer-capacity.js";
@@ -106,6 +108,7 @@ registerNotSecretWrite("pushHeldComputer", "A push writes files on the held comp
 export interface ComputersDeps {
   readonly boxAllow?: "none" | readonly string[];
   readonly explicitNetwork?: boolean;
+  readonly heldUsageFor?: (runId: string) => Promise<Agentless["heldUsage"]>;
   readonly launchNetwork?: (runId: string) => Promise<NetworkPolicy | undefined>;
   readonly capacityProvider?: CapacityProvider;
   readonly capacityDeadline?: number;
@@ -912,9 +915,9 @@ const capAtOf = (labels: Record<string, string> | undefined): number | undefined
   return seconds === undefined || first === undefined ? undefined : uuidv7Ms(first) + seconds * 1000;
 };
 /** An attempt's create as a computer held with no agent (Call.agentless), with its walk's cap. */
-const agentlessOf = (labels: Record<string, string>): Agentless => {
+const agentlessOf = (labels: Record<string, string>, heldUsage?: Agentless["heldUsage"]): Agentless => {
   const at = capAtOf(labels);
-  return at === undefined ? {} : { cap: { at, seconds: maxSecondsOf(labels)! } };
+  return { ...(heldUsage ? { heldUsage } : {}), ...(at === undefined ? {} : { cap: { at, seconds: maxSecondsOf(labels)! } }) };
 };
 
 /** An attempt's labels: its walk's (`walk`), and the size it gets (WALK.sized) where one is known. */
@@ -1416,7 +1419,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     if (before?.closing) return stepOf(call, deps, first, replay);
     if (before?.stopped) return endStep(call, deps, walk, replay, "stopped");
     if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
-    const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}) });
+    const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}, await deps.heldUsageFor?.(first)) });
     // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
     // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
     if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
@@ -1548,11 +1551,14 @@ async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kin
 
 /** A retry under a start's key: the walk run `made` is the first of, read and stepped (`wait`: until it ends), its
  *  answers marked replayed. A run that is no walk's first, or a walk of another computer than `ask`, is refused. */
-async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, ask: StartAsk): Promise<HeldAnswer> {
+async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, ask: StartAsk, heldUsage?: Agentless["heldUsage"]): Promise<HeldAnswer> {
   const run = await readRun(call, made);
   if (!run) throw notHeld(made);
   // A run no start made is never taken for one: answered, it would be let go once it did not read held.
   if (!walkFirst(run)) throw new ApiError("idempotency_mismatch", `the run under this key, ${made}, is no computer a start holds, so it was left as it is: send a new key for a computer`, { details: { id: made } });
+  if ((await deps.heldUsageFor?.(made))?.digest !== heldUsage?.digest) {
+    throw new ApiError("idempotency_mismatch", "This key started a different held computer request.", { details: { id: made } });
+  }
   const other = differs(run, ask);
   const job = `${ask.name === undefined ? "" : ` named ${JSON.stringify(ask.name)}`}${ask.maxSeconds === undefined ? "" : ` for at most ${ask.maxSeconds} s`}`;
   if (other !== undefined) throw new ApiError("idempotency_mismatch", `this key started ${other}, not ${ask.named === "auto" ? `a ${ask.kind} computer${needsWords(ask.needs)}` : computerWords(ask.kind, ask.named, ask.needs)}${job}: send a new key for another computer`, { details: { id: made } });
@@ -1566,8 +1572,22 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
 
 /** POST /computers/held: a computer of the kind asked, from the best provider here that gives what is needed, or the one
  *  named. A retry under `key` answers the walk its first call made, starting none. */
-async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
+async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined, trustedLive?: boolean): Promise<HeldAnswer> {
   const ceiling = deps.maxSeconds ?? DEFAULT_SECONDS;
+  // When disabled, the original closed field list still rejects both fields.
+  let heldUsage: Agentless["heldUsage"];
+  if (trustedLive !== undefined && ("host_scope" in body || "features" in body)) {
+    if (!trustedLive) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can request live usage.");
+    const { host_scope, features, ...start } = body;
+    const hostScope = hostScopeOf(host_scope);
+    if (hostScope?.kind !== "held_computer") throw invalid([issue("host_scope", "wrong_type", "Send a held_computer scope with source, id and text version.")]);
+    if (!isObject(features) || Object.keys(features).length !== 1 || features.live_usage_v1 !== true) {
+      throw invalid([issue("features", "wrong_type", "Send only live_usage_v1 set to true.")]);
+    }
+    if (key === undefined) throw invalid([issue("Idempotency-Key", "missing", "Live usage requires an Idempotency-Key header.")]);
+    heldUsage = { hostScope, digest: createHash("sha256").update(canonical(body)).digest("hex") };
+    body = start;
+  }
   const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
   const providers = await deps.providers();
@@ -1576,7 +1596,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made, so the
   // server's limit now (lowered since, say) does not refuse it: the walk keeps the deadline it was made with.
   const made = key === undefined ? undefined : await madeUnder(call, key);
-  if (made !== undefined) return replayAnswer(call, deps, made, ask);
+  if (made !== undefined) return replayAnswer(call, deps, made, ask, heldUsage);
   if (ask.maxSeconds !== undefined && ask.maxSeconds > ceiling) throw invalid([secondsIssue(ceiling)]);
 
   // Volumes a computer here mounted before are on their provider: the start is that provider's alone. Each name is the
@@ -1668,7 +1688,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
       const { row } = capacityFit(selected, availability, needs);
       if (row) await saveChoice(deps.walks, attemptId(first, index), provider, row, availability.read_at);
     }));
-    created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
+    created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels, heldUsage), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   } finally {
     // Its run made (or not): it mounts the volumes from now on as a computer not ended, which a delete reads.
     if (ask.needs.volumes !== undefined) await settleVolumes(deps, owner, ask.needs.volumes, first);
@@ -1679,7 +1699,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // refused there.
     const code = codeOf(created);
     const won = key !== undefined && (code === "idempotency_mismatch" || code === "idempotency_in_progress") ? await madeUnder(call, key, deps.timing?.pollMs ?? POLL_MS, SETTLE_MS) : undefined;
-    if (won !== undefined) return replayAnswer(call, deps, won, ask);
+    if (won !== undefined) return replayAnswer(call, deps, won, ask, heldUsage);
     throw passed(created);
   }
   const whyOf = (provider: string, gpu?: GpuSpec | null): Json | string => candidates.find((one) => one.provider === provider && (!ask.order || sameGpu(one.needs.gpu, gpu)))?.why ?? "named";
@@ -2022,13 +2042,13 @@ export const HELD_OPERATIONS = ["listComputerProviders", "startHeldComputer", "l
 
 /** One of HELD_OPERATIONS, over `call` (the caller's own routes, in process): its answer, or a refusal thrown (ApiError).
  *  A route's refusal on the way is passed on as it is. */
-export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number], call: Dispatch, deps: ComputersDeps, request: { id?: string; processId?: string; query: URLSearchParams; body?: Json; key?: string }): Promise<HeldAnswer> {
+export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number], call: Dispatch, deps: ComputersDeps, request: { id?: string; processId?: string; query: URLSearchParams; body?: Json; key?: string; trustedLive?: boolean }): Promise<HeldAnswer> {
   try {
     switch (name) {
       case "listComputerProviders":
         return await providersAnswer(call, deps, request.query);
       case "startHeldComputer":
-        return await startAnswer(call, deps, request.body ?? {}, request.key);
+        return await startAnswer(call, deps, request.body ?? {}, request.key, request.trustedLive);
       case "listHeldComputers":
         return await listAnswer(call, deps, request.query);
       case "getHeldComputer":
