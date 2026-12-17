@@ -368,6 +368,8 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
         const target = client;
         const encoded = b64(data);
         await guarded(async () => {
+          // The pane may have ended while this write waited for the claim or an earlier frame.
+          opts.secrets?.tokenInBox?.throwIfAborted();
           await call(target, "process.write", { id, data: encoded }, { signal: stopped.signal });
         });
       }
@@ -801,6 +803,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         let dispatched = false;
         try {
           const r = await longCall((held) => {
+            opts.secrets?.tokenInBox?.throwIfAborted();
             dispatched = true;
             return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
               client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },

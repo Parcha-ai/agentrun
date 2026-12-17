@@ -48,7 +48,7 @@ const THREAD = randomUUID();
 
 /** Pane keys over the fake 1Password and a settings row of `grants`. `lease` is the claim's: `next()` starts the next
  *  claim's, as a new claim reads 1Password again. */
-async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
+async function paneKeys(t, grants = GRANTS, { readMs = () => 0, tokenInBox } = {}) {
   const fx = onePasswordFixture(scratch(t));
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
@@ -62,7 +62,7 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
     if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
     return rows.get(key);
   };
-  const secrets = paneSecrets({ agentId: "triage", settings: { get }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines) });
+  const secrets = paneSecrets({ agentId: "triage", settings: { get }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines), tokenInBox });
   return { fx, secrets, carried, audit, next: () => void (lease = leaseOf()) };
 }
 
@@ -250,6 +250,75 @@ test("a Codex pane's key, its token revoked: the next claim's command that asks 
   assert.equal(refused.exitCode, 2);
   assert.match(refused.output, /^agentrun-secret: 1Password refused GH_TOKEN \(.*revoked.*\): its owner checks the connection and each grant's reference in Settings → API Keys → 1Password\n$/);
   assert.equal(existsSync(join(codex.folder, "ran")), false);
+});
+
+test("a Codex process/start gets the pane token only in env, including non-shell argv, with split notifications and reads masked", async (t) => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const end = new AbortController();
+  const { secrets, fx, carried } = await paneKeys(t, [], { tokenInBox: end.signal });
+  const relay = codexRelay(secrets);
+  const start = startFrame(1, "p1", "whoami", "/tmp", []);
+  const frame = JSON.stringify(start);
+  assert.equal(await codexRelay((await paneKeys(t)).secrets).inbound(frame), frame);
+  assert.equal(await relay.inbound('{"id":0,"method":"initialize"}'), '{"id":0,"method":"initialize"}');
+  const sent = JSON.parse(await relay.inbound(frame));
+  assert.deepEqual(sent, { ...start, params: { ...start.params, env: { ...start.params.env, OP_SERVICE_ACCOUNT_TOKEN: fx.token } } });
+  assert.deepEqual(carried, [fx.token]);
+  const chunks = [fx.token.slice(0, 12), fx.token.slice(12)].map((part, seq) => ({ stream: "stderr", seq, chunk: Buffer.from(part).toString("base64") }));
+  const decode = (one) => Buffer.from(one.chunk, "base64").toString();
+  const push = (one) => JSON.parse(relay.outbound(JSON.stringify({ method: "process/output", params: { processId: "p1", ...one } }))).params;
+  assert.equal(chunks.map(push).map(decode).join(""), stars(fx.token));
+  end.abort();
+  assert.ok(!JSON.stringify(JSON.parse(await relay.inbound(frame)).params.env).includes(fx.token));
+  await relay.inbound(JSON.stringify({ id: 2, method: "process/read", params: { processId: "p1" } }));
+  const read = JSON.parse(relay.outbound(JSON.stringify({ id: 2, result: { chunks } })));
+  assert.equal(read.result.chunks.map(decode).join(""), stars(fx.token), "late output stays masked");
+});
+
+test("a Codex command failure cannot reflect the connection into a view or a refusal's argv", async (t) => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  await secrets.prime();
+  const relay = codexRelay(secrets);
+  const error = { code: -32603, message: `bad env ${fx.token}`, data: { detail: fx.token } };
+  const answer = JSON.parse(relay.outbound(JSON.stringify({ id: 7, error })));
+  assert.deepEqual(answer.error, { ...error, message: `bad env ${stars(fx.token)}`, data: { detail: stars(fx.token) } });
+  const run = secretRun(async ({ env }) => { throw new Error(`failed ${env.OP_SERVICE_ACCOUNT_TOKEN}`); }, secrets);
+  await assert.rejects(run({ argv: ["sh", "-c", "true"] }), { message: `failed ${stars(fx.token)}` });
+  const broken = codexRelay({ ...secrets, grant: async () => { throw new Error(error.message); } });
+  const refused = JSON.parse(await broken.inbound(JSON.stringify(startFrame(1, "p1", "true", "/tmp", []))));
+  assert.match(refused.params.argv.join(" "), /could not be read/);
+  assert.ok(!JSON.stringify(refused).includes(fx.token));
+});
+
+test("a Codex front command keeps its env, receives the token alongside named keys and returns both streams masked", async (t) => {
+  const end = new AbortController();
+  const { secrets, fx } = await paneKeys(t, GRANTS, { tokenInBox: end.signal });
+  const runs = [];
+  const run = secretRun(async (command) => {
+    runs.push(command);
+    const value = command.env.OP_SERVICE_ACCOUNT_TOKEN ?? "missing";
+    return { exitCode: 0, stdout: value, stderr: value, timedOut: false };
+  }, secrets);
+  const plain = { argv: ["bash", "-lc", "true"], env: { TERM: "dumb" }, cwd: "/tmp" };
+  assert.deepEqual(await run(plain), { exitCode: 0, stdout: stars(fx.token), stderr: stars(fx.token), timedOut: false });
+  assert.deepEqual(runs[0], { ...plain, env: { TERM: "dumb", OP_SERVICE_ACCOUNT_TOKEN: fx.token } });
+  await run({ ...plain, argv: ["bash", "-lc", "agentrun-secret exec --keys GH_TOKEN -- true"] });
+  assert.equal(runs[1].env.GH_TOKEN, fx.values.github);
+  assert.equal(runs[1].env.OP_SERVICE_ACCOUNT_TOKEN, fx.token);
+  assert.ok(!runs[1].argv.join(" ").includes(fx.token));
+  end.abort();
+  assert.equal((await run(plain)).exitCode, 2);
+  assert.equal(runs.length, 2);
+});
+
+test("the pinned Codex exec-server runs an ordinary shell command with the opted-in token and masks its output", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  const codex = await relayed(t, secrets);
+  const command = await codex.run("printenv OP_SERVICE_ACCOUNT_TOKEN");
+  assert.deepEqual([command.exitCode, command.output.trim()], [0, stars(fx.token)]);
+  assert.equal((await codex.read(command.processId)).trim(), stars(fx.token));
+  assert.ok(!codex.sent().includes(fx.token));
 });
 
 test("a chunk Codex reads again after its cut form is no longer kept comes back as *s: a value split across it and the chunk before is never shown", async () => {

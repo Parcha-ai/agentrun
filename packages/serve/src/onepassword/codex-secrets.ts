@@ -11,7 +11,7 @@
 // patch writes back what it read, and a cut there would write `*`s over the key.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneSecrets } from "./pane-secrets.js";
-import { byteMask } from "./screen-mask.js";
+import { byteMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
@@ -44,14 +44,17 @@ function shellScript(argv: readonly string[]): { at: number; bash: boolean } | u
   return shell && argv.length === at + 3 && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? { at: at + 2, bash: shell === "bash" } : undefined;
 }
 
-/** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
- *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
+/** A pane's automatic connection and any keys requested with `agentrun-secret`. A plain command keeps its argv.
+ *  Undefined when neither applies. */
 async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
-  if (!secretAsk(argv.join(" "))) return undefined;
-  const script = shellScript(argv);
-  if (!script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
-  const asked = await secretExec(argv[script.at]!, secrets, signal);
+  const ask = secretAsk(argv.join(" "));
+  if (!ask && !secrets?.tokenInBox) return undefined;
+  const script = ask && shellScript(argv);
+  if (ask && !script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
+  const asked = await secretExec(script ? argv[script.at]! : "", secrets, signal);
   if (!asked || "refused" in asked) return asked;
+  // Plain commands (even a program with no shell) need only the env. Keep the exact argv that Codex sent.
+  if (!script) return { argv: [...argv], ...(asked.env ? { env: asked.env } : {}) };
   // The shell function is named agentrun-secret, a name sh (dash) takes for no function: the command runs under bash,
   // which every sandbox has (the pane's tool bridge runs its commands with it), and keeps its flags.
   const shell = script.at - 2;
@@ -72,6 +75,7 @@ export type CodexRelay = {
 
 export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS): CodexRelay {
   const values = () => secrets?.shown() ?? [];
+  const maskError = lineMask(values);
   // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
   // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
@@ -102,7 +106,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
   };
   return {
     async inbound(frame) {
-      if (!frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return frame;
+      if (!secrets?.tokenInBox && !frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return frame;
       const message = parse(frame);
       const params = objectOf(message?.params);
       if (!message || !params) return frame;
@@ -117,20 +121,23 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       const late = new Promise<{ refused: string }>((resolve) => {
         timer = setTimeout(() => (refusedAt.abort(), resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` })), grantMs);
       });
-      const asked = secretArgv(argv, secrets, refusedAt.signal).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      const asked = secretArgv(argv, secrets, refusedAt.signal).catch(() => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read` }));
       const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
       if (!got) return frame;
       const started = "refused" in got
-        ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] }
+        ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(streamMask(values)(got.refused))}; exit 2`] }
         : { ...params, argv: got.argv, env: { ...objectOf(params.env), ...got.env } };
       return JSON.stringify({ ...message, params: started });
     },
     outbound(frame) {
       if (!secrets) return frame;
       const message = parse(frame);
-      if (!message) return frame;
+      if (!message) return maskError(frame);
       const params = objectOf(message.params);
-      if (message.method === "process/closed" && typeof params?.processId === "string") closed(params.processId);
+      if (message.method === "process/closed" && typeof params?.processId === "string") {
+        closed(params.processId);
+        return maskError(frame);
+      }
       if (message.method === "process/output" && params && typeof params.processId === "string" && typeof params.chunk === "string") {
         if (!values().length) return frame;
         const chunk = cut(params.processId, params.stream, params.seq, params.chunk);
@@ -140,6 +147,8 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       const read = JSON.stringify(message.id);
       const processId = reads.get(read);
       reads.delete(read);
+      // A failed start can echo its input, including env, outside the base64 output stream.
+      if (message.error !== undefined) return maskError(frame);
       const result = objectOf(message.result);
       if (processId === undefined || !result || !Array.isArray(result.chunks) || !values().length) return frame;
       let changed = false;
@@ -158,12 +167,22 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
 /** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
  *  relay does it, and every value granted to the agent cut from both of its streams. A refused command is not run. */
 export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): FrontRun {
+  const values = () => secrets?.shown() ?? [];
+  const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");
   return async (command) => {
-    const got = await secretArgv(command.argv, secrets);
-    if (got && "refused" in got) return { exitCode: 2, stdout: `${got.refused}\n`, stderr: "", timedOut: false };
-    const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
-    if (!secrets?.shown().length) return ran;
-    const shown = (text: string) => byteMask(() => secrets.shown())(Buffer.from(text, "utf8")).toString("utf8");
-    return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
+    try {
+      const got = await secretArgv(command.argv, secrets, command.signal);
+      if (got && "refused" in got) return { exitCode: 2, stdout: shown(`${got.refused}\n`), stderr: "", timedOut: false };
+      secrets?.tokenInBox?.throwIfAborted();
+      const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
+      if (!values().length) return ran;
+      return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
+    } catch (error) {
+      // Preserve typed failures such as CommandOutcomeUnknown unless the message itself needs masking.
+      const message = error instanceof Error ? error.message : String(error);
+      const safe = shown(message);
+      if (safe !== message) throw new Error(safe);
+      throw error;
+    }
   };
 }
