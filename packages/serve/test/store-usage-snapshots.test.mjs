@@ -427,3 +427,41 @@ test("a paid meter booking stops overlap credit, including for later tool calls"
   await assert.rejects(ask(11), CapRefused);
   await ask(10);
 });
+
+test("a keyed zero amendment cannot credit another booking against an older prefix", async t => {
+  const { store, usage, turnId } = await started(t, { max_cost_usd: 1 });
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const { sessions, paid, close } = await openToolSession(store, runId, claim.epoch);
+  t.after(close);
+  const step = (id, holdUsd) => ({ id, name: id, tool: "job", chargedBy: "example", holdUsd, basis: "quoted" });
+  const key = "tool-booking:first";
+  await paid.admit(step("first", 0.25));
+  await paid.settle("first", 0.25, { awaitingCharge: { key, ceilingUsd: 0.25 } });
+  const first = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(first.journalThrough[TOOL_SESSION], { through: 1, rated: 250000 });
+  assert.equal(await usage.recordSource(first), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const lines = source === "compute_time" ? [{ ...time(turnId, 1).lines[0], providerMicros: 125000 }] : [];
+    const sample = { runId, turnId, source, claimEpoch: claim.epoch, revision: 2 + i, observedThrough: iso(T0), complete: true, lines };
+    assert.equal(i < 2 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const budget = () => store.runs.turnBudget(claim);
+  assert.equal((await budget()).spentUsd, 0.375);
+  assert.equal(await paid.amend(key, () => 0), 0);
+  await paid.admit(step("second", 0.5));
+  await paid.settle("second", 0.5);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, turnBudget: budget });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  assert.equal(tools.spentUsd(), 0.5);
+  // The old cut still counts the first charge. Its proof cannot cancel any of the second.
+  await assert.rejects(tools.admit(step("before", 0.125001)), CapRefused);
+  const corrected = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(corrected.journalThrough[TOOL_SESSION], { through: 2, rated: 500000 });
+  assert.equal(await usage.recordSource(corrected), "stored");
+  assert.equal((await budget()).spentUsd, 0.625);
+  await assert.rejects(tools.admit(step("over", 0.375001)), CapRefused);
+  await tools.admit(step("fits", 0.375));
+});
