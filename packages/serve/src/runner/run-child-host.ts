@@ -26,8 +26,7 @@ import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
-import { flushDirect, directFor } from "../direct-tools.js";
-import { readMonidReceipts, monidCaller, type MonidCall } from "./monid-run.js";
+import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
@@ -54,7 +53,7 @@ import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./r
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
+import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
@@ -108,7 +107,7 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
-import { WEB_LOCATION_CHARS, withWebResult } from "../web-result.js";
+import { WEB_LOCATION_CHARS } from "../web-result.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -125,11 +124,7 @@ import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
-import { searchArgs, TEXT_CAP } from "@parcha/agentrun-web/server";
-import { fetchAskOf } from "../web-fetch.js";
-import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf, withWebApproval } from "../web-run.js";
-import { TOOL_PLANE_ENV } from "../tool-plane.js";
-import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
+import { runnerAdmit } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
@@ -983,7 +978,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
-  const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1134,30 +1128,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let monidPin: Promise<MonidPinBody | undefined> | undefined;
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
-  let paidWeb: ReturnType<typeof webOf> | undefined;
-  const webFor = async <T>(tool: "web_search" | "web_fetch", args: unknown, use: (web: ReturnType<typeof webOf>) => Promise<T>) => {
-    if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
-        !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
-    const checked = await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({
-      catalog: tool, args, callId: paidCallId(),
-    });
-    if ("refused" in checked) throw refusedSpend();
-    if (!paidWeb) {
-      const tools = direct;
-      if (!tools) throw refusedSpend();
-      const env = withFetchRun(copyEnv(claimed), claim.runId);
-      env[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
-      // Protected fetches run in the parent, so bind the result check here
-      // with the same trusted identity used for checks relayed by the child.
-      if (deps.resultCheck) withWebResult(env, { agentId: run.agentId, labels: run.labels ?? {}, check: deps.resultCheck });
-      bindDirectWeb(env, tools);
-      // This path bypasses the child's fetchBudget channel. Count the same
-      // store-backed workspace or fetch group on the claim's own Web.
-      paidWeb = webOf(env, runnerAdmit(claim.runId, () => store.runs.fetchScope(claim.runId)));
-    }
-    const web = paidWeb;
-    return withWebApproval(checked, () => use(web));
-  };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
     browserWait: async () => waitEndedWriter(store.settings, claim),
@@ -1287,32 +1257,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
-    // The card and the request come from one copy of the tool input. No
-    // separately supplied provider parameters can change an approved call.
-    webSearch: async (input, signal) => {
-      const args = dataOnly(input);
-      if (!isObject(args)) throw refusedSpend();
-      return cutDeep(await webFor("web_search", args, web =>
-        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
-    },
-    webFetch: async (input, signal, workflow) => {
-      const args = dataOnly(input);
-      if (!isObject(args) || typeof args.url !== "string") throw refusedSpend();
-      const url = args.url;
-      const ask = fetchAskOf({ offset: args.offset as number | undefined, objective: args.objective,
-        maxChars: (args.max_chars as number | undefined) ?? (workflow === true ? TEXT_CAP : undefined) });
-      return cutDeep(await webFor("web_fetch", args, async web => web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
-        ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
-    },
-    monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
-      undefined, deps.evalFakes?.(run.agentId)?.monid),
     monidCall: async (name, input, context) => {
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid, direct))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an
@@ -1631,7 +1582,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
       await projectSettled();
-      await flushDirect(direct);
       let failed = false;
       for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
       if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
@@ -2329,7 +2279,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The slot's take and its first reap (the run-as helper's).
         mark("runner.slot", at);
         at = stepNow();
-        const resultCheck = await webCheckFor(deps);
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
@@ -2337,7 +2286,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2470,6 +2419,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
+          const resultCheck = await webCheckFor(deps);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;

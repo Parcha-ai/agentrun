@@ -131,10 +131,6 @@ const { receipt } = await web.search({ objective: "Where is Widgets, Inc. regist
 console.log(receipt.cost); // { usd: 0.001, lines: [{ name: "Parallel's search", by: "parallel", usd: 0.001, basis: "..." }] }
 ```
 
-For keyless searches and reads, pass `beforeKeyless(signal)` to check an approval before each provider is asked.
-The callback receives the search deadline or the read's optional cancellation signal. If it rejects, the provider
-receives no request.
-
 A keyed request is paid. To cap what a `web` spends, pass `pay(fee, send)`: hold up to `fee.usd` and call
 `send(heldUsd)`, or throw `PaidRefused` and the request is not sent. `send` answers what the request came to (a `Sent`:
 `{ billed, cost? }`, or `{ unbilled: why }`) and `pay` answers what the cap booked (a `Charge`); `settledCharge` and

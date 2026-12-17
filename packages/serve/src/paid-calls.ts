@@ -114,14 +114,6 @@ export function trackOverage(paid: PaidBooking): PaidBooking {
 }
 
 const ledgers = new AsyncLocalStorage<Ledger>();
-const ordinals = new WeakMap<Ledger, number>();
-export function webSlot() {
-  const ledger = ledgers.getStore();
-  if (!ledger?.paid || !ledger.call) throw new PaidRefused("Missing paid web call identity.");
-  const ordinal = ordinals.get(ledger) ?? 0;
-  ordinals.set(ledger, ordinal + 1);
-  return { call: ledger.call, ordinal, paid: ledger.paid };
-}
 
 /** What a paid call whose hold the run's ledger could not keep tells the model: `name` was not sent, and why. */
 const holdRefusal = (name: string, error: unknown): string => `${name} was not sent: its mark could not be written (${String((error as Error)?.message ?? error).slice(0, 200)})`;
@@ -144,7 +136,7 @@ export function booking<T extends ToolRegistration>(tool: T): T {
 
 /** `work` with its paid requests booked in `ledger` (a host tool call's, a workflow call node's); with none, outside any
  *  call's ledger, where a paid request is refused. */
-export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run({ ...ledger }, work) : work());
+export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run(ledger, work) : work());
 
 /** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid), as
  *  web's Pay: admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the
@@ -200,10 +192,6 @@ export const carriedLedger = (): Ledger | undefined => {
   };
 };
 
-// A channel already put this runner in front of the child. The decision
-// supplies its exact rating at that same boundary, never a second booking.
-const carriedBookings = new WeakMap<PaidBooking, { runner: object; child: PaidBooking }>();
-
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a
  *  paid step the runner makes for it (an MCP tool's call) books on the run's one ledger and a lost sandbox is started
  *  again only inside a tool call (inToolCall). The booking it carried is the process's own code, so it is used only
@@ -214,7 +202,6 @@ export const withinCarried = (carried: unknown, run: () => unknown, own?: { over
   const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
-  if (paid && own) carriedBookings.set(paid, { runner: own, child: given.paid as PaidBooking });
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   const refused = typeof given.refused === "function" ? (given.refused as Ledger["refused"]) : undefined;
   return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
@@ -222,7 +209,6 @@ export const withinCarried = (carried: unknown, run: () => unknown, own?: { over
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
 export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.paid;
-export const paidCallId = (): string | undefined => ledgers.getStore()?.call;
 
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the
@@ -298,10 +284,6 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   return landed ? outcome : { ...outcome, unsettled: true as const };
 }
 
-export function decisionLedger(runner: RunnerLedger, paid: PaidBooking) {
-  return carriedBookings.get(paid)?.runner === runner ? paid : runner.over(paid);
-}
-
 export const toolReceiptKey = (step: string) => "tool-booking:" + step;
 
 /** One paid session, with its charge reports folded. The pending key survives
@@ -370,8 +352,7 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   const items = itemsOf(c);
   const portions = "items" in decision ? decision.items : [decision];
   const rated = new Map<string, number>();
-  const wrapped = carriedBookings.get(child);
-  const paid = runner.over(wrapped?.runner === runner ? wrapped.child : child, rated);
+  const paid = runner.over(child, rated);
   const open = new Map<string, string>();
   const release = async () => {
     for (const [call, id] of open) {
@@ -387,7 +368,7 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const holdUsd = (part.reserved_provider_micros ?? 0) / 1e6;
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
-        holdUsd, pending: true, ...(item.carrier === "monid" ? { reported: true } : {}), ...(item.route === "gateway" ? { onModelKey: true } : {}),
+        holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
         // A price bounds admission. Only a receipt can turn a cut into a charge.
         pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),
       }) as { fitUsd?: number } | undefined;
@@ -400,16 +381,6 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   }
   return {
     release,
-    async remember(call: string, receipt: AwaitingCharge) {
-      const id = open.get(call);
-      if (id) await paid.rememberCharge?.(id, receipt);
-    },
-    async awaiting(call: string, receipt: AwaitingCharge) {
-      const id = open.get(call);
-      if (!id) throw new Error("missing tool booking");
-      await paid.settle(id, null, { awaitingCharge: receipt });
-      open.delete(call);
-    },
     measuredMicros(call: string, actualMicros: number) {
       const id = open.get(call);
       return id === undefined ? undefined : runner.measuredToolMicros?.(id, actualMicros);
