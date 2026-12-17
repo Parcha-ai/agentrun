@@ -1711,7 +1711,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         const traceOn = (observation.ready ?? (await observation.pending)).now;
         observation.open(traceOn, claim.runId, claimedAt, spec);
-        mcp.bind(spec.mcp);
+        const claimMcp = spec.mcp;
+        mcp.bind(claimMcp);
         specNow = spec;
         modelPass.spec = spec;
         opening.publishSpec();
@@ -1730,11 +1731,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A mark of the run's commits through its own Harness, under its fence.
         const opened_ = harness;
         spec.harnessReady?.((change, ctx) => opened_.commit(change, ctx));
-        if (spec.mcp?.recoverCuts) {
+        if (claimMcp?.recoverCuts) {
           const steps = pendingToolSteps(paidBefore);
           if (steps.length) {
             await paidOf(); // Cut the previous requests before amending their turns.
-            await spec.mcp.recoverCuts(steps);
+            await claimMcp.recoverCuts(steps);
           }
         }
         // A tool host's beforeResume: the Harness is open and nothing in it has resumed (pi schedules a task only once a

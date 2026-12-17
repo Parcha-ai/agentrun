@@ -58,6 +58,8 @@ for (const carrier of ["web", "mcp"]) {
         const amount = outcome === "unsent" ? 0 : 0.075;
         assert.equal(paid.spentUsd(), amount);
         await replay();
+        assert.equal(paid.spentUsd(), amount);
+        assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
         assert.equal((await child()).spentUsd(), amount);
         assert.deepEqual((await usage()).map(line => line.usd), outcome === "unsent" ? [] : [amount]);
       }
