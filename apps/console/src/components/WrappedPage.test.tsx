@@ -63,7 +63,8 @@ const counts: WrappedSummaryCounts = {
   requests_by_local_weekday: [0, 200, 100, 0, 0, 0, 0],
   untimed_requests: 0,
   total_prompts: 150,
-  session_prompt_buckets: { zero: 0, one: 2, two_to_three: 4, four_to_nine: 6, ten_plus: 0 },
+  total_requests: 300,
+  session_prompt_buckets: { zero: 0, one: 2, two: 2, three: 2, four: 2, five: 2, six: 2, seven_plus: 0 },
   session_active_minute_buckets: { under_15: 3, from_15_to_59: 5, from_60_to_239: 4, from_240: 0 },
 };
 

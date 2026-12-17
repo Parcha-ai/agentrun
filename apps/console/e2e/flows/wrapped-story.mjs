@@ -62,7 +62,7 @@ const response = {
       role: {
         id: "multi_harness",
         reason: "eligible",
-        basis: { qualifying_sessions: 12, active_days: 5, qualifying_harnesses: 2, dominant_harness_sessions: 7, dominant_harness_share: 0.58, total_prompts: 120, total_requests: 240, requests_per_prompt: 2, long_sessions: 4, long_session_share: 0.33, short_prompt_sessions: 3, short_prompt_session_share: 0.25 },
+        basis: { qualifying_sessions: 12, active_days: 5, qualifying_harnesses: 2, dominant_harness_sessions: 7, dominant_harness_share: 0.58, total_prompts: 120, total_requests: 240, requests_per_prompt: 2, long_sessions: 4, long_session_share: 0.33, short_prompt_sessions: 3, short_prompt_session_share: 0.25, median_prompts_per_session: 4 },
       },
       rule_version: "work-style/2",
       window: { first_day: "2026-03-02", last_day: "2026-09-03" },
