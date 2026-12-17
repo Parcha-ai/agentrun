@@ -1,8 +1,9 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane with a stop (or a cancel) asked of it is no pane to join. A
-// pane start of its name right after `agentrun runs stop` is refused (409 pane_stopping, retryable) in one line saying it
-// is still stopping until it has ended, whether it holds nothing (queued or parked) or still runs (its claim holds the
-// agent's workspace): never joined to a run that is ending, never a second pane beside it, and the stopping pane stays
-// listed (GET /agents/{agent_id}/panes). Once it has ended, the same start makes a fresh pane.
+// pane start right after `agentrun runs stop` makes a fresh pane where the old one was never claimed (queued: no
+// workspace mounted, nothing to tear down), ending the old one as its stop would, so it is no longer listed. Where the old
+// one was claimed (it still runs, or parked) the start is refused in one line saying it is still stopping (409
+// agent_not_runnable, details.reason pane_stopping, retryable), never joined to a run that is ending, never a second pane
+// on the workspace beside it, and the stopping pane stays listed until it ends.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -34,32 +35,28 @@ async function paneServer(t) {
   return { server, pane, live };
 }
 
-test("a pane start right after a stop of the agent's pane that holds nothing (queued: never claimed) is 409 pane_stopping, the stopping pane still listed; once it has ended, the same start makes a fresh pane", { timeout: 120_000 }, async (t) => {
-  const { server, pane, live } = await paneServer(t);
+test("a pane start right after a stop of the agent's pane that holds nothing (queued: never claimed) makes a fresh pane, not a join of the one ending", { timeout: 120_000 }, async (t) => {
+  const { server, pane } = await paneServer(t);
   const first = await pane();
   assert.equal(first.status, 202, JSON.stringify(first.body));
   const stop = await server.api("POST", `/runs/${first.body.run_id}/stop`, {});
   assert.equal(stop.status, 200, JSON.stringify(stop.body));
-  const refused = await pane();
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable, refused.body.error?.details], [409, "pane_stopping", true, { run_id: first.body.run_id }], JSON.stringify(refused.body));
-  assert.deepEqual(await live(), [first.body.run_id], "nothing made beside the one stopping");
-  const listed = await server.api("GET", "/agents/coder/panes");
-  assert.equal(listed.status, 200, JSON.stringify(listed.body));
-  assert.deepEqual(listed.body.panes.map((one) => [one.name, one.run_id, one.stopping]), [["main", first.body.run_id, true]], "the stopping pane is still listed");
-  // Its next claim ends it (the runner applies the stop): the same start now makes a fresh pane.
-  const claim = await server.store.claim(first.body.run_id, "runner-t");
-  assert.ok(claim, "the stopping pane is claimed");
-  await server.store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
   const next = await pane();
   assert.equal(next.status, 202, `a fresh pane: ${JSON.stringify(next.body)}`);
-  assert.notEqual(next.body.run_id, first.body.run_id, "not the pane that stopped");
+  assert.notEqual(next.body.run_id, first.body.run_id, "not the pane that is stopping");
   assert.equal(next.body.existing, undefined);
+  // The old pane ended as its stop ends a pane, so the listing holds the fresh one alone.
+  const old = await server.store.runs.get(first.body.run_id);
+  assert.deepEqual([old.state, old.outcome], ["stopped", "cancelled"]);
+  const listed = await server.api("GET", "/agents/coder/panes");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.panes.map((one) => one.run_id), [next.body.run_id]);
   // The fresh pane is the agent's pane now: a start after it joins it.
   const again = await pane();
   assert.deepEqual([again.status, again.body.run_id, again.body.existing], [200, next.body.run_id, true]);
 });
 
-test("a pane start right after a stop of the agent's pane that still runs (claimed: it holds the agent's workspace) is 409 pane_stopping in one line saying it is still stopping; once it ended, a start makes a fresh pane", { timeout: 120_000 }, async (t) => {
+test("a pane start right after a stop of the agent's pane that still runs (claimed: it holds the agent's workspace) is refused in one line saying it is still stopping; once it ended, a start makes a fresh pane", { timeout: 120_000 }, async (t) => {
   const { server, pane, live } = await paneServer(t);
   const first = await pane();
   assert.equal(first.status, 202, JSON.stringify(first.body));
@@ -68,10 +65,12 @@ test("a pane start right after a stop of the agent's pane that still runs (claim
   assert.equal((await server.api("POST", `/runs/${first.body.run_id}/stop`, {})).status, 200);
   const refused = await pane();
   assert.equal(refused.status, 409, `refused, not joined: ${JSON.stringify(refused.body)}`);
-  assert.equal(refused.body.error?.code, "pane_stopping");
-  assert.equal(refused.body.error?.retryable, true);
+  assert.equal(refused.body.error?.code, "agent_not_runnable");
   assert.equal(refused.body.error?.message, `This agent's pane (run ${first.body.run_id}) is still stopping: start again once it has ended (agentrun runs get ${first.body.run_id} shows it).`);
+  assert.deepEqual([refused.body.error?.retryable, refused.body.error?.details], [true, { reason: "pane_stopping", run_id: first.body.run_id }]);
   assert.deepEqual(await live(), [first.body.run_id], "no second pane beside the one stopping");
+  const listed = await server.api("GET", "/agents/coder/panes");
+  assert.deepEqual(listed.body.panes.map((one) => [one.run_id, one.stopping]), [[first.body.run_id, true]], "the stopping pane is still listed");
   // Ended (its runner applied the stop), the agent's next pane start makes a fresh one.
   await server.store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
   const fresh = await pane();

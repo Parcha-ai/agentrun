@@ -28,6 +28,8 @@ type Release = {
 type Reopen = { kind: "reopen"; runId: string; endedAt?: number; epoch?: number };
 
 type FailUnclaimed = { kind: "failUnclaimed"; id: string; summary: string; at: number };
+/** A pane never claimed, asked to stop or cancel, ended as a pane's stop ends it (pane-loop.ts paneEnd): for good. */
+type StopUnclaimed = { kind: "stopUnclaimed"; id: string; at: number };
 
 /** What a claim sets: the next epoch, the runner and its lease (from `n`, the deadlines' clock, plus a lease in ms), running,
  *  no backoff. Binds the runner, `n`'s parameters, then the lease. */
@@ -43,8 +45,8 @@ export function fenced(claim: Claim, sql: string, params: readonly SqliteValue[]
 export function transitionRunIn(tx: Tx, change: ClaimPicked): Promise<ClaimedRow[]>;
 export function transitionRunIn(tx: Tx, change: Release): Promise<void>;
 export function transitionRunIn(tx: Tx, change: Reopen): Promise<number>;
-export function transitionRunIn(tx: Tx, change: FailUnclaimed): Promise<boolean>;
-export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Reopen | FailUnclaimed): Promise<ClaimedRow[] | void | number | boolean> {
+export function transitionRunIn(tx: Tx, change: FailUnclaimed | StopUnclaimed): Promise<boolean>;
+export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Reopen | FailUnclaimed | StopUnclaimed): Promise<ClaimedRow[] | void | number | boolean> {
   if (change.kind === "reopen") {
     const { runId, endedAt, epoch } = change;
     // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
@@ -65,6 +67,26 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     await recordLedger(tx, runOf(row), at);
     // As an end does: its untaken commands refused, its launch's secrets erased, in this same commit.
     await refuseLeftovers(tx, id, "failed", at, tx.dialect);
+    return true;
+  }
+  if (change.kind === "stopUnclaimed") {
+    // Only a run no runner ever claimed (queued, epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
+    // folder mounted, so the store ends it in its runner's place. A claim that won the race moved its epoch, and this
+    // changes nothing (false). Its stop or cancel is taken, as a runner's end takes it; the end's words are endedBy's
+    // (loop-contract.ts), outcome 'cancelled' as every pane's stop (never reopened by a message).
+    const { id, at } = change;
+    const n = storeNow(tx.dialect, () => at);
+    const cancel = await tx.get<{ one: number }>("SELECT 1 AS one FROM commands WHERE run_id = ? AND kind = 'cancel' AND refused IS NULL LIMIT 1", id);
+    const row = await tx.get<RunRecord>(
+      `UPDATE runs SET state = 'stopped', outcome = 'cancelled', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL
+        AND EXISTS (SELECT 1 FROM commands c WHERE c.run_id = runs.id AND c.kind IN ('stop', 'cancel') AND c.refused IS NULL) RETURNING ${RUN_COLUMNS}`,
+      cancel ? "cancelled" : "stopped by a person", at, ...n.params, id,
+    );
+    if (!row) return false;
+    await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop', 'cancel')", at, id);
+    await recordLedger(tx, runOf(row), at);
+    // As an end does: its other untaken commands refused, its launch's secrets erased, in this same commit.
+    await refuseLeftovers(tx, id, "stopped", at, tx.dialect);
     return true;
   }
   if (change.kind === "claim") {

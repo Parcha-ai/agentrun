@@ -157,14 +157,11 @@ export const ERROR_STATUS = {
   // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
   // each live pane, which a start with its pane_name joins.
   pane_limit: 409,
-  // EXPERIMENTAL: a pane start of a name whose pane has a stop or a cancel asked of it and has not ended: nothing is made,
-  // and that pane is still listed. Retryable: once it has ended, the same start makes a fresh pane. details.run_id names it.
-  pane_stopping: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts", "pane_stopping"]);
+const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts"]);
 
 /** A field that is missing or wrong. `example`: a value the field accepts, read from the request body's schema (explain.ts). */
 export type InputIssue = { field: string; reason: string; message: string; expected?: string; fix?: string; code?: string; example?: unknown };
@@ -176,6 +173,9 @@ export type ErrorExtra = {
   next_action?: Record<string, unknown>;
   details?: Record<string, unknown>;
   retry_after_ms?: number;
+  /** This refusal's own `retryable`, where it differs from its code's (one `agent_not_runnable` that passes once a pane
+   *  has ended, while the code's others stay). */
+  retryable?: boolean;
   /** A learning note the structural checks refuse: each problem, printable. */
   problems?: readonly unknown[];
 };

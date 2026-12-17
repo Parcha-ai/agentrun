@@ -666,7 +666,6 @@
         "ErrorCode.too_many_scripts",
         "ErrorCode.script_call_unasked",
         "ErrorCode.pane_limit",
-        "ErrorCode.pane_stopping",
         "RunErrorCode.computer_unavailable",
         "RunErrorCode.runner_refused",
         "RunErrorCode.harness_not_allowed",
@@ -6913,7 +6912,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: the agent's panes that have not ended",
-        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it, and a start of its name is 409 `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
+        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -61025,8 +61024,7 @@
           "script_jail_off",
           "too_many_scripts",
           "script_call_unasked",
-          "pane_limit",
-          "pane_stopping"
+          "pane_limit"
         ],
         "x-agentrun-serve": "harnesses/1"
       },
@@ -66550,7 +66548,7 @@
           "pane_name": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it and has not ended is 409 `pane_stopping` (retryable, `details.run_id` naming it), nothing made: that pane stays listed, and counts against the maximum, until it ends.",
+            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
             "x-agentrun-serve": "panes/1"
           },
           "trigger_firing": {
@@ -73862,7 +73860,7 @@
           "pane_name": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it and has not ended is 409 `pane_stopping` (retryable, `details.run_id` naming it), nothing made: that pane stays listed, and counts against the maximum, until it ends.",
+            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
             "x-agentrun-serve": "panes/1"
           }
         },

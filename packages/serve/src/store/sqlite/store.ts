@@ -1880,7 +1880,10 @@ class SqliteStore implements Store, LeaseStore {
         // The run, its origin and its launch row in one transaction: the key -> run link holds even if the kept response
         // never lands, and a run never exists without the launch it was started with. Never a run of an agent being
         // deleted: its mark is read here, in the transaction that would start the run.
-        return this.#queued(await db.transaction(async (tx) => {
+        // A queued pane never claimed that this start ended (below): its command waiters are woken once that commits.
+        let ended: string | undefined;
+        const made = await db.transaction(async (tx) => {
+          ended = undefined;
           const at = now();
           await checkSettingsGuards(tx, settingsGuards);
           await refuseDeleting(tx, agentId, expectedCurrent);
@@ -1897,19 +1900,28 @@ class SqliteStore implements Store, LeaseStore {
           // An agent's live panes (schema.ts AGENT_NAMED_PANES, AGENT_PANES): read and taken under the agent's pane lock
           // (SQLite's one writer already serializes it), so of two starts at once of one name one makes the pane and the
           // other finds it. The pane of the name asked (none: the newest live one's, else main): a row whose run has ended
-          // is stale, and this pane takes its place. One with a stop or a cancel asked of it is ending, never joined, and
-          // its name is refused until it has ended (PaneStopping), queued, parked or running alike: its row is never
-          // replaced while its run has not ended, so the agent's panes (livePanes) always list it. Every other pane of the
-          // agent that has not ended counts against `max`, a stopping one too: the listing never holds more than `max`.
+          // is stale, and this pane takes its place. One with a stop or a cancel asked of it is ending, never joined. Queued
+          // and never claimed, it holds nothing to tear down: this start ends it (stopUnclaimed, as its runner would) and
+          // takes its place. Claimed once (running, parked, or queued again) its name is refused until it has ended
+          // (PaneStopping): a row is never replaced while its run has not ended, so the agent's panes (livePanes) always
+          // list it. Every other pane of the agent that has not ended counts against `max`, a stopping one too: the
+          // listing never holds more than `max`.
           let paneName: string | undefined;
           let adopt: string | undefined;
           if (pane) {
             const { name: asked, max = 1 } = pane === true ? {} : pane;
             await d.lockKey(tx, `pane:${agentId}`);
-            const live = await panesOf(tx, agentId);
+            let live = await panesOf(tx, agentId);
             paneName = asked ?? (live.find((one) => !one.stopping) ?? live[0])?.name ?? PANE_MAIN;
             const same = live.find((one) => one.name === paneName);
-            if (same) throw same.stopping ? new PaneStopping(agentId, same.runId) : new PaneLive(agentId, same.runId);
+            if (same && !same.stopping) throw new PaneLive(agentId, same.runId);
+            if (same) {
+              if (same.state !== "queued") throw new PaneStopping(agentId, same.runId);
+              await d.lockRow(tx, "runs", "id", same.runId, "update");
+              if (!(await transitionRunIn(tx, { kind: "stopUnclaimed", id: same.runId, at }))) throw new PaneStopping(agentId, same.runId);
+              ended = same.runId;
+              live = live.filter((one) => one.runId !== same.runId);
+            }
             const others = live.filter((one) => one.name !== paneName);
             if (others.length >= max) {
               if (others.every((one) => one.stopping)) throw new PaneStopping(agentId, others[0]!.runId);
@@ -1942,7 +1954,9 @@ class SqliteStore implements Store, LeaseStore {
           }
           if (firing) await startFiring(tx, firing, id, at);
           return runOf(row);
-        }));
+        });
+        if (ended !== undefined) wakeCommands(this.where, { runId: ended, what: "answered" });
+        return this.#queued(made);
       },
       createInline: async ({ agent, revision, run, launch }) => {
         const made = await db.transaction(async (tx) => {
