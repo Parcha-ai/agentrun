@@ -1,7 +1,8 @@
 // A run's checkout of the pull request it was started for, made by the server before the first turn when the agent's
 // definition says `checkout: pull_request` (a template's manifest sets it). The agent then starts with the repository at
-// the pull request's head in `repo/` of its folder, its base and their merge base fetched beside it, and never holds a
-// GitHub token: the fetch is the server's own, never a command of the agent's. Mode 2: one exec on the run's Workspace,
+// the pull request's head in `repo/` of its folder, its base and their merge base fetched beside it, and never holds the
+// App's GitHub token: the fetch is the server's own, never a command of the agent's (a run whose operator opted in,
+// `github: "operator"`, is handed its operator's token in its own commands' environment: operator-github.ts). Mode 2: one exec on the run's Workspace,
 // Archil's serverless exec over the run's folder. Mode 1: a process on this machine in a private folder of its own, the
 // repository then copied into the run's folder through its Workspace, so no command takes a path a computer sharing the
 // folder could turn through a link (checkoutPlace). On an Archil region with no serverless

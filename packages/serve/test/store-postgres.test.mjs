@@ -11,6 +11,7 @@ import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { inspect } from "node:util";
+import { concurrentIndex } from "../dist/store/postgres/concurrent-index.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly, schemaOf } from "./store-target.mjs";
 
@@ -848,7 +849,7 @@ test("a runner sets nothing up: its open of a schema not set up leaves no schema
   assert.deepEqual(await sql(undefined, "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema), [], "no schema made");
 });
 
-test("the server applies each migration once, in one transaction, recording its version, name and file hash", ONLY, async (t) => {
+test("the server applies each migration once, recording its version, name and file hash", ONLY, async (t) => {
   const schema = await schemaFor(t);
   const migrations = migrationsIn();
   // Numbered 1, 2, 3 … from the initial schema, each file once.
@@ -860,7 +861,7 @@ test("the server applies each migration once, in one transaction, recording its 
   await second.close();
   const rows = await sql(schema, "SELECT version, name, sha256 FROM schema_migrations ORDER BY version");
   assert.deepEqual(rows.map((row) => [Number(row.version), row.name, row.sha256]), migrations.map((m) => [m.version, m.name, m.sha256]), "each applied once");
-  // store_meta keeps the version the last migration set: each migration after the first sets its own.
+  // The runner records the version itself for a concurrent index.
   assert.deepEqual((await sql(schema, "SELECT schema_version FROM store_meta WHERE singleton = 1")).map((row) => Number(row.schema_version)), [migrations.at(-1).version], "store_meta at the last migration's version");
 });
 
@@ -869,11 +870,14 @@ test("a migration that fails leaves nothing of it: the schema's version is uncha
   const connection = await PgConnection.open({ url: PG_URL, schema });
   t.after(() => connection.close());
   const shipped = migrationsIn();
-  const broken = [...shipped, { version: shipped.length + 1, name: "broken", sql: "CREATE TABLE half_made (id BIGINT); SELECT no_such_function()", sha256: "y" }];
-  await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, broken)));
+  const brokenAfter = (files) => [...files, { version: files.length + 1, name: "broken", sql: "CREATE TABLE half_made (id BIGINT); SELECT no_such_function()", sha256: "y" }];
+  // Exercise a failed first transaction before any concurrent index can commit a prefix.
+  const boundary = shipped.findIndex(concurrentIndex);
+  const ordinary = boundary < 0 ? shipped : shipped.slice(0, boundary);
+  await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, brokenAfter(ordinary))), /no_such_function/);
   assert.deepEqual(await sql(undefined, "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema), [], "the first open's transaction rolled back whole, its schema too");
   await connection.withClient((c) => migrate(c, schema, 0));
-  await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, broken)));
+  await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, brokenAfter(shipped))), /no_such_function/);
   const rows = await sql(schema, "SELECT version FROM schema_migrations ORDER BY version");
   assert.deepEqual(rows.map((row) => Number(row.version)), shipped.map((m) => m.version), "the broken version not recorded");
   assert.deepEqual(await sql(schema, "SELECT to_regclass('half_made') AS t"), [{ t: null }], "its table not made");

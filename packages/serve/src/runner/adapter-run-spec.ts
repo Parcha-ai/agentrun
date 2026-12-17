@@ -36,6 +36,8 @@ import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { mcpNameOf } from "../tool-names.js";
+import type { ResultGuardDeps } from "../result-guard.js";
+import type { WebResult } from "../web-result.js";
 import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -96,8 +98,8 @@ import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
-import { archilClaim, archilWhereHeld, type ArchilClaimOptions, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { agentDiskOf, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
@@ -110,6 +112,7 @@ import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
 import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
@@ -293,6 +296,10 @@ export interface AdapterSpecDeps {
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
    *  run's process may not read. Absent, this process asks through its own store. */
   readonly toolCheck?: ToolCheck;
+  /** A child asks its runner. Only the runner can read the launch hook's settings. */
+  readonly resultCheck?: ResultGuardDeps["check"];
+  /** Bound once at dispatch to the run that owns the tools. */
+  readonly webResult?: WebResult;
   /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
    *  servedCheckOf), handed and absent as `toolCheck` is. */
   readonly servedCheck?: ServedCheck;
@@ -825,8 +832,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const agentless = launch.hold?.agent === false;
   const archilSettings = await loadArchilSettings(deps.store, deps.env);
   const mode: 1 | 2 = archilSettings === undefined || agentless ? 1 : 2;
-  // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
-  const noExec = agentless ? undefined : noExecRegionOf(archilSettings);
   // Whether the claim's computer is one a lost claim may leave running for the runner's next claim (it keeps: a desktop,
   // a phone or a sandbox), known once it is made: at a loss the runner goes on from (claimLost), its mount keeps the
   // claim's credential (archil-claim.ts leftAtLoss), and what becomes of that computer removes it.
@@ -842,7 +847,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // test reaches the real control plane. MOUNT_TTL_MS is the credential's safety net (its computer's 24 h bound), not its lifetime.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+  const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go.
   holds.hold({ archil });
   // Its Archil settings and, in Mode 2, the claim's Archil disk held (the runner's, in a run's own process).
@@ -957,7 +963,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   ));
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -976,7 +982,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // A run whose operator gives its GitHub token (launch.github, operator-github.ts): each shell command is handed it,
+  // asked as the command starts, and every token the claim was handed is revoked at its release.
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
+  holds.hold({ github });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(github ? { commandEnv: github.commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
@@ -1003,7 +1013,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
   // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
   at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const toolEnv = await claimSecrets({ webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -1745,7 +1755,7 @@ export function buildToolHost(opts: {
         // A separate run process has the workspace, while its parent owns the disk handle.
         // Read the same launch or agent disk identity the runner used to open the folder.
         const location = opts.archilRun
-          ? opts.archilRun.disk ?? (await agentDiskOf(opts.store, opts.archilRun.agentId))?.diskId
+          ? opts.archilRun.disk ?? await agentDiskIdOf(opts.store, opts.archilRun.agentId)
           : root;
         return workspace === undefined || !location ? undefined : JSON.stringify([workspace, location]);
       },

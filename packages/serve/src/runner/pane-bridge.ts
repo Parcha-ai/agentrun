@@ -23,6 +23,7 @@ import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
+import type { CommandEnv } from "./operator-github.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -62,7 +63,13 @@ export type PaneBridgeOptions = {
   /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts), for a command that asks for them with
    *  `agentrun-secret` (onepassword/secret-command.ts). None: every such command is refused unsent. */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens (operator-github.ts), for a run launched with `github: "operator"`: each command's
+   *  environment gets the token's variables, and what the CLI is shown is cut of every token handed. None: no token. */
+  readonly github?: PaneGithub;
 };
+
+/** What the bridge needs of a run's operator tokens: a command's environment, and every token handed so far. */
+export type PaneGithub = { readonly commandEnv: CommandEnv; shown(): readonly string[] };
 
 /** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
 export type PaneBridge = { readonly url: string; readonly tokenFile: string; readonly env: Readonly<Record<string, string>>; close(): Promise<void> };
@@ -85,9 +92,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
   // call, a value split across its chunks too. A read that is not shown (an edit's, which writes the file back) gets
   // the bytes as they are: a cut there would write the *s over the key.
   const secrets = opts.secrets;
+  const github = opts.github;
   const cut = (output: (data: Buffer) => void) => {
-    if (!secrets) return output;
-    const mask = byteMask(() => secrets.shown());
+    if (!secrets && !github) return output;
+    const mask = byteMask(() => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])]);
     return (data: Buffer) => output(mask(data));
   };
   const operations: Record<string, Operation> = {
@@ -108,7 +116,9 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const asked = await secretExec(body.command, opts.secrets);
       if (asked && "refused" in asked) return (output(Buffer.from(`${asked.refused}\n`)), { exitCode: 2 });
       const command = (asked?.prelude ?? "") + (opts.command ? opts.command(body.command) : body.command);
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, asked?.env) }));
+      // The run's operator GitHub token, when it has one, in this command's environment alone (operator-github.ts).
+      const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

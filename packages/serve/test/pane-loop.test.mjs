@@ -65,7 +65,7 @@ const { computeMeter } = await import("../dist/compute-cost.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
-const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { keepPaneDisk, runDiskKey, saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -84,6 +84,7 @@ const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.ur
 const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
 const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
+const DEFAULT_ARCHIL_KEY = "fake-default-key";
 const RUN = "run-pane";
 
 const scratch = (t, name) => {
@@ -1666,11 +1667,16 @@ for (const [scenario, requests] of [["overlapping requests", 2], ["one long requ
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
-  const envs = [];
-  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  const envs = [], calls = [];
+  const webResult = { agentId: "agent-1", check: async q => { calls.push(q); return { verdict: "allow" }; } };
+  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { webResult, paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
   assert.equal(envs.length, 1);
   assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
+  const { webOf } = await import("../dist/web-run.js");
+  const web = webOf({ ...envs[0], AGENTRUN_PAGE_GUARD: "shadow" });
+  await web.guardRead({ url: "https://public.example/page", form: "text", text: "PAGE-A" });
+  assert.deepEqual(calls.map(q => [q.run_id, q.agent_id, q.result_text]), [[RUN, "agent-1", "PAGE-A"]]);
 });
 
 test("a pane's web tools get the web keys saved in Settings, as a headless run's web tools do", { timeout: 120_000 }, async (t) => {
@@ -2198,6 +2204,17 @@ test("a runner's stop lets the pane's sandbox go before what the claim holds (it
   assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
 });
 
+test("single-account Archil takes the stand-alone pane region from the process", { timeout: 60_000 }, async t => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" }, [
+    "AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_")),
+  ]);
+  const hostEnv = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2" };
+  const { server, sandbox } = await paneRun(t, { hostEnv });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: "aws-us-east-1" }], JSON.stringify((await server.runs.get(RUN)).error));
+});
+
 test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as every run's claim does, so an Archil computer can be made", { timeout: 120_000 }, async (t) => {
   const disk = new FakeArchilDisk();
   const control = archilControlFetch();
@@ -2209,6 +2226,124 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
   await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+test("Mode 1 pane claims ignore workspace placement while Archil storage is off", { timeout: 60_000 }, async t => {
+  const hostEnv = { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2" };
+  const { server, sandbox } = await paneRun(t, { hostEnv });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: "aws-us-west-2" }], JSON.stringify((await server.runs.get(RUN)).error));
+});
+
+test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP default", { timeout: 60_000 }, async (t) => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1", opened = [];
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const setup = async (server) => server.settings.put(workspaceDiskKey(null), { diskId: disk.id, region, scope: { kind: "workspace", id: null } });
+  const paneKey = "fake-pane-key";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
+  const launched = { repo: "example/notes", archil_disk: { kind: "workspace", disk_id: disk.id, region } };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched, hosted: {
+    makeArchilDisk: (options) => { opened.push([options.disk, options.region, options.key()]); return disk; },
+    mountControl: { fetch: control.fetch }, githubWeb: "http://127.0.0.1:9",
+  } });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(opened, [[disk.id, region, paneKey]]);
+  assert.deepEqual(sandbox.made.settings[0], { archilRegion: region });
+  assert.deepEqual([...new Set(control.requests.map(request => request.authorization))], [`Bearer ${paneKey}`]);
+  assert.ok(disk.calls.some(call => call.op === "exec"), "the disk runs the checkout");
+  assert.match(logged.join("\n"), /repos\/example\/notes\.git not kept: this server has no GitHub App/, "the mirror ran and reported its missing prerequisite");
+  assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
+});
+
+test("a slow agent disk claim in the pane loop leaves the next runner's workspace pin intact", { timeout: 60_000 }, async t => {
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const workspace = { diskId: "dsk-00000000000000ab", region: "aws-us-west-2", scope: { kind: "workspace", id: null } };
+  const workspaceKey = "fake-west-account";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: workspaceKey };
+  let now = Date.now(), db, taken;
+  const storeOpen = options => openSqliteStore({ ...options, now: () => now });
+  const setup = async server => {
+    db = server;
+    await server.settings.put("archil.agent.agent-1", { diskId: disk.id });
+  };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (!taken) {
+      // The first claim's GET has not returned. Its lease expires and a new runner
+      // finds the workspace disk ready. Let the first runner finish last.
+      now += 31_000;
+      const second = await db.claim(RUN, "runner-b", { leaseMs: 60_000 });
+      await keepPaneDisk(db.settings, second, workspace);
+      taken = second;
+    }
+    return response;
+  };
+  const { server, runner, sandbox } = await paneRun(t, { setup, storeOpen, hostEnv,
+    hosted: { makeArchilDisk: () => disk, mountControl: { fetch } } });
+  await until(() => taken, "the next pane claim recorded its workspace disk");
+  await runner.close();
+  assert.equal(taken.epoch, 2);
+  assert.deepEqual(await server.settings.get(runDiskKey(RUN)), { diskId: workspace.diskId, region: workspace.region, kind: "workspace" });
+  assert.equal(sandbox.made.count, 0);
+});
+
+test("a pane that switches to a newly ready workspace disk releases its box in the claimed region", { timeout: 60_000 }, async t => {
+  const { runLabels } = await import("@parcha/agentrun-computer");
+  const { KINDS: kinds } = await import("./workspace-kinds-fixture.mjs");
+  const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
+  const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const defaultKey = "fake-default", paneKey = "fake-pane";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey, ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
+  // Admission checked the agent disk's region. The workspace disk is ready there by the claim.
+  const launched = { archil_disk: { disk_id: "dsk-bbbbbbbbbbbbbbbb", kind: "agent", region } };
+  const setup = server => server.settings.put(workspaceDiskKey(null), { diskId: disk.id, region, scope: { kind: "workspace", id: null } });
+  const revised = () => ({ body: { computer: { kind: "sandbox", provider: "archil" } } });
+  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched, revised,
+    hosted: { makeArchilDisk: () => disk, mountControl: { fetch: control.fetch } } });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "the pane's box");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: region }], logged.join("\n"));
+  assert.deepEqual(await server.settings.get(runDiskKey(RUN)), { diskId: disk.id, kind: "workspace", region });
+  const { epoch, startedAt } = await server.runs.get(RUN);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", "the stopped pane");
+  // The cleanup must find a box left behind even after the workspace row goes away.
+  await server.settings.remove(workspaceDiskKey(null));
+  const labels = runLabels(RUN, epoch, await serverIdOf(server), startedAt);
+  const released = [];
+  const providers = { archil: options => ({
+    id: "archil",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    list: async () => ({ ok: true, value: [{ ref: { id: "box-1", name: "box-1" }, labels, state: "running" }] }),
+    release: async (ref, how) => { released.push([options.region, options.apiKey, ref.id, how]); return { ok: true }; },
+  }) };
+  await runEndComputers({ store: server, computers: { kinds, providers, keyOf: async () => defaultKey },
+    env: hostEnv, sealKey: SEAL_KEY, timeoutMs: 2_000, retryMs: 10, log: line => logged.push(line) })({ runId: RUN, epoch, startedAt });
+  assert.deepEqual(released, [[region, paneKey, "box-1", "delete"]], logged.join("\n"));
+});
+
+for (const pending of [false, true]) test(`workspace placement refuses a pane with a ${pending ? "pending" : "missing"} workspace disk before touching its agent disk`, { timeout: 60_000 }, async t => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const control = archilControlFetch({ region: "gcp-us-central1" });
+  const setup = async server => {
+    if (pending) await server.settings.put(workspaceDiskKey(null), { diskId: "dsk-aaaaaaaaaaaaaaaa", region: "aws-us-east-1", pending: true });
+    await server.settings.put("archil.agent.agent-1", { diskId: "dsk-bbbbbbbbbbbbbbbb", region: "gcp-us-central1" });
+  };
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY, AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" };
+  const { server, sandbox } = await paneRun(t, { setup, hostEnv, hosted: { makeArchilDisk: () => new FakeArchilDisk(), mountControl: { fetch: control.fetch } } });
+  const run = await until(async () => {
+    const row = await server.runs.get(RUN);
+    return row.state === "failed" || sandbox.made.count ? row : undefined;
+  }, "a failed pane or a box requested");
+  assert.equal(run.state, "failed");
+  assert.match(JSON.stringify(run.error ?? run), /workspace disk.*POST .*workspace\/disk/);
+  assert.equal(control.requests.length, 0);
+  assert.equal(sandbox.made.count, 0);
 });
 
 test("a Claude Code pane on its workspace's disk is told the workspace's and its agent's AGENTS.md, even when the disk's first reads are slow (a cold disk: a key minted, the gateway reached)", { timeout: 120_000 }, async (t) => {
@@ -2247,6 +2382,7 @@ test("a Claude Code pane on its workspace's disk is told the workspace's and its
   const [, told] = await until(() => /TOLD (\[[^\]]*\])/.exec(screen.written), `what Claude Code was told, on its screen: ${JSON.stringify(screen.written)} ${said()}`);
   input(Buffer.from([0x1d]));
   await done;
+  assert.equal(await server.settings.get(`archil.run.${RUN}`), undefined, "a single-account pane keeps no extra workspace disk pin");
   assert.deepEqual(JSON.parse(told), ["MARK-BANANA", "MARK-CLAUDE-AGENT"], `the workspace's AGENTS.md, then the agent's: ${said()}`);
   assert.match(said(), /the instructions on the workspace disk at this pane's start: desk\/ \d+ bytes, agents\/[a-z0-9-]+\/ \d+ bytes/, "what was read is said in the log");
   assert.match(said(), /Claude Code is told \d+ bytes of instructions: workspace disk layers in/, "what the CLI is told is said in the log");

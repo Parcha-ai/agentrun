@@ -9,6 +9,7 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // The input's origin keeps its fail-safe on read (#1856): a run started by a trigger keeps an origin only when it names
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
+import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
 import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
@@ -19,7 +20,8 @@ import type { ToolQuota } from "./tool-quotas.js";
 import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
-import { EXTERNAL_NAME, ID, isObject, type Json } from "./validate.js";
+import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
@@ -43,24 +45,7 @@ export function mediaLaunch(value: unknown): MediaLaunch | undefined {
   return { version: 1, language: value.language, code: value.code };
 }
 
-/** A trusted host's immutable reference for this run, independent of its agent or revision. */
-export type HostScope = {
-  readonly source: string;
-  readonly kind: string;
-  readonly id: string;
-  readonly version: string;
-};
-
-/** Lengths count Unicode characters, as the OpenAPI maxLength does, not UTF-16 code units. */
-export function hostScopeOf(value: unknown): HostScope | undefined {
-  if (!isObject(value) || Object.keys(value).length !== 4) return undefined;
-  const { source, kind, id, version } = value;
-  if (typeof source !== "string" || !EXTERNAL_NAME.test(source) ||
-      typeof kind !== "string" || !EXTERNAL_NAME.test(kind) ||
-      typeof id !== "string" || !id.length || [...id].length > 255 ||
-      typeof version !== "string" || !version.length || [...version].length > 128) return undefined;
-  return { source, kind, id, version };
-}
+export { hostScopeOf, type HostScope } from "./host-scope.js";
 
 export type RunFeatures = Readonly<Partial<Record<"tool_admission_v1" | "live_usage_v1" | "turn_budget_v1", true>>>;
 
@@ -73,6 +58,7 @@ export interface RunLaunch {
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly hostScope?: HostScope;
+  readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
@@ -103,6 +89,10 @@ export interface RunLaunch {
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
+  /** "operator": the start said each shell command of the run is handed a GitHub installation token its operator's launch
+   *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
+   *  Absent: no command is handed one. */
+  readonly github?: "operator";
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  Absent: the cap alone, as ever. */
@@ -124,6 +114,8 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** The effective network of this held attempt at launch. Older launches have no snapshot. */
+  readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
    *  runner copies them into the run's work/inputs/ at its claim, as the old start copied them before the process ran. */
   readonly files?: readonly string[];
@@ -201,14 +193,17 @@ export interface RunLaunch {
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
   readonly pane?: AttachCli;
+  /** The region the pane's computer check used when the launch disk does not record it. */
+  readonly paneDiskRegion?: string;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
 /** What a run's start check answers when it does not refuse the run (server.ts runnable): the tools its definition names
- *  that it starts without, with why (its launch's tools_left_out), and a held run's refusal for its model alone. */
-export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[] };
+ *  that it starts without, with why (its launch's tools_left_out), a held run's refusal for its model alone,
+ *  and the disk region checked for a pane on a server with regional accounts. */
+export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[]; readonly paneDiskRegion?: string };
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {
@@ -324,6 +319,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
@@ -341,6 +337,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
+    ...(launch.github ? { github: launch.github } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -348,6 +345,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
+    ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
@@ -367,6 +365,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
 }
 
@@ -420,6 +419,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
   const model = readModel(stored.model);
   const boxAllow = readBoxAllow(stored.box_allow);
+  const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
   const limits = runLimitsOf(stored.limits);
@@ -433,6 +433,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   return {
     input: stored.input,
     ...(hostScope ? { hostScope } : {}),
+    ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -448,6 +449,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(limits ? { limits } : {}),
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
@@ -455,6 +457,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
+    ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
@@ -474,6 +477,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
 

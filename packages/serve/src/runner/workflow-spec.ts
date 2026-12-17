@@ -70,7 +70,7 @@ import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostH
 import { holdClaimed, mustHold, requestCut, type HeldRedact } from "./redact.js";
 import { holdStored } from "./store-secrets.js";
 import { type DecisionDriver, type NodeToolBinding, type PauseDriver, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
-import type { Journal, Store } from "../store/store.js";
+import type { Claim, Journal, Store } from "../store/store.js";
 import type { WorkflowBody } from "../store/agent-body.js";
 import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
@@ -170,6 +170,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 
 /** What the claim-time builder reads and wires. */
 export interface WorkflowSpecDeps {
+  readonly webResult?: import("../web-result.js").WebResult;
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
@@ -298,7 +299,7 @@ function capRuleOf(capUsd: () => number): WorkflowCapRule {
 }
 
 /** The claim the loop hands the builder: the run, the runner that claimed it and the claim's epoch (absent in a test's). */
-type WorkflowClaim = { readonly runId: string; readonly runner?: string; readonly epoch?: number };
+type WorkflowClaim = Claim | { readonly runId: string; readonly runner?: string; readonly epoch?: number };
 
 /** The claim-time builder: `specOf(claim)` the loop calls. Reads the run's launch and revision, resolves each tier's
  *  provider, and returns the spec. The model proxies and the booking are started per claim (release closes them). */
@@ -348,7 +349,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // models, its decisions, its call nodes' effects and its model nodes' tools all run on these, never on another run's
     // keys or on this process's whole environment.
     // Held by the runner's one redactor before anything can echo one (holding: run.redact), as the decision keys were.
-    const claimedEnv = await holding(claimSecrets({ store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), redact, handBack: run?.handBack, signal: run?.signal }, read.revision, { plane: read.plane, hold: read.hold }, claim.runId));
+    const claimedEnv = await holding(claimSecrets({ webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), redact, handBack: run?.handBack, signal: run?.signal }, read.revision, { plane: read.plane, hold: read.hold }, claim.runId));
     // The run's models resolve the one way the runner resolves any (routeProviderOf over routeOf), unless a test gives its
     // own: each tier's key from the runner's environment, else the one the claim opened (a key saved in
     // Settings → Model keys runs the next run with no restart).
@@ -1627,7 +1628,7 @@ async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: 
     // As an agentic claim's: its mount credential would be minted when a computer's mount first asked, which never comes.
     ...(claim.epoch !== undefined ? { mount: { runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS } } : {}),
     ...(deps.mountControl ? { control: deps.mountControl } : {}),
-    run: { agentId, ...(launch?.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store },
+    run: { agentId, ...("until" in claim ? { claim } : {}), ...(launch?.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store },
     ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}),
   });
   // Each held the moment it exists: a throw after it lets it go (workflowSpecOf), as the spec's release does.

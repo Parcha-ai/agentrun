@@ -211,3 +211,59 @@ for (const [scenario, o, want] of [
   const fal = lines.find((line) => line.charged_by === "fal");
   assert.deepEqual([fal.usd, fal.billable, fal.absorbed], [want.fal, true, undefined], "the job at its charge or its own report");
 });
+
+// A fal job held at an estimate and cut on a lost claim is booked at that hold (its turn's bookedUsd) with a receipt that
+// may lower it once. When the runner's report for it lands on another receipt (charge_misdirected), the usage line bills
+// the job at the runner's report, as its ledger counts it, never the booked estimate: the repair replaces the booked
+// figure too. The other way round, a report meant for another receipt never lands on the cut job: it keeps its estimate.
+// The run's cap counts what the kernel was told, as the rows above.
+const CUT = "cut-receipt";
+const UNKNOWN = "unknown-receipt";
+for (const shape of ["its own report lands on another receipt", "another receipt's report lands on it"]) test(`a fal job cut at its estimate on a lost claim: ${shape}`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const logs = [];
+  const first = runnerLedger(store, claim, 40, (line) => logs.push(line)).over(await open());
+  await first.admit({ id: UNKNOWN, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await first.settle(UNKNOWN, null, { awaitingCharge: { key: UNKNOWN } });
+  await first.admit({ id: CUT, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
+  await first.rememberCharge(CUT, { key: CUT, ceilingUsd: 2.6, limitUsd: 2.6, unitLimit: 260 });
+  // The claim is lost: the next one's cap cuts the pending job at its hold, with its receipt.
+  const paid = await open();
+  const ledger = runnerLedger(store, claim, 40, (line) => logs.push(line));
+  const cut = (await sessions.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn" && r.data.awaitingCharge?.key === CUT).data;
+  assert.deepEqual([cut.usd, cut.bookedUsd, cut.awaitingCharge.ceilingUsd], [2.6, 2.6, 2.6], "cut at its estimate, booked there, lowered only");
+  const mine = shape.startsWith("its own");
+  const [source, destination, report, child] = mine ? [CUT, UNKNOWN, 0.4, 0.9] : [UNKNOWN, CUT, 0.9, 0.4];
+  await ledger.over({ ...paid, amend: (_, price) => paid.amend(destination, async (...read) => { await price(...read); return child; }) }).amend(source, () => report);
+  const records = await sessions.read(TOOL_SESSION);
+  const row = await store.settings.get(runnerLedgerKey(runId));
+  if (mine) {
+    assert.deepEqual(row.mismatches.map(({ intended, observed, usd }) => ({ intended, observed, usd })), [{ intended: digest(CUT), observed: digest(UNKNOWN), usd: 0.4 }]);
+    near(await ledger.spentUsd(), 2 + 0.4, "the runner's ledger: the job at its report, the other at its hold");
+    near(paid.spentUsd(), 2.6 + 0.9, "the run's cap: what the kernel was told");
+  } else {
+    assert.equal(row?.mismatches, undefined, "nothing to repair");
+    assert.deepEqual(records.filter((r) => r.kind === "runner.charge"), [], "nothing lands on the cut job");
+    assert.equal(logs.filter((line) => line.includes("event=charge_misdirected")).length, 1);
+    near(await ledger.spentUsd(), 4.6, "the runner's ledger");
+    near(paid.spentUsd(), 4.6, "the run's cap");
+  }
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const one of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...records]) {
+    const conversationId = one.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...one } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lines } = await runUsageOverStore(store, runId);
+  const fal = lines.find((line) => line.charged_by === "fal");
+  const other = lines.find((line) => line.charged_by === "other");
+  near(fal.usd, mine ? 0.4 : 2.6, mine ? "the usage line: the job at the runner's report, not its booked estimate" : "the usage line: its estimate");
+  assert.equal(other.usd, null, "the other receipt stays unknown: a report misdirected onto it is undone");
+});

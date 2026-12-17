@@ -7,6 +7,15 @@ import { test } from "node:test";
 
 const { launchBody, readLaunchBody, keepInputOrigin, learningStartOf } = await import("../dist/run-launch.js");
 
+test("a pane keeps the region checked before it had an Archil disk without inventing a disk pin", () => {
+  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" }, pane: "pi" };
+  const body = launchBody({ ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.equal(body.archil_disk, undefined);
+  assert.equal(body.pane_disk_region, "aws-us-east-1");
+  assert.deepEqual(readLaunchBody(body), { ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.deepEqual(readLaunchBody(launchBody(launch)), launch, "an old launch keeps the region absent");
+});
+
 test("a launch body round-trips its per-run fields", () => {
   const launch = {
     input: { messages: [{ role: "user", content: "hi" }] },
@@ -186,4 +195,19 @@ test("a launch body with no learning reads none", () => {
   const read = readLaunchBody(launchBody({ input: { content: "hi" }, title: "t", place: { mode: "runner" } }));
   assert.equal(read.learning, undefined);
   assert.equal(learningStartOf(read), undefined);
+});
+
+test("a held network survives a restart and old launches never infer a mode from the package list", async () => {
+  const { savedNetwork } = await import("../dist/computer-network.js");
+  const hosts = ["pypi.org", "*.example.org"];
+  const base = { input: { content: "go" }, title: "Held", place: { mode: "runner" }, boxAllow: hosts };
+  const read = (launch) => {
+    const stored = readLaunchBody(launchBody(launch));
+    return savedNetwork(stored.heldNetwork, stored.boxAllow);
+  };
+  assert.deepEqual(read(base), { mode: "unknown" });
+  assert.deepEqual(read({ ...base, heldNetwork: "vendor" }), { mode: "open", managed_by: "vendor" });
+  assert.deepEqual(read({ ...base, heldNetwork: "none" }), { mode: "none", managed_by: "server" });
+  assert.deepEqual(read({ ...base, heldNetwork: "allow" }), { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] });
+  assert.deepEqual(read({ ...base, heldNetwork: "allow", boxAllow: undefined }), { mode: "unknown" });
 });

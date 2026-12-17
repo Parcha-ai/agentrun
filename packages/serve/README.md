@@ -1092,12 +1092,12 @@ runner, and restart them to change it.
 A sandbox agent's `bash` runs in a box, a machine apart from this server. Docker is the default box and the only one offered
 with no setup: a Docker container made for each run, which binds the run's `work/` and nothing else. Every other provider
 whose sandbox can hold the run's folder is a box too: `daytona`, `modal`, `e2b`, `agent37`, `morph`, `cloudflare`, `fly`,
-`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle` and `archil`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
+`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle`, `archil` and `tensorlake`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
 and the keys its computer provider needs are set (the environment, or Settings → Computers): `AGENTRUN_BOXES=docker,e2b`
-with `E2B_API_KEY` set offers both. Archil's box takes no key of its own: listed there, it runs on the Archil key and
-region a server with Archil on (Mode 2) already holds, in an AWS region only (Archil's GCP region has no sandboxes),
-mounts the run's folder from the agent's Archil disk, and is paused while the run waits for a person, then resumed with
-its processes as they were. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
+with `E2B_API_KEY` set offers both. In Mode 2 the runner starts an Archil box in the region of the disk it mounts,
+using that region's account. Only AWS disks support an Archil box. The box mounts the run's folder with a temporary
+credential. It pauses while the run waits for a person and resumes with its processes as they were.
+A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
 box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
@@ -1412,6 +1412,10 @@ the CLI sees it. Its file reads are not confined then. As the server's user, the
 server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
 such a host a pane is for a server whose users all trust each other.
 
+Where a pane has a dedicated account (tier A or A+B), the runner records its uid at startup. The jail checks the
+same uid each time it starts a CLI for that pane. If you install the runner and `agentrun-jail` separately on such a
+host, update both together. The container image already pairs them.
+
 Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
 network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
@@ -1429,16 +1433,15 @@ of its own, so the jail holds Claude Code only where the host gives tier A. Unde
 `pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
 by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
 
-An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy's
-files are unconfined everywhere. It starts no terminal UI without its language server, which listens on two loopback
-ports, and the jail at a tier takes no listening socket, so the server's log says `pane_isolation: none` with that
-reason wherever the jail would otherwise hold. Its network is held by the network-only jail, as above, where the host
-gives it: the jail makes the language server's two listening sockets itself (`--listen 2`), on loopback, and each
-takes a connection from no peer (a TCP-MD5 key nobody holds), so nothing on the server can reach them. That also needs
-a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`); where it's missing, the log says `network: open` with the jail's words.
-agy runs as the server's user. Its environment is still only its setup's names, its home and settings
-are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
-picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
+An agy pane (`pane: "agy"`) keeps the jail's file and signal rules when the host supports its two private loopback
+listeners. The jail supplies both sockets for the language server. agy reads `/etc/hosts` to resolve localhost and
+runs interactive `!` commands through the sandbox shell. Look for `pane_isolation: A`, `B` or `A+B` in the runner log.
+
+The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). With an older helper or a
+host that lacks support, the runner checks the network-only mode described above. If the log says
+`pane_isolation: none`, file reads are unconfined. Reserve those hosts for a single user or users who trust each other.
+
+On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
 `AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
 The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
@@ -1568,7 +1571,7 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | Kind | What the agent gets | Providers |
 |---|---|---|
 | `none` | The run's folder alone: no computer, and no provider (`{"kind": "none"}`) | |
-| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
+| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `tensorlake`, `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
@@ -1655,7 +1658,7 @@ key each restart, the old one left on the workspace), `MORPH_API_KEY`, `ORGO_API
 `packages/computer/relays/cloudflare`), `FLY_API_TOKEN` and `FLY_APP`, `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
 and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TOKEN` with
 `NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token), `MARITIME_API_KEY`,
-`FREESTYLE_API_KEY` and `ARCHIL_API_KEY` (unset, the Archil account key saved with `PUT /v2/workspace/archil`); Docker
+`FREESTYLE_API_KEY`, `TENSORLAKE_API_KEY` and `ARCHIL_API_KEY` (unset, the Archil account key saved with `PUT /v2/workspace/archil`); Docker
 takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
@@ -2048,7 +2051,11 @@ in uppercase with dashes changed to underscores. For example, a server with `AGE
 uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
 region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
-Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
+Additional keys alone keep Mode 1 folders local. With placement or a regional key configured, parked boxes
+and pending mount revocations record their region. In both modes, the janitor checks every configured
+account that supports boxes, including a previous stand-alone region where a runner stopped before
+parking its box. With neither setting, these records and their keys keep the single-account format.
+The workspace Archil settings API still manages the default account.
 
 **Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
 For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
@@ -2066,6 +2073,8 @@ disk. Keep its regional key available for access and for the janitor to finish o
 
 With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
 Existing disks stay in place. Older records without a region use the default region, with no migration.
+With a placement rule configured, `GET /v2/workspace/disk` and `POST /v2/workspace/disk` return that
+region in `workspace_disk.region`. Without a placement rule, the field is absent.
 If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
 This includes a disk found by name on retry after an interrupted creation.
 If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
@@ -2080,6 +2089,35 @@ error level with the disk ID and region. If Serve cannot read the row after dele
 `archil_disk_delete_check_failed` with the same fields.
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
 use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
+Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement rule, call
+`POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
+`false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
+Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
+With placement and panes enabled, `GET /v2/agents/{agent_id}` checks whether the agent's Archil
+sandbox can run in the workspace disk's region when it cannot run on the agent's disk. It uses the
+recorded region even while the disk is pending, or the placement rule before the disk exists.
+If the sandbox can run there, `run_blockers` omits that computer refusal. The `warnings` returned
+when creating or editing an agent or applying a template use the same check. A pane still needs the
+required disk to be ready. A run without a pane or an explicit disk still checks the agent's disk.
+When a placement rule or regional key is set, Serve records the region checked for the pane's computer
+at launch, even if its agent has no disk or only an older disk ID. If the workspace disk becomes ready
+later, the runner can use it in that region even if the default has since changed. For a different region
+or an older launch with no recorded region, start a new pane so Serve can check the computer there.
+An expired claim cannot change the run's disk pin.
+
+The disk's region determines where the runner reads files, mints the mount credential and runs Archil commands.
+An AWS workspace disk supports an Archil box and the pane's repository mirror even when the server defaults to
+GCP. A GCP disk has neither serverless exec nor an Archil box, even when the server defaults to AWS.
+
+Keep the regional key available until all boxes and mount credentials there have been cleaned up. A parked
+computer records its region. The janitor can end it and revoke its mount even after its disk record is removed.
+If a run resumes in a different region, it starts a fresh box and releases the old one in the original account.
+If the old box is still parked when the run ends, Serve checks both accounts. For a stand-alone box or a disk
+without a recorded region, Serve checks the current default as well as the old box's region. It can remove
+the new box even when the old account's key is missing.
+Keep the original region's key in its regional environment variable when changing the default or stand-alone
+box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
@@ -3262,17 +3300,34 @@ A new offset or selection gets its own check. A positive score withholds the ent
 For `browser_read`, the judge sees the redacted title and requested representation, including
 comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
-shares the verdict for the same URL and checked prefix.
+shares the verdict for the same URL and checked prefix within a tool.
 
-For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
-In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,
-`delivered_chars` and `count=1`. The full result stays inside the untrusted content fence. Numbers,
-booleans, null, empty strings, absent results and structured actions skip both the check and the record.
-The check happens after the script runs. Check its effects before repeating any action.
+**Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
+question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
+the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
+The question omits the URL query and fragment. All windows of one read go to the host together under
+one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
+decision per checked read, including the mode, verdict and reason class, without the page text or location.
 
-In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
-truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
-available. In shadow, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
+Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
+the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
+replaces the read with the host's line. A failed host check withholds the read and allows a retry.
+With `off` or no launch hook, the runner skips web result moderation. Fetches check the selected range
+or ranked chunks and share the result check across identical reads.
+
+`AGENTRUN_PAGE_GUARD` controls page checks independently. A page refusal in gate skips the host check.
+A missing page score still allows the host to answer. A definitive host refusal takes precedence over
+a retryable page failure.
+
+For `run` with `code`, only the page guard's `gate` mode scores the redacted string or serialized JSON.
+In `shadow` and `warn`, the page guard logs only `form=run`, `delivered_chars` and `count=1`.
+Web result moderation also covers these results whenever enabled. Numbers, booleans, null, empty
+strings, absent results and structured actions skip both checks. The checks happen after the script
+runs. Check its effects before repeating any action.
+
+With either gate active, an allowed browser read longer than the checked prefix files and shows only
+that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
+body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
 and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
@@ -3283,7 +3338,7 @@ key and web Jev enabled, otherwise `unavailable`. This reports configuration wit
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A gateway-only server logs each unavailable decision.
 
-In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
@@ -5596,7 +5651,9 @@ run of another workspace or a request with no header, reads it as a disk Archil 
 credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
 other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
 it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
-none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+none. With placement or a regional key configured, a pane started without a header can also name the ready
+workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
+A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
 same words; an agent's own disk binds nothing.
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
@@ -5967,6 +6024,75 @@ retried. A refused call is never sent and frees its slot under `most`. A call wh
 is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
+#### A run's GitHub token from its operator
+
+A hosting operator that holds its users' GitHub App connections can give a run a GitHub installation token for its
+shell, so `git push` and `gh` work in the agent's own commands. The operator mints the token; this server holds no App
+key for it and hands the operator no compute provider key.
+
+1. **Capability.** `GET /v2/capabilities` answers `features.github_operator: true` on a server with a launch hook
+   (`AGENTRUN_LAUNCH_HOOK_URL` and a usable `AGENTRUN_LAUNCH_HOOK_SECRET`), and `false` on one without.
+2. **Opt in at the start.** `POST /v2/agents/{id}/runs` and `POST /v2/runs` take `"github": "operator"`. Any other value
+   is refused with 422 `not_an_option`, and the field on a server without a launch hook with 422 `not_allowed`. The run
+   keeps it for every later turn and claim (continuations, a claim taken again, a replacement computer), and its read
+   shows it. It is a plain field: it counts toward the request's `Idempotency-Key` fingerprint.
+3. **The ask.** Before a shell command of such a run, when the run holds no token or its token has under 30 minutes
+   left, the server POSTs to the hook, signed as every hook ask is, and waits at most 10 s:
+
+   ```json
+   { "kind": "github_token", "event_id": "8b0c5f8e-...", "run_id": "run_...", "agent_id": "builder",
+     "labels": { "job": "job_123" } }
+   ```
+
+   `webhook-id` is the `event_id`, a new UUID per ask. A runner apart from the server asks through it (as a learning
+   judge's ask goes), so the hook's secret never leaves the server; the answer crosses the store sealed under the
+   server's seal key. Commands that start together share one ask.
+4. **The answer.** `200 {"token": "...", "expires_at": "<ISO-8601>"}` gives the run that token. Anything else gives it
+   none: `200 {"unavailable": "<code>"}`, any other status or body, no answer in 10 s, or a token with 30 minutes or less
+   to go. The command then runs without GitHub's variables, and the run asks again no sooner than 60 s later. Neither
+   the token nor the answer's body is ever written to the model's context, the timeline, a trace, a log, the labels or
+   an error message.
+5. **Each command's environment.** The command, and no file, is given:
+   - `GH_TOKEN=<token>`, `GH_PROMPT_DISABLED=1` and `GIT_TERMINAL_PROMPT=0`;
+   - two git config entries through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, appended after
+     any entries the command already has: `credential.https://github.com.helper` set empty (which drops every helper an
+     image or a config file set for that host), then the same key set to
+     `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
+
+   This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
+   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
+   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
+   command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
+   remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
+   always has, the token travels in Archil's exec request and sits in the arguments of the exec's own wrapper
+   (`env -i -- NAME=value`) inside that exec's one-off container while the command runs.
+6. **Held and revoked.** Each token joins the runner's redactor (and the run's journal cut) before any command is handed
+   it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
+   it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
+   So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+
+**Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
+prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
+command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
+that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
+journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
+once read; a background process's log) is not cut, and holds a token that stops working at the release.
+
+**Limits.**
+
+- A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
+  past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
+  give it a fresh token.
+- A background process and a computer's shell op are given their entries counted from the call's own environment, not
+  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
+  revoked by AgentRun; it lapses at its expiry.
+- A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
+  policy turns git's network transports off, and a policy is never loosened.
+- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
+  which is handed no token.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
@@ -6167,6 +6293,14 @@ page's session cookie is never taken there), refuses a browser `Origin` other th
 refuses a `Host` that is not a loopback name, as every route does.
 
 **Computer tools.** Always listed: ten tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_push` (a tar of code unpacked into a folder, skipped when its `files_hash` is the last push's), `computers_volumes` and `computers_volume_delete` (the named volumes a sandbox's `volumes` mounts), `computers_port` (a port of the computer open through its provider's tunnel), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal`, `ended_by` (`itself`, or `release`, `cap` or `idle` when its computer's let-go killed it) and the last 24 KiB of `stdout` and `stderr` at most (as text when both are UTF-8, else base64 of every byte; less when the answer would pass 64 KiB, cut from the start of the longest, its `note` naming the first byte shown of each), its end kept from then for a day (`ttlMs` from its `createdAt` to when that end goes, as the extension counts it; `null` while it runs), and `tasks/cancel` kills it (`process.signal` KILL); once `computers_release` let the computer go, `tasks/get` answers the end the release kept for a day (one still running then killed by it, `ended_by` `release` in the release's `processes`), and a task with no end kept is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), and a sandbox's or a desktop's size (`size` by name, or `cpus` and `memory_gb` at least, each pick listing its `sizes`), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`, `size`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. A start given none is made under one of the tool's own (`mcp-<uuid>`). A start still pending after 50 s continues. A Tasks client polls as described above. For other clients the tool answers `{id, state: "starting", idempotency_key, next}` (a retry under the key with `wait: false`, one step); `computers_start` again with the same arguments and key moves that same start on and answers the computer once it is up (its `id` the run of the provider it came up on, as the route's is: another than the `starting` one's after a fallback), and `computers_list` lists the start meanwhile, `starting` under its `id` with the provider it is on, from its runs as stored, until the start's deadline (one past it with no computer up is over, as every read of it finds): it only reads (its `readOnlyHint` holds) and moves no start on. `computers_release` answers `released: "requested"` once its release outlives 50 s; it goes on. `computers_call` asks the computer to wait 50 s at most: an `exec.run` with no `timeoutMs` gets 50000 and one over it is refused (`params.timeoutMs`), pointing to `computers_exec`, since the computer kills a command still running at its `timeoutMs` (SIGTERM to it and every process it started, SIGKILL 2 s later), and an answer with `timedOut` says so in its `note`; a `process.wait`'s `timeoutMs` is capped at 50000, a `note` saying so; an `input.actions` batch that takes more is refused (`params.actions`), nothing sent, counting its waits, holds and the `ms` its actions name, and where `ms` is left out the computer's own (a `long_press` 800 ms, a `swipe` 300, a `pinch` 400 on a phone), 60 ms in a double tap and 100 ms before an action that follows a `key`; and a `ui.act`, which runs its steps, settles (up to 3 s for each window it reads: the window of an app that came in front unless it waits for a window, its own, and an expect's window; after a verified `set`, half a second and the reads again) and waits for its expect one after the other, is refused with nothing sent when what its steps hold a phone for (each step up to 400 ms waiting for a sign it landed; a drag's `ms`, 300 when it names none; with `foreground: true` a right click's 800 ms touch, 60 ms between a click's taps, 500 ms for a field typed into to take the focus, and a scroll's swipe, its larger of `dx` and `dy` in ms, 300 at least, plus 30), the settle and its expect's `timeoutMs` (5000 when left out) add up to more than 50000 (`params.expect.timeoutMs`, or `params.steps` when the steps alone leave no room), never cut short once its steps have changed the screen. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `max_seconds` for `limits.max_seconds`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s exec timeout and waits of 50 s at most, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one, the ones with no keys here as one `unconfigured` list of names, and `computers_start` is refused `computer_unavailable` with what it skipped (`skipped` and `unconfigured` alike). A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), at `computers_start`'s `max_seconds` (its `limits.max_seconds`), by `computers_release`, and by the janitor once it is past its deadline or its run is over; no spend cap ends it, and a `max_cost_usd` sent to `computers_start` is refused saying so. `computers_start`'s `name` labels it, and `computers_list` shows each one's `name`, `state`, `age_s`, `gpu_seconds` and, once it ended, `ended_by`.
+
+Before paying for a GPU, check each pick in `computers_providers`. Under `network.mode` of `allow`,
+`network.hosts` lists the permitted names, including wildcard rules, for ports 80/443 only.
+For example, Git over SSH on port 22 stays blocked even when its host is listed. The other modes are `none` and `open`.
+`network.managed_by` identifies the server or the vendor. The computer's start and read show its own launch
+policy, including the winning provider after fallback. A computer without a snapshot reports `unknown`.
+If a download is denied, name the blocked host (for example, `download.blender.org`) and ask the operator
+to review the list. This field is read-only.
 
 `computers_call` is for short calls only (up to 55 s). For longer commands use `computers_exec`: a client with
 MCP Tasks follows its task with `tasks/get`; any other client waits with `process.wait` and reads with `process.read`.

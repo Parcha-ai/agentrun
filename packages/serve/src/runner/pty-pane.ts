@@ -33,7 +33,7 @@ import type { AttachCli } from "../attach-clis.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
-import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
+import { type PaneBridge, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
 import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
@@ -51,6 +51,8 @@ export type PtyPaneCommon = {
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool needs one and the session has none.
    *  `lost` is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the
    *  next tool makes a new one. */
@@ -98,11 +100,8 @@ export type PtyPaneParts = {
 export type PtyPaneJailed = {
   readonly probe: string;
   readonly proc?: string;
-  /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
-   *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
-  readonly unjailed?: string;
   /** How many listening sockets it makes on loopback, where it won't start without them (agy's language server): the
-   *  network-only jail makes them itself, which nothing can connect to (pane-jail.ts PaneJailed.listens). */
+   *  jail makes them itself, which nothing can connect to (pane-jail.ts PaneJailed.listens). */
   readonly listens?: number;
   readonly path: string;
   readonly read: readonly string[];
@@ -131,14 +130,13 @@ export type PtyPaneOptions = PtyPaneCommon & {
  *  uid of its own (tier A), which keeps every other process's /proc (the server's environment) from it. The jail's file
  *  layer can't give /proc/self alone (it would name the jail's own), and under tier B alone /proc is never a pane's:
  *  there it runs without the jail, saying why. */
-export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc" | "unjailed">): PaneIsolation {
-  if (jailed.unjailed && isolation.tier !== "none") return { tier: "none", why: `${jailed.unjailed}; the jail here would give tier ${isolation.tier}` };
+export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc">): PaneIsolation {
   if (!jailed.proc || isolation.tier !== "B") return isolation;
   return { tier: "none", why: `${jailed.proc}, and a pane reads /proc only with a uid of its own (tier A); this host gives tier B alone` };
 }
 
 /** What a CLI reaches in the jail: its own reads (and /proc where it needs it, only ever under tier A), writes and
- *  ports, and the listening sockets the network-only jail makes for it. */
+ *  ports, and the listening sockets the jail makes for it. */
 export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: { readonly write: readonly string[]; readonly connect: readonly number[] }): PtyReach {
   return {
     read: [...jailed.read, ...(jailed.proc && isolation.tier !== "none" && isolation.tier !== "B" ? ["/proc"] : [])],
@@ -159,7 +157,8 @@ export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail
   const env = { ...TERMINAL_ENV, ...program.env };
   if (!inJail(isolation)) return { ...program, env };
   // With none, in the network-only jail: its ports alone, no file confined, its listening sockets the jail's.
-  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
+  const cli = { program: program.file, args: program.args, cwd: program.cwd, env, ...reach };
+  return { file: jail, args: paneJailArgs(cli, process.pid, isolation.tier === "none", isolation.uid), cwd: program.cwd, env };
 }
 
 /** The most of the jail's own lines, and of their bytes, that jailHead takes from the head of a terminal's output. */
@@ -247,7 +246,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       return made;
     }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
     stops.push(() => box.drop("the session stopped"));
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
     stops.push(() => bridge.close());
     const { startPaneMcp } = await import("./pane-mcp.js");
     const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });

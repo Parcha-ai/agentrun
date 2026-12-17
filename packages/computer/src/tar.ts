@@ -18,7 +18,7 @@ export interface TarEntry {
 	link?: string;
 	/**
 	 * The mtime its header carries, in whole seconds since the epoch, 0 to MAX_TAR_MTIME (ustar's 11 octal digits, 2242);
-	 * now where none is given. Any other value is refused (a RangeError) before the entry is written. untar leaves it out.
+	 * now where none is given. Any other value is refused (a RangeError) before the entry is written. untar includes it with { mtime: true }.
 	 */
 	mtime?: number;
 }
@@ -148,6 +148,16 @@ function pax(body: Buffer): Record<string, string> {
 	return records;
 }
 
+/** A timestamp we can write back to ustar. PAX uses decimal seconds, optionally fractional.
+ * A missing or unrepresentable time leaves the writer to supply its default. Zero is a real timestamp. */
+function entryTime(block: Buffer, paxTime?: string): number | undefined {
+	const raw = text(block, 136, 12).trim();
+	const mtime = paxTime === undefined
+		? (/^[0-7]+$/.test(raw) ? Number.parseInt(raw, 8) : NaN)
+		: (/^\d+(?:\.\d+)?$/.test(paxTime) ? Number.parseInt(paxTime, 10) : NaN);
+	return mtime <= MAX_TAR_MTIME ? mtime : undefined;
+}
+
 /**
  * An archive read as its bytes come: push() takes a chunk and answers the entries it finished, each whole. Bytes are
  * joined only once an entry's are all here, so a large body is copied once. Throws in words on a header whose checksum
@@ -157,13 +167,16 @@ function pax(body: Buffer): Record<string, string> {
 export class TarReader {
 	#parts: Buffer[] = [];
 	#length = 0;
-	#next: { path?: string; linkpath?: string; size?: number } = {};
+	#next: { path?: string; linkpath?: string; size?: number; mtime?: string } = {};
+	readonly #mtime: boolean;
+	#globalTime?: string;
 	#ended = false;
 	readonly #take: ((bytes: number) => boolean) | undefined;
 	/** Whether the header held now was given to take. */
 	#taken = false;
 
-	constructor(options: { take?: (bytes: number) => boolean } = {}) {
+	constructor(options: { take?: (bytes: number) => boolean; mtime?: boolean } = {}) {
+		this.#mtime = options.mtime === true;
 		this.#take = options.take;
 	}
 
@@ -219,10 +232,16 @@ export class TarReader {
 			const records = pax(body);
 			const size = records.size === undefined ? this.#next.size : /^\d+$/.test(records.size) ? Number(records.size) : Number.NaN;
 			if (size !== undefined && !sized(size)) throw new Error(`the archive has a pax size that is no count of bytes (${JSON.stringify(records.size)})`);
-			this.#next = { path: records.path ?? this.#next.path, linkpath: records.linkpath ?? this.#next.linkpath, ...(size === undefined ? {} : { size }) };
+			this.#next = { mtime: records.mtime ?? this.#next.mtime, path: records.path ?? this.#next.path, linkpath: records.linkpath ?? this.#next.linkpath, ...(size === undefined ? {} : { size }) };
 			return undefined;
 		}
-		if (flag === "g") return undefined;
+		if (flag === "g") {
+			if (this.#mtime) {
+				const value = pax(body).mtime;
+				if (value !== undefined) this.#globalTime = value || undefined;
+			}
+			return undefined;
+		}
 		if (flag === "L" || flag === "K") {
 			const value = body.toString("utf8").replace(/\0+$/, "");
 			this.#next = flag === "L" ? { ...this.#next, path: value } : { ...this.#next, linkpath: value };
@@ -231,10 +250,11 @@ export class TarReader {
 		const prefix = text(block, 345, 155);
 		const name = this.#next.path ?? (prefix ? `${prefix}/${text(block, 0, 100)}` : text(block, 0, 100));
 		const link = this.#next.linkpath ?? text(block, 157, 100);
+		const mtime = this.#mtime ? entryTime(block, this.#next.mtime ?? this.#globalTime) : undefined;
 		this.#next = {};
 		const type = flag === "0" || flag === "7" ? "file" : flag === "5" ? "dir" : flag === "2" ? "symlink" : "other";
 		const mode = number(block, 100, 8) & 0o7777;
-		return { name, type, mode, ...(type === "file" ? { body } : {}), ...(type === "symlink" ? { link } : {}) };
+		return { name, type, mode, ...(mtime === undefined ? {} : { mtime }), ...(type === "file" ? { body } : {}), ...(type === "symlink" ? { link } : {}) };
 	}
 
 	/** Throws in words where the bytes ended inside an entry; a short tail of no whole header, or none, is the end. */
@@ -245,8 +265,8 @@ export class TarReader {
 }
 
 /** Every entry of an archive, in order. Throws in words on an archive it cannot read. */
-export function untar(bytes: Uint8Array): TarEntry[] {
-	const reader = new TarReader();
+export function untar(bytes: Uint8Array, options: { mtime?: boolean } = {}): TarEntry[] {
+	const reader = new TarReader(options);
 	const entries = reader.push(bytes);
 	reader.finish();
 	return entries;
