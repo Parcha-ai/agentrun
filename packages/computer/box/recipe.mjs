@@ -24,6 +24,19 @@ export function recipeHash(dir = here) {
 	return createHash("sha256").update(recipe).digest("hex").slice(0, 12);
 }
 
+/** Every file the dev image is made of (dev/Dockerfile and what it copies), from this folder. */
+export const DEV_RECIPE = ["dev/Dockerfile", "dev/install-dev.sh", "dev/agentrun-dev-services", "dev/op"];
+
+/**
+ * The dev image's hash, read from dir: 12 hex of the sha256 of the box recipe's hash (the box image the dev image is
+ * built FROM, ghcr.io/parcha-ai/agentrun-box:<that hash>) and then its own files. A changed box is a new dev image too:
+ * ghcr.io/parcha-ai/agentrun-box-dev:<hash> (release.yml's box-dev job reads devRecipeHash()).
+ */
+export function devRecipeHash(dir = here) {
+	const recipe = Buffer.concat([Buffer.from(`${recipeHash(dir)}\n`), ...DEV_RECIPE.map((name) => readFileSync(join(dir, name)))]);
+	return createHash("sha256").update(recipe).digest("hex").slice(0, 12);
+}
+
 /** The Dockerfile's first instruction that pattern matches, its continuation lines kept. */
 export function instructionMatching(dockerfile, pattern) {
 	const lines = dockerfile.split("\n");

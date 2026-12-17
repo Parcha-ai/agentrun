@@ -1,4 +1,4 @@
-import { boundTool, marked, type McpTool } from "./mcp-probe.js";
+import { boundTool, marked, type McpPrices, type McpTool } from "./mcp-probe.js";
 import type { McpServersOverStore } from "./mcp-servers-store.js";
 import type { SourceRecord } from "./mcp-sources.js";
 import { listMcpServers } from "./mcp-store.js";
@@ -19,7 +19,7 @@ export function mcpCatalog(
   // and the variable a Composio server saved with api_key_env reads its key from (`keyEnv`), which a run's start checks.
   // Every row, by its row key (a workspace's server's "<workspace>/<name>", mcp-workspace.ts), each read in its own
   // workspace; a reader takes them by name through metaOf and metaSeen.
-  type McpMeta = { url: string; auth: string; tools: readonly McpTool[]; source: SourceRecord; keyEnv?: string };
+  type McpMeta = { url: string; auth: string; tools: readonly McpTool[]; prices?: McpPrices; source: SourceRecord; keyEnv?: string };
   let mcpMeta = new Map<string, McpMeta>();
   const refreshMcpMeta = async (): Promise<void> => {
     mcpMeta = new Map(await Promise.all((await listMcpServers(store)).map(async (row) => {
@@ -27,7 +27,7 @@ export function mcpCatalog(
       const read = async () => {
         const shown = workspace === undefined ? row : { ...row, name: row.name.slice(workspace.length + 1), sealedAs: row.name };
         const keyEnv = await mcpServers.keyEnvOf(shown);
-        return { url: row.url, auth: row.auth, tools: (row.tools as McpTool[]) ?? [], source: await mcpServers.sourceOf(shown), ...(keyEnv ? { keyEnv } : {}) };
+        return { url: row.url, auth: row.auth, tools: (row.tools as McpTool[]) ?? [], ...(row.prices ? { prices: row.prices as McpPrices } : {}), source: await mcpServers.sourceOf(shown), ...(keyEnv ? { keyEnv } : {}) };
       };
       return [row.name, await (workspace === undefined ? outsideWorkspace(read) : inWorkspace(workspace, read))] as const;
     })));

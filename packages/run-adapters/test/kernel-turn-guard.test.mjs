@@ -71,6 +71,8 @@ test("a certified new turn leaves past spend on the run and admits under its own
   const tools = await cap.tools(await sessions.open(TOOL_SESSION));
   await tools.admit(step("first", 999));
   await tools.settle("first", 999);
+  // The certified prior turn actually includes the first booking.
+  turn.journalThrough = prefix(1, 999);
   capUsd = 1000;
   await assert.rejects(tools.admit(step("second", 2)), CapRefused);
   capUsd = undefined;
@@ -158,4 +160,72 @@ test("a runner booking keeps its own private id on the paid journal request", as
   await tools.settle("first", 1);
   const requests = (await sessions.read(TOOL_SESSION)).filter(entry => entry.kind === "runner.request");
   assert.deepEqual(requests.map(r => r.data.ledgerId), ["booked-step"]);
+});
+
+const cut = (spentUsd, earlierUsd = 0) => ({ ...first, spentUsd, earlierUsd, heldUsd: 0 });
+const prefix = (through, rated) => ({ [TOOL_SESSION]: { through, rated: rated * 1e6 } });
+const openTools = async (sessions, turn, capUsd) =>
+  runCap({ sessions, capUsd: () => capUsd, modelOf: () => model, turnBudget: async () => turn })
+    .tools(await sessions.open(TOOL_SESSION));
+
+for (const earlier of [0, 999]) test(`unrelated prior spend of $${earlier} cannot hide a new guard booking`, async () => {
+  const tools = await openTools(memorySessionStore(), cut(0, earlier));
+  await tools.admit(step("new", 999));
+  await tools.settle("new", 999);
+  await assert.rejects(tools.admit(step("later", 2)), CapRefused);
+});
+
+for (const gateway of [0, 600]) test(`a $600 booking after a cut with $${gateway} gateway spend`, async () => {
+  const turn = cut(0);
+  const tools = await openTools(memorySessionStore(), turn, 1000);
+  await tools.admit(step("new", 600));
+  await tools.settle("new", 600);
+  turn.spentUsd = gateway;
+  const next = tools.admit(step("later", 399));
+  if (gateway) await assert.rejects(next, CapRefused);
+  else await next;
+});
+
+for (const reclaim of [false, true]) test(`only the first booking in a session is in the sample, reclaim=${reclaim}`, async () => {
+  const sessions = memorySessionStore();
+  const turn = cut(0);
+  let tools = await openTools(sessions, turn, 1000);
+  await tools.admit(step("first", 300));
+  await tools.settle("first", 300);
+  Object.assign(turn, { spentUsd: 700, journalThrough: prefix(1, 300) });
+  if (reclaim) tools = await openTools(sessions, turn, 1000);
+  await tools.admit(step("second", 200));
+  await tools.settle("second", 200);
+  assert.deepEqual((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.request").map(r => r.data.turn), [1, 2]);
+  await assert.rejects(tools.admit(step("large", 101)), CapRefused);
+  await tools.admit(step("fits", 100));
+  await tools.settle("fits", 100);
+  await assert.rejects(tools.admit(step("more", 1)), CapRefused);
+});
+
+for (const [what, proof, room] of [
+  ["unchanged", prefix(1, 200), 400],
+  ["upward correction", prefix(1, 150), 350],
+  ["downward correction", prefix(1, 250), 400],
+  ["unrelated session", { other: { through: 1, rated: 200_000_000 } }, 200],
+]) test(`the pinned session prefix on a reread with ${what}`, async () => {
+  const turn = cut(0);
+  const tools = await openTools(memorySessionStore(), turn, 1000);
+  await tools.admit(step("booked", 200));
+  await tools.settle("booked", 200);
+  Object.assign(turn, { spentUsd: 600, journalThrough: proof });
+  await assert.rejects(tools.admit(step("over", room + 1)), CapRefused);
+  await tools.admit(step("fits", room));
+});
+
+for (const second of [1, 3]) test(`a malformed request sequence 1,${second} invalidates even a previously pinned prefix`, async () => {
+  const sessions = memorySessionStore();
+  const writer = await sessions.open("model");
+  await writer.append([1, second].flatMap(turn => [
+    { kind: "runner.request", data: { turn, model: "m", heldUsd: 200 } },
+    { kind: "runner.turn", data: { turn, usd: 200, bookedUsd: 200 } },
+  ]));
+  const turn = { ...cut(700), journalThrough: { model: { through: 1, rated: 200_000_000 } } };
+  const tools = await openTools(sessions, turn, 1000);
+  await assert.rejects(tools.admit(step("large", second === 1 ? 101 : 1)), CapRefused);
 });

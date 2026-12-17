@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
-import { commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { commandOf, commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { clientText } from './clients/typescript.mjs';
 import { offered } from './clients/offered.mjs';
 import { SDK_PATHS } from '../packages/serve/dist/sdk/schema.js';
 
@@ -105,4 +109,103 @@ test('a closed empty alternative keeps the control flags optional', () => {
       ['expected_turn_id', false], ['stop_id', false],
     ]);
   }
+});
+
+function optionalClient(schema, extra = [], config = map) {
+  const ops = operationsOf({ paths: { '/things/{id}': { post: {
+    operationId: 'updateThing', tags: ['things'], 'x-agentrun-options-second': 'legacy',
+    parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+      { name: 'Idempotency-Key', in: 'header', schema: { type: 'string' } }],
+    requestBody: { content: { 'application/json': { schema } } },
+    responses: {},
+  } } } });
+  return clientText([...ops, ...extra], config, commandOf);
+}
+
+const labeled = object({ label: { type: 'string' } });
+
+test('dispatch by field name refuses open optional bodies, including open alternatives', () => {
+  assert.doesNotThrow(() => optionalClient(labeled));
+  for (const additionalProperties of [true, undefined, { type: 'string' }]) {
+    const open = { ...labeled, additionalProperties };
+    for (const schema of [open, { oneOf: [object({}), open] }])
+      assert.throws(() => optionalClient(schema), /updateThing.*closed/);
+  }
+});
+
+test('the generated optional body overload type-checks both legacy calls and explicit bodies', () => {
+  // Compile in place of the generated module so its imports resolve to the real transport types.
+  const file = fileURLToPath(new URL('../packages/client/src/operations.generated.ts', import.meta.url));
+  const options = { strict: true, noEmit: true, skipLibCheck: true, types: [], target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.NodeNext };
+  const host = ts.createCompilerHost(options);
+  const read = host.readFile;
+  const code = optionalClient({ oneOf: [object({}), labeled] }) + `
+    declare const client: Resources;
+    const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
+    client.things.updateThing('a', options);
+    client.things.updateThing('a', params, options);
+    client.things.updateThing('a', {}, params, undefined);
+    client.things.updateThing('a', { label: 'blue' }, undefined, undefined);
+    // @ts-expect-error A body requires both following positions.
+    client.things.updateThing('a', { label: 'blue' });
+    client.things.updateThing('a', {}, params, options);
+    client.things.updateThing('a', { label: 'blue' }, params, options);
+  `;
+  host.readFile = path => path === file ? code : read(path);
+  const program = ts.createProgram([file], options, host);
+  assert.equal(program.getSourceFile(file)?.text, code);
+  assert.equal(ts.formatDiagnostics(ts.getPreEmitDiagnostics(program), host), '');
+});
+
+test('an optional body preserves both previous call forms and explicit empty bodies', async () => {
+  const source = stripTypeScriptTypes(optionalClient({ oneOf: [object({}), labeled] }));
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
+  assert.deepEqual(updateThing('a', options), [undefined, undefined, options]);
+  assert.deepEqual(updateThing('a', params, options), [undefined, params, options]);
+  assert.deepEqual(updateThing('a', {}, params, undefined), [{}, params, undefined]);
+  assert.deepEqual(updateThing('a', {}, params, options), [{}, params, options]);
+  const trailing = { ...params, ...options };
+  assert.deepEqual(updateThing('a', undefined, trailing), [undefined, undefined, trailing]);
+  const extended = { label: 'blue', ...options };
+  assert.deepEqual(updateThing('a', extended), [undefined, undefined, extended]);
+});
+
+test('a body needs all three positions even with an undefined option property', async () => {
+  const code = optionalClient({ oneOf: [object({}), object({ stop_id: { type: 'string' } })] });
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(code))}`);
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  const body = { stop_id: 'stop', signal: undefined };
+  const params = new class { get ['Idempotency-Key']() { return 'once'; } }();
+  assert.deepEqual(updateThing('a', body, undefined, undefined), [body, undefined, undefined]);
+  assert.equal(updateThing('a', {}, params, undefined)[1]['Idempotency-Key'], 'once');
+  assert.throws(() => updateThing('a', body), { name: 'TypeError', message: /first of three arguments/ });
+  assert.throws(() => updateThing('a', body, params), TypeError);
+});
+
+test('adding a body overload leaves the existing template delete method and argument helper unchanged', async () => {
+  const ops = operationsOf({ paths: { '/templates/{template}': { delete: {
+    operationId: 'deleteTemplate', tags: ['templates'], 'x-agentrun-options-second': 'legacy',
+    parameters: [{ name: 'template', in: 'path', required: true, schema: { type: 'string' } },
+      { name: 'sha', in: 'query', schema: { type: 'string' } }], responses: {},
+  } } } });
+  const config = { ...map, commands: { deleteTemplate: ['template', 'delete'] } };
+  const legacy = clientText(ops, config, commandOf);
+  const combined = optionalClient(labeled, ops, config);
+  for (const part of [/function paramsOrOptions[^]*?\n}/, /.*call\("deleteTemplate".*/]) {
+    assert.match(legacy, part);
+    assert.equal(combined.match(part)?.[0], legacy.match(part)[0]);
+  }
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(combined))}`);
+  const options = new class { timeoutMs = 200; get sha() { return 'inherited'; } }();
+  assert.deepEqual(resources((operation, path, ...args) => args).template.delete('a', options), [undefined, undefined, options]);
+});
+
+test('the body diagnostic ignores Object.prototype names', async () => {
+  const code = optionalClient(object({ constructor: { type: 'string' } }));
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(code))}`);
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  assert.deepEqual(updateThing('a', {}), [undefined, undefined, {}]);
+  assert.throws(() => updateThing('a', { constructor: 'value' }), TypeError);
 });

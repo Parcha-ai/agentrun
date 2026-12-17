@@ -311,12 +311,12 @@ test("build-e2b.mjs --image --public builds from the image, makes the template p
   assert.doesNotMatch(refused.stdout, /public=|template=/, "a template that is not public is not reported as made");
 });
 
-test("the box job builds only on the registry's not found: a published recipe is tagged, and any other failed read stops the job", async (t) => {
+for (const [id, IMAGE] of [["published", "ghcr.io/parcha-ai/agentrun-box"], ["dev-published", "ghcr.io/parcha-ai/agentrun-box-dev"]]) test(`the box job's ${id} step builds only on the registry's not found: a published recipe is tagged, and any other failed read stops the job`, async (t) => {
   const { mkdtempSync, writeFileSync, rmSync, chmodSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { parse } = await import("yaml");
   const workflow = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
-  const step = workflow.jobs.box.steps.find((step) => step.id === "published");
+  const step = workflow.jobs.box.steps.find((step) => step.id === id);
   const dir = mkdtempSync(join(tmpdir(), "box-published-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // A fake docker whose imagetools inspect prints what FAKE_DOCKER says, as buildx does, and exits with its code.
@@ -325,19 +325,19 @@ test("the box job builds only on the registry's not found: a published recipe is
   const run = (exit, out) => {
     const output = join(dir, `output-${exit}-${out.length}`);
     writeFileSync(output, "");
-    const result = spawnSync("bash", ["-e", "-c", step.run], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: output, IMAGE: "ghcr.io/parcha-ai/agentrun-box", RECIPE: "0123456789ab", RELEASE_TAG: "v0.1.0-beta.1", FAKE_DOCKER_EXIT: String(exit), FAKE_DOCKER_OUT: out } });
+    const result = spawnSync("bash", ["-e", "-c", step.run], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: output, IMAGE, RECIPE: "0123456789ab", RELEASE_TAG: "v0.1.0-beta.1", FAKE_DOCKER_EXIT: String(exit), FAKE_DOCKER_OUT: out } });
     return { ...result, output: readFileSync(output, "utf8") };
   };
   const published = run(0, "");
   assert.equal(published.status, 0);
   assert.equal(published.output, "published=true\n");
-  const absent = run(1, "ERROR: ghcr.io/parcha-ai/agentrun-box:0123456789ab: not found");
+  const absent = run(1, `ERROR: ${IMAGE}:0123456789ab: not found`);
   assert.equal(absent.status, 0);
   assert.equal(absent.output, "published=false\n");
-  const flaky = run(1, "ERROR: failed to do request: Head \"https://ghcr.io/v2/parcha-ai/agentrun-box/manifests/0123456789ab\": dial tcp: i/o timeout");
+  const flaky = run(1, `ERROR: failed to do request: Head "https://${IMAGE.replace("ghcr.io/", "ghcr.io/v2/")}/manifests/0123456789ab": dial tcp: i/o timeout`);
   assert.equal(flaky.status, 1, "a read that fails otherwise stops the job: no rebuild under a tag that may exist");
   assert.equal(flaky.output, "");
-  assert.match(flaky.stderr, /::error::reading ghcr\.io\/parcha-ai\/agentrun-box:0123456789ab failed, so whether it is published is unknown: ERROR: failed to do request/);
+  assert.ok(flaky.stderr.includes(`::error::reading ${IMAGE}:0123456789ab failed, so whether it is published is unknown: ERROR: failed to do request`), flaky.stderr);
 });
 
 // --- what a build of box/ can take in: no key, credential or build secret ---
@@ -365,7 +365,8 @@ test("a build's context is box/, the files the npm package ships there, and the 
   assert.deepEqual(copied, [["install.sh"], ["agentrun-archil"]], "a COPY of the build and one of the helper, with no flags (no --from, no remote ADD)");
   // No .dockerignore: everything here is public already (the package ships box/ whole), and the image copies install.sh
   // and the helper alone. A new file here is read for what it is before this list takes it.
-  assert.deepEqual(BOX_FILES.sort(), ["Dockerfile", "README.md", "agentrun-archil", "build-daytona.py", "build-e2b.mjs", "build-modal.py", "install.sh", "recipe.d.mts", "recipe.mjs"]);
+  // The dev box image's recipe is dev/, its own build context (test/box-dev-recipe.test.mjs).
+  assert.deepEqual(BOX_FILES.sort(), ["Dockerfile", "README.md", "agentrun-archil", "build-daytona.py", "build-e2b.mjs", "build-modal.py", "dev/Dockerfile", "dev/agentrun-dev-services", "dev/install-dev.sh", "dev/licenses.json", "dev/op", "install.sh", "recipe.d.mts", "recipe.mjs"]);
 });
 
 test("box/ holds no file named like a key or a credential and no key material, and the Dockerfile takes no secret", () => {

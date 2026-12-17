@@ -127,11 +127,61 @@ test("a newer stop or cancellation racing verification wins", async t => {
   assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
 });
 
-for (const mode of ["drain with balance pause", "pause between requests", "drain without features"]) {
+async function crashFixture(features) {
+  const { stores } = await import("./runner-support.mjs");
+  const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const { server: store, runners: [reaper], clock } = await stores();
+  const body = { host_scope: scope, turn_id: "first", features: { live_usage_v1: true, turn_budget_v1: true } };
+  if (features) {
+    await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
+    await evidence(store, id, 5);
+  }
+  return {
+    store, reaper, clock,
+    pause: async () => ({ body: await pauseForBalance(store, { verifyBalanceStop: async () => ({ ok: true, revision: 1 }) },
+      { runId: id, turnId: "first", stopId: "stop" }) }),
+    recover: async runId => {
+      clock.skewMs += 60001;
+      await reaper.balance.recover(runId);
+      await reaper.balance.recover(runId);
+    },
+    resume: pauseId => fundedResume(store, { verifyFundedResume: async () => ({ ok: true, revision: 2 }) },
+      id, "first", pauseId, { scope: turnScope(id), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => store.runs.get(id)),
+  };
+}
+
+test("a third lost runner during a balance stop still ends the turn without opening a loop", async t => {
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { fauxLoops, until, STEADY_LEASE } = await import("./runner-support.mjs");
+  const { store, reaper, clock, pause, recover, resume } = await crashFixture(true);
+  for (const name of ["first", "second", "third"]) {
+    if (name !== "first") clock.skewMs += 60001;
+    assert.ok(await store.claim(id, name, { leaseMs: 60000 }));
+  }
+  const stop = await pause();
+  await recover(id);
+  assert.equal((await resume(stop.body.pause_id)).status, 200);
+  const loops = fauxLoops(), events = [];
+  const runner = startRunner({ store: reaper, createLoop: loops.createLoop, name: "fourth", live: false,
+    ...STEADY_LEASE, pollMs: 25, commandPollMs: 20, onEvent: e => events.push(e) });
+  t.after(() => runner.close());
+  const end = await until(async () => {
+    const row = await store.runs.get(id);
+    return row.runner === null && ["failed", "ended"].includes(row.state) && row;
+  }, "the turn ended");
+  assert.equal(end.state, "failed");
+  assert.deepEqual(events.filter(e => e.type === "lost-too-often").map(e => e.lost), [3]);
+  assert.equal(loops.loops.length, 0);
+});
+
+for (const mode of ["drain with balance pause", "pause between requests", "drain without features",
+  "crash with balance pause", "crash without stop", "crash without features"]) {
   test("attempt billing after " + mode, async t => {
     const { usageJournalSample, runUsageOverStore } = await import("../dist/run-usage.js");
-    const { store, pause, resume } = await setup(t);
-    const protectedRun = mode !== "drain without features";
+    const crash = mode.startsWith("crash");
+    const protectedRun = !mode.endsWith("without features");
+    const { store, pause, resume, recover } = crash ? await crashFixture(protectedRun) : await setup(t);
     const interrupted = mode !== "pause between requests";
     const runId = protectedRun ? id : "unprotected";
     if (!protectedRun) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {} });
@@ -149,8 +199,9 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
       await entry(original, "agentrun.session.key", { key: "harness", conversation }, 1),
       ...await request(original, 1, interrupted),
     ], BACKGROUND_CONTEXT);
-    const stop = protectedRun && await pause();
-    await store.release(first, { state: "running", ...(interrupted && { cut: "drain" }) });
+    const stop = protectedRun && mode !== "crash without stop" && await pause();
+    if (crash) await recover(runId);
+    else await store.release(first, { state: "running", ...(interrupted && { cut: "drain" }) });
     if (stop) {
       assert.equal((await store.runs.get(runId)).state, "parked");
       assert.equal(await store.claim(runId, "two", { leaseMs: 60000 }), null);
@@ -171,10 +222,26 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
         interrupted ? 1000000 : 2000000);
     }
     const attempts = await store.runAttempts.forRun(runId);
-    assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
+    if (mode === "drain without features") assert.equal(usage.lines.some(l => l.absorbed), false);
+    if (crash) {
+      assert.equal(next.from, "running");
+      assert.equal(next.selfCloses, 0);
+      assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cause]), [[1, 1, null], [1, 2, stop ? "lease_lapse" : "crash"]]);
+      assert.equal(attempts[0].cut, stop ? "lease_lapse" : null);
+      assert.equal(next.lost.runner, "one");
+    } else assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
       ? [[1, 1, "drain"], [1, 2, null]] : [[1, 1, null], [2, 1, null]]);
   });
 }
+
+test("an independent park with a release and no drain starts a fresh turn", async t => {
+  const { store } = await setup(t);
+  const claim = await store.claim(id, "first", { leaseMs: 30000 });
+  await store.command(id, { kind: "resource_release", body: { release_id: "deadline", resources: [] } });
+  await store.release(claim, { state: "parked" });
+  await store.command(id, { kind: "resume", body: {} });
+  assert.equal((await store.claim(id, "next", { leaseMs: 30000 })).turn, 2);
+});
 
 test("funding clears only the balance park, leaving independent budget and session intact", async t => {
   const { api, store, pause, resume } = await setup(t);
@@ -443,6 +510,13 @@ test("a certified follow-up waits for funding without restarting the completed t
   assert.equal((await api("GET", path)).body.pause_id, undefined);
   const take = () => store.claim(id, "next", { leaseMs: 30000 });
   assert.equal(await take(), null);
+  const { publishModelCost } = await import("./turn-evidence.mjs");
+  await publishModelCost(store, id, null);
+  const unknown = await follow();
+  assert.equal(unknown.status, 409);
+  assert.equal(unknown.body.error.details.reason, "fal_cost_unknown");
+  assert.equal(unknown.body.error.retryable, false);
+  await publishModelCost(store, id, 100);
   const accepted = await follow();
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
   assert.deepEqual((await follow()).body, accepted.body);

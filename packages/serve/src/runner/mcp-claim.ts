@@ -118,6 +118,8 @@ export interface McpClaimOptions {
   claim: Pick<Claim, "runId" | "epoch">;
   /** The run's granted tools, by catalog name (`mcp:<server>/<tool>` among them). */
   grants: readonly string[];
+  /** Additional servers pinned in this pane's launch, never written to the agent's revision. */
+  paneMcpPin?: McpPin;
   /** A server's listing as a save lists it (mcp-pin-first.ts registryListing): how a claim of a run whose revision has no
    *  pin pins it. None: such a claim is refused in words. */
   pinListing?: (server: string, grants: readonly string[], stop?: AbortSignal) => Promise<PinListing>;
@@ -650,9 +652,9 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   return { pin, credentials, fresh, release, beforeCall };
 }
 
-/** The run's pin: its revision's, as its save made it, held to the run's grants and checked against the meta tools known
- *  now; undefined when it grants no MCP tool. A granted tool the pin does not hold refuses the claim in words. */
-async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN, composioMcpOrigin, pinListing, signal }: McpClaimOptions): Promise<McpPin | undefined> {
+/** The run's pin combines its revision's saved tools and a pane's additions, held to the run's grants and checked
+ *  against the meta tools known now. A granted tool the pin does not hold refuses the claim in words. */
+async function pinOf({ store, claim, grants, paneMcpPin, githubMcpOrigin = GITHUB_MCP_ORIGIN, composioMcpOrigin, pinListing, signal }: McpClaimOptions): Promise<McpPin | undefined> {
   // A github_app server anywhere but GitHub's hosted MCP ends the run here, before any token is minted or anything sent:
   // the App's tokens go to GitHub alone (github.ts githubMcpUrl, the one check).
   const offGithub = (server: string, url: string, auth: string | undefined) => {
@@ -670,7 +672,8 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
     const revision = run ? await store.agents.revision(run.revisionId) : undefined;
     if (revision) found = await pinFirst(revision, { saved: async (server) => (await store.mcp.server(server)) !== undefined, pinListing: (server, granted) => pinListing(server, granted, signal), pinOnce: (id, pin) => store.agents.pinOnce(id, pin) });
   }
-  const saved = (found ?? {}) as McpPin;
+  // Merge after the legacy revision pin has been made. The revision always owns a server it grants.
+  const saved = paneMcpPin ? { ...paneMcpPin, ...found } : (found ?? {});
   // A server's wildcard grants the tools of it the save pinned (mcp-gateway.ts expandMcpGrants); one the pin does not
   // hold stays a wildcard, refused below as any grant the pin does not hold.
   const granted = expandMcpGrants(grants, saved).flatMap((name): { name: string; server: string; tool: string | undefined }[] => {

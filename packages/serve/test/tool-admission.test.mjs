@@ -582,16 +582,25 @@ test("expired shortfalls retry and a host fit above the current cap is invalid",
   assert.equal(sent.length, 0);
 });
 
-test("a rejected proof surfaces a terminal error while preserving the outbox", async t => {
+for (const status of [400, 401, 409, 422, 403]) test(`a rejected proof parks on ${status} while preserving evidence`, async t => {
   const { options } = await setup(t);
   const { candidate } = await options.journal.begin(call, read);
   await cancelTool(options.journal, candidate);
-  for (const status of [400, 401, 403, 409, 422]) {
-    const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
-      async () => new Response(null, { status }));
-    await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
+  const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
+    async () => new Response(null, { status }));
+  await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
+  assert.deepEqual(await options.journal.pending(call), []);
+  assert.deepEqual(await options.journal.rejectedCalls(call), [call.call_id]);
+  assert.deepEqual(await options.journal.rejectedCalls({ ...call, turn_id: "next" }), []);
+  const history = await options.journal.history(call);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].outcome, "unsent");
+  await assert.rejects(options.journal.ack(history[0]), /denied/);
+  if (status === 403) {
+    const denial = { status, retryable: false, hook: "toolOutcome" };
+    await assert.rejects(options.journal.begin(call, read), denial);
+    await assert.rejects(options.journal.begin(call, read, candidate.decision_id), denial);
   }
-  assert.equal((await options.journal.pending(call)).length, 1);
 });
 
 test("a resolver denial closes the step even after restart", async t => {

@@ -1,0 +1,488 @@
+// A settle the runner's ledger has not written yet when its claim ends (runner-ledger.ts: a settle's write is never
+// waited for by the settle). The claim's release (run-child-host.ts heldFor) waits for the ledger's writes before the
+// claim is given back, so the run's next claim reads what the last claim settled: a receipt awaiting its report stays
+// awaiting through a release, a park, a hand-back and a reclaim. A run its process ends (ended, stopped, failed) has it
+// written before the commit of that end, which releases the claim; no other commit waits. The wait is bounded: a write
+// that never answers holds the release no longer than the bound, is said on the claim's log, and the next claim counts
+// the step at its hold. A claim already superseded has its write refused, the newer claim's row untouched. Real
+// ledgers, real store (SQLite, and Postgres with AGENTRUN_TEST_PG_URL).
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mock, test } from "node:test";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
+
+const host = await import("../dist/runner/run-child-host.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
+const { launchBody } = await import("../dist/run-launch.js");
+
+const RUN = "run-1";
+const A = "source-receipt";
+const LEASE_MS = 60_000;
+/** The hold of the step whose receipt awaits its report, in USD, and in the ledger's micro-USD. */
+const HOLD = 2.6;
+const HOLD_MICROS = 2_600_000;
+/** How long a held write waits for the next claim before it goes on its own: the hang guard of a fixed release. */
+const GUARD_MS = 200;
+
+/** `store` with the ledger's write that `carries` (receipt A awaiting) held until `gate.open()` (or GUARD_MS after it was asked for,
+ *  when `guard`): every other call as it is. */
+function gatedStore(store, { guard = true, carries = (value) => value.awaiting?.[A] !== undefined } = {}) {
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  let asked;
+  const reached = new Promise((resolve) => (asked = resolve));
+  const carriesA = (value) => typeof value === "object" && value !== null && carries(value);
+  // The row is the third argument of a replaceIf (key, stored, row, claim) and the second of a putIfAbsent (key, row, ...).
+  const hold = (fn, at) => async (...args) => {
+    if (args[0] === runnerLedgerKey(RUN) && carriesA(args[at])) {
+      asked();
+      if (guard) setTimeout(open, GUARD_MS).unref?.();
+      await opened;
+    }
+    return fn(...args);
+  };
+  const settings = new Proxy(store.settings, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      const bound = value.bind(target);
+      return key === "replaceIf" ? hold(bound, 2) : key === "putIfAbsent" ? hold(bound, 1) : bound;
+    },
+  });
+  const gated = new Proxy(store, {
+    get(target, key) {
+      if (key === "settings") return settings;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { gated, gate: { open: () => open(), reached } };
+}
+
+/** A runner's claim side of run RUN (heldFor) over `store`, its ledger's lines in `lines`; `computerForClaim`, the claim's
+ *  computer when the test asks for one. */
+function claimSide(t, store, claim, lines, more = {}, computerForClaim = undefined) {
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "ledger-flush-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const deps = { store, sealKey: randomBytes(32), env: {}, data, ...(computerForClaim ? { computerForClaim } : {}) };
+  const reads = { claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Work." }, maxCostUsd: 40 }, revision: { kind: "agentic", body: {} }, claimed: {}, ...more };
+  return host.heldFor(deps, reads, heldRedactor((text) => text), (line) => lines.push(line));
+}
+
+/** Step A admitted at HOLD on `ledger`, then settled with no figure and its receipt awaiting its report: the last paid step
+ *  before the claim ends (a media job whose cost is reported later). */
+async function settleUnknown(ledger) {
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+  await paid.settle(A, null, { awaitingCharge: { key: A } });
+}
+
+/** The ways a claim gives its run back, each to the run's next claim. */
+const GIVE_BACKS = {
+  release: async (store, claim) => store.release(claim, { state: "queued" }),
+  park: async (store, claim, clock) => store.release(claim, { state: "parked", wakeAt: clock.now }),
+  handback: async (store, claim) => store.release(claim, { cut: "retry" }),
+  reclaim: async (_store, _claim, clock) => { clock.now += LEASE_MS + 1; },
+};
+
+for (const [way, giveBack] of Object.entries(GIVE_BACKS)) {
+  test(`a receipt settled as its claim ends still awaits its report on the next claim (${way})`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await queued(store, RUN);
+    const { gated, gate } = gatedStore(store);
+    const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+    const lines = [];
+    const side = claimSide(t, gated, first, lines);
+    await settleUnknown(side.ledger);
+    await gate.reached;
+    // The claim's end: its release, then the run given back. The settle's write is still held here.
+    await side.release();
+    await giveBack(store, first, clock);
+    const next = await store.claim(RUN, "runner-2", { leaseMs: LEASE_MS });
+    assert.ok(next, "the run is claimed again");
+    // The next claim's first step reads the run's ledger; only then may a write the release left behind go on.
+    const ledger = runnerLedger(store, next, 40);
+    await ledger.spentUsd();
+    gate.open();
+    const row = await store.settings.get(runnerLedgerKey(RUN));
+    assert.equal(row.epoch, next.epoch);
+    assert.deepEqual({ awaiting: row.awaiting?.[A]?.usd, settled: row.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
+    assert.deepEqual(lines.filter((line) => /could not write|unflushed/.test(line)), []);
+  });
+}
+
+test("a computer's time its meter settles as the claim's release lets it go is counted by the next claim", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  // The settle's write, its time counted: held until the next claim has read the ledger (or GUARD_MS).
+  const { gated, gate } = gatedStore(store, { carries: (value) => value.settled === 500_000 });
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const lines = [];
+  // The claim's computer: let go by the release, which books its last stretch on the runner's ledger (compute-cost.ts),
+  // owed (never refused) and held only for the stretch, then settled at what it ran.
+  const computerForClaim = async (_claim, _store, computerDeps) => ({
+    release: async () => {
+      const paid = computerDeps.compute.ledger.paid;
+      await paid.admit({ id: "stretch-1", name: "computer", basis: "estimate", holdUsd: 1, owed: true, hold: true, chargedBy: "computer" });
+      await paid.settle("stretch-1", 0.5);
+    },
+  });
+  const side = claimSide(t, gated, first, lines, {}, computerForClaim);
+  await side.held.computer({ hadComputer: async () => false });
+  await side.release();
+  await store.release(first, { state: "queued" });
+  const next = await store.claim(RUN, "runner-2", { leaseMs: LEASE_MS });
+  const spent = await runnerLedger(store, next, 40).spentUsd();
+  gate.open();
+  assert.equal(spent, 0.5, "the stretch is counted at what it ran, never given back at $0");
+});
+
+/** The journal the run's process commits through, as its claim's channel exposes it (journalTarget), the claim's end
+ *  commit flushing `side`'s ledger first as the claim wires it. */
+const processJournal = (store, claim, side, boundMs = LEASE_MS) =>
+  host.journalTarget(store.journal(claim), heldRedactor((text) => text), () => undefined, undefined, () => side.ledger.flush(boundMs));
+
+/** `write` committed through `journal` as one batch; rejects with the store's refusal. */
+async function commit(journal, write) {
+  const { result } = await journal("commit", [[[write]]]);
+  assert.equal(result.kind, "stored", JSON.stringify(result));
+}
+
+// A run its process ends itself: the commit that lands the final patch clears the run's runner and moves its epoch, before
+// the claim's release runs, so the ledger's last settle is written before that commit, under the claim that made it.
+for (const state of ["ended", "stopped", "failed"]) {
+  test(`a receipt settled before its run's end commit (${state}) is written under the claim before the commit releases it`, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store, RUN);
+    const { gated, gate } = gatedStore(store);
+    const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+    const lines = [];
+    const side = claimSide(t, gated, first, lines);
+    const journal = processJournal(store, first, side);
+    await commit(journal, { type: "conversation", value: { id: 1 } });
+    await settleUnknown(side.ledger);
+    await gate.reached;
+    const end = await journal("mintId", []);
+    await journal("stage", [{ run: { state }, effect: end }]);
+    await commit(journal, { type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } });
+    assert.equal((await store.runs.get(RUN)).state, state, "the end landed");
+    await side.release();
+    const row = await store.settings.get(runnerLedgerKey(RUN));
+    assert.equal(row?.epoch, first.epoch, "written under the claim that settled it");
+    assert.deepEqual({ awaiting: row?.awaiting?.[A]?.usd, settled: row?.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
+    assert.deepEqual(lines.filter((line) => /could not write|unflushed/.test(line)), []);
+  });
+}
+
+// A hang guard: a commit that waited for the held write would never answer.
+test("a commit with no final patch staged does not wait for the ledger's writes", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const side = claimSide(t, gated, first, []);
+  const journal = processJournal(store, first, side);
+  await commit(journal, { type: "conversation", value: { id: 1 } });
+  await settleUnknown(side.ledger);
+  await gate.reached;
+  const step = await journal("mintId", []);
+  await commit(journal, { type: "entry", value: { id: step, conversationId: 1, kind: "message" } });
+  assert.equal((await store.settings.get(runnerLedgerKey(RUN)))?.awaiting, undefined, "the settle's write still held: the commit went on without it");
+  gate.open();
+  assert.equal(await side.ledger.flush(5_000), true);
+});
+
+/** A run's process that ends its run itself, through the channel its runner gives it (run-child-host.ts childLoop): it
+ *  asks for its computer, whose start settles a paid step on the runner's ledger, then commits its conversation, stages
+ *  its end (`state`) and commits the entry that lands it. */
+const SELF_ENDING = (state) => `
+  import { Socket } from "node:net";
+  import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+  const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+  const commit = async (write) => {
+    const { result } = await channel.call("journal", "commit", [[[write]]]);
+    if (result.kind !== "stored") throw new Error(JSON.stringify(result));
+  };
+  channel.expose("loop", async (method) => {
+    if (method !== "start") return;
+    await channel.call("held", "computer", [{ hadComputer: async () => false }]);
+    await commit({ type: "conversation", value: { id: 1 } });
+    const end = await channel.call("journal", "mintId", []);
+    await channel.call("journal", "stage", [{ run: { state: ${JSON.stringify(state)} }, effect: end }]);
+    await commit({ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } });
+    return { state: ${JSON.stringify(state === "stopped" ? "stopped" : "ended")} };
+  });
+`;
+
+/** The bound of the end commit's flush in the row below: one no other timer of the claim is armed with, so the flush's
+ *  own bound (runner-ledger.ts flush) says the end commit is waiting on it. */
+const END_FLUSH_MS = 4_321;
+
+// The same end through a real process of the run's own, as a runner starts it: the end commit it makes waits for the
+// runner's ledger on the channel the claim wires, so the settle its computer's start made is written under the claim. The
+// settle's write is held until that wait has begun (its bound armed), never by a timer: a commit that did not wait lands
+// first, and the write it let go after is refused.
+test("a run's process that ends its run with a settle in flight has the settle written under its claim before the end commit", { timeout: 60_000 }, async (t) => {
+  const { store, dir: data } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 40 }) });
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
+  // A flush armed with END_FLUSH_MS lets the held write go, and says whether the run had ended by then.
+  const realSetTimeout = globalThis.setTimeout;
+  const endedAtFlush = [];
+  const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+    if (ms === END_FLUSH_MS) {
+      endedAtFlush.push(store.runs.get(RUN).then((run) => run.state));
+      gate.open();
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  });
+  t.after(() => timers.mock.restore());
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  // The claim's computer: its start settles step A with no figure, its receipt awaiting its report, and answers once the
+  // settle's write is asked (and held), so the process's end commit comes while that write is in flight.
+  const computerForClaim = async (_claim, _store, computerDeps) => {
+    const paid = computerDeps.compute.ledger.paid;
+    await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+    await paid.settle(A, null, { awaitingCharge: { key: A } });
+    await gate.reached;
+    return { release: async () => undefined };
+  };
+  const lines = [];
+  const deps = { store: gated, data, sealKey: randomBytes(32), env: {}, computerForClaim };
+  const argv = [process.execPath, "--input-type=module", "-e", SELF_ENDING("ended")];
+  const loop = host.childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv })({
+    signal: t.signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text), releaseMarginMs: END_FLUSH_MS,
+  });
+  assert.deepEqual(await loop.start(first), { state: "ended" });
+  assert.equal((await store.runs.get(RUN)).state, "ended", "the end landed");
+  assert.deepEqual(await Promise.all(endedAtFlush), ["running"], "one flush waited for the write, before the end landed");
+  const row = await store.settings.get(runnerLedgerKey(RUN));
+  assert.equal(row?.epoch, first.epoch, "written under the claim that settled it");
+  assert.deepEqual({ awaiting: row?.awaiting?.[A]?.usd, settled: row?.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
+  assert.deepEqual(lines.filter((line) => /could not write|unflushed/.test(line)), []);
+});
+
+/** The bound of the end commit's flush in the amend rows below: one the rows never wait out, and no other timer of theirs
+ *  is armed with (the kernel's charge waits are 10 s). */
+const AMEND_FLUSH_MS = 8_765;
+
+/** The run's process's paid booking as its cap keeps it (runCap), its tool session's records committed through `journal`
+ *  (the claim's journal as its channel exposes it) as entries of a session conversation, as the process's sessions append
+ *  them (sessions.ts). A runner.charge append waits for `charge.let` when `charge.held`. */
+async function journalCap(journal) {
+  await commit(journal, { type: "conversation", value: { id: 1 } });
+  const conversation = await journal("mintId", []);
+  const { result } = await journal("commit", [[[{ type: "conversation", value: { id: conversation } }, { type: "entry", value: { id: await journal("mintId", []), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }]]]);
+  assert.equal(result.kind, "stored");
+  const memory = memorySessionStore();
+  const charge = { held: false };
+  charge.asked = new Promise((resolve) => (charge.reached = resolve));
+  charge.lets = new Promise((resolve) => (charge.let = resolve));
+  const sessions = {
+    read: memory.read,
+    keys: memory.keys,
+    async open(key) {
+      const writer = await memory.open(key);
+      return {
+        ...writer,
+        async append(records) {
+          if (charge.held && records.some((record) => record.kind === "runner.charge")) {
+            charge.reached();
+            await charge.lets;
+          }
+          const writes = [];
+          for (const record of records) writes.push({ type: "entry", value: { id: await journal("mintId", []), conversationId: conversation, ...record } });
+          const { result: stored } = await journal("commit", [[writes]]);
+          if (stored.kind !== "stored") throw new Error(`the journal refused the session's records: ${JSON.stringify(stored)}`);
+          return writer.append(records);
+        },
+      };
+    },
+  };
+  const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  return { paid, charge, records: () => memory.read(TOOL_SESSION) };
+}
+
+// A report's charge amended while the run's process ends its run: the runner's amend waits on the process, whose charge
+// record lands only through its own next commit. The end commit's flush does not wait on that amend (it could be the very
+// commit the amend's record waits behind), so neither commit waits for the flush's bound. Nor when the amend begins only
+// once that flush waits: queued behind a change, its write held until the flush has armed its bound.
+for (const order of ["charge first", "end first", "end first, the amend queued"]) {
+  test(`an amend open as the run's end is staged holds no commit for the flush's bound (${order})`, { timeout: 60_000 }, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store, RUN);
+    const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+    const lines = [];
+    const queuedAmend = order.endsWith("queued");
+    // The queued order's change ahead of the amend: a receipt remembered on open step B, its write held.
+    const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
+    t.after(() => gate.open());
+    const side = claimSide(t, queuedAmend ? gated : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
+    const journal = processJournal(store, first, side, AMEND_FLUSH_MS);
+    const cap = await journalCap(journal);
+    const booking = side.ledger.over(cap.paid);
+    await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+    await booking.settle(A, null, { awaitingCharge: { key: A } });
+    assert.equal(await side.ledger.flush(5_000), true);
+    const end = await journal("mintId", []);
+    const endCommit = () => journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
+    let amended;
+    let ended;
+    if (order === "charge first") {
+      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+      amended = await booking.amend(A, () => 1.5);
+      assert.equal((await store.runs.get(RUN)).state, "running", "the charge landed before the end");
+      ended = await endCommit();
+    } else {
+      let remembering;
+      if (queuedAmend) {
+        await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+        remembering = booking.rememberCharge("B", { key: "B" });
+        await gate.reached;
+        // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
+        const realSetTimeout = globalThis.setTimeout;
+        const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+          if (ms === AMEND_FLUSH_MS) gate.open();
+          return realSetTimeout(fn, ms, ...rest);
+        });
+        t.after(() => timers.mock.restore());
+      }
+      cap.charge.held = true;
+      const amending = booking.amend(A, () => 1.5).then((usd) => ({ usd }), (error) => ({ error: String(error?.message ?? error) }));
+      if (!queuedAmend) await cap.charge.asked;
+      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+      ended = await endCommit();
+      await remembering;
+      cap.charge.let();
+      amended = await amending;
+    }
+    assert.equal(ended.result.kind, "stored");
+    assert.equal((await store.runs.get(RUN)).state, "ended");
+    assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], "no commit waited out the flush's bound");
+    const usage = await runUsageOverStore(store, RUN);
+    if (order === "charge first") {
+      assert.equal(amended, 1.5, "the report's charge is delivered");
+      assert.deepEqual((await cap.records()).map((record) => record.kind), ["runner.request", "runner.turn", "runner.charge"]);
+      assert.deepEqual({ usd: usage.total.usd, billable: usage.lines[0].billable }, { usd: 1.5, billable: true }, "and billed");
+    } else {
+      // The end left the process before the charge could: the charge's commit is refused under the run's end, as it is
+      // where the end's commit waits for nothing. What the process does about a charge still to come is its own.
+      assert.match(amended.error, /no longer the run's/);
+      assert.ok(!(await cap.records()).some((record) => record.kind === "runner.charge"));
+      if (!queuedAmend) assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
+    }
+  });
+}
+
+// A hang guard: a release that waited with no bound would never answer.
+test("a claim's release waits no longer than its bound for a write that never answers: said, and the next claim counts the step at its hold", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const lines = [];
+  const side = claimSide(t, gated, first, lines, { ledgerFlushMs: 50 });
+  await settleUnknown(side.ledger);
+  await gate.reached;
+  await side.release();
+  assert.equal(lines.filter((line) => line.includes("event=runner_ledger_unflushed")).length, 1, lines.join("\n"));
+  await store.release(first, { state: "queued" });
+  const next = await store.claim(RUN, "runner-2", { leaseMs: LEASE_MS });
+  assert.equal(await runnerLedger(store, next, 40).spentUsd(), HOLD, "the unsettled step is counted at its hold, never at $0");
+  gate.open();
+});
+
+test("a superseded claim's release has its write refused, and the newer claim's row is left as it wrote it", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await queued(store, RUN);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const lines = [];
+  const side = claimSide(t, gated, first, lines);
+  await settleUnknown(side.ledger);
+  await gate.reached;
+  // The lease runs out and another runner takes the run and books a step of its own.
+  clock.now += LEASE_MS + 1;
+  const next = await store.claim(RUN, "runner-2", { leaseMs: LEASE_MS });
+  const ledger = runnerLedger(store, next, 40);
+  await ledger.over(undefined).admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  const newer = await store.settings.get(runnerLedgerKey(RUN));
+  gate.open();
+  await side.release();
+  assert.deepEqual(await store.settings.get(runnerLedgerKey(RUN)), newer, "the newer claim's row is untouched");
+  // Refused by the claim fence (the store's words, or the ledger's own when the store has none), and said once the
+  // release has waited for it.
+  assert.equal(lines.filter((line) => line.includes("could not write a settle")).length, 1, lines.join("\n"));
+  assert.ok(!lines.some((line) => line.includes("event=runner_ledger_unflushed")), lines.join("\n"));
+});
+
+test("a flush with nothing pending arms no timer", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const claim = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const ledger = runnerLedger(store, claim, 40);
+  await settleUnknown(ledger);
+  assert.equal(await ledger.flush(60_000), true);
+  const timers = mock.method(globalThis, "setTimeout");
+  t.after(() => timers.mock.restore());
+  assert.equal(await ledger.flush(60_000), true);
+  assert.equal(timers.mock.callCount(), 0, "no bound armed: the release adds no wait");
+});
+
+// Flush waits for every change and write asked so far: a settle not awaited yet, its change still in the ledger's turn and
+// its write not asked, is waited for until its write is done. The write is held: the flush is still waiting after a turn
+// of the event loop (as a store's answer comes), and returns once the write is let go.
+test("a flush waits for a settle asked before it whose change is still in its turn, and for its write", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
+  const claim = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const ledger = runnerLedger(gated, claim, 40);
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+  assert.equal(await ledger.flush(5_000), true);
+  const settling = paid.settle(A, null, { awaitingCharge: { key: A } });
+  let flushed;
+  const flushing = ledger.flush(LEASE_MS).then((value) => (flushed = value));
+  await gate.reached;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(flushed, undefined, "the flush still waits while the settle's write is held");
+  gate.open();
+  assert.equal(await flushing, true);
+  await settling;
+  const row = await store.settings.get(runnerLedgerKey(RUN));
+  assert.equal(row?.awaiting?.[A]?.usd, HOLD_MICROS, "the settle asked before the flush is written when the flush returns");
+});
+
+// A second ledger on the same claim reads what the first settled once the first is flushed: the read right after an
+// unflushed settle is what the claim's release no longer lets the next claim make. The settle as the run's cap hears it
+// too (`both`), or on the runner's ledger alone (`ledger`).
+for (const second of ["ledger", "both"]) {
+  test(`a receipt settled on a flushed ledger awaits its report on a second ledger of the claim (${second})`, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store, RUN);
+    const claim = await store.claim(RUN, "runner", { leaseMs: LEASE_MS });
+    const sessions = memorySessionStore();
+    const paid = second === "both" ? await runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION)) : undefined;
+    const first = runnerLedger(store, claim, 40);
+    const booking = first.over(paid);
+    await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+    await booking.settle(A, null, { awaitingCharge: { key: A } });
+    assert.equal(await first.flush(5_000), true);
+    assert.equal(await runnerLedger(store, claim, 40).spentUsd(), HOLD);
+    const row = await store.settings.get(runnerLedgerKey(RUN));
+    assert.deepEqual({ awaiting: row.awaiting?.[A]?.usd, settled: row.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS });
+  });
+}

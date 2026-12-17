@@ -219,7 +219,10 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   // A run reads ended before its claim's release has answered.
   if (end.state !== "parked") await until(async () => vendor.computers.size === 0, "its desktop let go", 10_000).catch(() => undefined);
   const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: end.epoch, until: 0, from: end.state }), ctx);
-  const intervals = await server.computerIntervals.forRun(RUN);
+  const intervals = await until(async () => {
+    const rows = await server.computerIntervals.forRun(RUN);
+    return (end.state === "parked" || rows.every(row => row.endedAt !== null)) && rows;
+  }, "the released desktop interval closes");
   const files = readdirSync(workDir, { recursive: true }).filter((f) => String(f).endsWith(".mp4")).length;
   const timeline = JSON.stringify(await runTimeline(server, RUN, ctx));
   return { server, runner, now, clock, end, parks, vendor, requests, records, intervals, files, claims, timeline, job };
@@ -384,7 +387,7 @@ test("a park for a person's approval keeps its desktop as before, its gap booked
   const end = await ended(run.server);
   assert.equal(end.state, "ended", JSON.stringify(end));
   assert.deepEqual(creates(run.vendor), ["d1"], "the same desktop");
-  const [interval] = await run.server.computerIntervals.forRun(RUN);
+  const interval = await until(async () => (await run.server.computerIntervals.forRun(RUN)).find(row => row.endedAt !== null), "the desktop interval closes");
   const { unheldS } = timeOf(interval);
   assert.ok(unheldS >= 58, `the minute it waited is unheld: ${unheldS} s`);
 });

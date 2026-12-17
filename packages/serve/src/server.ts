@@ -3,6 +3,7 @@ import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
+import { paneNameIssues, panesPerAgentOf } from "./pane-names.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService } from "./source-sync/service.js";
@@ -1076,6 +1077,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       operator_system: true as boolean,
+      run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
@@ -1132,10 +1134,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  `raises`: a run's start takes `raises: "never"` (raises/1, paid-calls.ts Ledger.raises), so a caller sends it only
      *  to a server that takes it. `cap_pricing`: a run's start takes `cap_pricing: "expected"` (cappricing/1, the kernel
      *  cap's capPricing), likewise. `ceiling`: a run's start and a raise take `ceiling_usd` (ceiling/1), how far its host
-     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `rates`: a run's start
+     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `pane_ceiling`:
+     *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, rates: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1275,6 +1278,8 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   dockerHostAddressesOf(process.env);
   // The cap on a Docker computer's egress proxy connections (workspace/computer-deps.ts): a bad value stops the start.
   boxMaxTunnelsOf(process.env);
+  // The maximum of an agent's live panes (pane-names.ts): a value that is no whole number, 0 or unlimited stops the start.
+  panesPerAgentOf(process.env);
   // The Archil settings an operator sets (archil-settings.ts ARCHIL_SETTINGS_ENV): one set without the region, or a value
   // the PUT would refuse (no S3 URL for a region serve doesn't know), stops the start, in words naming each variable.
   archilSettingsFromEnv(process.env);
@@ -2480,7 +2485,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     localSync.cancel();
     await localSync.current;
   });
-  const { mcpListingOf, pinFirst } = mcpRevisionPins({
+  const { mcpListingOf, pinFirst, pinPaneMcp } = mcpRevisionPins({
     store, stopping, metaOf, pinListingOf, mcpTools,
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
@@ -2533,6 +2538,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
     pinFirst,
+    pinPaneMcp,
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),
@@ -3896,7 +3902,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }
-    issues.push(...holdIssues(body), ...paneIssues(body));
+    issues.push(...holdIssues(body), ...paneIssues(body), ...paneNameIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -3911,7 +3917,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
-    issues.push(...ceilingIssues(body, capOfBody(body)));
+    issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
@@ -4014,7 +4020,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
-    store, needRun, runStatusState, idempotent, keyedMessage, send,
+    store, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
@@ -4187,7 +4193,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4421,6 +4427,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getAgentPackage": {
         return await agentReads.getAgentPackage(res, id);
       }
+      case "listAgentPanes":
+        return await agentReads.listAgentPanes(res, id);
       case "setCurrent": {
         return await agentWrites.setCurrent(req, res, id);
       }
@@ -4482,8 +4490,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
-        // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
-        // raised cap alone.
+        // Check the new ceiling against the requested cap. A pane's existing ceiling also bounds both (raiseCap).
         const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {

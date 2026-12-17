@@ -802,6 +802,8 @@ __all__ = [
     "LearningResource",
     "Limits",
     "LimitsMaxCostUsd",
+    "ListAgentPanesResponse",
+    "ListAgentPanesResponsePanesItem",
     "ListAgentsResponse",
     "ListAllRunsResponse",
     "ListApiKeysResponse",
@@ -1274,6 +1276,7 @@ __all__ = [
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
@@ -3687,6 +3690,20 @@ class GetAgentPackageResponseReportRemadeItem(TypedDict):
     kind: Literal["mcp_server", "trigger", "pin", "tool_setting", "tool_policy", "computer", "paired_computer", "sign_in", "learning", "secrets", "input_schema", "budget", "package"]
     name: str
     reason: str
+
+
+class ListAgentPanesResponse(TypedDict):
+    panes: list[ListAgentPanesResponsePanesItem]
+    max_panes: int | None
+
+
+class ListAgentPanesResponsePanesItem(TypedDict):
+    name: str
+    run_id: str
+    cli: str | None
+    state: str
+    stopping: bool
+    folder: str
 
 
 class ResolveSourceSyncBody(TypedDict):
@@ -9955,6 +9972,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    pane_name: str
 
 
 class ExternalRef(TypedDict):
@@ -10673,6 +10691,8 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    pane_name: str
+    mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -10748,6 +10768,14 @@ class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
 
 class RunCreateToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+class _RunCreateMcpGrantsItemRequired(TypedDict):
+    server: str
+
+
+class RunCreateMcpGrantsItem(_RunCreateMcpGrantsItemRequired, total=False):
+    tools: list[str]
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -11047,7 +11075,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race", "cut_unpriced"]
+    absorbed: Literal["create_race", "cut_unpriced", "funding_drain"]
     held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
@@ -11377,6 +11405,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     github_operator: bool
     operator_system: bool
+    run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
     caller_run_id: bool
@@ -11427,6 +11456,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool
     said: bool
@@ -11640,6 +11670,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    pane_ceiling: bool
     rates: bool
     cap_pricing: bool
     raises: bool
@@ -15174,6 +15205,7 @@ OPERATIONS: dict[str, Operation] = {
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listAgentPanes": Operation(method="GET", path="/agents/{agent_id}/panes", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreLearningFile": Operation(method="POST", path="/agents/{agent_id}/learning/files/{file}/restore", path_params=("agent_id", "file"), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="text", secret=False, public_fields=(), tagged=True),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15487,6 +15519,10 @@ class AgentsResource(Group):
     def package(self, agent_id: str, *, timeout: float | None = None) -> GetAgentPackageResponse:
         """The agent's current revision as a template package (GET /agents/{agent_id}/package)."""
         return self._call("getAgentPackage", (agent_id,), None, None, timeout=timeout)
+
+    def panes(self, agent_id: str, *, timeout: float | None = None) -> ListAgentPanesResponse:
+        """EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes)."""
+        return self._call("listAgentPanes", (agent_id,), None, None, timeout=timeout)
 
     def resolve_source_sync(self, agent_id: str, body: ResolveSourceSyncBody, *, timeout: float | None = None) -> ResolveSourceSyncResponse:
         """Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve)."""

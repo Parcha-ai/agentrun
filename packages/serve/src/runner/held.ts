@@ -55,6 +55,8 @@ export type HeldMonidAnswer = { readonly json: string } | { readonly parts: numb
 
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
+  recoverCuts?(steps: readonly string[]): Promise<void>;
+  readonly admissionVersion?: 1;
   readonly tools: readonly HeldMcpTool[];
   /** The servers left out of `tools` for want of the run's credential (mcp-run.ts ClaimMcp.unconnected). */
   readonly unconnected?: readonly string[];

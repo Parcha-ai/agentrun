@@ -170,6 +170,7 @@ export interface components {
     budgets: {
       limits: boolean;
       ceiling?: boolean;
+      pane_ceiling?: boolean;
       rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
@@ -661,7 +662,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "balance_stop_unverified" | "release_pending" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "balance_stop_unverified" | "release_pending" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked" | "pane_limit";
   ExternalRef: {
     source: string;
     kind: string;
@@ -694,6 +695,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      durable_answer?: boolean;
       durable_follow_up?: boolean;
       durable_steer?: boolean;
       said?: boolean;
@@ -742,6 +744,7 @@ export interface components {
     tool_quota_check?: boolean;
     github_operator?: boolean;
     operator_system?: boolean;
+    run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
     caller_run_id?: boolean;
@@ -1505,6 +1508,11 @@ export interface components {
       permission: "deny";
     }>;
     pane?: "codex" | "pi" | "claude" | "agy";
+    pane_name?: string;
+    mcp_grants?: {
+      server: string;
+      tools?: string[];
+    }[];
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1572,6 +1580,7 @@ export interface components {
       permission: "deny";
     }>;
     pane?: "codex" | "pi" | "claude" | "agy";
+    pane_name?: string;
   };
   RunCreateMedia: {
     run_id: string;
@@ -3996,7 +4005,7 @@ export interface operations {
         unexpected_variant?: true;
         admitted_hold_micros?: number;
         on_model_key?: true;
-        absorbed?: "create_race" | "cut_unpriced";
+        absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
         not_metered_calls?: number;
         open_computers?: number;
         measured_to?: string;
@@ -4612,7 +4621,7 @@ export interface operations {
         basis: "reported" | "estimate" | "unpriced";
         attempt: number | null;
         billable: boolean;
-        absorbed?: "create_race" | "cut_unpriced";
+        absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
         held_usd?: number | null;
         on_model_key?: true;
         usd: number | null;
@@ -5773,6 +5782,20 @@ export interface operations {
       stored: boolean;
       replaced: string | null;
       console_url: string;
+    };
+  };
+  listAgentPanes: {
+    body: never;
+    answer: {
+      panes: {
+        name: string;
+        run_id: string;
+        cli: string | null;
+        state: string;
+        stopping: boolean;
+        folder: string;
+      }[];
+      max_panes: number | null;
     };
   };
   listAgents: {

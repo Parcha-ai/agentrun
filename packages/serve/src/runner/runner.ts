@@ -1232,6 +1232,7 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           if (row.kind === "balance_pause" || row.kind === "resource_release") {
             stopLoop(held, { kind: "shutdown" });
+            held.abort.abort(new Error("The run is waiting for funding."));
             break;
           }
           if (row.kind === "stop" || row.kind === "cancel") {

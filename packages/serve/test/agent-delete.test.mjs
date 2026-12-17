@@ -23,6 +23,10 @@ import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, follow, secretWritePath, serve, withEnv } from "./support.mjs";
 import { putLearning } from "./learn-support.mjs";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+
+// Browserbase, which a server holding a test key for it asks, is answered here, off the network.
+const browserbase = offlineBrowserbase();
 
 secretWritePath(["PUT"], /^\/settings\/mcp-servers\/[^/]+\/composio$/);
 const FAUX_BROWSERBASE = new URL("./fixtures/faux-browserbase-check.mjs", import.meta.url).pathname;
@@ -862,4 +866,8 @@ test("an inline run's answer still being made when a DELETE forgets its run is n
   assert.equal(later.status, 202, JSON.stringify(later.body));
   assert.equal(later.headers.get("idempotent-replayed"), "true");
   assert.equal(later.body.run_id, again.body.run_id, "the new run, kept under the key");
+});
+
+test("nothing above reached browserbase.com: its answers to a test key were given here", () => {
+  assert.deepEqual(browserbase.refused, []);
 });

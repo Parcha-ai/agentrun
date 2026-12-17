@@ -73,8 +73,8 @@ async function record(dialect) {
 // Include SQL whitespace, locks, parameters in bind order, fence expectations
 // and transaction options, including the pending cleanup check on release.
 for (const [dialect, expected] of [
-  [SQLITE, "8245ab2952de1a3fdb19f17665ac21d68e93edaf8c57289fceb7d2df1659acb4"],
-  [postgresDialect("ownership"), "61c876276ef0afbe7159e38c6273188f783652a2aa02e545373b90cf6a5d59d7"],
+  [SQLITE, "1d3fd09328a5c7e5ad799fb164764b61f48e419302015ab7be18bc74589660b6"],
+  [postgresDialect("ownership"), "baec7abdb0dd49c47044cd62d18807255a8f480ec07364e3628e0a4e1a6fe1cb"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
