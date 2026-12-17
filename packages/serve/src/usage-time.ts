@@ -133,7 +133,7 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
             ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
             : round(decimal(perSecond) * BigInt(ms), 1000n);
           const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
-          const cost = quantity === 0n || unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
+          const cost = (quantity === 0n && row.endedAt !== null) || unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
           sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
             quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
         }
