@@ -39,6 +39,14 @@ export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWr
  *  the figure equals the gateway's own bill. */
 const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
 
+/** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
+ *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
+ *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
+ *  (runner/text-tools.ts) reads with nested JSON kept (text-tools-session.ts). */
+export function gatewayToolsAs(id: string): ToolsAs {
+  return id.split("/").pop()?.toLowerCase() === "particle-1" ? "text" : "native";
+}
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request

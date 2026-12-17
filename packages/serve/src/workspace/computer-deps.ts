@@ -23,6 +23,7 @@ import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
+import { archilRegionsEnabled } from "../archil-settings.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
@@ -33,12 +34,13 @@ import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
-import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
+import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { claimNetwork } from "../computer-network.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -262,14 +264,7 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  if (vendorNetworkOnly(run.networks)) return "open";
-  if (kind === "browser" && boxAllow !== "none" && run.networks?.includes("open") && run.networks.includes("allow")) return set ? { allow: [...boxAllow] } : "open";
-  // A desktop's browser is a browser: under the default list it is "open" where its provider makes open (public internet
-  // only, through the egress proxy). The operator's or the launch's list and none apply to it as they are, below.
-  if (kind === "desktop" && !set && boxAllow !== "none" && run.networks?.includes("open")) return "open";
-  const allowed: ComputerSpec["network"] = boxAllow === "none" ? "none" : { allow: [...boxAllow] };
-  const form = allowed === "none" ? "none" : "allow";
-  return run.networks && !run.networks.includes(form) && run.networks.includes("none") ? "none" : allowed;
+  return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box
@@ -307,7 +302,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
       : replaced.refused
         ? ` ${computerRefusedWords(kind)}`
         : replaced.lapsed
-          ? ` ${computerLapsedWords(kind)}`
+          ? ` ${keptExpiredWords(kind)}`
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
@@ -442,10 +437,16 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     spec: computerSpecOf(env),
     check: { readBackOf },
     keyOf: keyReader(store, sealKey, env),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        // The original faux table has no settings. A regional box needs the disk's account.
+        ...(archilRegionsEnabled(env) ? { settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings } } : {}),
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),

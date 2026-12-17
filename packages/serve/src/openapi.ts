@@ -1723,7 +1723,7 @@ const HELD_JOB = {
   gpu_seconds: { type: "integer", minimum: 0, description: "Its GPU-seconds: for each computer its run made, the seconds from its provider's create to its proven delete (to now while none is), times the GPUs it was made with. Live while it is held, final once it was deleted; 0 for no GPU (and on a provider whose computers this server keeps no interval of: --faux's, a paired one)." },
 };
 /** Why a held computer was let go. */
-const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "expired", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say." };
+const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. A listed attempt that never came up can say `start_failed` or `start_timeout`. Null while it is held, or where its run does not say." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
 const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." }, encoding: { const: "base64", description: "How `data` is written: base64 of the bytes as they are (as a call's answer says its own `encoding`)." } });
 const HELD_PROCESS_START = {
@@ -1787,7 +1787,17 @@ const HELD_SIZES = {
   description: "The sizes a sandbox or a desktop may ask of it (`needs.size` by name, or `needs.cpus` and `needs.memory_gb` at least). Null for another kind: a phone and a browser take no size.",
 };
 /** A pick of the router's, as GET /computers/providers answers it (computers-held.ts pickOf). */
-const HELD_PICK = closed({
+const HELD_NETWORK = {
+  oneOf: [
+    closed({ mode: { const: "allow" }, managed_by: { const: "server" }, hosts: { type: "array", items: { type: "string" } } }),
+    closed({ mode: { const: "none" }, managed_by: { const: "server" } }),
+    closed({ mode: { const: "open" }, managed_by: { enum: ["server", "vendor"] } }),
+    closed({ mode: { const: "unknown" } }),
+  ],
+  description: "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot.",
+};
+const HELD_PICK = closedWith({
+  network: HELD_NETWORK,
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
   unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: its benchmark numbers are null, but a flat list price may be known." },
   in_region: { type: "boolean", description: "Whether it was measured in the region asked." },
@@ -1807,7 +1817,7 @@ const HELD_PICK = closed({
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
-});
+}, { billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
 const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
@@ -1816,12 +1826,17 @@ const HELD_TRIED = {
   description: "Each provider the start tried, in turn: `outcome` `up` for the one that came up; for one that did not, why (its run's error, or not up in time), its error's `code` and `reason` where its run failed with one, and what was left of it (`left`: `nothing`, else what was seen).",
   items: closedWith({ provider: { type: "string" }, run_id: ref("schemas/Id"), outcome: { type: "string" } }, { code: { type: "string" }, reason: { type: "string" }, left: { type: "string" } }),
 };
-const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, image: { ...NULLABLE(closed({ ref: { type: "string" }, id: { type: ["string", "null"] } })), description: "The image asked, as the computer's answer will say it, on the provider trying now: a spec's `id` is null until that try's start has its image (a first build takes minutes). Null where none was asked." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
+const HELD_HARDWARE = {
+  gpu: { ...NULLABLE(HELD_GPU), description: "The GPU model and count for this attempt. Null for none." },
+  size: HELD_SIZE,
+  size_text: { type: ["string", "null"], description: "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown." },
+};
+const HELD_STARTING = closed({ network: HELD_NETWORK, ...HELD_HARDWARE, id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, image: { ...NULLABLE(closed({ ref: { type: "string" }, id: { type: ["string", "null"] } })), description: "The image asked, as the computer's answer will say it, on the provider trying now: a spec's `id` is null until that try's start has its image (a first build takes minutes). Null where none was asked." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
 const HELD_GOT = {
+  network: HELD_NETWORK,
   until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first, or its `limits.max_seconds` pass, if that is sooner. Null once it was let go." },
   image:{ ...NULLABLE(closed({ ref: { type: "string", description: "The image name, including a provider default or a snapshot selected by size, or a spec's `from`." }, id: { type: ["string", "null"], description: "The name used at start or, for a spec, the image this computer started from (Modal's `im-` id, the Daytona snapshot's or E2B template's name), null until its start has it. Its own, kept with it: a later build of the same spec for another account, or a rebuild of one the vendor lost, never changes it." } })), description: "The image this computer started from, including an image selected by its provider or size. Null if unknown." },
-  gpu:{ ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
-  size: HELD_SIZE,
+  ...HELD_HARDWARE,
   size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec, and an exec.run or process.start sent to POST /computers/held/{id}/call, get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it, under the caller's own env). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
 };
 const HELD_UP = closed({
@@ -1837,18 +1852,20 @@ const HELD_READ = closedWith({
   ...HELD_JOB,
   run_status: ref("schemas/RunStatus"),
 }, { tried: HELD_TRIED, processes: { ...HELD_RELEASED_PROCESSES, description: "Once it ended: what became of each command started on it whose end was kept, by its release, at its cap or by its idle hold (`ended_by`), each readable a day with GET /computers/held/{id}/exec/{process_id}." } });
-const HELD_LISTED = closed({ id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", enum: ["starting", "waiting", "ended"], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why)." }, ended_by: HELD_COMPUTER_ENDED_BY, until: HELD_GOT.until, image: HELD_GOT.image, size: HELD_SIZE, ...HELD_JOB });
+const HELD_LISTED = closed({ network: HELD_NETWORK, id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", enum: ["starting", "waiting", "ended"], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why)." }, ended_by: HELD_COMPUTER_ENDED_BY, until: HELD_GOT.until, image: HELD_GOT.image, ...HELD_HARDWARE, ...HELD_JOB });
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
 const WORKSPACE_DISK_VIEW = closed({
   on: { type: "boolean", description: "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here." },
   workspace_disk: {
-    oneOf: [closed({
+    oneOf: [closedWith({
       disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$" },
       pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
       folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
       desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
       agents: { type: "array", description: "Each of the workspace's unarchived agents, by id: its folder on the disk and its instructions file there.", items: closed({ agent_id: { type: "string" }, folder: { type: "string" }, instructions: { type: "string" } }) },
+    }, {
+      region: { type: "string", minLength: 1, readOnly: true, description: "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions." },
     }), { type: "null" }],
     description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
   },
@@ -2993,6 +3010,39 @@ const SHARE_BUNDLE = closed({
   restored: { type: "array", items: SHARE_RESTORED },
 });
 
+const HOST_SCOPE = {
+  ...closed({
+    source: { type: "string", pattern: EXTERNAL_NAME.source },
+    kind: { type: "string", pattern: EXTERNAL_NAME.source },
+    id: { type: "string", minLength: 1, maxLength: 255 },
+    version: { type: "string", minLength: 1, maxLength: 128 },
+  }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
+  "x-agentrun-serve": "hostscope/1",
+};
+const LIVE_IDS = { type: "array", items: { type: "string" }, uniqueItems: true };
+const LIVE_REVISION = { type: "integer", minimum: 0 };
+const LIVE_DECIMAL = { type: ["string", "null"] };
+const liveLine = RUN_USAGE_LINE.properties;
+const LIVE_USAGE = closedWith({
+  run_id: { type: "string" }, host_scope: HOST_SCOPE, turn_id: { type: "string" },
+  sequence: LIVE_REVISION, baseline_sequence: LIVE_REVISION,
+  observed_through: { type: ["string", "null"], format: "date-time" },
+  state: { enum: ["running", "paused", "ended", "released"] },
+  complete: { type: "boolean" }, final: { type: "boolean" }, missing_sources: LIVE_IDS,
+  covered_call_ids: LIVE_IDS, covered_gateway_request_ids: LIVE_IDS, pending_call_ids: LIVE_IDS,
+  coverage: { type: "array", items: closed({ source: { type: "string" }, revision: LIVE_REVISION, observed_through: DATE_TIME }) },
+  lines: { type: "array", items: closedWith({
+    source_line_id: { type: "string" }, turn_id: { type: "string" }, meter: liveLine.meter, ...ATTEMPT_FIELDS,
+    provider: liveLine.provider, charged_by: liveLine.charged_by, unit: liveLine.unit, quantity: LIVE_DECIMAL,
+    basis: liveLine.basis, provider_micros: { type: ["integer", "null"], minimum: 0 },
+  }, {
+    model: liveLine.model, tokens: liveLine.tokens, charged_by_fallback: liveLine.charged_by_fallback,
+    resource: liveLine.resource, gpu_type: liveLine.gpu_type, unheld_quantity: LIVE_DECIMAL,
+    on_model_key: liveLine.on_model_key, absorbed: liveLine.absorbed, not_metered_calls: liveLine.not_metered_calls,
+    open_computers: liveLine.open_computers, measured_to: liveLine.measured_to,
+  }) },
+}, { claim_epoch: LIVE_REVISION, purged_at: DATE_TIME });
+
 const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}": {
     delete: {
@@ -3298,6 +3348,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       },
     },
   },
+  "/runs/{run_id}/usage/live": {
+    get: {
+      operationId: "getLiveRunUsage", tags: ["runs"], summary: "Read cumulative usage for a negotiated run",
+      description: "Requires a server token without AgentRun-Caller and a run launched with live_usage_v1. A newer complete sequence replaces earlier amounts. Incomplete observations cannot release pending exposure. A retained cut remains readable after deletion.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(LIVE_USAGE, "Measured amounts in provider USD micros and exact covered IDs."), ...errors(401, 403, 404, 429, 500) },
+      "x-agentrun-serve": "liveusage/1",
+    },
+  },
   "/runs/{run_id}/usage": {
     get: {
       operationId: "getRunUsage", tags: ["runs"], summary: "What a run cost, by model, by who charged for its tools, and by browser provider",
@@ -3413,7 +3472,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "The live view of the run's computer, one family for every kind (`browser`, `desktop`, `phone`: the run's agent's computer). `live` with `viewer`, a link on this server (`/v2/runs/{run_id}/computer/live/v/<id>#t=<token>`) to open, or frame, in the console, while a viewer is open; `none` when the run has a computer but no session is up, with `session` saying whether the run hasn't opened it, is opening it, or opened one that closed; `off` when there is no computer view here (its agent has none, its computer is a sandbox, which has no screen, or its computer resolves unavailable here), with `why` in plain words. `kind` is the run's computer, on every answer but `off`. `hold` says who drives now: `agent`; `pending`, the person's Take over waits for the agent's step; `person`. The viewer watches until its Take over, then drives until its Hand back, both in the viewer's own bar: outside a hold the run drops its input. The token is in the link's fragment alone, never in a request line, a Referer or a log; the viewer's page sends it once, in its WebSocket hello. It opens that one session's view, and drives it once taken over: it dies with the computer (its release), the run's end, or the owner's sign-out (the socket closes), and a second viewer of the same session is refused (viewer_in_use). The viewer's page is served under the link's path with `frame-ancestors 'self'`, and its WebSocket is taken only from this server's own origin (or its public address, AGENTRUN_PUBLIC_URL) with the owner's cookie. It takes the owner's password session in the console: never a token, which a run's process, an MCP client or a script may hold (403); no credential is 401. On an API-only server (AGENTRUN_API_ONLY=1), which has no owner, it takes the server's token, and the link opens only with the viewer credential POST /runs/{run_id}/computer/viewer mints. The vendors' own live-view links never leave the run's process.",
       parameters: [ref("parameters/RunId")],
       responses: {
-        "200": json({ oneOf: [closedWith({ state: { const: "off" }, hold: COMPUTER_HOLD }, { why: { type: "string", description: "Why there is no computer view here, in plain words." } }), closedWith({ state: { const: "none" }, kind: RUN_COMPUTER_KIND, hold: COMPUTER_HOLD, session: { type: "string", enum: ["unopened", "opening", "closed"], description: "Where the run's computer is, read from the run's journal: `unopened`, the run hasn't opened it so far (a browser opens at the agent's first browser step); `opening`, it is being opened now (a browser step that opens it has no result yet; a desktop or a phone from the run's start until it is up); `closed`, the run opened one, which is not up now (a parked run's desktop or phone, kept for the run's resume: the run's timeline says until when; `ended` says why when it was let go while the run waited for its person)." } }, { ended: { type: "object", additionalProperties: false, required: ["at", "why"], description: "A going run's computer let go while the run waited for its person, with none opened since: the words and when. A browser: its window (AGENTRUN_BROWSER_PERSON_WAIT_MIN) ran out, the cap ended it, or its provider ended the session, in the Timeline row's words; the next browser call, once the run goes on, opens a new one. A parked run's desktop or phone kept at its park: its 10 minutes passed (\"The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on.\"), at the time they did; or it stopped being kept before them, when the run went on without it or a later park kept nothing (\"The desktop wasn't kept. A new one starts when the run goes on.\"), at the time it was read; either way the run's next claim starts a new one.", properties: { at: { type: "string", format: "date-time" }, why: { type: "string" } } } }), closed({ state: { const: "live" }, kind: RUN_COMPUTER_KIND, viewer: { type: "string", description: "The viewer's link on this server, `/v2/runs/{run_id}/computer/live/v/<id>#t=<token>`: its token in the fragment alone." }, hold: COMPUTER_HOLD })] }, "The run's live view, none open, or no computer here."),
+        "200": json({ oneOf: [closedWith({ state: { const: "off" }, hold: COMPUTER_HOLD }, { why: { type: "string", description: "Why there is no computer view here, in plain words." } }), closedWith({ state: { const: "none" }, kind: RUN_COMPUTER_KIND, hold: COMPUTER_HOLD, session: { type: "string", enum: ["unopened", "opening", "closed"], description: "Where the run's computer is, read from the run's journal: `unopened`, the run hasn't opened it so far (a browser opens at the agent's first browser step); `opening`, it is being opened now (a browser step that opens it has no result yet; a desktop or a phone from the run's start until it is up); `closed`, the run opened one, which is not up now (a parked run's desktop or phone, kept for the run's resume: the run's timeline says until when; `ended` says why when it was let go while the run waited for its person)." } }, { ended: { type: "object", additionalProperties: false, required: ["at", "why"], description: "A going run's computer let go while the run waited for its person, with none opened since: the words and when. A browser: its window (AGENTRUN_BROWSER_PERSON_WAIT_MIN) ran out, the cap ended it, or its provider ended the session, in the Timeline row's words; the next browser call, once the run goes on, opens a new one. A parked run's desktop or phone kept at its park: its time to be kept passed (\"The time to keep the desktop has expired. A new one starts when the run goes on.\"), at that time; or it stopped being kept before then, when the run went on without it or a later park kept nothing (\"The desktop wasn't kept. A new one starts when the run goes on.\"), at the time it was read; either way the run's next claim starts a new one.", properties: { at: { type: "string", format: "date-time" }, why: { type: "string" } } } }), closed({ state: { const: "live" }, kind: RUN_COMPUTER_KIND, viewer: { type: "string", description: "The viewer's link on this server, `/v2/runs/{run_id}/computer/live/v/<id>#t=<token>`: its token in the fragment alone." }, hold: COMPUTER_HOLD })] }, "The run's live view, none open, or no computer here."),
         ...errors(401, 403, 404, 429, 500),
       },
       "x-agentrun-serve": "computer/1",
@@ -3514,7 +3573,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/computers/held": {
     post: {
       operationId: "startHeldComputer", tags: ["computers"], summary: "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
-      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within ${START_MS / 1000} s), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. \`limits.max_seconds\` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), at its \`limits.max_seconds\`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its \`name\`, \`limits\`, \`expires_at\`, \`age_s\` and \`gpu_seconds\`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
+      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within its start window, ${START_MS / 1000} s by default), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s by default, extended for images and longer provider windows: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. \`limits.max_seconds\` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), at its \`limits.max_seconds\`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its \`name\`, \`limits\`, \`expires_at\`, \`age_s\` and \`gpu_seconds\`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
       parameters: [HELD_KEY],
       requestBody: {
         required: true,
@@ -3542,7 +3601,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     get: {
       operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now, and those let go in the last day",
-      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. A provider's attempt that never came up is not listed.",
+      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
       parameters: [{ name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } }],
       responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers held, and those let go in the last day."), ...errors(401, 422, 429, 500) },
       ...HELD_MARK,
@@ -5081,7 +5140,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard", "result_guard"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -5414,15 +5473,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
-    host_scope: {
-      ...closed({
-        source: { type: "string", pattern: EXTERNAL_NAME.source },
-        kind: { type: "string", pattern: EXTERNAL_NAME.source },
-        id: { type: "string", minLength: 1, maxLength: 255 },
-        version: { type: "string", minLength: 1, maxLength: 128 },
-      }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
-      "x-agentrun-serve": "hostscope/1",
-    },
+    host_scope: HOST_SCOPE,
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -5435,6 +5486,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     revision: { type: "string", description: "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started.", "x-agentrun-serve": "runrevision/1" },
     limits: RUN_LIMITS,
+    github: { type: "string", enum: ["operator"], description: "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.", "x-agentrun-serve": "githuboperator/1" },
     cap_pricing: { enum: ["expected"], description: "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).", "x-agentrun-serve": "cappricing/1" },
     ceiling_usd: { type: "number", exclusiveMinimum: 0, description: "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).", "x-agentrun-serve": "ceiling/1" },
     raises: { enum: ["never"], description: "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422).", "x-agentrun-serve": "raises/1" },
@@ -5531,6 +5583,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the run read alone, never a list's: the run's own denies its start gave (RunCreate.tool_settings), a settings key to `{\"permission\": \"deny\"}` each. Absent for a run started with none.",
       "x-agentrun-serve": "runtooldenies/1",
     },
+    github: { type: "string", enum: ["operator"], description: "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.", "x-agentrun-serve": "githuboperator/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     paid_calls_refused: {
@@ -5958,6 +6011,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, and a workflow agent's own warnings as POST /workflows/validate gives them for its tools (each at its pointer under `definition.workflow`, with its `code`), as a create (POST /agents) or a commit (PUT .../definition) answers them, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    result_guard: {
+      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "unavailable"] } }),
+      description: "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
+      "x-agentrun-serve": "resultguard/1",
+    },
     page_guard: {
       ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "unavailable"] } }),
       description: "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
@@ -6197,6 +6255,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     run_tool_denies: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`tool_settings\` (RunCreate \`tool_settings\`): a deny per settings key for that run alone, read as if its definition denied each, the stored definition unchanged. The runner that claims a run reads them, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_TOOL_DENIES_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start that denies anything is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runtooldenies/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
+    github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
     inline_media_program: { type: "boolean", description: "Whether the backend can start a media program without a saved agent in a workspace.", "x-agentrun-serve": "inlinemedia/1" },
@@ -6535,6 +6594,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
   // one and its reference in the system that owns it.
   const runCreate = schemas.RunCreate as Json & { properties: Record<string, Json> };
+  (schemas.Run as { properties: Json }).properties.host_scope = {
+    ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
+  };
+  fields.push("Run.host_scope");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };

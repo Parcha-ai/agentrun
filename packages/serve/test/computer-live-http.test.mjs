@@ -226,7 +226,7 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
   assert.ok(row, "the keep's row");
   await server.store.settings.put(`computer_kept:${runId}`, { ...row, until: Date.now() - 1 });
   const lapsed = await get();
-  assert.deepEqual({ ...lapsed, ended: { ...lapsed.ended, at: undefined } }, { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: undefined, why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." } }, JSON.stringify(lapsed));
+  assert.deepEqual({ ...lapsed, ended: { ...lapsed.ended, at: undefined } }, { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: undefined, why: "The time to keep the desktop has expired. A new one starts when the run goes on." } }, JSON.stringify(lapsed));
   assert.ok(Date.parse(lapsed.ended.at) <= Date.now(), "ended at the keep's time");
   assert.equal((await server.api("POST", `/runs/${runId}/cancel`, {})).status < 300, true);
   await until(async () => ["stopped", "ended", "failed"].includes((await server.store.runs.get(runId))?.state), "the run stopped");

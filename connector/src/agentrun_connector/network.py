@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 from http.client import HTTPException
 from typing import Annotated, Literal
@@ -11,6 +12,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import __version__
+
+USER_AGENT = "agentrun-cli/" + __version__
+API_SCOPE_PATTERN = re.compile(r"^[a-z][a-z_]{1,23}(?::[a-z][a-z_]{1,23}){1,2}\Z")
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 MAX_SELECTIONS = 1000
 
@@ -119,12 +124,55 @@ def response_payload(data, method, route):
         raise InvalidResponse("invalid_response") from None
 
 
+def has_api_error_body(payload):
+    if not isinstance(payload, dict):
+        return False
+    for key in ("error", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+        if isinstance(value, dict) and value:
+            return True
+    return False
+
+
+def api_error_detail(payload):
+    if not isinstance(payload, dict):
+        return None, None
+    error_obj = payload.get("error")
+    detail_obj = payload.get("detail")
+    refusal = error_obj if isinstance(error_obj, dict) and error_obj else (
+        detail_obj if isinstance(detail_obj, dict) and detail_obj else None
+    )
+    if not isinstance(refusal, dict):
+        return None, None
+    details = refusal.get("details") if isinstance(refusal.get("details"), dict) else {}
+    code = refusal.get("code") if isinstance(refusal.get("code"), str) else None
+    if code in (None, "forbidden") and isinstance(details.get("reason"), str):
+        code = details.get("reason")
+    raw_scope = details.get("required_scope")
+    if raw_scope is None:
+        raw_scope = refusal.get("required_scope")
+    scope = (raw_scope if isinstance(raw_scope, str) and len(raw_scope) <= 64
+             and API_SCOPE_PATTERN.fullmatch(raw_scope) else None)
+    return code, scope
+
+
 class APIError(Exception):
-    def __init__(self, status, payload, retry_after=None):
+    def __init__(self, status, payload, retry_after=None, *, authenticated=False):
         self.status = status
         self.payload = payload
         self.retry_after = retry_after
+        self.authenticated = bool(authenticated)
         super().__init__("api_error")
+
+    def is_api_permission_denial(self):
+        return self.status == 403 and self.authenticated and has_api_error_body(self.payload)
+
+    def permission_denial_detail(self):
+        if not self.is_api_permission_denial():
+            return None, None
+        return api_error_detail(self.payload)
 
 
 def origin(value):
@@ -141,13 +189,26 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def http_request(url, data=None, *, method=None, headers=None):
+    sent = {}
+    user_agent = None
+    for key, value in (headers or {}).items():
+        if key.lower() == "user-agent":
+            if user_agent is None and isinstance(value, str) and value.strip():
+                user_agent = value.strip()
+            continue
+        sent[key] = value
+    sent["User-Agent"] = user_agent or USER_AGENT
+    return Request(url, data=data, method=method, headers=sent)
+
+
 def request(api_origin, credential, method, route, body=None):
     base = origin(api_origin)
     raw = None if body is None else json.dumps(body, separators=(",", ":")).encode()
     headers = {"Content-Type": "application/json"}
     if credential is not None:
         headers["Authorization"] = "Bearer " + credential
-    req = Request(base + "/api/v2/control" + route, data=raw, method=method, headers=headers)
+    req = http_request(base + "/api/v2/control" + route, data=raw, method=method, headers=headers)
     try:
         with build_opener(NoRedirect).open(req, timeout=10) as response:
             data = response.read(1_000_001)
@@ -166,7 +227,7 @@ def request(api_origin, credential, method, route, body=None):
             retry_after = max(0, min(300, int(error.headers.get("Retry-After", ""))))
         except ValueError:
             retry_after = None
-        raise APIError(error.code, payload, retry_after) from None
+        raise APIError(error.code, payload, retry_after, authenticated=bool(credential)) from None
     except HTTPException:
         # Partial success bodies cannot change consent or acknowledge durable events.
         raise InvalidResponse("invalid_response") from None
