@@ -6,7 +6,7 @@
 // child goes at the run's effort whatever its spawn asked. A V1 model with Codex's own max_depth raised past the setting:
 // at 2 the grandchild runs too.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,15 +27,20 @@ const sse = (item) => [{ type: "response.created", response: { id: "r" } }, { ty
 /** Codex run once on `model` through the pane's proxy at `maxDepth` and effort low: the
  *  efforts of the threads whose first request reached the provider (a V2 spawn asks for xhigh), and the refusals the proxy answered. `codexDepth`:
  *  Codex's own max_depth, else the pane's config's. */
-async function chain(t, binary, { model, maxDepth, namespace, codexDepth }) {
+async function chain(t, binary, { model, maxDepth, namespace, codexDepth, argv = ["exec", "--skip-git-repo-check", "Use a helper to say hi."], repo = false }) {
   const MODEL = model;
   const home = mkdtempSync(join(tmpdir(), "codex-depth-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const setup = codexPaneSetup({ model: { model: MODEL }, effort: "low", subagents: { enabled: true, maxDepth, maxThreads: 6 } }, codexPolicy);
   const refused = [];
+  const seen = [];
   const make = (tools) => {
     const policy = setup.policy(tools);
-    return { ...policy, apply: (...args) => { try { return policy.apply(...args); } catch (error) { refused.push(error.message); throw error; } } };
+    return { ...policy, apply: (...args) => {
+      const one = (name) => { const value = args[2]?.headers?.[name]; return typeof value === "string" ? value : undefined; };
+      if (args[2]?.host === undefined) seen.push({ thread: one("thread-id"), parent: one("x-codex-parent-thread-id"), kind: one("x-openai-subagent"), session: one("session-id") });
+      try { return policy.apply(...args); } catch (error) { refused.push(error.message); throw error; }
+    } };
   };
   const started = [];
   const proxy = await startModelProxy({
@@ -61,14 +66,23 @@ async function chain(t, binary, { model, maxDepth, namespace, codexDepth }) {
   assert.match(config, /max_concurrent_threads_per_session = 6/);
   writeFileSync(join(home, "config.toml"), config);
   mkdirSync(join(home, "ws"));
-  const child = spawn(binary, ["exec", "--skip-git-repo-check", "-C", join(home, "ws"), "Use a helper to say hi."], { env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, AGENTRUN_SESSION_MODEL_KEY: KEY }, stdio: ["ignore", "pipe", "pipe"] });
+  if (repo) {
+    // A repository with one uncommitted change, for a review to read.
+    const git = (...args) => spawnSync("git", ["-C", join(home, "ws"), ...args], { env: { PATH: process.env.PATH, HOME: home, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
+    git("init", "-q");
+    writeFileSync(join(home, "ws", "a.txt"), "one\n");
+    git("add", "a.txt");
+    git("commit", "-q", "-m", "one");
+    writeFileSync(join(home, "ws", "a.txt"), "two\n");
+  }
+  const child = spawn(binary, [...argv.slice(0, 1), ...(argv[0] === "exec" ? ["-C", join(home, "ws")] : []), ...argv.slice(1)], { cwd: join(home, "ws"), env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, AGENTRUN_SESSION_MODEL_KEY: KEY }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   child.stdout.on("data", (chunk) => { out += chunk; });
   child.stderr.on("data", (chunk) => { out += chunk; });
   const timer = setTimeout(() => child.kill("SIGKILL"), 150_000);
   await once(child, "exit");
   clearTimeout(timer);
-  return { started, refused, out };
+  return { started, refused, out, seen };
 }
 
 test("the pane's proxy holds a Codex pane's sub-agents to the run's max_depth and effort: V2 at 1, a child runs at the run's effort and a grandchild's first request is refused; at 2 the grandchild runs", { timeout: 400_000, skip: process.platform !== "linux" && "the pinned Codex is fetched for linux here" }, async (t) => {
@@ -101,7 +115,30 @@ test("the depth guard keeps each thread's depth from its first request and fails
   assert.ok(refusal(as("grandchild")), "and every later request of that thread");
   assert.match(refusal(as("stray", "never-seen"))?.[1] ?? "", /parent thread is not one this session started/, "a parent this session never saw: refused");
   assert.ok(refusal({ headers: { "x-openai-subagent": "collab_spawn" } }), "a sub-agent that names no thread: refused");
-  assert.ok(refusal({ headers: { "thread-id": "x", "x-openai-subagent": "review" } }), "a sub-agent of an unknown thread whatever its kind: refused");
+  assert.ok(refusal({ headers: { "thread-id": "x", "x-openai-subagent": "review" } }), "a review that names no parent: refused");
+});
+
+test("a review whose parent the session never saw (a fresh pane's first action, the first after a runner restart, or a forged header) gets one slot at max_depth: it runs, its children are refused, and its root speaks later as a root", () => {
+  const { subagentDepthGuard } = codexAttachModule;
+  const as = (thread, parent, kind = "collab_spawn") => ({ headers: { "thread-id": thread, ...(parent ? { "x-codex-parent-thread-id": parent, "x-openai-subagent": kind } : {}) } });
+  const refusal = (guard, context) => { try { guard.admit(context); return undefined; } catch (error) { return [error.status, error.message]; } };
+  const fresh = subagentDepthGuard(1);
+  assert.deepEqual(fresh.admit(as("review", "root", "review")), { depth: 1 }, "a fresh pane's /review: placed at max_depth");
+  assert.deepEqual(fresh.admit(as("review", "root", "review")), { depth: 1 }, "and its later requests too");
+  assert.deepEqual(refusal(fresh, as("helper", "review")), [403, `${SUBAGENT_DEPTH_REFUSED}: this sub-agent is at depth 2, and this run's sub-agents go 1 deep at most`], "a child the review spawns: refused");
+  assert.deepEqual(fresh.admit(as("root")), { depth: 0, root: "root" }, "the root, when it speaks, is a root");
+  assert.deepEqual(fresh.admit(as("child", "root")), { depth: 1, root: "root" }, "and its own child runs");
+
+  // A runner restart: a new guard, the Codex session's threads all from before it.
+  const restarted = subagentDepthGuard(1);
+  assert.deepEqual(restarted.admit(as("review-2", "old-root", "review")), { depth: 1 }, "/review first after a restart runs");
+  assert.match(refusal(restarted, as("old-child", "old-root"))?.[1] ?? "", /parent thread is not one this session started/, "a resumed child whose root has not spoken: refused, as before");
+  assert.match(refusal(restarted, as("stray", "never-seen", "thread_spawn"))?.[1] ?? "", /parent thread is not one this session started/, "any other kind with an unknown parent: refused");
+
+  // A forged review header buys the one capped slot and nothing under it.
+  const forged = subagentDepthGuard(2);
+  assert.deepEqual(forged.admit(as("forged", "nobody", "review")), { depth: 2 });
+  assert.ok(refusal(forged, as("forged-child", "forged")), "its child: refused at depth 3");
 });
 
 test("a sub-agent's request goes at the run's effort, its spawn's reasoning_effort override never sent; the root's is as it sent it", () => {
@@ -121,4 +158,18 @@ test("a sub-agent's request goes at the run's effort, its spawn's reasoning_effo
   assert.deepEqual(sent(none, "high", { headers: { "thread-id": "root-2" } }), { effort: "high", summary: "auto" });
   assert.deepEqual(sent(none, "xhigh", child), { effort: "medium", summary: "auto" }, "the first root's child keeps the first root's");
   assert.deepEqual(sent(none, "low", { headers: { "thread-id": "child-2", "x-codex-parent-thread-id": "root-2", "x-openai-subagent": "collab_spawn" } }), { effort: "high", summary: "auto" });
+});
+
+test("a review as a fresh pane's first action runs: its parent, the root, has sent nothing yet, and the review is placed at max_depth, not refused", { timeout: 400_000, skip: process.platform !== "linux" && "the pinned Codex is fetched for linux here" }, async (t) => {
+  const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
+  mkdirSync(cache, { recursive: true });
+  const binary = await runnerCodex(cache);
+  const review = await chain(t, binary, { model: "gpt-6.1-sol", maxDepth: 1, namespace: "collaboration", argv: ["exec", "review", "--uncommitted"], repo: true });
+  const [first] = review.seen;
+  assert.equal(first?.kind, "review", JSON.stringify(review.seen));
+  assert.ok(first.parent && !review.seen.some((one) => one.thread === first.parent), `its parent thread never sent a request: ${JSON.stringify(review.seen)}`);
+  assert.deepEqual(review.refused, [], review.out.slice(-2000));
+  assert.equal(review.started.length, 1, "the review's turn reached the provider");
+  // Codex itself offers a review no collaboration tools and refuses its spawn; the proxy's cap is under it (the unit rows).
+  assert.match(review.out, /unsupported call: collaboration\.?spawn_agent/);
 });

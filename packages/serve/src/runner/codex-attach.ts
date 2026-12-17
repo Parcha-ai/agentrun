@@ -555,7 +555,10 @@ export const SUBAGENT_DEPTH_REFUSED = "sub-agent depth limit reached";
  *  thread's depth and root kept from its first request, a root thread's depth 0 and its root itself. A request of a thread deeper than `maxDepth` is refused
  *  before it is sent, so no turn of a sub-agent past the setting's depth runs, whatever Codex lets a model spawn (a V2
  *  model's spawns ignore Codex's own max_depth). A sub-agent whose parent this session never saw, or that names no
- *  thread, counts as too deep: the check fails closed. */
+ *  thread, counts as too deep: the check fails closed. One exception: a review (`x-openai-subagent: review`, /review and
+ *  `codex review`) whose parent this session never saw. A review is often a fresh pane's first action, or the first
+ *  after a runner restart, before its root thread has sent anything. It is placed at `maxDepth`, so it runs but
+ *  anything it spawns is refused. Its root, when it speaks later, is a root as any other. */
 export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequestContext | undefined): { readonly depth: number; readonly root?: string } } {
   const depths = new Map<string, number>();
   const roots = new Map<string, string>();
@@ -567,8 +570,10 @@ export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequ
     admit(context) {
       const thread = one(context, "thread-id");
       const parent = one(context, "x-codex-parent-thread-id");
+      const kind = one(context, "x-openai-subagent");
       const known = thread === undefined ? undefined : depths.get(thread);
-      const depth = known ?? (parent !== undefined ? (depths.get(parent) ?? Infinity) + 1 : one(context, "x-openai-subagent") !== undefined ? Infinity : 0);
+      const above = parent === undefined ? undefined : depths.get(parent);
+      const depth = known ?? (parent !== undefined ? (above !== undefined ? above + 1 : kind === "review" ? maxDepth : Infinity) : kind !== undefined ? Infinity : 0);
       if (thread !== undefined && known === undefined) {
         depths.set(thread, depth);
         const root = depth === 0 ? thread : parent === undefined ? undefined : roots.get(parent);
