@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, limits, code = twice } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, mediaOutcomeHost, limits, code = twice } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -313,7 +313,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     controller = new AbortController();
     const first = Promise.withResolvers();
     const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env,
-      ...(admission ? { mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
+      ...(admission ? { mediaOutcomeHost, mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: first.promise, signal: controller.signal,
     });
@@ -330,7 +330,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
     clock.now = end.wakeAt + 1;
   }
-  return { start, release, calls, steps, clock, store, file,
+  return { start, release, calls, steps, clock, store, file, abort: () => controller.abort(),
     reopen: () => store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } }, {
       launchSealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
     }), queue: () => { queued = true; }, complete: () => { queued = false; },
@@ -1098,15 +1098,26 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
   });
 }
 
-for (const status of [503, 403]) {
-  test("final media receipts survive an outage without another collection: " + status, async t => {
+for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422", "ack"]) {
+  test("final media receipts survive an outage without another collection: " + scenario, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
-    const sent = [], delivered = [];
-    let lookups = 0, failure = 503;
+    const sent = [], delivered = [], logs = [];
+    let lookups = 0, failure = 503, setups = 0;
+    async function toolOutcome(e) {
+      if (failure && e.outcome !== "accepted") {
+        if (failure === "abort") f.abort();
+        if (failure === "ack") return { call_id: e.call_id, sequence: e.sequence + 1 };
+        throw Object.assign(new Error("offline"), { status: failure, ...(failure === 422 ? { retryable: false } : {}) });
+      }
+      delivered.push(e);
+      return { call_id: e.call_id, sequence: e.sequence };
+    }
     const f = await durable(t, 1, {
       code: 'return (await media.run({model:"demo/edit",input:{prompt:"one"}})).data.text',
-      log: message => t.diagnostic(message),
+      log: message => logs.push(message),
+      mediaOutcomeHost: { toolOutcome },
       admission(store, claim, launch, clock) {
+        if (++setups > 2 && scenario === "setup") throw new Error("Media route unavailable.");
         const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch, turn_id: "first" };
         const until = new Date(clock.now + 60000).toISOString();
         return {
@@ -1135,36 +1146,87 @@ for (const status of [503, 403]) {
                 rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
                 provider_ceiling_micros: 125000, reserved_provider_micros: 125000 };
             },
-            async toolOutcome(e) {
-              if (failure && e.outcome !== "accepted") throw Object.assign(new Error("offline"), { status: failure });
-              delivered.push(e.record_id);
-              return { call_id: e.call_id, sequence: e.sequence };
-            },
+            toolOutcome,
           },
         };
       },
     });
+    const history = async () => (await f.entries()).filter(e => e.kind === "agentrun.media" || e.kind === "agentrun.media.wait");
     await f.release(await f.start());
+    if (scenario === "crash") {
+      const flush = f.store.flush.bind(f.store);
+      t.mock.method(f.store, "flush", async () => {
+        await flush();
+        if ((await history()).at(-1)?.data.type === "delivery") f.abort();
+      });
+    }
     const waiting = await f.start();
-    assert.equal(waiting.state, "parked");
-    assert.ok(waiting.wakeAt > f.clock.now);
+    if (scenario === "crash") {
+      f.store.flush.mock.restore();
+      assert.equal(waiting.state, "interrupted");
+      assert.ok(!(await f.entries()).some(e => e.kind === "agentrun.media.delivery"));
+      f.clock.now += 61000;
+    } else {
+      assert.equal(waiting.wakeAt, f.clock.now + 5000);
+      await f.release(waiting);
+    }
     assert.equal((await f.row()).endedAt, null);
-    assert.equal((await f.entries()).filter(e => e.kind === "agentrun.media" && e.data.type === "answer").length, 1);
     assert.deepEqual((await f.store.toolAdmissions.pending(sent[0])).map(e => e.record_id), ["meter", "credit"]);
     const reads = f.calls.slice();
-    const history = async () => (await f.entries()).filter(e => e.kind === "agentrun.media" || e.kind === "agentrun.media.wait");
     const saved = await history();
+    assert.equal(saved.filter(e => e.data.type === "answer").length, 1);
     assert.equal(saved.at(-1).data.type, "delivery");
     assert.equal(saved.at(-1).data.turn_id, "first");
-    await f.release(waiting);
-    await f.release(await f.start());
-    failure = status === 403 ? 403 : 0;
-    assert.equal((await f.start()).state, status === 403 ? "failed" : "ended");
-    assert.deepEqual(await history(), saved);
-    assert.equal((await f.store.toolAdmissions.pending(sent[0])).length, status === 403 ? 2 : 0);
-    if (status !== 403) assert.equal((await f.entries()).find(e => e.kind === "agentrun.end").data.output, "two");
-    assert.deepEqual(delivered, status === 403 ? ["accept"] : ["accept", "meter", "credit"]);
+    if (scenario === "abort") failure = "abort";
+    const retry = await f.start(scenario === "cancel");
+    assert.equal((await f.row()).endedAt, null);
+    if (scenario === "abort") {
+      assert.equal(retry.state, "interrupted");
+      assert.ok(!logs.some(line => line.includes("media run run-1 failed")));
+      f.clock.now += 61000;
+    } else {
+      assert.equal(retry.state, "parked");
+      if (scenario === "cancel") {
+        const [command] = await f.store.commands("run-1", 0);
+        assert.ok(command.takenAt);
+        assert.equal(command.refused, null);
+        assert.equal((await history()).at(-1).data.type, "cancel");
+      }
+      if (scenario === "503") assert.equal(retry.wakeAt, f.clock.now + 10000);
+      await f.release(retry);
+    }
+    if (scenario === "503") {
+      for (const ms of [20000, 40000, 60000, 60000]) {
+        const park = await f.start();
+        assert.equal(park.wakeAt, f.clock.now + ms);
+        await f.release(park);
+      }
+    }
+    const permanent = ["403", "422", "ack"].includes(scenario);
+    failure = permanent ? scenario === "ack" ? scenario : Number(scenario) : 0;
+    const result = await f.start();
+    assert.equal(result.state, permanent ? "failed" : scenario === "cancel" ? "stopped" : "ended");
+    const entries = await f.entries();
+    const ends = entries.filter(e => e.kind === "agentrun.end");
+    assert.equal(ends.length, 1);
+    const end = ends[0].data;
+    if (permanent) {
+      assert.equal(result.error.cause, "platform");
+      assert.match(result.error.message, /completed.*receipts/);
+      assert.equal((await f.store.toolAdmissions.pending(sent[0])).length, 2);
+    } else {
+      if (scenario === "cancel") assert.equal(end.outcome, "cancelled");
+      else assert.equal(end.output, "two");
+      assert.deepEqual(await f.store.toolAdmissions.pending(sent[0]), []);
+      // The host owns the gateway charge. The local booking closes exactly once at zero.
+      assert.equal(delivered[1].actual_provider_micros - delivered[2].credit_provider_micros, 100000);
+      assert.deepEqual(entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+      assert.equal(end.costUsd, 0);
+      assert.equal((await f.row()).costUsd, end.costUsd);
+    }
+    assert.deepEqual((await history()).filter(e => e.data.type !== "cancel"), saved);
+    assert.deepEqual(delivered.map(e => e.record_id), permanent ? ["accept"] : ["accept", "meter", "credit"]);
     assert.deepEqual(f.calls, reads);
-    assert.deepEqual([sent.length, lookups], [1, 2]);
+    assert.deepEqual([sent.length, lookups, setups], [1, 2, 2]);
   });
 }
