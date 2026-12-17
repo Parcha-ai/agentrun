@@ -98,7 +98,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated }) 
   for (const [name, value] of Object.entries(sealed)) await putSealedKey(server, SEAL_KEY, name, value);
   await server.agents.create({ id: "agent-1", name: "Judge" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   for (const run of runs) {
-    const launch = { body: { input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
+    const launch = { body: { ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
     await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
   }
   const deps = {
@@ -125,7 +125,7 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated }) 
   }
   // run-1's record as the runner wrote it: every entry and task.
   const journal = await journalRecords(server.readJournal("run-1"), BACKGROUND_CONTEXT);
-  return { rows, journal };
+  return { rows, journal, store };
 }
 
 test("1. a workflow's Jev judge on a gateway server with no TypeSafe key reaches the gateway's /typesafe/v1/systemone on the run's own model key", { timeout: 60_000 }, async (t) => {
@@ -518,15 +518,34 @@ for (const absorbed of ["", "typesafe"]) test(`isolated operator workflow keeps 
   const run = async overrides => {
     const isolated = [];
     const env = { PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed, ...overrides };
-    const { rows } = await workflowRuns(t, { gw, env, isolated, runs: [{ id: "run-1", doc: "sample" }] });
-    assert.equal(rows["run-1"].state, "ended", rows["run-1"].summary ?? isolated.slice(-8).join("\n"));
-    return rows["run-1"].costUsd;
+    const { rows, store } = await workflowRuns(t, { gw, env, isolated, runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
+    const row = rows["run-1"];
+    assert.equal(row.state, "ended", row.summary ?? isolated.slice(-8).join("\n"));
+    // The row includes absorbed charges. Read the decision session as the run cap does as well.
+    const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
+    const { DECISION_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { withoutAbsorbed } = await import("../dist/runner/adapter-loop.js");
+    const { absorbedProviders } = await import("../dist/absorbed.js");
+    const { journalSessions } = await import("../dist/runner/sessions.js");
+    const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
+    const { createModels } = await import("@earendil-works/pi-ai/models");
+    const journal = store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state });
+    const reader = await Harness.open(journal, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      const records = await journalSessions(reader, BACKGROUND_CONTEXT, store).read(DECISION_SESSION);
+      assert.equal(records.filter(r => r.kind === "runner.request").length, 1);
+      const counted = sessionSpendOf(withoutAbsorbed(records, absorbedProviders(env))).spentUsd;
+      assert.equal(counted, absorbed ? 0 : 0.00000504);
+      return { counted, gross: row.costUsd };
+    } finally {
+      await reader.close(BACKGROUND_CONTEXT);
+    }
   };
   const { CANARY } = await import("./fixtures/faux-jev.mjs");
   const direct = await run({ TYPESAFE_API_KEY: CANARY, [FAUX_ENV]: new URL("./fixtures/faux-model.mjs", import.meta.url).pathname, [FAUX_JEV_ENV]: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname });
   const via = await run({ ...hosted(gw), TYPESAFE_BASE_URL: undefined });
   assert.deepEqual(gw.requests.map(r => r.bearer), [OPERATOR]);
-  assert.equal(via, direct);
+  assert.deepEqual(via, direct);
 });
 
 test("the operator ceiling fails a decision before dispatch", async t => {
