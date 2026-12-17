@@ -36,6 +36,8 @@ import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { mcpNameOf } from "../tool-names.js";
+import type { ResultGuardDeps } from "../result-guard.js";
+import type { WebResult } from "../web-result.js";
 import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -110,6 +112,7 @@ import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
 import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
@@ -293,6 +296,10 @@ export interface AdapterSpecDeps {
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
    *  run's process may not read. Absent, this process asks through its own store. */
   readonly toolCheck?: ToolCheck;
+  /** A child asks its runner. Only the runner can read the launch hook's settings. */
+  readonly resultCheck?: ResultGuardDeps["check"];
+  /** Bound once at dispatch to the run that owns the tools. */
+  readonly webResult?: WebResult;
   /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
    *  servedCheckOf), handed and absent as `toolCheck` is. */
   readonly servedCheck?: ServedCheck;
@@ -976,7 +983,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // A run whose operator gives its GitHub token (launch.github, operator-github.ts): each shell command is handed it,
+  // asked as the command starts, and every token the claim was handed is revoked at its release.
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
+  holds.hold({ github });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(github ? { commandEnv: github.commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
@@ -1003,7 +1014,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
   // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
   at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const toolEnv = await claimSecrets({ webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.

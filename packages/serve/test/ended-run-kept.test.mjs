@@ -255,3 +255,19 @@ test("a model answer committed while the timeline renders is reflected in the pa
   assert.ok(answered);
   assert.equal(work.journals, 3, "the changed head required a fresh scan");
 });
+
+test("trusted polls reuse an ended run without putting its scope into the shared answer", async t => {
+  const { api, store } = await served(t, { runner: false });
+  const host_scope = { source: "example", kind: "session", id: "opaque", version: "001" };
+  await store.agents.create({ id: "a", name: "Example" }, { id: "v", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: "scoped", agentId: "a", revisionId: "v" },
+    { body: { input: {}, title: "Example", place: { mode: "runner" }, host_scope } });
+  await end(store, "scoped");
+  const path = "/runs/scoped";
+  const read = async () => assert.deepEqual(JSON.parse(await get(api, path)).host_scope, host_scope);
+  assert.ok((await workOf(store, read)).journals > 0);
+  assert.deepEqual(await workOf(store, read), { journals: 0, renders: 0 });
+  const delegated = await api("GET", path, undefined, { "agentrun-caller": "reader" });
+  assert.equal(delegated.status, 200);
+  assert.equal(Object.hasOwn(delegated.body, "host_scope"), false);
+});

@@ -32,6 +32,15 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 
+// A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
+function cutStart(body: Json, values: readonly string[]): Json {
+  const cut = cutHanded(body, values);
+  if (!isDeepStrictEqual(cut.host_scope, body.host_scope)) {
+    throw invalid([{ field: "host_scope", reason: "not_allowed", message: "Use a host scope independent of the run's credentials." }]);
+  }
+  return cut;
+}
+
 interface RunCreateDeps<Handed> {
   readonly learning: LearningMode;
   readonly triggers: Pick<Triggers, "handedStart">;
@@ -149,9 +158,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const secrets = await handed(runIn);
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-        const cut = cutHanded(rest, handedSecretValues(secrets));
+        const cut = cutStart(rest, handedSecretValues(secrets));
         return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
       });
+      if (run.replayed && body.host_scope !== undefined &&
+          !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
+        throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");
+      }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
     return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
@@ -167,7 +180,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -244,7 +257,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);

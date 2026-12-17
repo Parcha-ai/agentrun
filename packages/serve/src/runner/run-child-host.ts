@@ -77,6 +77,7 @@ import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
+import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
 import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
@@ -103,10 +104,16 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
+import { GUARD_CHARS } from "@parcha/agentrun-web/server";
+import type { ConnectorResultQuestion } from "../result-guard.js";
+import { WEB_LOCATION_CHARS } from "../web-result.js";
+import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
+import { errRoom } from "../line-out.js";
+import { eachOutputLine } from "./output-lines.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
 import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
@@ -551,6 +558,20 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
   return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
 }
 
+/** Only the web tool, location and window come from the child. The claim owns the identity. */
+export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
+  const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
+  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+      typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
+  const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
+  const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
+  if (JSON.stringify(location).length > WEB_LOCATION_CHARS) throw new ClaimRefused("invalid web result location");
+  return {
+    kind: "connector_result", run_id: runId, agent_id: run.agentId, labels: { ...run.labels },
+    tool, arguments: location, result_text, result_chars: result_text.length,
+  };
+}
+
 /** A run's process's ask of the host about what its run is about to be given of what its agent learned (learning-judge.ts
  *  servedCheckOf), as its runner puts it: the items as the process sends them, and the run's agent, id and labels as
  *  the runner's row says, as checkedCallOf puts a call. */
@@ -593,6 +614,7 @@ const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["runs.launch", ownRunOrShadow],
   ["runs.update", ownClaim],
   ["runs.metrics", ownRun],
+  ["runs.workspace", ownRun],
   ["runs.children", ownRun],
   ["commands", ownRun],
   ["answerOf", ownRun],
@@ -630,7 +652,9 @@ export async function storeCall(store: object, method: string, args: unknown[], 
     throw new ClaimRefused("a run's process must use its browser wait binding to write its wait notice");
   const check = STORE_CALLS.get(method);
   if (!check || !check(args, bound)) {
-    log(`run ${bound.claim.runId}: its process asked the store for ${method}, which a run's process may not`);
+    // The method is the process's own text: quoted, so where it starts and ends is plain (the runner's log hands the
+    // line its run, so its record is that run's whatever it says).
+    log(`run ${bound.claim.runId}: its process asked the store for ${JSON.stringify(method)}, which a run's process may not`);
     throw new ClaimRefused(`a run's process may not call the store's ${method}${check ? " of another run or agent" : ""}`);
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
@@ -839,7 +863,7 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
 /** The claim as the runner read it, for heldFor. */
 interface ClaimReads {
   readonly claim: Claim;
-  readonly run: Pick<RunRow, "agentId" | "revisionId" | "signInHanded" | "startedAt">;
+  readonly run: Pick<RunRow, "agentId" | "revisionId" | "signInHanded" | "startedAt"> & Partial<Pick<RunRow, "labels">>;
   readonly launch: import("../run-launch.js").RunLaunch;
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
@@ -1019,6 +1043,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // Each credential the claim opens, refreshes or mints here (its MCP's, its GitHub App tokens) joins the runner's redactor.
   const hold = (values: string[]) => cut.hold(values);
   const github = () => githubAppAccess(store, sealKey, launch.input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
+  // The run's operator tokens (launch.github, operator-github.ts): asked here for the run's process, each held in the
+  // runner's redactor and carried for the run's journal, and each revoked at the claim's release.
+  let operatorTokens: OperatorGithubTokens | undefined;
+  let operatorReleased = false;
+  releases.push(() => {
+    operatorReleased = true;
+    return operatorTokens?.release();
+  });
   /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
   let mountedFolder: Workspace | undefined;
   /** A folderless hold reads settings for placement, without claiming a disk. */
@@ -1254,6 +1286,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           return piece;
         },
       };
+    },
+    githubToken: async () => {
+      // None once the claim is let go: a process its runner could not reap asks for nothing more.
+      if (launch.github !== GITHUB_OPERATOR || operatorReleased) return undefined;
+      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
+      return operatorTokens.current();
     },
     githubAppAccess: async () => {
       // A run's process mints for one thing alone: its revision's pull-request checkout (pr-checkout.ts), of the pull
@@ -1564,7 +1602,12 @@ const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fro
 export interface ChildLoopsOptions {
   readonly deps: AdapterSpecDeps & { readonly sealKey: Buffer };
   readonly isolation: RunIsolation;
-  readonly log: (line: string) => void;
+  /** The runner's log: `run`, the run a line is the words of (its process posted it, or wrote it to its stdout or stderr),
+   *  so its log record is that run's whatever the line says (otel/logs.ts logRecordOf). */
+  readonly log: (line: string, run?: string) => void;
+  /** Whether `log` can take more lines (line-out.ts errRoom, its default: stderr's): while its promise is pending, the
+   *  runner stops reading a run's stdout and stderr, so their lines wait in the run's pipes, never in the runner. */
+  readonly logRoom?: () => Promise<void> | undefined;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
   /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
@@ -1780,13 +1823,13 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
     launchOf: async (runId, epoch, signal) => {
       const at = stepNow();
       const row = await reseeded(runId, epoch, signal);
-      stepMarks(runId, options.log)("runner.reseed", at);
+      stepMarks(runId, (line) => options.log(line, runId))("runner.reseed", at);
       return row;
     },
     resolve: async (harness, launch, runId) => {
       const at = stepNow();
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
-      stepMarks(runId, options.log)("runner.place", at);
+      stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
@@ -1894,9 +1937,19 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
   // A line that holds a run's text, the run's own lines among them, is cut to its shown head, then written as one line.
-  const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)));
+  // Every line this loop writes is of the run it claimed (one run a loop): its record is that run's, whatever run its
+  // words name, and a word of the run's in it (a store method it asked for, a folder it named) reaches no other run's.
+  const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)), claimed);
+  // A line in a run's own words (posted, or written to its stdout or stderr): marked as the run's, ahead of anything it
+  // says (the mark stands outside the cut, so even a line shown as its size alone says whose it is), and its record the
+  // run's. `bytes`: the whole line's size, when `line` is only its head (output-lines.ts).
+  const wrote = (runId: string, how: string, line: string, bytes?: number) => {
+    options.log(`run ${runId} wrote${how}: ${oneLine(headCut(cut, line, SHOWN_HEAD_CHARS, bytes))}`, runId);
+  };
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
+  // Told once the run's process's tree is reaped: from then a stream of its output that stays open is let go.
+  let outputEnded: AbortController | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
   /** The process's exit once it came (exited's), else undefined. */
   let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
@@ -2304,7 +2357,14 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const [program, ...rest] = argv;
           at = stepNow();
           oomKillsAtSpawn = (options.oomKills ?? oomKills)();
-          child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          child = spawn(program!, rest, { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          // What it writes to its stdout and stderr is the run's: each line on the runner's log as a line it posted is,
+          // never written to the runner's own streams as it came.
+          outputEnded = new AbortController();
+          for (const [stream, how] of [[child.stdout, " on stdout"], [child.stderr, " on stderr"]] as const) {
+            const end = { signal: outputEnded.signal, letGo: (unread: number) => log(`run ${claim.runId}: its output${how} was still open after its end, held by a process outside its tree: let go, ${unread} bytes of it unwritten and what came after unread`) };
+            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()), end);
+          }
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
           // one's to write): there the process's own first line is the one. A process that starts non-dumpable (a node its
@@ -2350,6 +2410,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
+          const resultCheck = await webCheckFor(deps);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;
@@ -2373,7 +2434,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 keeps = args[1] === true;
                 return undefined;
               case "log":
-                if (typeof args[0] === "string") return void log(args[0]);
+                if (typeof args[0] === "string") return void wrote(claim.runId, "", args[0]);
                 if (!notText) log(`run ${claim.runId}: its process posted a log line that is not text`);
                 notText = true;
                 return undefined;
@@ -2400,6 +2461,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "resultCheck":
+                if (!resultCheck) throw new ClaimRefused("web result check unavailable");
+                return resultCheck(checkedResultOf(args[0], runRow, claim.runId));
               case "toolCheck":
                 return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               case "servedCheck":
@@ -2418,6 +2482,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
+            ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
@@ -2523,6 +2588,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
               return false;
             });
+            outputEnded?.abort();
             await heldSide.release();
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
