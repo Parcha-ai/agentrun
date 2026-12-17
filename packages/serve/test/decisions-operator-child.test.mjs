@@ -2,13 +2,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startTypesafeGateway } from "./fixtures/faux-typesafe-gateway.mjs";
+import { CapRefused, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { turnBudget } from "../dist/turn-budget.js";
+import { openToolSession } from "./tool-admission-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { runUsageOverStore } from "../dist/run-usage.js";
+import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
@@ -17,14 +20,15 @@ const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, ques
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
   const { store, dir: data } = await storeOn(t);
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane,
-      ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true }, initialTurnId: "one",
+      ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
+        ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
   const lines = [];
@@ -304,6 +308,69 @@ test("a reported overrun debits the operator, logs both amounts and follows ordi
   assert.equal(await f.customer(), await control.customer());
   assert.ok(f.lines.some(line => line.includes("level=error event=operator_jev_hold_exceeded") &&
     line.includes(`hold_micros=${hold} reported_micros=420`)), JSON.stringify(f.lines));
+});
+
+const toolStep = (id, holdUsd) => ({ id, name: id, tool: "job", chargedBy: "example", holdUsd, basis: "quoted" });
+
+async function operatorTurn(t) {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+  await f.start(({ decide }) => decide());
+  const { store } = f;
+  const claim = await store.claim("run", "runner", { leaseMs: 60_000 });
+  const { sessions, paid, close } = await openToolSession(store, "run", claim.epoch);
+  t.after(close);
+  await paid.admit(toolStep("first", 0.25));
+  await paid.settle("first", 0.25);
+  const head = await store.usageSnapshots.head("run");
+  const previous = await store.usageSnapshots.cut("run", head.sequence);
+  const sample = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
+  const usage = store.usageSnapshots;
+  assert.equal(await usage.recordSource(sample), "stored");
+  const cut = await usage.cut("run", sample.revision);
+  return { store, claim, sessions, cut };
+}
+
+test("the journal prefix covers only the booked tool while admission counts the operator decision once", async t => {
+  const { store, claim, sessions, cut } = await operatorTurn(t);
+  assert.deepEqual(cut.journalThrough, { [TOOL_SESSION]: { through: 1, rated: 250_000 } });
+  const decisions = cut.lines.filter(line => line.charged_by === "typesafe");
+  assert.deepEqual(decisions.map(line => [line.turnId, line.quantity, line.providerMicros]), [["one", "1", 10_000]]);
+  const budget = () => store.runs.turnBudget(claim);
+  assert.equal((await budget()).spentUsd, 0.26);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, turnBudget: budget });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  await assert.rejects(tools.admit(toolStep("over", 0.740001)), CapRefused);
+  await tools.admit(toolStep("fits", 0.74));
+});
+
+test("turn spend counts the host-settled decision and the journal booking only on their original turn", async t => {
+  const { store, claim, cut } = await operatorTurn(t);
+  const current = turnBudget(cut, 1).turn_budget;
+  assert.equal(current.turn_spent_micros, 260_000);
+  assert.equal(current.guard_remaining_micros, 999_740_000);
+  assert.equal(current.cap_remaining_micros, 740_000);
+  await store.runs.update(claim, { state: "ended", summary: "First answer." });
+  const { epoch, endedAt } = await store.runs.get("run");
+  const final = await usageJournalSample(store, "run", Date.parse(cut.observedThrough));
+  assert.equal(await store.usageSnapshots.recordSource(final), "stored");
+  const receipt = { scope: "turn.run", key: "next", lifetimeMs: null, fingerprint: "test",
+    answer: { status: 202, body: { message_id: "m", mode: "follow_up" } } };
+  await store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } }, {
+    epoch, endedAt, receipt,
+    turn: { expectedTurnId: "one", acknowledge: next => ({ status: 202, body: turnBudget(next, 1) }) },
+  });
+  const next = (await store.mutationReceipt(receipt)).answer.body.turn_budget;
+  assert.notEqual(next.turn_id, current.turn_id);
+  assert.equal(next.turn_spent_micros, 0);
+  assert.equal(next.guard_remaining_micros, 1_000_000_000);
+  assert.equal(next.cap_remaining_micros, 740_000);
+  await store.claim("run", "runner");
+  const refreshed = await usageJournalSample(store, "run", Date.parse(cut.observedThrough));
+  assert.equal(await store.usageSnapshots.recordSource(refreshed), "stored");
+  const latest = await store.usageSnapshots.cut("run", refreshed.revision);
+  const updated = turnBudget(latest, 1).turn_budget;
+  assert.equal(updated.turn_spent_micros, 0);
+  assert.equal(updated.cap_remaining_micros, 740_000);
 });
 
 for (const absorbed of [false, true]) test(`three direct decisions have one usage line, guards have none (absorbed=${absorbed})`, async t => {
