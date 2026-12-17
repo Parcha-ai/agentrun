@@ -74,6 +74,7 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import type { CodexSlot } from "./run-child-host.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -335,7 +336,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stopTelling = undefined;
             clearTimeout(settling);
           };
-          const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+          let scratchHome: string | undefined;
+          let codexSlot: CodexSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
@@ -413,7 +415,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
-            await rm(home, { recursive: true, force: true });
+            let home: string;
+            if (driver.claimSlot && host.takeCodexSlot) {
+              codexSlot = await host.takeCodexSlot();
+              if (!codexSlot) return { state: "interrupted", unstarted: true } as const;
+              home = codexSlot.root;
+            } else {
+              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              home = scratchHome;
+              await rm(home, { recursive: true, force: true });
+            }
             const sessionHome = join(home, driver.home);
             const paneRun = { agentId: run.agentId, runId: claim.runId };
             const sessions = driver.sessionsOf?.(host, paneRun) ?? driver.sessions;
@@ -593,7 +604,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
             // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
@@ -605,6 +616,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   store: host.store,
                   sealKey: host.sealKey,
                   grants,
+                  ...(launch.paneMcpPin ? { paneMcpPin: launch.paneMcpPin } : {}),
                   // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
                   harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
                   toolSettings: body0.toolSettings,
@@ -966,6 +978,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
+              ...(codexSlot ? { codexSlot } : {}),
               hooks,
               // A request its proxy refused unsent, journaled as such: the CLI's error for it is no request and no cost.
               refused: ({ status, message }: { readonly status: number; readonly message: string }) => {
@@ -1103,6 +1116,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               return { state: "interrupted" as const };
             }
             await mirror(true);
+            // A parked or stopped row can be observed immediately. Finish the slot cleanup
+            // before publishing it, so a wake can take even a runner's only account.
+            await codexSlot?.release();
             await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
@@ -1128,6 +1144,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await codexSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
@@ -1147,6 +1164,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
             // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
             // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // Interrupted claims return above without publishing an end. Release is idempotent.
+            await codexSlot?.release();
             await boxGoing;
             boxPaid.never();
             deps.signal.removeEventListener("abort", cut);
@@ -1162,7 +1181,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             holds.releasePassed();
             await holds.release();
             drop();
-            await rm(home, { recursive: true, force: true }).catch(() => undefined);
+            if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
         const running = work();

@@ -9,6 +9,10 @@ import { test } from "node:test";
 import { choiceUnrunnable, PackageError, packageModel, readPackage } from "../dist/templates.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const FREE = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free";
 /** A model neither pi's catalog nor serve's own free list names. */
@@ -240,4 +244,8 @@ test("a model.prefer no catalog here lists is 409 naming it, and the fix is anot
   assert.equal(unknown.body.error.code, "agent_not_runnable");
   assert.match(unknown.body.error.message, new RegExp(`prefers ${UNLISTED.replace(/[.:/]/g, "\\$&")}, which this server can't run on pi: no model catalog here lists it\\. Nothing was created\\.`));
   assert.equal(unknown.body.error.fields[0].fix, "Apply with overrides.model.");
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

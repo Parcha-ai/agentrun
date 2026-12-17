@@ -6,7 +6,9 @@
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import type { CodexSlot } from "./run-child-host.js";
 import type { PaneGithub } from "./pane-bridge.js";
+import { chmod } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
@@ -45,6 +47,7 @@ export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; 
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
+  readonly takeCodexSlot?: () => Promise<CodexSlot | undefined>;
   readonly paneTimes?: PaneTimes;
   readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string>; readonly jail?: string };
   readonly panePi?: { readonly binary?: string };
@@ -66,6 +69,7 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
+  readonly codexSlot?: CodexSlot;
   /** The runner's claim, checked on the store's clock. The signal ends access even while the session drains. */
   readonly claim: { readonly signal: AbortSignal; underClaim<T>(operation: () => Promise<T>): Promise<T> };
   readonly runId: string;
@@ -142,6 +146,8 @@ export type PaneRun = { readonly agentId: string; readonly runId: string };
 
 export interface PaneDriver<M = unknown, P = unknown> {
   readonly cli: AttachCli;
+  /** One CLI process tree shared by the whole claim can hold a single runner slot. */
+  readonly claimSlot?: boolean;
   /** The CLI as a person says it: in the run's log and its failures. */
   readonly name: string;
   /** The session's home, a folder of the claim's. */
@@ -187,13 +193,24 @@ export async function paneModel(pinned: ModelRef | undefined, ref: string | unde
  *  mounts. */
 export const codexDriver: PaneDriver<CodexAttachModel, string | undefined> = {
   cli: CODEX_CLI,
+  claimSlot: true,
   name: "Codex",
   home: "codex-home",
   sessions: "sessions",
   prepare: async (host) => {
     if (host.paneCodex?.binary !== undefined) return host.paneCodex.binary;
     const fetch = host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache));
-    return fetch(join(host.data, "cache", "codex"));
+    const cache = join(host.data, "cache", "codex");
+    const binary = await fetch(cache);
+    if (host.takeCodexSlot && binary.startsWith(cache + "/")) {
+      // The image normally carries Codex under /opt. When fetched on demand, its first
+      // pane may precede layRunFolders. Give the slot the same traverse-only parents.
+      const { ATTACH_CODEX_VERSION } = await import("./codex-attach.js");
+      for (const parent of [host.data, join(host.data, "cache"), cache, join(cache, ATTACH_CODEX_VERSION)]) {
+        await chmod(parent, 0o711);
+      }
+    }
+    return binary;
   },
   model: async ({ launch, revisionModel, env, host, redact }) => {
     let route: ModelRoute | undefined;

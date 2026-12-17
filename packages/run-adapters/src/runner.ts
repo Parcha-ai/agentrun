@@ -54,6 +54,9 @@ export type BeforeRequest = (request: {
   /** On a run with allowances (runBooking's `charges`), the part of `spentUsd` each provider charged, by the provider
    *  its runner.request names (`charged_by`); the rest of it names none. Absent: none of it is told apart. */
   spentByUsd?: Readonly<Record<string, number>>;
+  /** Rated bookings counted in this admission. Session-local numbers are assigned
+   * at runner.request and continue from the journal across claims. */
+  journal?: readonly { key: string; turn: number; usd: number; by?: string }[];
   /** The most input tokens this request can be billed for (the body's UTF-8 bytes plus what the provider adds, as the
    *  model proxy measured it), undefined when it was not measured: a budget treats that input as unknown, never 0. */
   inputTokensMax?: number;

@@ -9,11 +9,13 @@
 import { browserPrice } from "./browser-cost.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { onAdapter } from "./harness-table.js";
+import type { McpPin } from "./mcp-gateway.js";
+import type { RunLaunch } from "./run-launch.js";
 import { permissionOf } from "./tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
 import { adapterBinds } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type Tooling, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
-import { monidWebToolsOf } from "./tool-names.js";
+import { mcpToolName, monidWebToolsOf } from "./tool-names.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { placeRefusal, TOOLS } from "./tools.js";
 
@@ -125,15 +127,30 @@ export const runTools = (tools: readonly string[] | undefined, launch: { readonl
 
 /** `revision` as its run runs it: its body's `tools` the run's (runTools), and its body's `toolSettings` with the run's
  *  own denies over them (`launch.toolSettings`, run-tool-settings.ts withRunToolSettings), as if its definition denied
- *  each. The same revision where its start gave it no default, left none out and denied nothing; applied twice, the same
- *  as once. */
-export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[]; readonly toolsLeftOut?: readonly LeftOut[]; readonly toolSettings?: RunToolSettings } | undefined): R {
+ *  each. A pane's extra servers grant exactly the tools its start pinned, alongside the definition's grants.
+ *  Applied twice, the same as once. */
+export function runRevision<R extends { readonly body?: unknown }>(
+  revision: R, launch: Pick<RunLaunch, "defaultTools" | "toolsLeftOut" | "toolSettings" | "paneMcpPin"> | undefined,
+): R {
   // A workflow gets no default, and a tool its start left out stays its model nodes': each call of it answers why it does
   // not run here (runnable.ts nodeTool), so its tools are its own.
   const workflow = (revision as { readonly kind?: unknown }).kind === "workflow";
   const defaults = !workflow && (launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool)) === true || (launch?.toolsLeftOut?.length ?? 0) > 0);
   const denies = launch?.toolSettings !== undefined && Object.keys(launch.toolSettings).length > 0;
-  if (!defaults && !denies) return revision;
+  const extra = workflow ? undefined : launch?.paneMcpPin;
+  if (!defaults && !denies && !extra) return revision;
   const body = (revision.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };
-  return { ...revision, body: { ...body, ...(defaults ? { tools: runTools(body.tools, launch) } : {}), ...(denies ? { toolSettings: withRunToolSettings(body.toolSettings, launch!.toolSettings) } : {}) } };
+  // Give every reader the exact tools selected at start, even if the server now lists others.
+  const tools = extra
+    ? [...(body.tools ?? []), ...Object.entries(extra).flatMap(([server, at]) => at.tools.map((tool) => mcpToolName(server, tool.name)))]
+    : body.tools;
+  return {
+    ...revision,
+    ...(extra ? { mcpPin: { ...extra, ...(revision as { mcpPin?: McpPin }).mcpPin } } : {}),
+    body: {
+      ...body,
+      ...(defaults || extra ? { tools: runTools(tools, launch) } : {}),
+      ...(denies ? { toolSettings: withRunToolSettings(body.toolSettings, launch!.toolSettings) } : {}),
+    },
+  };
 }

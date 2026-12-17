@@ -353,6 +353,7 @@
         "RunCreate.tool_quotas",
         "RunCreate.tool_settings",
         "RunCreate.pane",
+        "RunCreate.mcp_grants",
         "RunCreate.trigger_firing",
         "TimelinePage.in_flight",
         "TimelineUsage.free",
@@ -528,6 +529,7 @@
         "Features.tool_quota_check",
         "Features.github_operator",
         "Features.operator_system",
+        "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
         "Features.caller_run_id",
@@ -554,6 +556,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
         "Features.messages.said",
@@ -62599,6 +62602,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "durable_answer": {
+                "type": "boolean",
+                "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
+                "x-agentrun-serve": "durableanswer/1"
+              },
               "durable_follow_up": {
                 "type": "boolean",
                 "description": "Keyed follow-ups can name the completed turn and recover their acknowledgement for seven days.",
@@ -62845,6 +62853,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last 30 seconds runs release 0.1.0-beta.735 or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "operatorsystem/1"
+          },
+          "run_mcp_grants": {
+            "type": "boolean",
+            "description": "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.",
+            "x-agentrun-serve": "runmcpgrants/1"
           },
           "media_program": {
             "type": "boolean",
@@ -66448,6 +66461,34 @@
             ],
             "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget.",
             "x-agentrun-serve": "pane/1"
+          },
+          "mcp_grants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "server"
+              ],
+              "properties": {
+                "server": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                  "description": "A saved MCP server in the agent's workspace or a shared server."
+                },
+                "tools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "description": "Tool names on this server. Omit to grant every grantable tool in its saved listing."
+                }
+              }
+            },
+            "description": "Extra MCP grants for this pane alone. Only a server token may set this field (403 forbidden otherwise). Requires a pane on a saved agent. A non-pane start, an unknown server or an invalid grant returns 422 input_invalid. The definition keeps its grants for every server it names. For each other server, repeated entries combine without duplicates. The start pins the tools for the life of the pane. Send per-run credentials separately in `mcp_auth`. A new start cannot join a live pane if either has extra grants (409 agent_not_runnable). Retry the original start with its Idempotency-Key.",
+            "x-agentrun-serve": "runmcpgrants/1"
           },
           "trigger_firing": {
             "type": "object",
@@ -72258,7 +72299,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and either expect_mode steer or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Requires durable_steer for seven-day recovery.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {

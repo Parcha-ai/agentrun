@@ -8,7 +8,41 @@ import { inListingTurns } from "./mcp-listing-pool.js";
 import { pinFirst as pinFirstOf, type PinListing } from "./mcp-pin-first.js";
 import { boundTool } from "./mcp-probe.js";
 import type { NewRevision, Store } from "./store/index.js";
-import { mcpNameOf as mcpToolOf, mcpServerOf } from "./tool-names.js";
+import { MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf as mcpToolOf, mcpServerOf, mcpToolName } from "./tool-names.js";
+import { isObject, unknownFields } from "./validate.js";
+
+/** A pane's extra grants, grouped by server. Only an omitted tools list grants a whole server.
+ *  Check names before making catalog keys, so a tool name can never supply a wildcard or a second server. */
+function paneGrants(value: unknown) {
+  if (!Array.isArray(value)) throw invalid([{ field: "mcp_grants", reason: "wrong_type", message: "mcp_grants must be a list of saved MCP servers." }]);
+  const grants = new Map<string, { field: string; names: Map<string, string> }>();
+  for (const [index, entry] of value.entries()) {
+    const field = `mcp_grants[${index}]`;
+    if (!isObject(entry)) throw invalid([{ field, reason: "wrong_type", message: "Each grant names a server and optionally its tools." }]);
+    const extra = unknownFields(entry, ["server", "tools"]);
+    if (extra.length) throw invalid(extra.map((issue) => ({ ...issue, field: `${field}.${issue.field}` })));
+    const { server, tools } = entry;
+    if (typeof server !== "string" || !MCP_SERVER_NAME.test(server)) {
+      throw invalid([{ field: `${field}.server`, reason: server === undefined ? "missing" : "invalid", message: "Name a saved MCP server." }]);
+    }
+    const grant = grants.get(server) ?? { field, names: new Map<string, string>() };
+    grants.set(server, grant);
+    if (tools === undefined) {
+      grant.names.set("*", field);
+      continue;
+    }
+    if (!Array.isArray(tools) || !tools.length) {
+      throw invalid([{ field: `${field}.tools`, reason: "invalid", message: "List one or more tool names, or omit tools to grant every grantable tool." }]);
+    }
+    for (const [i, tool] of tools.entries()) {
+      if (typeof tool !== "string" || !MCP_TOOL_NAME.test(tool)) {
+        throw invalid([{ field: `${field}.tools[${i}]`, reason: "invalid", message: "Use a tool's own name on the saved MCP server." }]);
+      }
+      grant.names.set(tool, field);
+    }
+  }
+  return grants;
+}
 
 type PinDeps = Pick<ReturnType<typeof mcpCatalog>, "metaOf" | "pinListingOf" | "mcpTools"> & {
   readonly store: { readonly agents: Pick<Store["agents"], "workspace" | "pinOnce"> };
@@ -112,5 +146,35 @@ export function mcpRevisionPins(deps: PinDeps) {
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }
 
-  return { mcpListingOf, pinFirst };
+  /** Pin the extra servers for this pane alone from their saved listings. A start neither contacts the
+   *  remote servers nor writes the agent's pin. Its definition owns every server it already grants. */
+  async function pinPaneMcp(revision: Revision, agent: string, value: unknown): Promise<McpPin | undefined> {
+    const requested = paneGrants(value);
+    const workspace = (await deps.store.agents.workspace(agent)) ?? null;
+    const defined = new Set((revision.body.tools ?? []).map(mcpServerOf));
+    const pin: McpPin = Object.create(null);
+    const leaveOut = retypedBy(revision);
+    for (const [server, { field, names }] of requested) {
+      const saved = deps.metaOf(server, workspace);
+      if (!saved) throw invalid([{ field: `${field}.server`, reason: "not_an_option", message: `No MCP server ${server} is saved here.` }]);
+      if (defined.has(server)) continue;
+      // Keep the index of the request that named an unknown tool even when the server occurs more than once.
+      const listed = new Set(saved.tools.map((tool) => tool.name));
+      for (const [tool, at] of names) {
+        if (tool !== "*" && !listed.has(tool)) {
+          throw invalid([{ field: `${at}.tools`, reason: "not_an_option", message: `The MCP server ${server} does not list ${tool}.` }]);
+        }
+      }
+      const listing = { url: saved.url, tools: saved.tools.map(boundTool), prices: saved.prices, toolkit: saved.source.toolkit };
+      const grants = [...names.keys()].map((tool) => mcpToolName(server, tool));
+      try {
+        Object.assign(pin, mcpPinOf(grants, { server: (name) => name === server ? listing : undefined }, leaveOut));
+      } catch (error) {
+        throw invalid([{ field: `${field}.tools`, reason: "not_an_option", message: (error as Error).message }]);
+      }
+    }
+    return Object.keys(pin).length ? pin : undefined;
+  }
+
+  return { mcpListingOf, pinFirst, pinPaneMcp };
 }
