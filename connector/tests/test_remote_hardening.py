@@ -130,7 +130,8 @@ class UnattendedModeTest(TestCase):
         for native_id in (None, "s1"):
             argv, _ = _build_command("codex", "codex", "hi", native_id=native_id, codex_mcp_servers=["github", "my_tool-2"])
 
-            self.assertEqual(_after(argv, "--disable"), "apps")
+            disabled = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable"]
+            self.assertEqual(disabled, ["apps", "plugins"])
             overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
             # Web search off too: the sandbox keeps the shell off the network, not Codex's own web search tool.
             self.assertEqual(overrides, ['sandbox_mode="read-only"', 'web_search="disabled"',
@@ -186,6 +187,11 @@ if [ "$1" = mcp ]; then
   pwd > "$LIST_CWD"
   case "$LIST_MODE" in
     ok) printf '[{"name":"github","enabled":true,"transport":{"env":{"TOKEN":"%s"}}},{"name":"proj-x"}]' "$SECRET" ;;
+    plugin_only)
+      case " $* " in
+        *" --disable plugins "*) printf '[{"name":"github","enabled":true}]' ;;
+        *) printf '[{"name":"github","enabled":true},{"name":"plugin-srv","enabled":true}]' ;;
+      esac ;;
     empty) printf '[]' ;;
     fail) echo "boom $SECRET" >&2; exit 2 ;;
     slow) sleep 5; printf '[]' ;;
@@ -197,6 +203,11 @@ if [ "$1" = mcp ]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$TURN_ARGS"
+case " $* " in
+  *" mcp_servers.plugin-srv.enabled=false "*)
+    printf 'Error loading config.toml: invalid transport\nin `mcp_servers.plugin-srv`\n' >&2
+    exit 1 ;;
+esac
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
 """
 
@@ -228,13 +239,24 @@ class CodexMcpListingTest(TestCase):
         result, seen, project = self.run_codex("ok")
 
         self.assertEqual(result["status"], "completed", result)
-        self.assertEqual(seen["LIST_ARGS"], "mcp list --json")
+        self.assertEqual(seen["LIST_ARGS"], "mcp list --disable apps --disable plugins --json")
         self.assertEqual(os.path.realpath(seen["LIST_CWD"]), project)
         turn = seen["TURN_ARGS"].splitlines()
         self.assertIn("mcp_servers.github.enabled=false", turn)
         self.assertIn("mcp_servers.proj-x.enabled=false", turn)
-        self.assertEqual(turn[turn.index("--disable") + 1], "apps")
+        disabled = [turn[i + 1] for i, arg in enumerate(turn) if arg == "--disable"]
+        self.assertEqual(disabled, ["apps", "plugins"])
         self.assertIn('web_search="disabled"', turn)
+
+    def test_plugin_mcp_servers_are_disabled_before_listing_and_never_passed_as_transportless_overrides(self):
+        result, seen, _ = self.run_codex("plugin_only")
+
+        self.assertEqual(result["status"], "completed", result)
+        turn = seen["TURN_ARGS"].splitlines()
+        self.assertIn("mcp_servers.github.enabled=false", turn)
+        self.assertNotIn("mcp_servers.plugin-srv.enabled=false", turn)
+        disabled = [turn[i + 1] for i, arg in enumerate(turn) if arg == "--disable"]
+        self.assertEqual(disabled, ["apps", "plugins"])
 
     def test_no_server_listed_still_runs_read_only(self):
         result, seen, _ = self.run_codex("empty")
