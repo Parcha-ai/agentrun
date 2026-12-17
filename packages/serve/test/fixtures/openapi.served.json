@@ -59759,7 +59759,8 @@
                           "northflank",
                           "maritime",
                           "freestyle",
-                          "archil"
+                          "archil",
+                          "tensorlake"
                         ],
                         "description": "The box of the revision's place, when this server does not have it (capabilities.places.boxes)."
                       },
@@ -61261,7 +61262,8 @@
                         "northflank",
                         "maritime",
                         "freestyle",
-                        "archil"
+                        "archil",
+                        "tensorlake"
                       ]
                     },
                     "available": {
@@ -61345,7 +61347,8 @@
                           "northflank",
                           "maritime",
                           "freestyle",
-                          "archil"
+                          "archil",
+                          "tensorlake"
                         ]
                       }
                     }
@@ -63513,7 +63516,8 @@
                       "northflank",
                       "maritime",
                       "freestyle",
-                      "archil"
+                      "archil",
+                      "tensorlake"
                     ]
                   }
                 }
@@ -67923,7 +67927,8 @@
                       "northflank",
                       "maritime",
                       "freestyle",
-                      "archil"
+                      "archil",
+                      "tensorlake"
                     ]
                   }
                 }
