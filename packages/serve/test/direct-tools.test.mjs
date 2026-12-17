@@ -871,3 +871,12 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
     }
   });
 }
+
+test("only a protected probe needs an unambiguous no-run estimate", async () => {
+  const { estimateOf, monidClient } = await import("../dist/monid.js");
+  const body = { errorCode: "MAX_COST_EXCEEDED", message: "Raise maxCost to at least 0.04", status: "unknown" };
+  const client = monidClient({ key: KEY, fetch: async () => Response.json(body, { status: 400 }) });
+  const args = { provider: "faux", endpoint: "/price", maxCost: 0 };
+  assert.equal(estimateOf(await client.run(args)), 0.04);
+  assert.equal(estimateOf(await client.run(args, undefined, assert.fail)), undefined);
+});
