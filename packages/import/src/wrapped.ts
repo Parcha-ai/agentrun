@@ -33,6 +33,13 @@ export type Wrapped = {
   /** Requests by local hour of the day (24) and by weekday (7, Sunday first). */
   hours: number[];
   weekdays: number[];
+  /** The same request buckets, excluding requests whose source only knows the session's start time. */
+  timedHours: number[];
+  timedWeekdays: number[];
+  /** Qualifying-session counts in the aggregate buckets the Wrapped persona rules consume. */
+  sessionPromptBuckets: { zero: number; one: number; twoToThree: number; fourToNine: number; tenPlus: number };
+  /** Null when at least one qualifying session has no request times of its own. */
+  sessionActiveMinuteBuckets: { under15: number; from15To59: number; from60To239: number; from240: number } | null;
   /** Time at work: the gaps between a session's requests of the year, each counted when it is under ACTIVE_GAP_MS. */
   activeMs: number;
   /** By reader's harness, the way serve runs it, and by model ("provider/model", "unknown" for a request naming none). */
@@ -51,7 +58,15 @@ const by = <T>(map: Map<string, T>, key: string, make: () => T): T => map.get(ke
 /** `year` under `home`, from parseHome's reads: its options (`state` and `requests` aside). */
 export async function wrappedHome(home: string, year: number, options: Omit<ParseOptions, "state" | "requests"> & { price?: (model: string | undefined, usage: Usage) => Promise<number | undefined> | number | undefined } = {}): Promise<Wrapped> {
   const prices: Catalog | undefined = options.catalog === false ? undefined : (options.catalog ?? (await builtinCatalog()));
-  const out: Wrapped = { year, sessions: 0, turns: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0), activeMs: 0, harnesses: [], models: [], sources: [], coverage: [] };
+  const out: Wrapped = {
+    year, sessions: 0, turns: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0,
+    tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [],
+    hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0),
+    timedHours: new Array<number>(24).fill(0), timedWeekdays: new Array<number>(7).fill(0),
+    sessionPromptBuckets: { zero: 0, one: 0, twoToThree: 0, fourToNine: 0, tenPlus: 0 },
+    sessionActiveMinuteBuckets: { under15: 0, from15To59: 0, from60To239: 0, from240: 0 },
+    activeMs: 0, harnesses: [], models: [], sources: [], coverage: [],
+  };
   const days = new Map<string, { requests: number; tokens: number }>();
   const monthSessions = new Map<string, number>();
   const sourceDays = new Map<string, Set<string>>();
@@ -68,16 +83,34 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
     ...options,
     sourceOutcomes: outcomes,
     requests: (totals, requests, started) => {
-      const mine = requests.filter((r) => Number.isFinite(r.at) && new Date(r.at).getFullYear() === year).sort((a, b) => a.at - b.at);
+      const timed = requests.filter((r) => Number.isFinite(r.at)).sort((a, b) => a.at - b.at);
+      const mine = timed.filter((r) => new Date(r.at).getFullYear() === year);
       const counted = started !== undefined && new Date(started).getFullYear() === year;
       if (counted) {
         out.sessions += 1;
         out.turns += totals.turns;
+        if (totals.turns === 0) out.sessionPromptBuckets.zero += 1;
+        else if (totals.turns === 1) out.sessionPromptBuckets.one += 1;
+        else if (totals.turns <= 3) out.sessionPromptBuckets.twoToThree += 1;
+        else if (totals.turns <= 9) out.sessionPromptBuckets.fourToNine += 1;
+        else out.sessionPromptBuckets.tenPlus += 1;
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).sessions += 1;
         by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 })).sessions += 1;
         monthSessions.set(day(new Date(started!)).slice(0, 7), (monthSessions.get(day(new Date(started!)).slice(0, 7)) ?? 0) + 1);
       }
       const untimed = readerOf(totals.source)?.untimed === true;
+      if (counted) {
+        if (untimed) out.sessionActiveMinuteBuckets = null;
+        else if (out.sessionActiveMinuteBuckets) {
+          let active = 0;
+          for (let i = 1; i < timed.length; i++) if (timed[i]!.at - timed[i - 1]!.at < ACTIVE_GAP_MS) active += timed[i]!.at - timed[i - 1]!.at;
+          const minutes = active / 60_000;
+          if (minutes < 15) out.sessionActiveMinuteBuckets.under15 += 1;
+          else if (minutes < 60) out.sessionActiveMinuteBuckets.from15To59 += 1;
+          else if (minutes < 240) out.sessionActiveMinuteBuckets.from60To239 += 1;
+          else out.sessionActiveMinuteBuckets.from240 += 1;
+        }
+      }
       for (let i = 0; i < mine.length; i++) {
         const r = mine[i]!;
         const when = new Date(r.at);
@@ -86,6 +119,10 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
         if (r.usage) addTokens(out.tokens, r.usage);
         out.hours[when.getHours()]! += 1;
         out.weekdays[when.getDay()]! += 1;
+        if (!untimed) {
+          out.timedHours[when.getHours()]! += 1;
+          out.timedWeekdays[when.getDay()]! += 1;
+        }
         const d = by(days, day(when), () => ({ requests: 0, tokens: 0 }));
         d.requests += 1;
         d.tokens += held;

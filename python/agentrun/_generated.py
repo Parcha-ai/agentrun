@@ -771,7 +771,10 @@ __all__ = [
     "GetWrappedResponseSummaryMetricsTokens",
     "GetWrappedResponseSummaryObservedWindow",
     "GetWrappedResponseSummaryWorkStyle",
-    "GetWrappedResponseSummaryWorkStyleBasis",
+    "GetWrappedResponseSummaryWorkStyleRole",
+    "GetWrappedResponseSummaryWorkStyleRoleBasis",
+    "GetWrappedResponseSummaryWorkStyleShift",
+    "GetWrappedResponseSummaryWorkStyleShiftBasis",
     "GetWrappedResponseSummaryWorkStyleWindow",
     "GetWrappedResponseTokens",
     "GradeRunBody",
@@ -15227,23 +15230,59 @@ class GetWrappedResponseSummaryMetricsHarnessMixItem(TypedDict):
 
 
 class GetWrappedResponseSummaryWorkStyle(TypedDict):
-    id: Literal["switch_hitter", "sprinter", "regular", "all_rounder"] | None
-    rule_version: Literal["work-style/1"]
-    reason: Literal["eligible", "not_enough_activity"]
-    basis: GetWrappedResponseSummaryWorkStyleBasis
+    shift: GetWrappedResponseSummaryWorkStyleShift
+    role: GetWrappedResponseSummaryWorkStyleRole
+    rule_version: Literal["work-style/2"]
     window: GetWrappedResponseSummaryWorkStyleWindow | None
 
 
-class GetWrappedResponseSummaryWorkStyleBasis(TypedDict):
+class GetWrappedResponseSummaryWorkStyleShift(TypedDict):
+    id: Literal["night", "early", "weekend", "burst", "steady", "day"] | None
+    reason: Literal["eligible", "not_enough_activity", "time_unknown"]
+    basis: GetWrappedResponseSummaryWorkStyleShiftBasis
+
+
+class GetWrappedResponseSummaryWorkStyleShiftBasis(TypedDict):
     qualifying_sessions: int
     active_days: int
-    qualifying_harnesses: int
+    total_requests: int
+    timed_requests: float | None
+    weekday_timed_requests: float | None
+    untimed_requests: float | None
+    untimed_share: float | None
+    night_requests: float | None
+    night_share: float | None
+    early_requests: float | None
+    early_share: float | None
+    weekend_requests: float | None
+    weekend_share: float | None
     busiest_fifth_days: int
     busiest_fifth_requests: int
     busiest_fifth_share: float
     calendar_weeks: int
     active_weeks: int
     active_week_share: float
+
+
+class GetWrappedResponseSummaryWorkStyleRole(TypedDict):
+    id: Literal["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"] | None
+    reason: Literal["eligible", "not_enough_activity", "time_unknown"]
+    basis: GetWrappedResponseSummaryWorkStyleRoleBasis
+
+
+class GetWrappedResponseSummaryWorkStyleRoleBasis(TypedDict):
+    qualifying_sessions: int
+    active_days: int
+    qualifying_harnesses: int
+    dominant_harness_sessions: int
+    dominant_harness_share: float
+    total_prompts: float | None
+    total_requests: int
+    requests_per_prompt: float | None
+    long_sessions: float | None
+    long_session_share: float | None
+    short_prompt_sessions: float | None
+    short_prompt_session_share: float | None
 
 
 class GetWrappedResponseSummaryWorkStyleWindow(TypedDict):

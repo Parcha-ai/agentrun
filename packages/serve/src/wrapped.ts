@@ -47,6 +47,25 @@ export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary 
     days: wrapped.days.map(({ day, requests }) => ({ day, requests })),
     months: wrapped.months.map(({ month, sessions, requests, activeDays }) => ({ month, qualifying_sessions: sessions, requests, active_days: activeDays })),
     harnesses: wrapped.harnesses.map(({ harness, sessions }) => ({ harness, qualifying_sessions: sessions })),
+    requests_by_local_hour: wrapped.timedHours,
+    requests_by_local_weekday: wrapped.timedWeekdays,
+    untimed_requests: wrapped.timeUnknownRequests,
+    total_prompts: wrapped.turns,
+    session_prompt_buckets: {
+      zero: wrapped.sessionPromptBuckets.zero,
+      one: wrapped.sessionPromptBuckets.one,
+      two_to_three: wrapped.sessionPromptBuckets.twoToThree,
+      four_to_nine: wrapped.sessionPromptBuckets.fourToNine,
+      ten_plus: wrapped.sessionPromptBuckets.tenPlus,
+    },
+    session_active_minute_buckets: wrapped.sessionActiveMinuteBuckets
+      ? {
+          under_15: wrapped.sessionActiveMinuteBuckets.under15,
+          from_15_to_59: wrapped.sessionActiveMinuteBuckets.from15To59,
+          from_60_to_239: wrapped.sessionActiveMinuteBuckets.from60To239,
+          from_240: wrapped.sessionActiveMinuteBuckets.from240,
+        }
+      : null,
     sources: wrapped.coverage.map(({ source, harness, status, sessions, requests, unreadFiles, firstDay, lastDay }) => ({
       source,
       harness,

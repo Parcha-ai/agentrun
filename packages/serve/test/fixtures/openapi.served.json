@@ -6590,85 +6590,300 @@
                           "type": "object",
                           "additionalProperties": false,
                           "required": [
-                            "id",
+                            "shift",
+                            "role",
                             "rule_version",
-                            "reason",
-                            "basis",
                             "window"
                           ],
                           "properties": {
-                            "id": {
-                              "enum": [
-                                "switch_hitter",
-                                "sprinter",
-                                "regular",
-                                "all_rounder",
-                                null
-                              ]
-                            },
-                            "rule_version": {
-                              "const": "work-style/1"
-                            },
-                            "reason": {
-                              "enum": [
-                                "eligible",
-                                "not_enough_activity"
-                              ]
-                            },
-                            "basis": {
+                            "shift": {
                               "type": "object",
                               "additionalProperties": false,
                               "required": [
-                                "qualifying_sessions",
-                                "active_days",
-                                "qualifying_harnesses",
-                                "busiest_fifth_days",
-                                "busiest_fifth_requests",
-                                "busiest_fifth_share",
-                                "calendar_weeks",
-                                "active_weeks",
-                                "active_week_share"
+                                "id",
+                                "reason",
+                                "basis"
                               ],
                               "properties": {
-                                "qualifying_sessions": {
-                                  "type": "integer",
-                                  "minimum": 0
+                                "id": {
+                                  "enum": [
+                                    "night",
+                                    "early",
+                                    "weekend",
+                                    "burst",
+                                    "steady",
+                                    "day",
+                                    null
+                                  ]
                                 },
-                                "active_days": {
-                                  "type": "integer",
-                                  "minimum": 0
+                                "reason": {
+                                  "enum": [
+                                    "eligible",
+                                    "not_enough_activity",
+                                    "time_unknown"
+                                  ]
                                 },
-                                "qualifying_harnesses": {
-                                  "type": "integer",
-                                  "minimum": 0
-                                },
-                                "busiest_fifth_days": {
-                                  "type": "integer",
-                                  "minimum": 0
-                                },
-                                "busiest_fifth_requests": {
-                                  "type": "integer",
-                                  "minimum": 0
-                                },
-                                "busiest_fifth_share": {
-                                  "type": "number",
-                                  "minimum": 0,
-                                  "maximum": 1
-                                },
-                                "calendar_weeks": {
-                                  "type": "integer",
-                                  "minimum": 0
-                                },
-                                "active_weeks": {
-                                  "type": "integer",
-                                  "minimum": 0
-                                },
-                                "active_week_share": {
-                                  "type": "number",
-                                  "minimum": 0,
-                                  "maximum": 1
+                                "basis": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "qualifying_sessions",
+                                    "active_days",
+                                    "total_requests",
+                                    "timed_requests",
+                                    "weekday_timed_requests",
+                                    "untimed_requests",
+                                    "untimed_share",
+                                    "night_requests",
+                                    "night_share",
+                                    "early_requests",
+                                    "early_share",
+                                    "weekend_requests",
+                                    "weekend_share",
+                                    "busiest_fifth_days",
+                                    "busiest_fifth_requests",
+                                    "busiest_fifth_share",
+                                    "calendar_weeks",
+                                    "active_weeks",
+                                    "active_week_share"
+                                  ],
+                                  "properties": {
+                                    "qualifying_sessions": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "active_days": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "total_requests": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "timed_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "weekday_timed_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "untimed_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "untimed_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "night_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "night_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "early_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "early_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "weekend_requests": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "weekend_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "busiest_fifth_days": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "busiest_fifth_requests": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "busiest_fifth_share": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "calendar_weeks": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "active_weeks": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "active_week_share": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    }
+                                  }
                                 }
                               }
+                            },
+                            "role": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "id",
+                                "reason",
+                                "basis"
+                              ],
+                              "properties": {
+                                "id": {
+                                  "enum": [
+                                    "multi_harness",
+                                    "delegator",
+                                    "long_session",
+                                    "short_session",
+                                    "single_harness",
+                                    "general",
+                                    null
+                                  ]
+                                },
+                                "reason": {
+                                  "enum": [
+                                    "eligible",
+                                    "not_enough_activity",
+                                    "time_unknown"
+                                  ]
+                                },
+                                "basis": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "qualifying_sessions",
+                                    "active_days",
+                                    "qualifying_harnesses",
+                                    "dominant_harness_sessions",
+                                    "dominant_harness_share",
+                                    "total_prompts",
+                                    "total_requests",
+                                    "requests_per_prompt",
+                                    "long_sessions",
+                                    "long_session_share",
+                                    "short_prompt_sessions",
+                                    "short_prompt_session_share"
+                                  ],
+                                  "properties": {
+                                    "qualifying_sessions": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "active_days": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "qualifying_harnesses": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "dominant_harness_sessions": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "dominant_harness_share": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "total_prompts": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "total_requests": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "requests_per_prompt": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "long_sessions": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "long_session_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "short_prompt_sessions": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
+                                    },
+                                    "short_prompt_session_share": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "rule_version": {
+                              "const": "work-style/2"
                             },
                             "window": {
                               "oneOf": [

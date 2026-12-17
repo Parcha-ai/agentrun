@@ -4,6 +4,8 @@ import {
   buildWrappedSharePayload,
   deriveWrappedSummary,
   validateWrappedSummary,
+  validateWrappedWorkStyleCopy,
+  wrappedWorkStyleName,
 } from "../dist/index.js";
 
 const months = (sessions = 0, requests = 0, activeDays = 0) => Array.from({ length: 12 }, (_, index) => ({
@@ -12,6 +14,10 @@ const months = (sessions = 0, requests = 0, activeDays = 0) => Array.from({ leng
   requests: index === 0 ? requests : 0,
   active_days: index === 0 ? activeDays : 0,
 }));
+const hours = (...entries) => Object.assign(new Array(24).fill(0), Object.fromEntries(entries));
+const weekdays = (...entries) => Object.assign(new Array(7).fill(0), Object.fromEntries(entries));
+const promptBuckets = (overrides = {}) => ({ zero: 0, one: 0, two_to_three: 0, four_to_nine: 0, ten_plus: 0, ...overrides });
+const minuteBuckets = (overrides = {}) => ({ under_15: 0, from_15_to_59: 0, from_60_to_239: 0, from_240: 0, ...overrides });
 
 const counts = (overrides = {}) => ({
   surface: "local",
@@ -26,32 +32,43 @@ const counts = (overrides = {}) => ({
   months: months(),
   harnesses: [],
   sources: [],
+  requests_by_local_hour: hours(),
+  requests_by_local_weekday: weekdays(),
+  untimed_requests: 0,
+  total_prompts: 0,
+  session_prompt_buckets: promptBuckets(),
+  session_active_minute_buckets: minuteBuckets(),
   ...overrides,
 });
 
-test("empty and low-activity summaries stay valid and do not assign a work style", () => {
+const activeDays = (requests = [1, 1, 1, 1, 1]) => requests.map((value, index) => ({
+  day: `2026-01-${String(index + 1).padStart(2, "0")}`,
+  requests: value,
+}));
+
+const eligible = (overrides = {}) => counts({
+  qualifying_sessions: 10,
+  requests: 10,
+  days: activeDays([2, 2, 2, 2, 2]),
+  months: months(10, 10, 5),
+  harnesses: [{ harness: "codex", qualifying_sessions: 8 }, { harness: "pi", qualifying_sessions: 2 }],
+  requests_by_local_hour: hours([12, 10]),
+  requests_by_local_weekday: weekdays([1, 2], [2, 2], [3, 2], [4, 2], [5, 2]),
+  total_prompts: 20,
+  session_prompt_buckets: promptBuckets({ four_to_nine: 10 }),
+  session_active_minute_buckets: minuteBuckets({ under_15: 10 }),
+  ...overrides,
+});
+
+test("empty and low-activity summaries keep both persona halves null", () => {
   const empty = deriveWrappedSummary(counts());
   assert.deepEqual(validateWrappedSummary(empty), []);
   assert.equal(empty.observed_window, null);
   assert.equal(empty.metrics.tokens.value, null, "unknown tokens are not zero");
   assert.deepEqual(empty.metrics.harness_mix, [{ harness: "unknown", value: 0, unit: "sessions", denominator: 0 }]);
-  assert.deepEqual(empty.work_style, {
-    id: null,
-    rule_version: "work-style/1",
-    reason: "not_enough_activity",
-    basis: {
-      qualifying_sessions: 0,
-      active_days: 0,
-      qualifying_harnesses: 0,
-      busiest_fifth_days: 0,
-      busiest_fifth_requests: 0,
-      busiest_fifth_share: 0,
-      calendar_weeks: 0,
-      active_weeks: 0,
-      active_week_share: 0,
-    },
-    window: null,
-  });
+  assert.equal(empty.work_style.rule_version, "work-style/2");
+  assert.deepEqual([empty.work_style.shift.id, empty.work_style.shift.reason], [null, "not_enough_activity"]);
+  assert.deepEqual([empty.work_style.role.id, empty.work_style.role.reason], [null, "not_enough_activity"]);
   assert.equal(buildWrappedSharePayload(empty, { variant: "type_led" }), null);
 
   const low = deriveWrappedSummary(counts({
@@ -59,62 +76,71 @@ test("empty and low-activity summaries stay valid and do not assign a work style
     requests: 5,
     days: [{ day: "2026-01-01", requests: 5 }],
     months: months(9, 5, 1),
-    harnesses: [{ harness: "codex", qualifying_sessions: 9 }],
   }));
-  assert.equal(low.work_style.id, null);
+  assert.deepEqual([low.work_style.shift.id, low.work_style.role.id], [null, null]);
   assert.equal(low.cards.work_style.reason, "not_enough_activity");
 });
 
-test("work styles use deterministic first-match precedence and named thresholds", () => {
-  const days = Array.from({ length: 10 }, (_, index) => ({ day: `2026-01-${String(index + 1).padStart(2, "0")}`, requests: index < 2 ? 10 : 1 }));
-  const switchHitter = deriveWrappedSummary(counts({
-    qualifying_sessions: 20,
-    requests: 28,
-    days,
-    months: months(20, 28, 10),
-    harnesses: [{ harness: "codex", qualifying_sessions: 10 }, { harness: "claude-code", qualifying_sessions: 10 }],
-  }));
-  assert.equal(switchHitter.work_style.id, "switch_hitter", "the first match wins over sprinter");
+test("shift rules use their settled first-match order and reject half-untimed data", async (t) => {
+  const tenDays = activeDays([10, 10, 1, 1, 1, 1, 1, 1, 1, 1]);
+  const weeklyDays = ["2026-01-05", "2026-01-12", "2026-01-19", "2026-01-26", "2026-02-02", "2026-02-09", "2026-02-16", "2026-02-23"].map((day) => ({ day, requests: 1 }));
+  const cases = [
+    ["night wins before early", { requests_by_local_hour: hours([23, 4], [6, 4], [12, 2]), requests_by_local_weekday: weekdays([1, 10]) }, "night"],
+    ["early", { requests_by_local_hour: hours([6, 4], [12, 6]), requests_by_local_weekday: weekdays([1, 10]) }, "early"],
+    ["weekend", { requests_by_local_hour: hours([12, 10]), requests_by_local_weekday: weekdays([0, 4], [1, 6]) }, "weekend"],
+    ["weekend when hourly data is unavailable", { requests_by_local_hour: null, requests_by_local_weekday: weekdays([0, 4], [1, 6]) }, "weekend"],
+    ["burst", { requests: 28, days: tenDays, months: months(10, 28, 10), requests_by_local_hour: hours([12, 28]), requests_by_local_weekday: weekdays([1, 28]) }, "burst"],
+    ["steady", { requests: 8, days: weeklyDays, months: months(10, 8, 8), requests_by_local_hour: hours([12, 8]), requests_by_local_weekday: weekdays([1, 8]) }, "steady"],
+    ["day fallback", {}, "day"],
+  ];
+  for (const [name, overrides, expected] of cases) await t.test(name, () => {
+    assert.equal(deriveWrappedSummary(eligible(overrides)).work_style.shift.id, expected);
+  });
 
-  const sprinter = deriveWrappedSummary(counts({
-    qualifying_sessions: 10,
-    requests: 28,
-    days,
-    months: months(10, 28, 10),
-    harnesses: [{ harness: "codex", qualifying_sessions: 10 }],
+  const unknown = deriveWrappedSummary(eligible({
+    untimed_requests: 5,
+    requests_by_local_hour: hours([12, 5]),
+    requests_by_local_weekday: weekdays([1, 5]),
   }));
-  assert.equal(sprinter.work_style.id, "sprinter");
-  assert.equal(sprinter.work_style.basis.busiest_fifth_share, 20 / 28);
-
-  const regularDays = ["2026-01-05", "2026-01-12", "2026-01-19", "2026-01-26", "2026-02-02", "2026-02-09", "2026-02-16", "2026-02-23"].map((day) => ({ day, requests: 1 }));
-  const regular = deriveWrappedSummary(counts({
-    qualifying_sessions: 10,
-    requests: 8,
-    days: regularDays,
-    months: months(10, 8, 8),
-    harnesses: [{ harness: "codex", qualifying_sessions: 10 }],
-  }));
-  assert.equal(regular.work_style.id, "regular");
-
-  const allRounder = deriveWrappedSummary(counts({
-    qualifying_sessions: 10,
-    requests: 5,
-    days: Array.from({ length: 5 }, (_, index) => ({ day: `2026-01-${String(index + 1).padStart(2, "0")}`, requests: 1 })),
-    months: months(10, 5, 5),
-    harnesses: [{ harness: "codex", qualifying_sessions: 10 }],
-  }));
-  assert.equal(allRounder.work_style.id, "all_rounder");
+  assert.deepEqual([unknown.work_style.shift.id, unknown.work_style.shift.reason], [null, "time_unknown"]);
+  assert.equal(unknown.cards.share.reason, "time_unknown");
 });
 
-test("the share payload is constructed from the public allowlist", () => {
-  const summary = deriveWrappedSummary(counts({
+test("role rules use their settled first-match order and skip unavailable aggregates", async (t) => {
+  const cases = [
+    ["multi harness wins first", {
+      qualifying_sessions: 20,
+      harnesses: [{ harness: "codex", qualifying_sessions: 10 }, { harness: "claude-agent", qualifying_sessions: 10 }],
+      total_prompts: 10,
+      requests: 20,
+      requests_by_local_hour: hours([12, 20]),
+      requests_by_local_weekday: weekdays([1, 20]),
+      months: months(20, 20, 5),
+    }, "multi_harness"],
+    ["delegator", { requests: 15, total_prompts: 10, requests_by_local_hour: hours([12, 15]), requests_by_local_weekday: weekdays([1, 15]) }, "delegator"],
+    ["long session", { total_prompts: 20, session_active_minute_buckets: minuteBuckets({ under_15: 7, from_60_to_239: 3 }) }, "long_session"],
+    ["short session", { total_prompts: 20, session_prompt_buckets: promptBuckets({ two_to_three: 6, four_to_nine: 4 }) }, "short_session"],
+    ["single harness", { harnesses: [{ harness: "codex", qualifying_sessions: 9 }, { harness: "pi", qualifying_sessions: 1 }] }, "single_harness"],
+    ["general fallback with unknown prompt and duration inputs", { total_prompts: null, session_prompt_buckets: null, session_active_minute_buckets: null }, "general"],
+  ];
+  for (const [name, overrides, expected] of cases) await t.test(name, () => {
+    assert.equal(deriveWrappedSummary(eligible(overrides)).work_style.role.id, expected);
+  });
+});
+
+test("copy passes card limits and the share payload contains only both ids and allowlisted counts", () => {
+  assert.deepEqual(validateWrappedWorkStyleCopy(), []);
+  assert.equal(wrappedWorkStyleName("night", "multi_harness"), "The Graveyard Double Agent");
+
+  const summary = deriveWrappedSummary(eligible({
     qualifying_sessions: 20,
     requests: 20,
     tokens: 1234,
-    days: Array.from({ length: 5 }, (_, index) => ({ day: `2026-01-${String(index + 1).padStart(2, "0")}`, requests: 4 })),
+    harnesses: [{ harness: "codex", qualifying_sessions: 10 }, { harness: "claude-agent", qualifying_sessions: 10 }],
+    requests_by_local_hour: hours([23, 8], [12, 12]),
+    requests_by_local_weekday: weekdays([1, 20]),
+    total_prompts: 10,
     months: months(20, 20, 5),
-    harnesses: [{ harness: "codex", qualifying_sessions: 10 }, { harness: "claude-code", qualifying_sessions: 10 }],
-    sources: [{ source: "codex", harness: "codex", status: "read", qualifying_sessions: 10, requests: 10, unread_files: 0, first_day: "2026-01-01", last_day: "2026-01-05" }],
     path: "/private/home",
     prompt: "private prompt",
     title: "private title",
@@ -122,21 +148,16 @@ test("the share payload is constructed from the public allowlist", () => {
     identifier: "private id",
     cost_usd: 99,
   }));
-  const payload = buildWrappedSharePayload(summary, { variant: "stats_led", include_active_days: true, include_sessions: true, include_harness_mix: true });
+  const payload = buildWrappedSharePayload(summary, { variant: "stats_led", include_active_days: true, include_sessions: true });
   assert.deepEqual(payload, {
     schema: "wrapped-share/1",
     year: 2026,
     variant: "stats_led",
-    work_style: { id: "switch_hitter", basis: { kind: "balanced_harnesses", harnesses: 2 } },
-    stats: {
-      active_days: 5,
-      qualifying_sessions: 20,
-      harness_mix: [
-        { harness: "claude-code", qualifying_sessions: 10, denominator: 20 },
-        { harness: "codex", qualifying_sessions: 10, denominator: 20 },
-        { harness: "unknown", qualifying_sessions: 0, denominator: 20 },
-      ],
+    work_style: {
+      shift: { id: "night", basis: { kind: "hour_band_share", requests: 8, denominator: 20 } },
+      role: { id: "multi_harness", basis: { kind: "balanced_harnesses", harnesses: 2, qualifying_sessions: 20 } },
     },
+    stats: { active_days: 5, qualifying_sessions: 20 },
   });
   const text = JSON.stringify({ summary, payload });
   for (const secret of ["/private/home", "private prompt", "private title", "private project", "private id", "cost_usd"]) {

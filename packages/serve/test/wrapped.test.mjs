@@ -267,7 +267,7 @@ registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/a
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
   const row = (harness) => ({ harness, sessions: 1, requests: 1, tokens: 1 });
   const src = (source) => ({ source, sessions: 1, requests: 1 });
-  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
+  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], timedHours: new Array(24).fill(0), timedWeekdays: new Array(7).fill(0), sessionPromptBuckets: { zero: 3, one: 0, twoToThree: 0, fourToNine: 0, tenPlus: 0 }, sessionActiveMinuteBuckets: { under15: 3, from15To59: 0, from60To239: 0, from240: 0 }, activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["pi", ["pi"]], ["claude-agent", ["claude-code"]], ["own-harness", ["own-harness"]]]);
 });
 

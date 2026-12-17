@@ -23,6 +23,9 @@ test("a session across New Year splits by request: tokens, requests and days to 
   assert.deepEqual([now.sessions, now.requests, now.tokens.input, now.tokens.cacheRead, now.days.map((d) => [d.day, d.requests, d.tokens])], [0, 2, 200, 100, [["2026-01-01", 2, 330]]]);
   assert.equal(now.turns, 0, "the session's prompts count with the session, in 2025");
   assert.equal(was.turns, 1);
+  assert.deepEqual(was.sessionPromptBuckets, { zero: 0, one: 1, twoToThree: 0, fourToNine: 0, tenPlus: 0 });
+  assert.deepEqual(was.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 0, from240: 0 }, "the qualifying session's whole length counts in the year it began");
+  assert.deepEqual(now.sessionActiveMinuteBuckets, { under15: 0, from15To59: 0, from60To239: 0, from240: 0 });
   assert.equal((await wrappedHome(home, 2024, nothing)).requests, 0);
   assert.deepEqual(now.months.find(({ month }) => month === "2026-01"), { month: "2026-01", sessions: 0, requests: 2, activeDays: 1 });
 });
@@ -60,6 +63,7 @@ test("hours and weekdays follow the machine's local zone", async (t) => {
   await writeJsonl(claudeFile(home), [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 5 * 3600), answer(2, 5 * 3600 + 30)]);
   const utc = await wrappedHome(home, 2026, nothing);
   assert.deepEqual([utc.hours[5], utc.weekdays[4]], [2, 2], "05:00 UTC, Thursday 2026-01-01");
+  assert.deepEqual([utc.timedHours[5], utc.timedWeekdays[4]], [2, 2], "both requests have their own time");
   process.env.TZ = "America/Los_Angeles";
   try {
     const la = await wrappedHome(home, 2026, nothing);
@@ -71,10 +75,18 @@ test("hours and weekdays follow the machine's local zone", async (t) => {
   }
 });
 
-test("time at work counts the gaps under the idle limit and none past it", async (t) => {
+test("time at work and session-length buckets count the gaps under the idle limit and none past it", async (t) => {
   const home = await tempHome(t);
   await writeJsonl(claudeFile(home), [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 10), answer(2, 70), answer(3, 70 + 20 * 60), answer(4, 70 + 20 * 60 + 30)]);
-  assert.equal((await wrappedHome(home, 2026, nothing)).activeMs, 60_000 + 30_000);
+  const longSession = "00000000-0000-4000-8000-000000000002";
+  await writeJsonl(claudeFile(home, longSession, "-work-fixture"), [
+    claudeUser({ uuid: "u2", text: WORDS, i: 0, session: longSession }),
+    ...Array.from({ length: 7 }, (_, index) => claudeAnswer({ uuid: `long-a${index}`, msg: `long-m${index}`, req: `long-r${index}`, usage: anthropicUsage(100, 10, 50, 5), i: 100 + index * 10 * 60, session: longSession })),
+  ]);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.equal(wrapped.activeMs, 60_000 + 30_000 + 60 * 60_000);
+  assert.deepEqual(wrapped.sessionPromptBuckets, { zero: 0, one: 2, twoToThree: 0, fourToNine: 0, tenPlus: 0 });
+  assert.deepEqual(wrapped.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 1, from240: 0 });
 });
 
 test("models, harnesses and sources: tokens by the request's model, sessions by the reader's harness", async (t) => {
@@ -170,11 +182,16 @@ test("a request whose time is only its session's start (Cursor keeps no message 
   assert.ok(cursorOnly.requests > 0, "the chat's answers are requests");
   assert.equal(cursorOnly.timeUnknownRequests, cursorOnly.requests, "a Cursor-only year: every request's time is unknown");
   assert.equal(cursorOnly.activeMs, 0);
+  assert.equal(cursorOnly.timedHours.reduce((sum, value) => sum + value, 0), 0);
+  assert.equal(cursorOnly.timedWeekdays.reduce((sum, value) => sum + value, 0), 0);
+  assert.equal(cursorOnly.sessionActiveMinuteBuckets, null);
   // A pi session beside it: its requests carry their own times, so they are not counted, and its time at work is.
   await writeJsonl(piFile(home), [piMeta(), piUser(WORDS, 1), piAnswer(30)]);
   const both = await wrappedHome(home, 2026, { catalog: false });
   assert.equal(both.timeUnknownRequests, cursorOnly.requests);
   assert.equal(both.requests, cursorOnly.requests + 1);
+  assert.equal(both.timedHours.reduce((sum, value) => sum + value, 0), 1);
+  assert.equal(both.sessionActiveMinuteBuckets, null, "one unknown session makes the complete histogram unknown");
 });
 
 test("a model the catalog does not list leaves its requests with tokens unpriced, and its zero-token requests are not counted as unpriced", async (t) => {

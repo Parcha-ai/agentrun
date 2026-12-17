@@ -315,6 +315,25 @@ const WRAPPED_TOKENS = closed({ input: COUNT, output: COUNT, cache_read: COUNT, 
 const WRAPPED_NULLABLE_COUNT = { type: ["number", "null"], minimum: 0 };
 const WRAPPED_METRIC = (unit?: string) => closed({ value: WRAPPED_NULLABLE_COUNT, unit: unit ? { const: unit } : { type: "string" }, denominator: WRAPPED_NULLABLE_COUNT });
 const WRAPPED_WINDOW = closed({ first_day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }, last_day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" } });
+const WRAPPED_NULLABLE_SHARE = { type: ["number", "null"], minimum: 0, maximum: 1 };
+const WRAPPED_SHIFT_BASIS = closed({
+  qualifying_sessions: COUNT, active_days: COUNT, total_requests: COUNT,
+  timed_requests: WRAPPED_NULLABLE_COUNT, weekday_timed_requests: WRAPPED_NULLABLE_COUNT,
+  untimed_requests: WRAPPED_NULLABLE_COUNT, untimed_share: WRAPPED_NULLABLE_SHARE,
+  night_requests: WRAPPED_NULLABLE_COUNT, night_share: WRAPPED_NULLABLE_SHARE,
+  early_requests: WRAPPED_NULLABLE_COUNT, early_share: WRAPPED_NULLABLE_SHARE,
+  weekend_requests: WRAPPED_NULLABLE_COUNT, weekend_share: WRAPPED_NULLABLE_SHARE,
+  busiest_fifth_days: COUNT, busiest_fifth_requests: COUNT, busiest_fifth_share: { type: "number", minimum: 0, maximum: 1 },
+  calendar_weeks: COUNT, active_weeks: COUNT, active_week_share: { type: "number", minimum: 0, maximum: 1 },
+});
+const WRAPPED_ROLE_BASIS = closed({
+  qualifying_sessions: COUNT, active_days: COUNT, qualifying_harnesses: COUNT,
+  dominant_harness_sessions: COUNT, dominant_harness_share: { type: "number", minimum: 0, maximum: 1 },
+  total_prompts: WRAPPED_NULLABLE_COUNT, total_requests: COUNT,
+  requests_per_prompt: WRAPPED_NULLABLE_COUNT,
+  long_sessions: WRAPPED_NULLABLE_COUNT, long_session_share: WRAPPED_NULLABLE_SHARE,
+  short_prompt_sessions: WRAPPED_NULLABLE_COUNT, short_prompt_session_share: WRAPPED_NULLABLE_SHARE,
+});
 const WRAPPED_SUMMARY: Json = closed({
   schema: { const: "wrapped-summary/1" }, surface: { enum: ["local", "hosted"] },
   year: { type: "integer", minimum: 1000, maximum: 9999 }, timezone: { type: "string" }, cutoff: { type: "string", format: "date-time" },
@@ -330,8 +349,15 @@ const WRAPPED_SUMMARY: Json = closed({
     harness_mix: { type: "array", items: closed({ harness: { type: "string" }, value: WRAPPED_NULLABLE_COUNT, unit: { type: "string" }, denominator: WRAPPED_NULLABLE_COUNT }) },
   }),
   work_style: closed({
-    id: { enum: ["switch_hitter", "sprinter", "regular", "all_rounder", null] }, rule_version: { const: "work-style/1" }, reason: { enum: ["eligible", "not_enough_activity"] },
-    basis: closed({ qualifying_sessions: COUNT, active_days: COUNT, qualifying_harnesses: COUNT, busiest_fifth_days: COUNT, busiest_fifth_requests: COUNT, busiest_fifth_share: { type: "number", minimum: 0, maximum: 1 }, calendar_weeks: COUNT, active_weeks: COUNT, active_week_share: { type: "number", minimum: 0, maximum: 1 } }),
+    shift: closed({
+      id: { enum: ["night", "early", "weekend", "burst", "steady", "day", null] },
+      reason: { enum: ["eligible", "not_enough_activity", "time_unknown"] }, basis: WRAPPED_SHIFT_BASIS,
+    }),
+    role: closed({
+      id: { enum: ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general", null] },
+      reason: { enum: ["eligible", "not_enough_activity", "time_unknown"] }, basis: WRAPPED_ROLE_BASIS,
+    }),
+    rule_version: { const: "work-style/2" },
     window: { oneOf: [WRAPPED_WINDOW, { type: "null" }] },
   }),
   cards: closed(Object.fromEntries(["year", "toolkit", "work_style", "share"].map((card) => [card, closed({ eligible: { type: "boolean" }, reason: { type: "string" } })]))),

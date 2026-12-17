@@ -1,16 +1,32 @@
 export const WORK_STYLE_MIN_SESSIONS = 10;
 export const WORK_STYLE_MIN_ACTIVE_DAYS = 5;
-export const SWITCH_HITTER_MIN_HARNESSES = 2;
-export const SWITCH_HITTER_MIN_SHARE = 0.2;
-export const SWITCH_HITTER_MIN_SESSIONS = 5;
-export const SPRINTER_MIN_ACTIVE_DAYS = 10;
-export const SPRINTER_TOP_FIFTH_MIN_SHARE = 0.5;
-export const REGULAR_MIN_CALENDAR_WEEKS = 8;
-export const REGULAR_MIN_ACTIVE_WEEK_SHARE = 0.6;
+
+export const NIGHT_START_HOUR = 22;
+export const NIGHT_END_HOUR = 4;
+export const NIGHT_MIN_SHARE = 0.4;
+export const EARLY_START_HOUR = 5;
+export const EARLY_END_HOUR = 8;
+export const EARLY_MIN_SHARE = 0.4;
+export const WEEKEND_MIN_SHARE = 0.35;
+export const SHIFT_MAX_UNTIMED_SHARE = 0.5;
+export const BURST_MIN_ACTIVE_DAYS = 10;
+export const BURST_TOP_FIFTH_MIN_SHARE = 0.5;
+export const STEADY_MIN_CALENDAR_WEEKS = 8;
+export const STEADY_MIN_ACTIVE_WEEK_SHARE = 0.6;
+
+export const MULTI_HARNESS_MIN_HARNESSES = 2;
+export const MULTI_HARNESS_MIN_SHARE = 0.2;
+export const MULTI_HARNESS_MIN_SESSIONS = 5;
+export const DELEGATOR_MIN_REQUESTS_PER_PROMPT = 1.5;
+export const LONG_SESSION_MIN_MINUTES = 60;
+export const LONG_SESSION_MIN_SHARE = 0.25;
+export const SHORT_SESSION_MAX_MEDIAN_PROMPTS = 3;
+export const SINGLE_HARNESS_MIN_SHARE = 0.9;
 
 export type WrappedSurface = "local" | "hosted";
 export type WrappedSessionUnit = "sessions" | "runs";
-export type WrappedWorkStyleId = "switch_hitter" | "sprinter" | "regular" | "all_rounder";
+export type WrappedShiftId = "night" | "early" | "weekend" | "burst" | "steady" | "day";
+export type WrappedRoleId = "multi_harness" | "delegator" | "long_session" | "short_session" | "single_harness" | "general";
 export type WrappedShareVariant = "type_led" | "stats_led";
 export type WrappedSourceStatus = "read" | "partial" | "timed_out" | "unavailable" | "not_found";
 export type WrappedDayWindow = { first_day: string; last_day: string };
@@ -32,6 +48,19 @@ export type WrappedSourceCounts = Omit<WrappedSourceCoverage, "harness" | "obser
   first_day?: string | null;
   last_day?: string | null;
 };
+export type WrappedSessionPromptBuckets = {
+  zero: number;
+  one: number;
+  two_to_three: number;
+  four_to_nine: number;
+  ten_plus: number;
+};
+export type WrappedSessionActiveMinuteBuckets = {
+  under_15: number;
+  from_15_to_59: number;
+  from_60_to_239: number;
+  from_240: number;
+};
 export type WrappedSummaryCounts = {
   surface: WrappedSurface;
   year: number;
@@ -45,11 +74,27 @@ export type WrappedSummaryCounts = {
   months: WrappedMonthCounts[];
   harnesses: WrappedHarnessCounts[];
   sources: WrappedSourceCounts[];
+  requests_by_local_hour: number[] | null;
+  requests_by_local_weekday: number[] | null;
+  untimed_requests: number | null;
+  total_prompts: number | null;
+  session_prompt_buckets: WrappedSessionPromptBuckets | null;
+  session_active_minute_buckets: WrappedSessionActiveMinuteBuckets | null;
 };
-export type WrappedWorkStyleBasis = {
+export type WrappedShiftBasis = {
   qualifying_sessions: number;
   active_days: number;
-  qualifying_harnesses: number;
+  total_requests: number;
+  timed_requests: number | null;
+  weekday_timed_requests: number | null;
+  untimed_requests: number | null;
+  untimed_share: number | null;
+  night_requests: number | null;
+  night_share: number | null;
+  early_requests: number | null;
+  early_share: number | null;
+  weekend_requests: number | null;
+  weekend_share: number | null;
   busiest_fifth_days: number;
   busiest_fifth_requests: number;
   busiest_fifth_share: number;
@@ -57,11 +102,29 @@ export type WrappedWorkStyleBasis = {
   active_weeks: number;
   active_week_share: number;
 };
+export type WrappedRoleBasis = {
+  qualifying_sessions: number;
+  active_days: number;
+  qualifying_harnesses: number;
+  dominant_harness_sessions: number;
+  dominant_harness_share: number;
+  total_prompts: number | null;
+  total_requests: number;
+  requests_per_prompt: number | null;
+  long_sessions: number | null;
+  long_session_share: number | null;
+  short_prompt_sessions: number | null;
+  short_prompt_session_share: number | null;
+};
+export type WrappedWorkStylePart<I extends string, B> = {
+  id: I | null;
+  reason: "eligible" | "not_enough_activity" | "time_unknown";
+  basis: B;
+};
 export type WrappedWorkStyle = {
-  id: WrappedWorkStyleId | null;
-  rule_version: "work-style/1";
-  reason: "eligible" | "not_enough_activity";
-  basis: WrappedWorkStyleBasis;
+  shift: WrappedWorkStylePart<WrappedShiftId, WrappedShiftBasis>;
+  role: WrappedWorkStylePart<WrappedRoleId, WrappedRoleBasis>;
+  rule_version: "work-style/2";
   window: WrappedDayWindow | null;
 };
 export type WrappedCardEligibility = { eligible: boolean; reason: string };
@@ -95,22 +158,58 @@ export type WrappedSummary = {
     share: WrappedCardEligibility;
   };
 };
+export type WrappedWorkStyleCopyEntry = { name: string; tagline: string };
+export type WrappedWorkStyleCopyTable = {
+  shifts: Record<WrappedShiftId, WrappedWorkStyleCopyEntry>;
+  roles: Record<WrappedRoleId, WrappedWorkStyleCopyEntry>;
+  low_data: WrappedWorkStyleCopyEntry;
+};
+export const WRAPPED_WORK_STYLE_COPY: WrappedWorkStyleCopyTable = {
+  shifts: {
+    night: { name: "Graveyard", tagline: "Worked while the world slept." },
+    early: { name: "Sunrise", tagline: "Started before the day did." },
+    weekend: { name: "Weekend", tagline: "Made weekends mission time." },
+    burst: { name: "Sleeper", tagline: "Moved in focused bursts." },
+    steady: { name: "Relentless", tagline: "Kept the mission moving." },
+    day: { name: "Daylight", tagline: "Worked in broad daylight." },
+  },
+  roles: {
+    multi_harness: { name: "Double Agent", tagline: "Switched toolkits with ease." },
+    delegator: { name: "Spymaster", tagline: "Sent agents on the mission." },
+    long_session: { name: "Undercover Agent", tagline: "Stayed deep in the mission." },
+    short_session: { name: "Cleaner", tagline: "Kept every mission tight." },
+    single_harness: { name: "Special Agent", tagline: "Mastered one trusted toolkit." },
+    general: { name: "Free Agent", tagline: "Adapted to every assignment." },
+  },
+  low_data: { name: "New Recruit", tagline: "Just getting started." },
+};
 export type WrappedShareChoices = {
   variant: WrappedShareVariant;
   include_active_days?: boolean;
   include_sessions?: boolean;
   include_harness_mix?: boolean;
 };
-export type WrappedShareBasis =
-  | { kind: "balanced_harnesses"; harnesses: number }
-  | { kind: "request_concentration"; share: number }
+export type WrappedShiftShareBasis =
+  | { kind: "hour_band_share"; requests: number; denominator: number }
+  | { kind: "weekend_share"; requests: number; denominator: number }
+  | { kind: "request_concentration"; requests: number; denominator: number }
   | { kind: "active_weeks"; active_weeks: number; calendar_weeks: number }
+  | { kind: "activity"; active_days: number; qualifying_sessions: number };
+export type WrappedRoleShareBasis =
+  | { kind: "balanced_harnesses"; harnesses: number; qualifying_sessions: number }
+  | { kind: "requests_per_prompt"; requests: number; prompts: number }
+  | { kind: "long_sessions"; sessions: number; denominator: number }
+  | { kind: "short_sessions"; sessions: number; denominator: number }
+  | { kind: "dominant_harness"; sessions: number; denominator: number }
   | { kind: "activity"; active_days: number; qualifying_sessions: number };
 export type WrappedSharePayload = {
   schema: "wrapped-share/1";
   year: number;
   variant: WrappedShareVariant;
-  work_style: { id: WrappedWorkStyleId; basis: WrappedShareBasis };
+  work_style: {
+    shift: { id: WrappedShiftId; basis: WrappedShiftShareBasis };
+    role: { id: WrappedRoleId; basis: WrappedRoleShareBasis };
+  };
   stats?: {
     active_days?: number;
     qualifying_sessions?: number;
@@ -129,14 +228,19 @@ const weekStart = (value: string): number => {
   return at - ((weekday + 6) % 7) * 86_400_000;
 };
 const ratio = (value: number, denominator: number): number => (denominator > 0 ? value / denominator : 0);
+const nullableRatio = (value: number | null, denominator: number | null): number | null => value === null || denominator === null || denominator <= 0 ? null : value / denominator;
 const windowOf = (days: readonly string[]): WrappedDayWindow | null => {
   const sorted = [...new Set(days)].filter((value) => DAY.test(value)).sort();
   return sorted.length ? { first_day: sorted[0]!, last_day: sorted.at(-1)! } : null;
 };
 const metric = <U extends string>(value: number | null, unit: U, denominator: number | null): WrappedMetric<U> => ({ value, unit, denominator });
+const totalOf = (values: readonly number[] | null, length: number): number | null => values && values.length === length && values.every(finiteCount) ? values.reduce((sum, value) => sum + value, 0) : null;
+const sumAt = (values: readonly number[] | null, indexes: readonly number[], length: number): number | null => totalOf(values, length) === null ? null : indexes.reduce((sum, index) => sum + values![index]!, 0);
+const hourBand = (start: number, end: number): number[] => Array.from({ length: (end - start + 24) % 24 + 1 }, (_, index) => (start + index) % 24);
+const bucketTotal = (buckets: Record<string, number> | null): number | null => buckets ? Object.values(buckets).reduce((sum, value) => sum + value, 0) : null;
 
-function basisOf(counts: WrappedSummaryCounts, observed: WrappedDayWindow | null): WrappedWorkStyleBasis {
-  const active = [...new Map(counts.days.map((entry) => [entry.day, entry])).values()].sort((a, b) => b.requests - a.requests || a.day.localeCompare(b.day));
+function workStyleBasisOf(counts: WrappedSummaryCounts, observed: WrappedDayWindow | null): { shift: WrappedShiftBasis; role: WrappedRoleBasis } {
+  const active = [...new Map(counts.days.filter((entry) => entry.requests > 0).map((entry) => [entry.day, entry])).values()].sort((a, b) => b.requests - a.requests || a.day.localeCompare(b.day));
   const busiestDays = active.length ? Math.ceil(active.length / 5) : 0;
   const busiestRequests = active.slice(0, busiestDays).reduce((sum, entry) => sum + entry.requests, 0);
   const namedHarnesses = new Map<string, number>();
@@ -144,38 +248,102 @@ function basisOf(counts: WrappedSummaryCounts, observed: WrappedDayWindow | null
     const name = entry.harness?.trim();
     if (name && name !== "unknown") namedHarnesses.set(name, (namedHarnesses.get(name) ?? 0) + entry.qualifying_sessions);
   }
-  const qualifyingHarnesses = [...namedHarnesses.values()].filter((sessions) => sessions >= SWITCH_HITTER_MIN_SESSIONS && ratio(sessions, counts.qualifying_sessions) >= SWITCH_HITTER_MIN_SHARE).length;
+  const harnessCounts = [...namedHarnesses.values()];
+  const qualifyingHarnesses = harnessCounts.filter((sessions) => sessions >= MULTI_HARNESS_MIN_SESSIONS && ratio(sessions, counts.qualifying_sessions) >= MULTI_HARNESS_MIN_SHARE).length;
+  const dominantHarnessSessions = Math.max(0, ...harnessCounts);
   const activeWeeks = new Set(active.map((entry) => weekStart(entry.day))).size;
   const calendarWeeks = observed ? Math.floor((weekStart(observed.last_day) - weekStart(observed.first_day)) / (7 * 86_400_000)) + 1 : 0;
+  const timedRequests = totalOf(counts.requests_by_local_hour, 24);
+  const weekdayRequests = totalOf(counts.requests_by_local_weekday, 7);
+  const nightRequests = sumAt(counts.requests_by_local_hour, hourBand(NIGHT_START_HOUR, NIGHT_END_HOUR), 24);
+  const earlyRequests = sumAt(counts.requests_by_local_hour, hourBand(EARLY_START_HOUR, EARLY_END_HOUR), 24);
+  const weekendRequests = sumAt(counts.requests_by_local_weekday, [0, 6], 7);
+  const promptSessions = bucketTotal(counts.session_prompt_buckets);
+  const activeMinuteSessions = bucketTotal(counts.session_active_minute_buckets);
+  const longSessions = counts.session_active_minute_buckets
+    ? counts.session_active_minute_buckets.from_60_to_239 + counts.session_active_minute_buckets.from_240
+    : null;
+  const shortPromptSessions = counts.session_prompt_buckets
+    ? counts.session_prompt_buckets.zero + counts.session_prompt_buckets.one + counts.session_prompt_buckets.two_to_three
+    : null;
   return {
-    qualifying_sessions: counts.qualifying_sessions,
-    active_days: active.length,
-    qualifying_harnesses: qualifyingHarnesses,
-    busiest_fifth_days: busiestDays,
-    busiest_fifth_requests: busiestRequests,
-    busiest_fifth_share: ratio(busiestRequests, counts.requests),
-    calendar_weeks: calendarWeeks,
-    active_weeks: activeWeeks,
-    active_week_share: ratio(activeWeeks, calendarWeeks),
+    shift: {
+      qualifying_sessions: counts.qualifying_sessions,
+      active_days: active.length,
+      total_requests: counts.requests,
+      timed_requests: timedRequests,
+      weekday_timed_requests: weekdayRequests,
+      untimed_requests: counts.untimed_requests,
+      untimed_share: nullableRatio(counts.untimed_requests, counts.requests),
+      night_requests: nightRequests,
+      night_share: nullableRatio(nightRequests, timedRequests),
+      early_requests: earlyRequests,
+      early_share: nullableRatio(earlyRequests, timedRequests),
+      weekend_requests: weekendRequests,
+      weekend_share: nullableRatio(weekendRequests, weekdayRequests),
+      busiest_fifth_days: busiestDays,
+      busiest_fifth_requests: busiestRequests,
+      busiest_fifth_share: ratio(busiestRequests, counts.requests),
+      calendar_weeks: calendarWeeks,
+      active_weeks: activeWeeks,
+      active_week_share: ratio(activeWeeks, calendarWeeks),
+    },
+    role: {
+      qualifying_sessions: counts.qualifying_sessions,
+      active_days: active.length,
+      qualifying_harnesses: qualifyingHarnesses,
+      dominant_harness_sessions: dominantHarnessSessions,
+      dominant_harness_share: ratio(dominantHarnessSessions, counts.qualifying_sessions),
+      total_prompts: counts.total_prompts,
+      total_requests: counts.requests,
+      requests_per_prompt: nullableRatio(counts.requests, counts.total_prompts),
+      long_sessions: longSessions,
+      long_session_share: activeMinuteSessions === counts.qualifying_sessions ? nullableRatio(longSessions, counts.qualifying_sessions) : null,
+      short_prompt_sessions: shortPromptSessions,
+      short_prompt_session_share: promptSessions === counts.qualifying_sessions ? nullableRatio(shortPromptSessions, counts.qualifying_sessions) : null,
+    },
   };
 }
 
-function workStyleOf(basis: WrappedWorkStyleBasis, window: WrappedDayWindow | null): WrappedWorkStyle {
-  const enough = basis.qualifying_sessions >= WORK_STYLE_MIN_SESSIONS && basis.active_days >= WORK_STYLE_MIN_ACTIVE_DAYS;
-  let id: WrappedWorkStyleId | null = null;
-  if (enough) {
-    if (basis.qualifying_harnesses >= SWITCH_HITTER_MIN_HARNESSES) id = "switch_hitter";
-    else if (basis.active_days >= SPRINTER_MIN_ACTIVE_DAYS && basis.busiest_fifth_share >= SPRINTER_TOP_FIFTH_MIN_SHARE) id = "sprinter";
-    else if (basis.calendar_weeks >= REGULAR_MIN_CALENDAR_WEEKS && basis.active_week_share >= REGULAR_MIN_ACTIVE_WEEK_SHARE) id = "regular";
-    else id = "all_rounder";
+function workStyleOf(basis: { shift: WrappedShiftBasis; role: WrappedRoleBasis }, window: WrappedDayWindow | null): WrappedWorkStyle {
+  const enough = basis.shift.qualifying_sessions >= WORK_STYLE_MIN_SESSIONS && basis.shift.active_days >= WORK_STYLE_MIN_ACTIVE_DAYS;
+  if (!enough) {
+    return {
+      shift: { id: null, reason: "not_enough_activity", basis: basis.shift },
+      role: { id: null, reason: "not_enough_activity", basis: basis.role },
+      rule_version: "work-style/2",
+      window,
+    };
   }
-  return { id, rule_version: "work-style/1", reason: id ? "eligible" : "not_enough_activity", basis, window };
+  const shiftTimeUnknown = basis.shift.untimed_share === null || basis.shift.untimed_share >= SHIFT_MAX_UNTIMED_SHARE;
+  let shift: WrappedShiftId | null = null;
+  if (!shiftTimeUnknown) {
+    if ((basis.shift.night_share ?? 0) >= NIGHT_MIN_SHARE) shift = "night";
+    else if ((basis.shift.early_share ?? 0) >= EARLY_MIN_SHARE) shift = "early";
+    else if ((basis.shift.weekend_share ?? 0) >= WEEKEND_MIN_SHARE) shift = "weekend";
+    else if (basis.shift.active_days >= BURST_MIN_ACTIVE_DAYS && basis.shift.busiest_fifth_share >= BURST_TOP_FIFTH_MIN_SHARE) shift = "burst";
+    else if (basis.shift.calendar_weeks >= STEADY_MIN_CALENDAR_WEEKS && basis.shift.active_week_share >= STEADY_MIN_ACTIVE_WEEK_SHARE) shift = "steady";
+    else shift = "day";
+  }
+  let role: WrappedRoleId;
+  if (basis.role.qualifying_harnesses >= MULTI_HARNESS_MIN_HARNESSES) role = "multi_harness";
+  else if ((basis.role.requests_per_prompt ?? 0) >= DELEGATOR_MIN_REQUESTS_PER_PROMPT) role = "delegator";
+  else if ((basis.role.long_session_share ?? 0) >= LONG_SESSION_MIN_SHARE) role = "long_session";
+  else if (basis.role.short_prompt_session_share !== null && basis.role.short_prompt_sessions! > basis.role.qualifying_sessions / 2) role = "short_session";
+  else if (basis.role.dominant_harness_share >= SINGLE_HARNESS_MIN_SHARE) role = "single_harness";
+  else role = "general";
+  return {
+    shift: { id: shift, reason: shift ? "eligible" : "time_unknown", basis: basis.shift },
+    role: { id: role, reason: "eligible", basis: basis.role },
+    rule_version: "work-style/2",
+    window,
+  };
 }
 
 /** Derive the complete wire contract from counts that either the local or hosted surface can produce. */
 export function deriveWrappedSummary(counts: WrappedSummaryCounts): WrappedSummary {
-  const observed = windowOf(counts.days.map((entry) => entry.day));
-  const basis = basisOf(counts, observed);
+  const observed = windowOf(counts.days.filter((entry) => entry.requests > 0).map((entry) => entry.day));
+  const basis = workStyleBasisOf(counts, observed);
   const workStyle = workStyleOf(basis, observed);
   const monthsByName = new Map(counts.months.map((entry) => [entry.month, entry]));
   const months = Array.from({ length: 12 }, (_, index) => {
@@ -185,7 +353,7 @@ export function deriveWrappedSummary(counts: WrappedSummaryCounts): WrappedSumma
       month,
       qualifying_sessions: metric(values.qualifying_sessions, counts.session_unit, counts.qualifying_sessions),
       requests: metric(values.requests, "requests", counts.requests),
-      active_days: metric(values.active_days, "days", basis.active_days),
+      active_days: metric(values.active_days, "days", basis.shift.active_days),
     };
   });
   const peak = [...months].sort((a, b) => (b.requests.value ?? 0) - (a.requests.value ?? 0) || a.month.localeCompare(b.month))[0];
@@ -210,6 +378,8 @@ export function deriveWrappedSummary(counts: WrappedSummaryCounts): WrappedSumma
   }));
   const hasActivity = counts.qualifying_sessions > 0;
   const hasToolkit = harnessMix.some((entry) => entry.harness !== "unknown" && (entry.value ?? 0) > 0);
+  const hasPersona = workStyle.shift.id !== null && workStyle.role.id !== null;
+  const personaReason = workStyle.shift.reason === "time_unknown" ? "time_unknown" : "not_enough_activity";
   const eligible = (yes: boolean, reason: string): WrappedCardEligibility => ({ eligible: yes, reason: yes ? "eligible" : reason });
   return {
     schema: "wrapped-summary/1",
@@ -220,7 +390,7 @@ export function deriveWrappedSummary(counts: WrappedSummaryCounts): WrappedSumma
     observed_window: observed,
     coverage: { sources },
     metrics: {
-      active_days: metric(basis.active_days, "days", null),
+      active_days: metric(basis.shift.active_days, "days", null),
       qualifying_sessions: metric(counts.qualifying_sessions, counts.session_unit, null),
       requests: metric(counts.requests, "requests", null),
       tokens: metric(counts.tokens, "tokens", null),
@@ -232,10 +402,36 @@ export function deriveWrappedSummary(counts: WrappedSummaryCounts): WrappedSumma
     cards: {
       year: eligible(hasActivity, "no_activity"),
       toolkit: eligible(hasToolkit, hasActivity ? "no_named_harness" : "no_activity"),
-      work_style: eligible(workStyle.id !== null, "not_enough_activity"),
-      share: eligible(workStyle.id !== null, "not_enough_activity"),
+      work_style: eligible(hasPersona, personaReason),
+      share: eligible(hasPersona, personaReason),
     },
   };
+}
+
+/** Build a display name from the shared copy table. */
+export function wrappedWorkStyleName(shift: WrappedShiftId, role: WrappedRoleId, copy: WrappedWorkStyleCopyTable = WRAPPED_WORK_STYLE_COPY): string {
+  return `The ${copy.shifts[shift].name} ${copy.roles[role].name}`;
+}
+
+/** Validate the copy table against the share-card word and tagline limits. Empty means valid. */
+export function validateWrappedWorkStyleCopy(copy: WrappedWorkStyleCopyTable = WRAPPED_WORK_STYLE_COPY): string[] {
+  const errors: string[] = [];
+  const entries = [
+    ...Object.entries(copy.shifts).map(([id, entry]) => [`shifts.${id}`, entry] as const),
+    ...Object.entries(copy.roles).map(([id, entry]) => [`roles.${id}`, entry] as const),
+    ["low_data", copy.low_data] as const,
+  ];
+  for (const [path, entry] of entries) {
+    if (!entry.name.trim()) errors.push(`${path}.name`);
+    if (entry.tagline.length > 34 || !/[.!?]$/.test(entry.tagline) || !/^[A-Za-z0-9 ',.!?]+$/.test(entry.tagline)) errors.push(`${path}.tagline`);
+  }
+  const names = Object.keys(copy.shifts).flatMap((shift) => Object.keys(copy.roles).map((role) => wrappedWorkStyleName(shift as WrappedShiftId, role as WrappedRoleId, copy)));
+  names.push(`The ${copy.low_data.name}`);
+  for (const name of names) {
+    const words = name.split(/\s+/);
+    if (words[0] !== "The" || words.length > 4 || words.some((word) => word.length > 11)) errors.push(`name:${name}`);
+  }
+  return errors;
 }
 
 /** Validate a `wrapped-summary/1` value at an API or storage boundary. Empty means valid. */
@@ -308,22 +504,46 @@ export function validateWrappedSummary(value: unknown): string[] {
     });
     checkMetric(value.metrics.peak_month, "summary.metrics.peak_month", "requests");
   }
-  fail("summary.work_style", record(value.work_style) && value.work_style.rule_version === "work-style/1" && (value.work_style.id === null || ["switch_hitter", "sprinter", "regular", "all_rounder"].includes(String(value.work_style.id))));
+  fail("summary.work_style", record(value.work_style) && value.work_style.rule_version === "work-style/2");
+  if (record(value.work_style)) {
+    const part = (entry: unknown, ids: readonly string[], path: string) => {
+      fail(path, record(entry));
+      if (!record(entry)) return;
+      fail(`${path}.id`, entry.id === null || ids.includes(String(entry.id)));
+      fail(`${path}.reason`, ["eligible", "not_enough_activity", "time_unknown"].includes(String(entry.reason)));
+      fail(`${path}.basis`, record(entry.basis));
+    };
+    part(value.work_style.shift, ["night", "early", "weekend", "burst", "steady", "day"], "summary.work_style.shift");
+    part(value.work_style.role, ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"], "summary.work_style.role");
+    checkWindow(value.work_style.window, "summary.work_style.window");
+  }
   fail("summary.cards", record(value.cards) && ["year", "toolkit", "work_style", "share"].every((key) => record(value.cards) && record(value.cards[key])));
   return errors;
 }
 
+const shiftShareBasis = (id: WrappedShiftId, basis: WrappedShiftBasis): WrappedShiftShareBasis => {
+  if (id === "night") return { kind: "hour_band_share", requests: basis.night_requests ?? 0, denominator: basis.timed_requests ?? 0 };
+  if (id === "early") return { kind: "hour_band_share", requests: basis.early_requests ?? 0, denominator: basis.timed_requests ?? 0 };
+  if (id === "weekend") return { kind: "weekend_share", requests: basis.weekend_requests ?? 0, denominator: basis.weekday_timed_requests ?? 0 };
+  if (id === "burst") return { kind: "request_concentration", requests: basis.busiest_fifth_requests, denominator: basis.total_requests };
+  if (id === "steady") return { kind: "active_weeks", active_weeks: basis.active_weeks, calendar_weeks: basis.calendar_weeks };
+  return { kind: "activity", active_days: basis.active_days, qualifying_sessions: basis.qualifying_sessions };
+};
+
+const roleShareBasis = (id: WrappedRoleId, basis: WrappedRoleBasis): WrappedRoleShareBasis => {
+  if (id === "multi_harness") return { kind: "balanced_harnesses", harnesses: basis.qualifying_harnesses, qualifying_sessions: basis.qualifying_sessions };
+  if (id === "delegator") return { kind: "requests_per_prompt", requests: basis.total_requests, prompts: basis.total_prompts ?? 0 };
+  if (id === "long_session") return { kind: "long_sessions", sessions: basis.long_sessions ?? 0, denominator: basis.qualifying_sessions };
+  if (id === "short_session") return { kind: "short_sessions", sessions: basis.short_prompt_sessions ?? 0, denominator: basis.qualifying_sessions };
+  if (id === "single_harness") return { kind: "dominant_harness", sessions: basis.dominant_harness_sessions, denominator: basis.qualifying_sessions };
+  return { kind: "activity", active_days: basis.active_days, qualifying_sessions: basis.qualifying_sessions };
+};
+
 /** Build the public payload from an explicit allowlist. No field is copied wholesale from the summary. */
 export function buildWrappedSharePayload(summary: WrappedSummary, choices: WrappedShareChoices): WrappedSharePayload | null {
-  const id = summary.work_style.id;
-  if (!id || !summary.cards.share.eligible) return null;
-  const basis: WrappedShareBasis = id === "switch_hitter"
-    ? { kind: "balanced_harnesses", harnesses: summary.work_style.basis.qualifying_harnesses }
-    : id === "sprinter"
-      ? { kind: "request_concentration", share: summary.work_style.basis.busiest_fifth_share }
-      : id === "regular"
-        ? { kind: "active_weeks", active_weeks: summary.work_style.basis.active_weeks, calendar_weeks: summary.work_style.basis.calendar_weeks }
-        : { kind: "activity", active_days: summary.work_style.basis.active_days, qualifying_sessions: summary.work_style.basis.qualifying_sessions };
+  const shift = summary.work_style.shift;
+  const role = summary.work_style.role;
+  if (!shift.id || !role.id || !summary.cards.share.eligible) return null;
   const stats: NonNullable<WrappedSharePayload["stats"]> = {};
   if (choices.include_active_days) stats.active_days = summary.metrics.active_days.value ?? 0;
   if (choices.include_sessions) stats.qualifying_sessions = summary.metrics.qualifying_sessions.value ?? 0;
@@ -332,7 +552,10 @@ export function buildWrappedSharePayload(summary: WrappedSummary, choices: Wrapp
     schema: "wrapped-share/1",
     year: summary.year,
     variant: choices.variant,
-    work_style: { id, basis },
+    work_style: {
+      shift: { id: shift.id, basis: shiftShareBasis(shift.id, shift.basis) },
+      role: { id: role.id, basis: roleShareBasis(role.id, role.basis) },
+    },
     ...(Object.keys(stats).length ? { stats } : {}),
   };
 }
