@@ -407,7 +407,7 @@ test("an isolated child can reach its runner's direct tools while an unbound pro
   const previous = held();
   const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
   const claimRead = { run: { id: key.run_id }, revision: { kind: "agentic", body: { tools: ["web_search"] } } };
-  const resolve = (harness, deps = {}) => resolveRunnerLoop({ env: {}, claimRead, ...deps }, { keysCounted: true })(harness, launch, key.run_id);
+  const resolve = (harness, deps = {}) => resolveRunnerLoop({ env: {}, claimRead, resultCheck: undefined, ...deps }, { keysCounted: true })(harness, launch, key.run_id);
   try {
     await assert.rejects(resolve("pi"), /direct tool route/);
     setHeld({ webSearch: async () => assert.fail("the spec must not dispatch") });
