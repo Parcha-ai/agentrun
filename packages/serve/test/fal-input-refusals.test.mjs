@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { falJob, falText } from "../dist/fal-gateway.js";
+import { FAL_PRICING, FAL_QUEUE_DIRECT, falJob, falText } from "../dist/fal-gateway.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { driveMediaJob } from "../dist/runner/media-job.js";
 import { mediaRunError } from "../dist/runner/media-failure.js";
@@ -97,5 +97,26 @@ for (const [status, type, words] of refusals) {
 test("an unrelated 503 with a zero header still leaves the hold counted", async () => {
   const f = fixture(503, "upstream_error", "Try later.");
   assert.match((await f.run(false)).error, /booked at its price/);
+  assert.equal(f.settles[0].usd, null);
+});
+
+test("a conflicting cost or a different status is no proof of an unsent 503", async () => {
+  for (const [status, cost] of [[503, "0.25"], [502, "0"]]) {
+    const f = fixture(status, "moderation_unavailable", "Try again.", cost);
+    assert.match((await f.run(false)).error, /booked at its price/);
+    assert.equal(f.settles[0].usd, null);
+  }
+});
+
+test("a direct reply cannot give back the hold with a gateway error type", async () => {
+  const f = fixture(503, "moderation_unavailable", "Try again.");
+  const fetch = (url, init) => String(url).startsWith(FAL_PRICING)
+    ? Response.json({ prices: [{ endpoint_id: model, unit_price: 0.003, unit: "megapixels", currency: "USD" }] })
+    : f.gateway.fetch(url, init);
+  const answer = await bookedIn({ call: "test", paid: f.paid }, () => falJob(
+    { model, input: { ...input, image_size: "square_hd", num_images: 1 } },
+    { ...f.gateway, route: "direct", base: FAL_QUEUE_DIRECT, fetch },
+  ));
+  assert.match(answer.error, /booked at its price/);
   assert.equal(f.settles[0].usd, null);
 });
