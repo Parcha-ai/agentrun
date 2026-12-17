@@ -955,3 +955,37 @@ func TestProbeListening(t *testing.T) {
 	}
 	check(3)
 }
+
+func TestLoopbackPortOutCannotReuseAnExternalRelaysMark(t *testing.T) {
+	dir := t.TempDir()
+	was := portLockDir
+	portLockDir = filepath.Join(dir, "locks")
+	defer func() { portLockDir = was }()
+	in, err := portrelay.ListenIn(filepath.Join(dir, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	port := uint16(taken.Addr().(*net.TCPAddr).Port)
+	lock, err := portrelay.Claim(portLockDir, port, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := portrelay.MarkServing(portLockDir, port); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--port", strconv.Itoa(int(port)), "--socket", in.Addr().String(), "--uid", strconv.Itoa(os.Getuid())}
+	logger := log.New(io.Discard, "", 0)
+	if code := portOut(logger, args); code != 0 {
+		t.Fatalf("same mode should reuse the serving relay, exit %d", code)
+	}
+	if code := portOut(logger, append(args, "--loopback")); code != 4 {
+		t.Fatalf("loopback must check the occupied port for itself, exit %d", code)
+	}
+}

@@ -294,8 +294,11 @@ export async function runToExit(host: MachineHost, id: string, argv: readonly st
 		// Bounded, as the bridge's close is: a kill the vendor never answers (a remote call that stalls) must not hold
 		// up the caller, which may be a create on its way to deleting the whole machine.
 		const killing = Promise.resolve().then(() => proc.kill());
-		await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
-		return result.error.code === "timeout" ? fail("timeout", `${what} did not end within ${seconds(ms)}`) : result;
+		const killed = await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
+		const { code, message } = result.error;
+		const reason = code === "timeout" ? `${what} did not end within ${seconds(ms)}` : message;
+		if (proc.killConfirmed && (!killed.ok || !proc.killConfirmed())) return fail(code, `${reason}. The kill was not confirmed. The process may still be running.`);
+		return code === "timeout" ? fail(code, reason) : result;
 	}
 	return result;
 }

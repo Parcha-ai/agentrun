@@ -5896,6 +5896,7 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        billing?: string;
       }[];
       skipped: {
         provider: string;
@@ -5982,6 +5983,7 @@ export interface operations {
           } | null;
           volumes: string | null;
           ports: "provider_token" | null;
+          billing?: string;
         }[];
         skipped: {
           provider: string;
@@ -9061,6 +9063,7 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        billing?: string;
       } | "named" | "volumes" | "replayed";
       tried: {
         provider: string;

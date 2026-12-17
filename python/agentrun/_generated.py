@@ -5058,7 +5058,7 @@ class ListComputerProvidersResponseObject1(TypedDict):
     skipped: list[ListComputerProvidersResponseObject1SkippedItem]
 
 
-class ListComputerProvidersResponseObject1PicksItem(TypedDict):
+class _ListComputerProvidersResponseObject1PicksItemRequired(TypedDict):
     network: ListComputerProvidersResponseObject1PicksItemNetwork1 | ListComputerProvidersResponseObject1PicksItemNetwork2 | ListComputerProvidersResponseObject1PicksItemNetwork3 | ListComputerProvidersResponseObject1PicksItemNetwork4
     provider: str
     unmeasured: bool
@@ -5079,6 +5079,10 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     size: ListComputerProvidersResponseObject1PicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject1PicksItem(_ListComputerProvidersResponseObject1PicksItemRequired, total=False):
+    billing: str
 
 
 class ListComputerProvidersResponseObject1PicksItemNetwork1(TypedDict):
@@ -5193,7 +5197,7 @@ class ListComputerProvidersResponseObject2KindsItem(TypedDict):
     skipped: list[ListComputerProvidersResponseObject2KindsItemSkippedItem]
 
 
-class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
+class _ListComputerProvidersResponseObject2KindsItemPicksItemRequired(TypedDict):
     network: ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork2 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork3 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork4
     provider: str
     unmeasured: bool
@@ -5214,6 +5218,10 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItem(_ListComputerProvidersResponseObject2KindsItemPicksItemRequired, total=False):
+    billing: str
 
 
 class ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1(TypedDict):
@@ -5458,7 +5466,7 @@ class StartHeldComputerResponseObject1Limits(TypedDict):
     max_seconds: int
 
 
-class StartHeldComputerResponseObject1Why(TypedDict):
+class _StartHeldComputerResponseObject1WhyRequired(TypedDict):
     network: StartHeldComputerResponseObject1WhyNetwork1 | StartHeldComputerResponseObject1WhyNetwork2 | StartHeldComputerResponseObject1WhyNetwork3 | StartHeldComputerResponseObject1WhyNetwork4
     provider: str
     unmeasured: bool
@@ -5479,6 +5487,10 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     size: StartHeldComputerResponseObject1WhySize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class StartHeldComputerResponseObject1Why(_StartHeldComputerResponseObject1WhyRequired, total=False):
+    billing: str
 
 
 class StartHeldComputerResponseObject1WhyNetwork1(TypedDict):
