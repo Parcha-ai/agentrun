@@ -256,8 +256,21 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
         const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
         const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
-        const settled = measured + own - Math.min(included, own, measured);
-        const spent = settled + (spentOf(at) - at.settled) + heldElsewhere;
+        const settledCredit = Math.min(included, own, measured);
+        const settled = measured + own - settledCredit;
+        // A reclaim can keep a hold open after the journal billed that booking.
+        // Credit only the part already in this cap's spend, leaving the hold releasable.
+        let openCredit = 0;
+        if (turn?.ledgerCharges) {
+          for (const step of Object.values(at.open)) {
+            const billed = step.ledgerId && turn.ledgerCharges[step.ledgerId];
+            if (billed && (explicit !== undefined || billed.turnId === turn.turnId)) {
+              openCredit += Math.min(step.usd, billed.micros);
+            }
+          }
+        }
+        const open = spentOf(at) - at.settled - Math.min(openCredit, measured - settledCredit);
+        const spent = settled + open + heldElsewhere;
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
         if (bookedMicros > room) {
           const least = request.least?.usd;
