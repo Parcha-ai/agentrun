@@ -1065,7 +1065,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
        *  whatever its revision says, on its own model_key, bounded by its own max_cost_usd and learning's runaway bound past
-       *  it (learning-work.ts learningOverCapOf; else 400 learning_needs_cap). Only
+       *  it (learning-work.ts learningOverCapOf), or, with no cap on a start held to a turn budget, by what its turn's
+       *  guard leaves (runner/learning-end.ts learningRoomOf); else 400 learning_needs_cap. Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
@@ -3847,7 +3848,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,
     toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
-    learning, needRunnableAgent, triggers, targets, startRunOf,
+    learning, turnSwitch: runSwitches.turn_budget_v1, needRunnableAgent, triggers, targets, startRunOf,
   });
 
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a

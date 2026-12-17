@@ -1,0 +1,155 @@
+// A run that learns with no cap of its own, held to its turn's guard: its start is not refused for the missing cap, no
+// cap is stored for it, and its learning work (the audit's shadow, the keyed check's replays) shares what the guard
+// leaves its turn, never more. An explicit cap keeps learning's ceiling past it, as before.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agent, answered, serve, withEnv } from "./support.mjs";
+import { prepareLaunch } from "../dist/runs-over-store.js";
+import { launchBody } from "../dist/run-launch.js";
+import { learningCeilingOf } from "../dist/learning-work.js";
+import { guardBound, guardRoomOf, learningRoomOf } from "../dist/runner/learning-end.js";
+import { keyedCapOf } from "../dist/runner/promotion.js";
+// The kernel cap's admission ceiling is not on the package's index (kernel/cap/index.ts): read beside it.
+const { admissionLimit } = await import(new URL("./port.js", import.meta.resolve("@parcha/agentrun-kernel/kernel/cap")).href);
+
+const SCOPE = { source: "sample", kind: "session", id: "one", version: "1" };
+const LEARNING = { settings: {} };
+
+function prepare(body, { features = { turn_budget_v1: true }, ...options } = {}) {
+  const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: [], skills: {} } };
+  const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
+  const deps = {
+    runFeatures: features,
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
+    inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
+    runnable: async () => undefined, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
+    serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
+    mediaReady: async () => true,
+  };
+  return prepareLaunch(deps, entry, { input: { content: "Start." }, learning: LEARNING, ...body }, { ownModelKey: true, learningNeedsCap: true, ...options });
+}
+
+const BUDGET = { guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+
+/** A store with run `run-1` on its turn's counter (`turn`, or a read that throws) and learning children of its own. */
+function storeOf({ turn = BUDGET, children = [], rows = {} } = {}) {
+  const read = [];
+  const store = {
+    runs: {
+      get: async (id) => (id === "run-1" ? { id, epoch: 3, state: "running" } : rows[id]?.row),
+      launch: async (id) => ({ body: rows[id]?.body ?? {} }),
+      turnBudget: async (claim) => {
+        read.push(claim);
+        if (turn instanceof Error) throw turn;
+        return turn;
+      },
+    },
+    settings: { get: async () => ({ children }) },
+  };
+  return { store, read };
+}
+
+const guarded = { features: { turn_budget_v1: true } };
+
+test("a protected run that learns with no cap starts with none stored: no max_cost_usd in its launch or its body", async () => {
+  const { launch } = await prepare({ host_scope: SCOPE });
+  assert.equal(launch.maxCostUsd, undefined);
+  assert.equal(launch.features?.turn_budget_v1, true);
+  assert.equal("max_cost_usd" in launchBody(launch), false);
+});
+
+test("a protected run's explicit cap is kept, and learning's ceiling past it is the cap's, never the guard's", async () => {
+  const { launch } = await prepare({ host_scope: SCOPE, max_cost_usd: 5 });
+  assert.equal(launch.maxCostUsd, 5);
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 999 } });
+  assert.equal(await learningRoomOf(store, "run-1", launch, []), learningCeilingOf(5));
+});
+
+test("a run with no cap that is not held to a turn budget is still refused for learning", async () => {
+  for (const [body, features] of [[{}, { turn_budget_v1: true }], [{ host_scope: SCOPE }, {}], [{ host_scope: SCOPE }, { live_usage_v1: true }]]) {
+    await assert.rejects(prepare(body, { features }), (error) => error.code === "learning_needs_cap", JSON.stringify({ body, features }));
+  }
+  // Without the route's deferral, nothing changes: a start with no cap that does not ask to learn starts.
+  assert.equal((await prepare({ learning: undefined, host_scope: SCOPE }, { features: {}, learningNeedsCap: undefined })).launch.maxCostUsd, undefined);
+});
+
+test("learning is bound by an explicit cap first, else by the guard its start pinned, else by neither", async () => {
+  assert.equal(guardBound({ maxCostUsd: 5, ...guarded }), false);
+  assert.equal(guardBound(guarded), true);
+  assert.equal(guardBound({}), false);
+  assert.equal(guardBound({ features: { live_usage_v1: true } }), false);
+  const { store } = storeOf();
+  assert.equal(await learningRoomOf(store, "run-1", {}), undefined);
+  assert.equal(await learningRoomOf(store, "run-1", guarded), 1000);
+});
+
+test("the guard's room is the guard less what the turn spent and holds and what its learning work took beside it", async () => {
+  const shadow = { row: { id: "audit.run-1", state: "ended", costUsd: 40 } };
+  const replay = { row: { id: "replay-1", state: "ended", costUsd: 60 } };
+  const { store, read } = storeOf({
+    turn: { ...BUDGET, spentUsd: 200, heldUsd: 50, earlierUsd: 5000, earlierHeldUsd: 7 },
+    children: [{ run: "replay-1", kind: "replay", at: 1, keyed: true }],
+    rows: { "audit.run-1": shadow, "replay-1": replay },
+  });
+  // What earlier turns spent is never counted: the guard is the turn's.
+  assert.equal(await guardRoomOf(store, "run-1"), 1000 - 200 - 50 - 40 - 60);
+  assert.deepEqual(read.at(-1), { runId: "run-1", epoch: 3 });
+  assert.equal(await learningRoomOf(store, "run-1", guarded), 650);
+  // On a run with rates, the guard counts the host's dollars and the room is given in the child's at the highest rate.
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, limits: { rates: { first: 2, second: 1.5 } } }), (1000 - 200 - 50 - 100 * 2) / 2);
+  const spent = storeOf({ turn: { ...BUDGET, spentUsd: 990, heldUsd: 20 } });
+  assert.equal(await guardRoomOf(spent.store, "run-1"), 0);
+});
+
+test("a turn counter that cannot be read, or learning work whose spend is unknown, leaves no room", async () => {
+  const unread = Object.assign(new Error("usage cut unavailable"), { name: "UsageCutUnavailable" });
+  assert.equal(await guardRoomOf(storeOf({ turn: unread }).store, "run-1"), 0);
+  const running = storeOf({ rows: { "audit.run-1": { row: { id: "audit.run-1", state: "running" }, body: {} } } });
+  assert.equal(await guardRoomOf(running.store, "run-1"), 0);
+  assert.equal(await guardRoomOf(storeOf({ turn: { ...BUDGET, spentUsd: Number.NaN } }).store, "run-1"), 0);
+});
+
+test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
+  const roomy = storeOf({ turn: { ...BUDGET, spentUsd: 400 } });
+  assert.equal(await keyedCapOf({ store: roomy.store, runId: "run-1", launch: guarded }, 6), 100);
+  const spent = storeOf({ turn: { ...BUDGET, spentUsd: 1000 } });
+  assert.equal(await keyedCapOf({ store: spent.store, runId: "run-1", launch: guarded }, 6), null);
+  const unread = storeOf({ turn: new Error("unread") });
+  assert.equal(await keyedCapOf({ store: unread.store, runId: "run-1", launch: guarded }, 6), null);
+  // Bound by neither, as before: its replays carry no cap.
+  assert.equal(await keyedCapOf({ store: roomy.store, runId: "run-1", launch: {} }, 6), undefined);
+  assert.equal(await keyedCapOf({ store: roomy.store, launch: guarded }, 6), undefined);
+});
+
+test("while it learns, an uncapped protected run is admitted up to the guard, never learning's ceiling past it", () => {
+  const ceiling = (cap) => learningCeilingOf(cap);
+  assert.deepEqual(admissionLimit({ capUsd: () => undefined, learningCeilingUsd: ceiling }, BUDGET), { capUsd: 1000, guard: true });
+  assert.deepEqual(admissionLimit({ capUsd: () => 5, learningCeilingUsd: ceiling }, BUDGET), { capUsd: learningCeilingOf(5), guard: false });
+});
+
+const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "claude-sonnet-5-5", AGENT_MODEL_PRICE: "1,2" };
+const SWITCHES = ["AGENTRUN_LIVE_USAGE_V1", "AGENTRUN_TURN_BUDGET_V1", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE"];
+
+/** The refusal a learning start with a run key and no cap gets on a server with the turn switch `on` (host-scoped) or
+ *  off (a server with every switch off takes no host scope), its request id left out. */
+async function refusedAt(t, on) {
+  withEnv(t, { ...(on ? { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1" } : {}), ...GATEWAY }, SWITCHES);
+  const { api, store } = await serve(t, { learning: "on", runner: false, faux: undefined });
+  await answered(api("POST", "/agents", agent("summary", { model: "agent-model/claude-sonnet-5-5" })), 201);
+  const body = { input: { content: "Summarize." }, ...(on ? { host_scope: SCOPE } : {}), model_key: "not-a-secret-run", learning: LEARNING };
+  const refused = await answered(api("POST", "/agents/summary/runs", body, { "idempotency-key": "learn" }), 400);
+  assert.equal((await store.runs.list({ agentId: "summary" })).length, 0, "nothing was made");
+  const { request_id, ...error } = refused.body.error;
+  assert.ok(request_id);
+  return error;
+}
+
+test("a start that asks to learn with no cap gets learning_needs_cap with the turn switch off, as on main", async (t) => {
+  const off = await refusedAt(t, false);
+  assert.equal(off.code, "learning_needs_cap");
+});
+
+test("with the turn switch on, a host-scoped start the server pins no turn budget for is refused in the same words", async (t) => {
+  const off = { code: "learning_needs_cap", message: (await import("../dist/learning-setting.js")).RUN_LEARNING_NEEDS_CAP, retryable: false };
+  assert.deepEqual(await refusedAt(t, true), off);
+});

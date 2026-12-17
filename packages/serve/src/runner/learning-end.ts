@@ -54,6 +54,7 @@ import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
+import { rateOfLimits } from "../run-limits.js";
 import { shadowRunId } from "../learn/audit.js";
 import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
@@ -293,6 +294,48 @@ export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId
  *  key shares among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. */
 export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number> {
   return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
+}
+
+/** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
+ *  its start pinned the turn budget. Such a run's learning work is bounded by what the guard leaves its turn, never by a
+ *  cap stored for it (it has none). */
+export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): boolean =>
+  launch.maxCostUsd === undefined && launch.features?.turn_budget_v1 === true;
+
+/** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
+ *  ledger's turn counter, store/turn-limits.ts readClaimBudget; in a run's own process, its runner's read, Held.turnBudget)
+ *  and what its learning work took beside it (childrenBesideOf). Never what the run spent over earlier turns. On a run
+ *  with rates (`rateOf`), the guard counts the host's dollars, and what is left is given in the child's own dollars at
+ *  the highest rate. A counter that can't be read, or children whose spend is unknown, leave 0: the work drops. */
+export async function guardRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, rateOf?: RateOf): Promise<number> {
+  const rate = rateOf ? rateOf(undefined) : 1;
+  try {
+    const runner = held();
+    let turn;
+    if (runner) turn = await runner.turnBudget();
+    else {
+      const run = await store.runs.get(runId);
+      if (!run) return 0;
+      turn = await store.runs.turnBudget({ runId, epoch: run.epoch });
+    }
+    const beside = await childrenBesideOf(store, runId);
+    if (beside === null) return 0;
+    const left = Math.max(0, turn.guardUsd - turn.spentUsd - turn.heldUsd - beside * rate) / rate;
+    return Number.isFinite(left) ? left : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** What run `runId`'s learning bound leaves at its end: under a cap, learning's ceiling past it (roomAtEndOf, or
+ *  auditRoomOf over `entries` already read); with none, under its turn's guard, what the guard leaves (guardRoomOf);
+ *  undefined for a run bound by neither (its learning work carries no cap). */
+export async function learningRoomOf(store: Store, runId: string, launch: RunLaunch, entries?: readonly EntryLike[]): Promise<number | undefined> {
+  const rateOf = rateOfLimits(launch.limits);
+  if (launch.maxCostUsd !== undefined) {
+    return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
+  }
+  return guardBound(launch) ? guardRoomOf(store, runId, rateOf) : undefined;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel

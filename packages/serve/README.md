@@ -7131,7 +7131,11 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
   that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
   bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
   of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
-  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A start held to a turn budget
+  (`turn_budget_v1` pinned at its start) may leave out `max_cost_usd`: no cap is stored for it, and its learning work
+  shares what the turn's guard leaves instead, the guard less what the turn spent and holds and what that work took
+  already (never what earlier turns spent), with none when the turn's usage can't be read. With an explicit
+  `max_cost_usd` it is bound by its cap as above. A start that is not held to a turn budget still needs both. A replay or a shadow that does
   not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
   `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
   (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else

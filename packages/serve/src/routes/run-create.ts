@@ -46,6 +46,8 @@ function cutStart(body: Json, values: readonly string[]): Json {
 
 interface RunCreateDeps<Handed> {
   readonly learning: LearningMode;
+  /** AGENTRUN_TURN_BUDGET_V1 as the server started: a host-scoped start may then learn under its turn's guard. */
+  readonly turnSwitch?: boolean;
   readonly triggers: Pick<Triggers, "handedStart">;
   readonly targets: Pick<TriggerTargets, "start">;
   needRunnableAgent(id: string): Promise<AgentEntry>;
@@ -81,7 +83,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor,
-  learning, needRunnableAgent, triggers, targets, startRunOf,
+  learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
    *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
@@ -146,7 +148,10 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
-    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
+    // With the turn switch on, a host-scoped one with no cap is left to its start, which takes it only when the run is
+    // held to its turn's guard ($1,000, learning's bound then; prepareLaunch learningNeedsCap): never a cap stored.
+    const guardLater = isObject(raw) && isObject(raw.learning) && turnSwitch === true && raw.host_scope !== undefined && capOfBody(raw) === undefined;
+    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || (capOfBody(raw) === undefined && !guardLater))) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
     const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
     // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
     const runIn = (await store.agents.workspace(agentId)) ?? null;
@@ -190,7 +195,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(guardLater ? { learningNeedsCap: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
