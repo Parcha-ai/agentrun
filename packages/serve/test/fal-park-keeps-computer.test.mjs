@@ -300,6 +300,16 @@ test("a re-park just before the delivery's end keeps the desktop no later than t
   assert.ok(deletedAt(run.vendor, "d1") <= endOf(run) + 5_000, `let go ${deletedAt(run.vendor, "d1") - run.parks[0].at} ms after the first park`);
 });
 
+test("a re-park kept only seconds, to the delivery's end, then woken after them: a new desktop, said with no length", { timeout: 120_000 }, async (t) => {
+  const run = await falRun(t, { readyAt: Infinity, lateMs: (park) => (park === 0 ? 587_000 : 30_000), frozen: true });
+  assert.equal(run.end.state, "ended", JSON.stringify(run.end));
+  const keptMs = run.parks[1].kept.until - run.parks[1].at;
+  assert.ok(keptMs > 0 && keptMs < 20_000, `the re-park's keep is seconds: ${keptMs} ms`);
+  assert.deepEqual(creates(run.vendor), ["d1", "d2"], "the wake after the keep makes its own desktop");
+  assert.match(run.timeline, /The time to keep the desktop has expired\. It's a new desktop/);
+  assert.doesNotMatch(run.timeline, /10 minutes passed/, "a keep of seconds: no 10 minutes");
+});
+
 test("a re-park just before the delivery's end whose last wake never comes: its keep ends at the end", { timeout: 120_000 }, async (t) => {
   const run = await falRun(t, { readyAt: Infinity, lateMs: (park) => (park === 0 ? 587_000 : 0), parksUntil: 2 });
   await run.runner.close();

@@ -698,6 +698,19 @@ test("a claimed pane tells Codex how to use op and masks its saved connection on
   assert.ok(!JSON.stringify([got, logged, await entries(), await server.runs.launch(RUN)]).includes(value));
 });
 
+test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
+  const { requests, entries } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true } },
+    storeOpen: async options => {
+      const store = await openSqliteStore(options);
+      store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return store;
+    },
+  });
+  await until(async () => (await entries()).some(e => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), "request finished");
+  assert.equal(requests.length, 1);
+});
+
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
   const keys = { ids: ["keys"], sections: async (ctx) => [{ id: "keys", title: "Keys", body: `granted for ${ctx.agentId} in ${ctx.cli}: A, B` }] };
   const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100, launched: { operator_system: "Use headings." }, hosted: { instructionSections: [keys] } });

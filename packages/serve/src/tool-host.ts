@@ -6,6 +6,10 @@ import { isDeepStrictEqual } from "node:util";
 import type { Coverage, ToolHost } from "./tool-admission.js";
 import type { Candidate, Receipt } from "./store/tool-admission.js";
 
+export function retryableToolStatus(status: number) {
+  return status < 400 || status >= 500 || status === 408 || status === 425 || status === 429;
+}
+
 /** A trusted install supplies the endpoint. No redirects, implicit retries or
  * tool arguments. Explicit recovery signs the same candidate and message id. */
 export function toolHost(config: LaunchHook, fetch = post, now = Date.now): ToolHost {
@@ -23,7 +27,7 @@ export function toolHost(config: LaunchHook, fetch = post, now = Date.now): Tool
       await response.body?.cancel();
       const { status } = response;
       const message = status === 409 ? "tool host fingerprint conflict" : `tool host answered ${status}`;
-      throw Object.assign(new Error(`${hook}: ${message}`), { status, hook, retryable: status < 400 || status >= 500 });
+      throw Object.assign(new Error(`${hook}: ${message}`), { status, hook, retryable: retryableToolStatus(status) });
     }
     const chunks: Uint8Array[] = [];
     let size = 0;

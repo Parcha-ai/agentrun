@@ -84,8 +84,13 @@ const WAITING: Record<ParkCause, string> = {
 export const parkedWords = (kind: string, cause: ParkCause): string =>
   cause === "delivery" ? `${WAITING.delivery} The ${kind} is kept until the delivery's wait ends.` : `${WAITING[cause]} The ${kind} is kept for ${KEEP_WORDS}.`;
 
-/** Why the run's computer at its resume is a new one: the one kept at its park was ended at its time. */
+/** The live view's words once the kept computer's time passed, for a park whose cause keeps it KEEP_MS (lapsedWords). */
 export const computerLapsedWords = (kind: string): string => `The ${kind} wasn't kept: ${KEEP_WORDS} passed.`;
+
+/** That the kept computer's time passed, said where the park's cause is not known: the keep's row alone, whose `until`
+ *  may be a delivery's wait, far under KEEP_MS (GET /computer, lapsedWords with no cause), and the run's resume on a new
+ *  computer (computerReadyWords). Names no length. */
+export const keptExpiredWords = (kind: string): string => `The time to keep the ${kind} has expired.`;
 
 /** Why the run's computer at its resume is a new one: the one kept at its park was pinned to the runner that kept it
  *  (pinnedOf), that runner was gone by the resume, and the claiming runner could not reach it. Never names the runner:
@@ -107,7 +112,7 @@ export const computerRefusedWords = (kind: string): string => `The ${kind} wasn'
  *  view), they name it: the delivery's wait, or KEEP_WORDS. Without it (GET /computer reads only the keep's row, whose
  *  `until` may be a delivery's, far under KEEP_MS), they name no length. */
 export const lapsedWords = (kind: string, cause?: ParkCause): string =>
-  `${cause === undefined ? `The time to keep the ${kind} has expired.` : cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
+  `${cause === undefined ? keptExpiredWords(kind) : cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
 
 /** The live view's words, the run still parked, for a kept computer whose end began before its time: a claim that could
  *  not reach it went on without it (restoreKept), or a later park kept nothing beside another runner's row (keepKept).
