@@ -571,6 +571,7 @@
         "DefinitionInput.tool_settings.fal.models",
         "DefinitionInput.tool_settings.fal.only_listed",
         "Run.host_scope",
+        "Run.pause_id",
         "Run.learning_work.dropped",
         "Run.learning_work.shadow",
         "TimelineKind.decision",
@@ -70072,6 +70073,14 @@
             },
             "description": "Original run reference on a trusted server-token read without AgentRun-Caller.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "pause_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S",
+            "x-agentrun-serve": "balance/1",
+            "description": "On a trusted run read during a balance pause. Send this ID with the expected turn to resume."
           }
         }
       },

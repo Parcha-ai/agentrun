@@ -1426,6 +1426,7 @@ export interface components {
       id: string;
       version: string;
     };
+    pause_id?: string;
   };
   RunCreate: {
     input: Record<string, unknown>;

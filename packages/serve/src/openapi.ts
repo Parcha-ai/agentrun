@@ -6618,7 +6618,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   (schemas.Run as { properties: Json }).properties.host_scope = {
     ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
   };
-  fields.push("Run.host_scope");
+  (schemas.Run as { properties: Json }).properties.pause_id = {
+    ...balanceId, "x-agentrun-serve": "balance/1", description: "On a trusted run read during a balance pause. Send this ID with the expected turn to resume.",
+  };
+  fields.push("Run.host_scope", "Run.pause_id");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };

@@ -1161,6 +1161,7 @@ export type Run = {
     id: string;
     version: string;
   };
+  pause_id?: string;
 };
 
 export type RunResult = {

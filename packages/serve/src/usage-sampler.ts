@@ -37,7 +37,16 @@ async function browserEntries(store: Store, runId: string) {
   }
   if (!ends.size) return entries;
   const kind = "agentrun.browser_session_ended";
-  const result = entries.filter(e => e.kind !== kind || !ends.has((e.data as { tag: string }).tag));
+  // Keep the first journal end's session evidence. Only the billing
+  // boundary belongs to the provider, including while confirmation is pending.
+  const result = entries.map(entry => {
+    if (entry.kind !== kind) return entry;
+    const data = entry.data as { tag: string };
+    if (!ends.has(data.tag)) return entry;
+    const at = ends.get(data.tag);
+    ends.delete(data.tag);
+    return { ...entry, data: { ...data, ended_at: at === undefined ? null : new Date(at).toISOString() } };
+  });
   for (const [tag, at] of ends) if (at !== undefined) {
     result.push({ ...entries[0]!, kind, data: { tag, ended_at: new Date(at).toISOString() } });
   }

@@ -12,7 +12,7 @@ const path = "/runs/" + id;
 const key = { "idempotency-key": "funded" };
 const turn = { expected_turn_id: "first" };
 
-async function setup(t, releaseResource = async () => undefined) {
+async function setup(t, releaseResource = async () => undefined, observedThrough) {
   const host = {
     releaseResource,
     verifyBalanceStop: async () => ({ ok: true, revision: 9 }),
@@ -25,7 +25,7 @@ async function setup(t, releaseResource = async () => undefined) {
     input: { content: "Count." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
     host_scope: scope, turn_id: "first", features: { turn_budget_v1: true },
   } });
-  await evidence(store, id, 21);
+  await evidence(store, id, 21, observedThrough);
   const pause = (stop_id = "stop", headers) => api("POST", path + "/pause", { ...turn, stop_id }, headers);
   const resume = (pause_id, headers = key) => api("POST", path + "/resume", { ...turn, pause_id }, headers);
   return { api, store, pause, resume, host, server };
@@ -153,6 +153,11 @@ test("funding clears only the balance park, leaving independent budget and sessi
   assert.equal(read.pending.cap_micros, 8000000);
   assert.equal(read.pending.spent_micros, 5000000);
   assert.equal(read.pause_id, undefined);
+  const raise = await api("PATCH", path, { ...turn, max_cost_micros: 9_000_000 }, { "idempotency-key": "increase" });
+  assert.equal(raise.status, 200);
+  const queued = (await api("GET", path)).body;
+  assert.equal(queued.state, "working");
+  assert.equal(queued.pending, null);
 });
 
 test("the server starts release on receipt, with no funded resume until closure", async t => {
@@ -255,4 +260,23 @@ test("the balance controls describe their optional bodies and successful replies
     if (verb === "pause") assert.ok(operation.responses[202]);
     else assert.ok(operation.responses[200].content["application/json"].schema.oneOf.some(s => s.properties?.resumed));
   }
+});
+
+test("a funded resume reports no available room from expired usage", async t => {
+  const { api, pause, resume } = await setup(t, undefined, "2001-01-01T00:00:00.000Z");
+  const stop = await pause();
+  const read = (await api("GET", path)).body;
+  assert.equal(read.turn_budget.guard_remaining_micros, 0);
+  const result = await resume(stop.body.pause_id);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.turn_budget.guard_remaining_micros, 0);
+  assert.equal(result.body.turn_budget.cap_remaining_micros, 0);
+  assert.equal(result.body.turn_budget.turn_spent_micros, 5_000_000);
+});
+
+test("the Run schema describes the optional pause ID for trusted reads", async t => {
+  const { api } = await setup(t);
+  const run = (await api("GET", "/openapi.json")).body.components.schemas.Run;
+  assert.equal(run.properties.pause_id?.type, "string");
+  assert.ok(!run.required.includes("pause_id"));
 });
