@@ -176,6 +176,8 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   });
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    // These two checks advance past the next wake. Keep the second park observable until close.
+    claimGate: async () => secondKeepOffsetMs !== undefined && claims >= 2 ? "examining the second keep" : undefined,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (n, given) => (n === "pi" ? createAdapterLoop(async (claim, run) => {
       const wake = claims++;
       const built = await adapterRunSpecFromLaunch(given, run, deps, claim);
