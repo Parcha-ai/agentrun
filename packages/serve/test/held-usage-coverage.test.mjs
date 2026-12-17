@@ -60,3 +60,44 @@ test("the scope kind alone cannot exempt a run from journal or adapter evidence"
   assert.deepEqual(read.coverage, []);
   assert.equal(read.complete, false);
 });
+
+const agentless = { agent: false, minutes: 5 };
+const digest = "a".repeat(64);
+for (const [name, launch] of [
+  ["agent present", { host_scope, held_usage_digest: digest, hold: { ...agentless, agent: true } }],
+  ["missing digest", { host_scope, hold: agentless }],
+  ["different scope", { host_scope: { ...host_scope, kind: "session" }, held_usage_digest: digest, hold: agentless }],
+]) {
+  test("a partial held binding still requires all five usage sources: " + name, async t => {
+    const { store, clock } = await storeOn(t);
+    await agentWithRevision(store);
+    const runId = "partial";
+    await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launch, features } });
+    const read = await liveUsageOverStore(store, runId, clock.now);
+    assert.deepEqual(read.missing_sources, ["journal", "tools", "gateway", "compute_time", "browser_time"]);
+    assert.deepEqual(read.coverage, []);
+  });
+}
+
+test("a negotiated held computer rejects journal and adapter evidence without advancing the cut", async t => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  const runId = "desktop";
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    host_scope, features, hold: agentless, held_usage_digest: digest,
+  } });
+  const usage = store.usageSnapshots;
+  const { turnId, sequence } = await usage.head(runId);
+  const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch, revision: sequence + 1,
+    observedThrough: new Date(clock.now).toISOString(), complete: true, unmatched: [] };
+  const line = { turnId, sourceLineId: "call", meter: "tools", provider: "example", charged_by: "example",
+    model: null, attempt: null, quantity: "1", unit: "call", basis: "reported", providerMicros: 5000, billable: true };
+  assert.equal(await usage.recordSource({ ...base, source: "journal", lines: [line] }), "stale");
+  for (const source of ["tools", "gateway"]) {
+    assert.equal(await usage.reportCoverage(source, { ...base, hostScope: host_scope, coveredIds: [] }), "stale");
+  }
+  assert.equal((await usage.head(runId)).sequence, sequence);
+  const read = await liveUsageOverStore(store, runId, clock.now);
+  assert.deepEqual(read.missing_sources, ["compute_time", "browser_time"]);
+  assert.deepEqual(read.lines, []);
+});
