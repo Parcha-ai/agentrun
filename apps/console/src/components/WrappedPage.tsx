@@ -1,16 +1,17 @@
 import { useEffect, useState } from "react";
 import { ProblemCard } from "@/components/Problem";
 import { ListSkeleton } from "@/components/Skeleton";
-import { Button, Checkbox } from "@/components/ui";
+import { Button, Segmented } from "@/components/ui";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
-import { wrappedCards } from "@/components/WrappedCards";
+import { WrappedStory } from "@/components/WrappedStory";
 import { harnessLabel } from "@/lib/agentForm";
 import { type Client, ClientError } from "@/lib/client";
 import { compact, dollars } from "@/lib/format";
 import { type Problem, problem } from "@/lib/problem";
 import { cn } from "@/lib/utils";
 import type { Wrapped } from "@/lib/v2";
-import { type CardRenderer, WRAPPED_CARDS } from "@/lib/wrappedCards";
+import { UNWRAPPED_COPY as copy } from "@/lib/wrappedCopy";
+import type { WrappedCardRenderer } from "@/lib/wrappedShare";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const card = "border bg-card p-4";
@@ -73,20 +74,18 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 
 /** Wrapped: a year of the work under this machine's session files, as the server counted it (GET /v2/wrapped). Numbers
  *  and names only; each section is plain, and a year with nothing in it says so. */
-export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client; year?: number; go: (hash: string) => void; cards?: CardRenderer }) {
+export function WrappedPage({ v2, year, go, cards }: { v2: Client; year?: number; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
   const now = new Date().getFullYear();
   const shown = year ?? now;
   const [data, setData] = useState<Wrapped | null>(null);
   const [error, setError] = useState<Problem | null>(null);
   const [tries, setTries] = useState(0);
-  const [leakShown, setLeakShown] = useState(false);
+  const [view, setView] = useState<"story" | "details">("story");
   useEffect(() => {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     setData(null);
     setError(null);
-    // The leak receipt is asked for again in each year: turned on for one, it is off in the next.
-    setLeakShown(false);
     const ask = () => v2.wrapped(shown, abort.signal).then(setData, (e: unknown) => {
       if (abort.signal.aborted) return;
       // A long home: the server goes on reading and says when to ask again. The skeleton stays until the year comes.
@@ -112,21 +111,6 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
   const modelTokens = data ? data.models.reduce((n, m) => n + m.tokens, 0) : 0;
   const harnessTokens = data ? data.harnesses.reduce((n, h) => n + h.tokens, 0) : 0;
 
-  const drawn = data ? WRAPPED_CARDS.map((card) => ({ card, node: cards(card, data, leakShown) })).filter((c) => c.node !== null && c.node !== undefined && c.node !== false) : [];
-  // The leak receipt is off until the person turns it on, and offered only for a year whose keys the import counted
-  // (the store's count: a year whose session files are gone keeps it).
-  const offersLeak = Boolean(data?.secrets);
-  const shownCards = (drawn.length > 0 || offersLeak) && (
-    <section className={card} aria-labelledby="w-cards" data-cards>
-      <h2 id="w-cards" className={heading}>Cards</h2>
-      {offersLeak && (
-        <div className="mt-2" data-leak-opt-in>
-          <Checkbox checked={leakShown} onChange={(e) => setLeakShown(e.target.checked)} label="Show the leak receipt" note="How many keys and tokens the import cut: counts only." />
-        </div>
-      )}
-      <div className="mt-3 grid gap-4 md:grid-cols-2">{drawn.map(({ card: c, node }) => <div key={c.id}>{node}</div>)}</div>
-    </section>
-  );
   const unread = data && data.unread_files > 0 && (
     <p className="border border-warning bg-card p-3 font-sans text-small text-warning-text" role="status" data-unread>
       {data.unread_files.toLocaleString("en-US")} session {data.unread_files === 1 ? "file" : "files"} could not be read, so these numbers may be incomplete.
@@ -158,25 +142,30 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
   return (
     <section className="flex h-full min-h-0 flex-col">
       <header className={cn(pageToolbarClass, "flex-wrap justify-between gap-2 px-5 md:px-6")}>
-        <h1 className={pageTitleClass}>Wrapped {shown}</h1>
-        <div className="flex items-center gap-2">
-          <Button size="sm" onClick={() => to(shown - 1)}>Previous year</Button>
-          <Button size="sm" disabled={shown >= now} onClick={() => to(shown + 1)}>Next year</Button>
+        <h1 className={pageTitleClass}>{copy.pageTitle}</h1>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Segmented size="sm" name="unwrapped-view" label={copy.viewLabel} value={view} onChange={setView} options={[{ value: "story", label: copy.storyView }, { value: "details", label: copy.detailsView }]} />
+          {view === "details" && <>
+            <Button size="sm" onClick={() => to(shown - 1)}>{copy.previousYear}</Button>
+            <Button size="sm" disabled={shown >= now} onClick={() => to(shown + 1)}>{copy.nextYear}</Button>
+          </>}
         </div>
       </header>
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 flex-1 overflow-auto" data-page-body>
         {error ? <ProblemCard problem={error} onRetry={() => setTries((n) => n + 1)} />
-          : !data ? <ListSkeleton label="Reading your year" rows={5} />
+          : !data ? <ListSkeleton label={copy.reading} rows={5} />
+          : view === "story" ? <WrappedStory data={data} go={go} cards={cards} />
           : data.requests === 0 ? (
             <div className="mx-auto grid max-w-4xl gap-4 p-5 md:p-6">
+              <p className="font-sans text-small text-muted-foreground">{copy.detailsIntro}</p>
               {unread}
               <p className="font-sans text-body text-muted-foreground" role="status">No {data.unread_files > 0 ? "readable " : ""}coding agent sessions under this machine's home in {shown}.</p>
               {importedSection}
-              {shownCards}
             </div>
           )
           : (
             <div className="mx-auto grid max-w-4xl gap-4 p-5 md:p-6">
+              <p className="font-sans text-small text-muted-foreground">{copy.detailsIntro}</p>
               {unread}
               <p className="font-sans text-small text-muted-foreground">Read on this machine from its own session files. Nothing leaves it: no prompt, title, path or project is in what the page shows.</p>
               <section className={card} aria-labelledby="w-year">
@@ -241,7 +230,6 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
                 </div>
               </section>
               {importedSection}
-              {shownCards}
             </div>
           )}
       </div>
