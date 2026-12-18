@@ -860,19 +860,22 @@ unavailable) hands over with no failed request:
 
 1. The new server loads and waits for the lock as a standby. `GET /v2/health` answers 200 `{"status": "standby"}`, and
    every other request it gets is held, unanswered, for up to `AGENTRUN_HANDOFF_HOLD` (default `15s`), then answered 503
-   `unavailable` with `Retry-After: 1`.
+   `unavailable` with `Retry-After: 1`. With `AGENTRUN_MIGRATE=off` it first checks that its schema is migrated and
+   within the runner floor, and exits otherwise, so the old server keeps the store.
 2. The old server, sent SIGTERM, answers health 503 `{"status": "draining"}` and keeps serving for
    `AGENTRUN_HANDOFF_LINGER` (default `2s`), each answer closing its connection, so callers reconnect to the new server.
    Once a standby waits (or `AGENTRUN_HANDOFF_STANDBY_WAIT`, default `10s`, later) it stops accepting connections,
    answers a further request on an open connection 503 with `Retry-After: 1` without starting it, ends its event
    streams, waits up to `AGENTRUN_HANDOFF_DRAIN` (default `10s`) for the requests it accepted, and stops.
 3. The new server takes the lock as it is let go, finishes its start, and answers the held requests in the order they
-   came, four at a time (as many reads as load shedding lets one caller have in flight), before any new one.
+   came, before any new one: four at a time, or `AGENTRUN_SHED_CALLER_READS` when lower, each read keeping its place
+   until its answer ends (an event stream, a long poll, a write or an upgrade lets the next one go at once).
 
 A standby that still finds the old server holding the lock `AGENTRUN_HANDOFF_TAKEOVER` (default `30s`, longer than a
 whole drain) after it said it drains ends the old server's lock session and takes over; the old server's store then
 refuses every call and its process exits. Set the platform's grace period above that. `GET /v2/live` answers 200
-throughout. The switch is refused on SQLite.
+throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
+is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
 
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
