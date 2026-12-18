@@ -253,55 +253,75 @@ test("the dedicated socket admits only the granted board and only its backend ca
   assert.equal((await pair(code)).status, 404);
 });
 
+// After-hooks run in registration order, including on test timeout. Register before the data directory.
+function runnerCleanup(t) {
+  let stop;
+  t.after(() => stop?.());
+  return runner => {
+    const exited = once(runner, "exit");
+    stop = async () => {
+      if (runner.exitCode === null && runner.signalCode === null) runner.kill();
+      await exited;
+    };
+  };
+}
+
+async function closeCode(board) {
+  let timer;
+  try {
+    return await Promise.race([board.closed, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Timed out waiting for the board to disconnect")), 60_000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test("a reserved K151 pairs, reconnects to a separate runner and answers its Wasm call", { timeout: 180_000 }, async (t) => {
   const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
+  const ownRunner = runnerCleanup(t);
   const { server, issue, pair, status, api, revoke } = await fixture(t, grant, { runnerApart: true, faux: model });
   const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const runner = spawn(process.execPath, [cli, "runner", "--data", server.data, "--faux", model], {
     env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url, AGENTRUN_EMBEDDED_GRANT: JSON.stringify(grant) },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const exited = once(runner, "exit");
-  try {
-    await printed(runner, /^Runner .* ready: /m);
-    const issued = await issue();
-    assert.equal(issued.status, 201);
-    const paired = await pair(issued.body.code);
-    assert.equal(paired.status, 201);
-    const { token } = paired.body;
-    const idle = await dial(t, server, token);
-    await until(async () => (await status()).body.online, 10_000, "the board is ready");
-    const owner = (method, route, body) => api(method, route, body, scope);
-    const saved = await owner("POST", "/agents", agent("studio-dance", {
-      computer: { kind: "embedded", provider: computer }, place: { mode: "runner" }, tool_settings: { embedded: { permission: "allow" } },
-    }));
-    assert.equal(saved.status, 201, JSON.stringify(saved.body));
-    const run = await owner("POST", "/agents/studio-dance/runs", { input: { content: "Dance once." } });
-    assert.equal(run.status, 202, JSON.stringify(run.body));
-    assert.equal(await idle.closed, 1001, "the server releases the board to the runner");
-    const calls = [];
-    // Simulate a receipt without executing the guest or applying any device effects.
-    const active = await dial(t, server, token, { onRun({ module, tool }) {
-      const bytes = Buffer.from(module, "base64");
-      calls.push([tool, bytes.subarray(0, 4).toString("hex")]);
-      return {
-        tool, moduleSha256: createHash("sha256").update(bytes).digest("hex"), moduleBytes: bytes.length,
-        sequence: calls.length, elapsedMs: 1, runtimeUs: 20, outcome: "completed", result: 42, effects: [], effectsApplied: false,
-      };
-    } });
-    const { last, rows } = await follow(owner, run.body.run_id, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 60_000 });
-    assert.equal(last.status, "completed", JSON.stringify(last.error));
-    assert.deepEqual(calls, [["dance", "0061736d"]]);
-    const receipt = rows.find((row) => row.kind === "tool_result" && row.tool_name === "computer_wasm_run");
-    assert.equal(JSON.parse(receipt.tool_result_preview).result, 42);
-    assert.equal((await revoke()).status, 204);
-    // A completed run may already have handed the board back to the server.
-    assert.ok([1001, 4401].includes(await active.closed));
-    assert.equal(await dial(t, server, token), 401);
-  } finally {
-    runner.kill();
-    await exited;
-  }
+  ownRunner(runner);
+  await printed(runner, /^Runner .* ready: /m);
+  const issued = await issue();
+  assert.equal(issued.status, 201);
+  const paired = await pair(issued.body.code);
+  assert.equal(paired.status, 201);
+  const { token } = paired.body;
+  const idle = await dial(t, server, token);
+  await until(async () => (await status()).body.online, 10_000, "the board is ready");
+  const owner = (method, route, body) => api(method, route, body, scope);
+  const saved = await owner("POST", "/agents", agent("studio-dance", {
+    computer: { kind: "embedded", provider: computer }, place: { mode: "runner" }, tool_settings: { embedded: { permission: "allow" } },
+  }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const run = await owner("POST", "/agents/studio-dance/runs", { input: { content: "Dance once." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  assert.equal(await closeCode(idle), 1001, "the server releases the board to the runner");
+  const calls = [];
+  // Simulate a receipt without executing the guest or applying any device effects.
+  const active = await dial(t, server, token, { onRun({ module, tool }) {
+    const bytes = Buffer.from(module, "base64");
+    calls.push([tool, bytes.subarray(0, 4).toString("hex")]);
+    return {
+      tool, moduleSha256: createHash("sha256").update(bytes).digest("hex"), moduleBytes: bytes.length,
+      sequence: calls.length, elapsedMs: 1, runtimeUs: 20, outcome: "completed", result: 42, effects: [], effectsApplied: false,
+    };
+  } });
+  const { last, rows } = await follow(owner, run.body.run_id, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify(last.error));
+  assert.deepEqual(calls, [["dance", "0061736d"]]);
+  const receipt = rows.find((row) => row.kind === "tool_result" && row.tool_name === "computer_wasm_run");
+  assert.equal(JSON.parse(receipt.tool_result_preview).result, 42);
+  assert.equal((await revoke()).status, 204);
+  // A completed run may already have handed the board back to the server.
+  assert.ok([1001, 4401].includes(await closeCode(active)));
+  assert.equal(await dial(t, server, token), 401);
 });
 
 test("pending codes cannot cross grant changes or the ordinary operator pairing routes", { timeout: 180_000 }, async (t) => {
@@ -535,17 +555,14 @@ test("a signed temperature crossing can operate a separately authorized Board th
   const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
   const hook = await hookServer(t);
   const key = mintSecret();
-  // After-hooks run in registration order. Stop the CLI before the server removes its data.
-  let stopRunner;
-  t.after(() => stopRunner?.());
+  const ownRunner = runnerCleanup(t);
   const { owner, driver, server, enroll, status, revoke } = await lab(t, {
     runnerApart: true, faux: model, launchHook: { url: hook.url, secret: key },
   });
   const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", server.data, "--faux", model], {
     env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url }, stdio: ["ignore", "pipe", "pipe"],
   });
-  const exited = once(runner, "exit");
-  stopRunner = async () => { runner.kill(); await exited; };
+  ownRunner(runner);
   await printed(runner, /^Runner .* ready: /m);
   const sensorToken = await enroll(sensor);
   const output = await enroll(board);
@@ -578,7 +595,7 @@ test("a signed temperature crossing can operate a separately authorized Board th
   const run = await owner("POST", "/agents/notice/runs", { input: sent.input, max_cost_usd: 0.5,
     trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  assert.equal(await idle.closed, 1001);
+  assert.equal(await closeCode(idle), 1001);
   const calls = [];
   await dial(t, server, output, { onRun({ module, tool }) {
     const bytes = Buffer.from(module, "base64");
