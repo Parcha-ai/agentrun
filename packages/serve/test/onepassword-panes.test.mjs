@@ -30,13 +30,13 @@ const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-ba
 test("agentrun-secret is found in a command's text as pi sends it and inside Claude Code's wrapped invocation; any other use is refused with the usage", () => {
   assert.equal(secretAsk("gh api user"), undefined);
   assert.equal(secretAsk("echo my-agentrun-secret-notes agentrun-secrets"), undefined, "a longer word is not the command");
-  assert.deepEqual(secretAsk("agentrun-secret exec --keys GH_TOKEN -- gh api user"), { keys: ["GH_TOKEN"], ls: false });
-  assert.deepEqual(secretAsk("agentrun-secret exec --keys=A,B_2 -- curl -s x | jq . && agentrun-secret exec --keys B_2,C -- true"), { keys: ["A", "B_2", "C"], ls: false });
-  assert.deepEqual(secretAsk("agentrun-secret ls"), { keys: [], ls: true });
+  assert.deepEqual(secretAsk("agentrun-secret exec --keys GH_TOKEN -- gh api user"), { keys: ["GH_TOKEN"], files: [], ls: false });
+  assert.deepEqual(secretAsk("agentrun-secret exec --keys=A,B_2 -- curl -s x | jq . && agentrun-secret exec --keys B_2,C -- true"), { keys: ["A", "B_2", "C"], files: [], ls: false });
+  assert.deepEqual(secretAsk("agentrun-secret ls"), { keys: [], files: [], ls: true });
   for (const listing of ["agentrun-secret ls | wc -l", "agentrun-secret ls > names.txt", "agentrun-secret ls 2>/dev/null; true", "agentrun-secret ls\nls", claudeWrapped("agentrun-secret ls"), "agentrun-secret ls        # the names granted to this agent"]) {
-    assert.deepEqual(secretAsk(listing), { keys: [], ls: true }, listing);
+    assert.deepEqual(secretAsk(listing), { keys: [], files: [], ls: true }, listing);
   }
-  assert.deepEqual(secretAsk(claudeWrapped("agentrun-secret exec --keys GH_TOKEN -- gh api user --jq '.login'")), { keys: ["GH_TOKEN"], ls: false });
+  assert.deepEqual(secretAsk(claudeWrapped("agentrun-secret exec --keys GH_TOKEN -- gh api user --jq '.login'")), { keys: ["GH_TOKEN"], files: [], ls: false });
   for (const wrong of ["agentrun-secret", "agentrun-secret exec gh", "agentrun-secret exec --keys GH_TOKEN gh", "agentrun-secret exec --keys 1BAD -- x", "agentrun-secret get GH_TOKEN", "x=$(agentrun-secret exec --keys A --)", "agentrun-secret ls --keys OPS_KEY; touch ran", "agentrun-secret ls GH_TOKEN", "agentrun-secret lsx", "agentrun-secret ls#x"]) {
     assert.deepEqual(secretAsk(wrong), { refused: SECRET_USAGE }, wrong);
   }

@@ -3,9 +3,10 @@
 // bridgeConnection), and a person's own (a `!command`, a view's `command/exec`) through the session's front
 // (runner/codex-front.ts `run`). Each gets what the pane's tool bridge gives the other CLIs' commands (pane-bridge.ts
 // /exec): `agentrun-secret` found in the command (secret-command.ts secretExec), the keys it asks for in that one
-// process's environment and the shell function before its script, a refusal printed in one line with nothing it asked
-// run, and every value granted to the agent cut from what the command prints (screen-mask.ts byteMask), as `*`s of its
-// length, before Codex, its model, its rollout or a person's TUI gets it.
+// process's environment (one asked for as a file, `--files`, for the shell function to write) and the shell function
+// before its script, a refusal printed in one line with nothing it asked run, and every value granted to the agent cut
+// from what the command prints (screen-mask.ts byteMask), as `*`s of its length, before Codex, its model, its rollout or
+// a person's TUI gets it.
 //
 // A run launched with `github: "operator"` (runner/operator-github.ts) gets its operator's GitHub token the same way the
 // pane's tool bridge hands it to the other CLIs' commands: each command Codex starts and each command a person runs is

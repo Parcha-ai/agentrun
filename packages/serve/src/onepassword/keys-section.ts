@@ -27,6 +27,7 @@ export function keysBody(names: readonly string[], bytes = SECTION_BYTES): strin
     "",
     "```sh",
     `agentrun-secret exec --keys ${first} -- <command> [args]   # a pipe or a chain after the -- sees them too`,
+    `agentrun-secret exec --files ${first} -- <command> [args]  # as a file, its path in $${first}_FILE, gone after`,
     "agentrun-secret ls                                       # the names granted",
     "```",
     "",

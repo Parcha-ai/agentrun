@@ -4079,8 +4079,16 @@ In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 ```sh
 agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
 agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- ./sync.sh | tee out.txt
+agentrun-secret exec --files GCP_KEY -- gcloud auth activate-service-account --key-file="$GCP_KEY_FILE"
 agentrun-secret ls        # the names granted to this agent
 ```
+
+`--files NAME[,NAME]` (after `--keys`, or alone) gives each key as a file for a tool that reads one. The value travels to
+the sandbox in that command's process environment as `__AGENTRUN_FILE_NAME`, never in an argument or the command's text,
+and no process the command starts sees that variable. For the command after the `--` alone, the shell function writes it
+to a 0600 file in a fresh 0700 folder under `/dev/shm`, unsets the variable, sets `NAME_FILE` to the file's path, and
+removes the folder when the command ends, on INT or TERM too. A sandbox without `/dev/shm` as tmpfs refuses the command
+(exit 2) and writes nothing. A shell the command starts is not handed the key: `--files` there is refused.
 
 The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
 run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
