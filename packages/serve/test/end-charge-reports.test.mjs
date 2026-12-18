@@ -409,6 +409,28 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
       assert.ok(await store.settings.replaceIf(key, ledger, raised, claim));
     }
   }
+  if (heal === "bounded") {
+    const model = await sessions.open("chat");
+    await model.append([
+      { kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } },
+      { kind: "runner.turn", data: { turn: 1, usd: null, bookedUsd: 3, rule: "cut", cut: true, atMost: true } },
+    ]);
+    await model.sync();
+    await store.runs.update(claim, { state: "failed", costUsd: 5.6, costUpperBound: true, endedAt: clock.now });
+    for (const unread of [true, false]) {
+      const { cost, from } = await receiptRead(store, unread);
+      const { total, lines } = await runUsageOverStore(from, runId);
+      const tools = unread ? 2.6 : 1.5;
+      const subtotal = unread ? [0, 2] : [1.5, 1];
+      assert.deepEqual([cost.usd, cost.upper_bound, cost.tools_usd], [5.6, true, tools]);
+      assert.deepEqual([cost.so_far_usd, cost.unpriced], subtotal);
+      assert.deepEqual([total.so_far_usd, total.unpriced], subtotal);
+      assert.equal(lines.find(line => line.meter === "tools")?.usd, tools);
+      const stored = await store.runs.get(runId);
+      assert.deepEqual([stored.costUsd, stored.costAtMostUsd], [null, 5.6]);
+    }
+    return;
+  }
   if (heal === "unpriced model") {
     const model = await sessions.open("chat");
     await model.append([
@@ -665,6 +687,8 @@ for (const mode of ["report", "above"]) {
   test("GET checks a stored receipt ceiling without rewriting it, report " + mode,
     t => retryEnd(t, false, mode, "unread report", "stored"));
 }
+test("a stored model bound keeps the checked tool subtotal in step with usage after lost delivery",
+  t => retryEnd(t, false, "report", "unread report", "bounded"));
 test("an unread report keeps the priced tool receipt in the run and usage reads",
   t => retryEnd(t, false, "report", "unread report", "unread"));
 for (const missing of ["unpriced model", "unbooked CLI", "unpriced receipt"]) {
