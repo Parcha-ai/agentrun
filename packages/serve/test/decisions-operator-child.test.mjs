@@ -841,6 +841,42 @@ for (const write of ["end", "repair", "heal"]) test(`operator spend keeps each p
   await checkCost(server, 0.03, 0.02);
 });
 
+async function appendJobEnd(journal) {
+  const end = { state: "ended", outcome: "completed", summary: "Ready." };
+  const entry = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end-of-run.job", data: { end, endedAt: Date.now() } };
+  await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
+}
+
+test("a decision outstanding at the job-end marker answers during learning as operator spend", async t => {
+  const sent = Promise.withResolvers();
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01, hold() { sent.resolve(); return true; } } });
+  const claim = await f.firstClaim();
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const turn = decisionTurn(f, claim, 1);
+  const decision = turn.held.child.provider.decide(ask, { decisionId: "late", signal: t.signal, deadlineMs: null });
+  await Promise.race([sent.promise, decision]);
+  const [id] = Object.keys((await f.operator()).pending);
+  try {
+    await appendJobEnd(journal);
+  } finally {
+    f.gw.release();
+    await decision;
+  }
+  assert.equal((await f.store.runs.get("run")).state, "running");
+  assert.deepEqual((await usageJournalSample(f.store, "run")).lines, [], "learning must not add to the published job bill");
+  await turn.ledger.flush(5000);
+  assert.equal(await f.customer(), 0);
+  assert.equal((await decision).cost_usd, 0, "a child journal cannot mirror the operator charge");
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0.02, metrics: { path: "agent" } });
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
+  const row = await f.operator();
+  assert.equal(row.spent, 10_000);
+  assert.deepEqual(row.pending, {});
+  assert.deepEqual(row.late, { [id]: { epoch: claim.epoch, turnId: "one", usd: 0.01, billable: false } });
+  await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding admission/);
+});
+
 for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a frozen decision ${when} stays on turn one as operator evidence`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000 });
   const { store } = f;
@@ -853,6 +889,12 @@ for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`
     await store.runs.update(c, { state: "ended", costUsd: 0, metrics: { path: "agent" } }, { take });
     assert.equal((await store.runs.get("run")).state, "ended");
   };
+  if (when === "after next end") {
+    const journal = store.journal(claim);
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    await appendJobEnd(journal);
+    assert.deepEqual(Object.values((await f.operator()).pending).map(p => p.frozen?.turnId), ["one", "one"]);
+  }
   await finish(claim);
   const first = await store.runs.get("run");
   const sample = await usageJournalSample(store, "run", Date.parse("2100-01-01T00:00:00.000Z"));
@@ -877,6 +919,7 @@ for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`
     assert.deepEqual((await usageJournalSample(store, "run")).lines, []);
   }
   await current(0.01, true);
+  if (when === "after next end") await appendJobEnd(store.journal(next));
   await finish(next);
   if (when === "after next end") await settle(0.01, true);
   await settle(0.01, true);
