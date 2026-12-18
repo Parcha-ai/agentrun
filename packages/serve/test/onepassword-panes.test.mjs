@@ -726,6 +726,64 @@ test("the owner's grants: saved and read whole through the API, 422 in words for
   assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
 });
 
+test("an opted-in pane distinguishes an unavailable connection from a missing named mask", async (t) => {
+  const lease = new VaultLease({ env: {}, store: { sealedKeys: { get: async () => undefined } } });
+  const { secrets, rows } = await paneKeys(t, [], [], { tokenInBox: new AbortController().signal, lease: () => lease });
+  assert.deepEqual(await secrets.prime(), { held: [], unread: ["OP_SERVICE_ACCOUNT_TOKEN"] });
+  rows.set(SECRET_GRANTS_KEY, { grants: [GRANTS[0]] });
+  assert.deepEqual(await secrets.prime(), { held: [], unread: ["GH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"], missingGrants: true });
+});
+
+test("an opted-in pane masks a saved key on its first line while the connection lookup is stalled", async (t) => {
+  const { lineMask } = await import("../dist/onepassword/screen-mask.js");
+  const pending = Promise.withResolvers();
+  const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
+    tokenInBox: new AbortController().signal, lease: () => lease,
+  });
+  const lease = new VaultLease({ env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const lookup = t.mock.method(lease, "paneToken", () => pending.promise);
+  const priming = secrets.prime();
+  await new Promise(setImmediate);
+  assert.equal(lookup.mock.callCount(), 1);
+  const line = lineMask(secrets.shown)(JSON.stringify({ text: fx.values.github }));
+  assert.equal(JSON.parse(line).text, "*".repeat(fx.values.github.length));
+  assert.ok(carried.includes(fx.values.github) && !carried.includes(fx.token));
+  pending.resolve({ value: fx.token });
+  assert.deepEqual((await priming).unread, []);
+  assert.ok(carried.includes(fx.token));
+  assert.deepEqual(audit, []);
+});
+
+test("an opted-in pane masks a saved key on its first line when the connection and grants each take six seconds", async (t) => {
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  const { lineMask } = await import("../dist/onepassword/screen-mask.js");
+  const delay = () => new Promise((resolve) => setTimeout(resolve, 6_000));
+  const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
+    tokenInBox: new AbortController().signal, lease: () => lease,
+    settings: { async get() { await delay(); return { grants: GRANTS }; } },
+  });
+  const sealKey = randomBytes(32);
+  let row, reads = 0;
+  const store = { sealedKeys: {
+    put: async (_name, value) => { row = value; },
+    async get() { if (++reads === 1) await delay(); return row; },
+  } };
+  await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+  const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const priming = secrets.prime();
+  t.mock.timers.tick(6_000);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(4_000);
+  await new Promise(setImmediate);
+  // The first line can show what an earlier claim saved, before a command asks for any key.
+  const line = lineMask(secrets.shown)(JSON.stringify({ text: fx.values.github }));
+  assert.equal(JSON.parse(line).text, "*".repeat(fx.values.github.length));
+  assert.ok(carried.includes(fx.values.github) && carried.includes(fx.token));
+  assert.deepEqual((await priming).unread, []);
+  assert.deepEqual(audit, []);
+});
+
 test("a new claim cuts every value granted to the agent from the start: a key an earlier claim's command saved in the workspace is masked on a plain read, given to no command that does not ask, and on no timeline", async (t) => {
   const grants = [...GRANTS, { agent: "triage", name: "BROKEN", reference: "op://Panes/No Such Item/password" }];
   const { fx, secrets, carried, audit } = await paneKeys(t, grants);

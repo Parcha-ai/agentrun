@@ -13,6 +13,9 @@ import { type EndData } from "./runner/journal-kinds.js";
 import type { FailureCause } from "./runner/failure-cause.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 
+/** An opted-in pane refused before its CLI started can be tried again. */
+export const PANE_PRIME_FAILED = "1Password could not finish reading the pane's keys. Try again.";
+
 /** Whether `summary` ends a run because its computer could not be started: its provider at capacity, not reached past
  *  its launch's tries, rate-limiting its start past the waits, or refusing it for any other reason (computer-capacity.ts).
  *  Never a computer this server can't offer (computer-unoffered.ts) nor one lost past its recreates (computer-lost.ts),
@@ -36,6 +39,7 @@ export const computerStartRefused = (summary: string | null): boolean =>
  *  and `status` 429, or that its provider would not
  *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
 export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?: FailureCause): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
+  if (kept === "refused" && summary === PANE_PRIME_FAILED) return { code: "run_failed", message: summary, retryable: true };
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
   const free = freeCeilingMessage(summary);

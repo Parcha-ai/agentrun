@@ -60,8 +60,9 @@ export interface PaneSecrets {
    *  start: a command of an earlier claim or run may have saved one in the agent's workspace, which outlives both, where
    *  a plain read would show it. With `seesOtherAgents`, every grant's value, whichever agent's. Each is carried into the run's redactor and cut from the pane's views; none is given to
    *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
-   *  rejects: what it could not read is named in `unread`. */
-  prime(): Promise<{ held: string[]; unread: string[] }>;
+   *  rejects: what it could not read is named in `unread`. A missing connection alone refuses commands. Missing
+   *  named masks also prevent an opted-in pane from starting. */
+  prime(): Promise<{ held: string[]; unread: string[]; missingGrants?: boolean }>;
 }
 
 export type PaneSecretsDeps = {
@@ -132,17 +133,15 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     ...(tokenInBox ? { tokenInBox } : {}),
     shown: () => [...new Set([...given, ...held])],
     async prime() {
-      try {
-        const token = tokenInBox && await connection(deps.lease());
+      const heldNames: string[] = [];
+      const unread: string[] = [];
+      const primeNamed = async () => {
         const grants = await readGrants(deps.settings);
         const own = grantedTo(grants, deps.agentId);
         // Seeing other agents' workspaces, every other grant too (another agent's, or one this agent's own grant of the
         // name shadows), under `NAME (agent <id>)`: two grants of one name are both read, and this agent's keep their names.
         const others = new Map<string, string>();
         if (deps.seesOtherAgents) for (const grant of grants) if (own.get(grant.name) !== grant.reference) others.set(`${grant.name} (agent ${grant.agent})`, grant.reference);
-        const heldNames: string[] = [];
-        const unread: string[] = [];
-        if (token) ("value" in token ? heldNames : unread).push(TOKEN_ENV);
         // This agent's own first, carried as soon as they are read: another agent's slow read never holds them back past
         // the pane's start (pane-loop.ts PRIME_MS).
         for (const slots of [own, others]) {
@@ -152,10 +151,16 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
           heldNames.push(...Object.keys(got.values));
           unread.push(...Object.keys(got.refused));
         }
-        return { held: heldNames.sort(), unread: unread.sort() };
-      } catch {
-        return { held: [], unread: ["(the grants could not be read)"] };
-      }
+      };
+      // Both reads share one startup deadline. Each carries its values as they arrive.
+      const primeConnection = async () => tokenInBox && connection(deps.lease());
+      const [, token] = await Promise.all([
+        primeNamed().catch(() => unread.push("(the grants could not be read)")),
+        primeConnection().catch(() => undefined),
+      ]);
+      const missingGrants = unread.length > 0;
+      if (tokenInBox) (token && "value" in token ? heldNames : unread).push(TOKEN_ENV);
+      return { held: heldNames.sort(), unread: unread.sort(), ...(tokenInBox && missingGrants ? { missingGrants } : {}) };
     },
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
