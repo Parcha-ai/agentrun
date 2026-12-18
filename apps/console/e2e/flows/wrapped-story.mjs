@@ -120,12 +120,12 @@ export default {
     await page.getByRole("radiogroup", { name: "Card format" }).waitFor();
     await page.getByText("Square", { exact: true }).click();
     await page.getByRole("switch", { name: "Active days" }).click();
-    await page.locator('canvas[aria-label*="share"]').waitFor();
+    await page.locator('canvas[aria-label*="share"]:visible').waitFor();
     check(await page.getByText("Every agent has a file. Open yours.").isVisible(), "the share line is missing");
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the share step overflows a phone");
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    check(await page.locator('canvas[aria-label*="share"]').isVisible(), "the share preview is not visible on desktop");
+    check(await page.locator('canvas[aria-label*="share"]:visible').isVisible(), "the share preview is not visible on desktop");
     check(laterApiRequests.length === 0, `story controls made API requests: ${laterApiRequests.join(", ")}`);
     const privacy = await page.evaluate(() => ({
       url: location.href,
