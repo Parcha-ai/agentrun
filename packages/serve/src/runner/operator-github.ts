@@ -25,6 +25,7 @@
 // beside it, else the server's relay through the store), and a run's own process asks its runner for it (held.ts
 // githubToken), holding each token in its own redactor too. A shell under a bash policy is handed none (run-tools.ts):
 // the read-only policy turns git's transports off (protocol.allow never), and a stricter policy is never loosened.
+import { bashPolicyOf } from "../bash-read-only.js";
 import { GITHUB_API } from "../github.js";
 import { githubTokenOf } from "../learning-judge.js";
 import { MIN_SECRET } from "../redact/secrets.js";
@@ -32,6 +33,12 @@ import { held } from "./held.js";
 
 /** The one value RunCreate's `github` takes: the run's GitHub token comes from its operator's launch hook. */
 export const GITHUB_OPERATOR = "operator";
+
+/** Whether a pane's commands are handed the run's operator token: the run was launched with `github: "operator"` and its
+ *  revision's tool settings set no bash policy (as run-tools.ts hands a shell under one none). Every pane CLI's commands
+ *  go by it: pi's and Claude Code's through the tool bridge (pane-bridge.ts), Codex's through its exec-server relay and a
+ *  person's `!command` (onepassword/codex-secrets.ts). */
+export const paneGetsOperatorToken = (github: string | undefined, toolSettings: unknown): boolean => github === GITHUB_OPERATOR && bashPolicyOf(toolSettings) === undefined;
 
 /** A command is handed a token with at least this long to go: one with less is asked for again first. */
 export const RENEW_UNDER_MS = 30 * 60_000;
