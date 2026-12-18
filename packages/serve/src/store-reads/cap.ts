@@ -178,7 +178,8 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     if (state === "running") {
       model = bookedSpend(withoutOpenRequests(raw, await liveCut(store, runId, context, raw, "whole")), "model");
       // Parallel's own charges already join tools by receipt id.
-      decisions = bookedSpend(raw, "decisions").known - parallelKnown;
+      const decisionMicros = Math.round(bookedSpend(raw, "decisions").known * 1e6);
+      decisions = Math.max(0, decisionMicros - Math.round(parallelKnown * 1e6)) / 1e6;
     } else if (state !== "idle") return figures;
   }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
