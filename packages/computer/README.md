@@ -2523,6 +2523,9 @@ A check neither starts nor reserves a machine.
   count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
   and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
   totals do not determine sandbox availability. This check does not measure remaining quota.
+  The capacity and organization reads provide no hourly price. Each row explains that in
+  `billing` and omits `usd_per_hour`. GPU starts have a three-minute default window.
+  CPU starts keep their existing window.
 * [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
   regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
   is two shared CPUs. A sized request checks the smallest supported shape that fits.

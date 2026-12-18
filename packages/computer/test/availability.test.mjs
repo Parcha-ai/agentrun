@@ -92,6 +92,8 @@ test("a Lambda start consumes a matching fresh private choice, never a stale or 
 	}
 });
 
+// GpuCapacityResponse and GpuCapacity from @daytonaio/api-client 0.242.0,
+// plus the per-size breakdown returned by the capacity endpoint.
 function capacity(gpuType, ...availableSandboxes) {
 	return { gpuType, availableOnDemand: 8, availableSpot: 16, availableSandboxes };
 }
@@ -106,12 +108,14 @@ test("Daytona lists each on-demand sandbox size in earth and starts only its exa
 	const fetch = reply("https://app.daytona.io/api/organizations/own/gpu-capacity", data);
 	const provider = daytona({ apiKey, organizationId: "own", fetch, connect: "exec" });
 	const rows = await provider.available({ ...ctx, organizationId: "other" });
-	const row = (type, count) => ({ type, gpu: { type, count }, arch: "amd64", observed_at: stamp, regions_with_capacity: ["earth"] });
+	const row = (type, count) => ({ type, gpu: { type, count }, arch: "amd64", observed_at: stamp, regions_with_capacity: ["earth"], billing: "Daytona reports capacity without an hourly price." });
 	assert.deepEqual(rows, [row("H100", 2), row("H200", 1), row("H200", 4), row("B200", 8)].map((r) => ({ ...r, startable: false })));
 	data.capacity = [capacity("H100", box(1, 0))];
 	assert.deepEqual(await provider.available(ctx), []);
 	data.capacity[0].availableSandboxes[0].onDemand = 1;
-	assert.deepEqual(await provider.available(ctx), [row("H100", 1)]);
+	const [startable] = await provider.available(ctx);
+	assert.deepEqual(startable, row("H100", 1));
+	assert.equal(Object.hasOwn(startable, "usd_per_hour"), false);
 	const dial = daytona({ apiKey, organizationId: "own", fetch, connect: "dial" });
 	assert.deepEqual(await dial.available(ctx), [{ ...row("H100", 1), startable: false }]);
 });
