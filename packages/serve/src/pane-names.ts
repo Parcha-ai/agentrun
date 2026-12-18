@@ -1,7 +1,9 @@
 // EXPERIMENTAL (attach-clis.ts, runner/pane-loop.ts): an agent's panes by name. A start's `pane_name` joins that live pane
 // or makes it (Runs.create `pane`); a start with none joins the agent's newest live pane, else makes `main`. How many of an
-// agent's panes may be live at once is the operator's (AGENTRUN_PANES_PER_AGENT, 1 when unset), held at 1 until each pane
-// mounts a folder of its own (NAMED_PANE_FOLDERS).
+// agent's panes may be live at once is the operator's (AGENTRUN_PANES_PER_AGENT, 1 when unset). Set above 1 (or to no
+// maximum), each pane mounts a folder of its own name (paneFoldersOn: wt/<agent>/<name>, main the agent's workspace), which
+// outlives the pane: DELETE /agents/{agent_id}/panes/{name} removes it once the pane has ended. Unset or 1, every pane
+// mounts the agent's one workspace folder, as before names had folders.
 import type { InputIssue } from "./errors.js";
 import { PANE_MAIN } from "./store/store.js";
 
@@ -10,14 +12,16 @@ export { PANE_MAIN };
 /** The operator's maximum of an agent's live panes: a whole number from 1, or 0 or `unlimited` for no maximum. Unset, 1. */
 export const PANES_PER_AGENT_ENV = "AGENTRUN_PANES_PER_AGENT";
 
-/** Whether this build mounts each pane on a folder of its own name. Off: every pane of an agent mounts the agent's one
- *  workspace folder (runner/pane-loop.ts, workspace/pane-folder.ts), held by one box at a time, so two live panes of one
- *  agent would fight over it and the second's box would be refused at its mount. While it is off the maximum is 1, whatever
- *  PANES_PER_AGENT_ENV says. The build that gives each name its own folder turns it on. */
-export const NAMED_PANE_FOLDERS: boolean = false;
+/** Whether each pane mounts a folder of its own name (paths.ts paneFolderKey): where the operator lets an agent have more
+ *  than one live pane (PANES_PER_AGENT_ENV above 1, or no maximum). Off (unset or 1), every pane of an agent mounts the
+ *  agent's one workspace folder (workspace/pane-folder.ts), held by one box at a time, as before panes had names. Read at a
+ *  pane's start and kept in its launch (`pane_folders`), so its runner mounts what its start chose. */
+export function paneFoldersOn(env: NodeJS.ProcessEnv): boolean {
+  return panesPerAgentOf(env) !== 1;
+}
 
 /** A pane's name: lowercase letters, digits and dashes, from 1 to 32, starting with a letter or a digit. It names a folder
- *  once panes have their own (NAMED_PANE_FOLDERS), so it is one path segment that any filesystem keeps as it is. */
+ *  where panes have their own (paneFoldersOn), so it is one path segment that any filesystem keeps as it is. */
 export const PANE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** `env`'s PANES_PER_AGENT_ENV as the operator set it: a whole number from 1, Infinity for no maximum (0 or `unlimited`),
@@ -32,12 +36,22 @@ export function panesPerAgentOf(env: NodeJS.ProcessEnv): number {
 
 /** The maximum a start holds an agent's live panes to: the operator's (panesPerAgentOf) where each pane has its own folder
  *  (`namedFolders`), else 1. */
-export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = NAMED_PANE_FOLDERS): number {
+export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = paneFoldersOn(env)): number {
   const max = panesPerAgentOf(env);
   return namedFolders ? max : Math.min(max, 1);
 }
 
-/** A run create body's `pane_name`, each issue: only beside `pane`, and a name PANE_NAME takes. */
+/** Names no new pane takes: the disk's helpers read a folder named `work` as a run's folder, with its spill folder
+ *  (`exec-out`) and its sync.json beside it named for that (archil.ts spillFolderOf, syncMetaOf), so a pane of either name
+ *  would share them with the other. A pane an earlier build made in one keeps working, and is deleted as any other. */
+export const RESERVED_PANE_NAMES: readonly string[] = ["work", "exec-out"];
+
+/** The refusal of a start that would make a pane named one of RESERVED_PANE_NAMES. */
+export const reservedPaneName = (name: string): InputIssue => ({ field: "pane_name", reason: "not_allowed", message: `pane_name ${JSON.stringify(name)} is reserved for a new pane: the server names its own folders ${RESERVED_PANE_NAMES.join(" and ")}`, fix: "Choose another name." });
+
+/** A run create body's `pane_name`, each issue: only beside `pane`, and a name PANE_NAME takes. One of
+ *  RESERVED_PANE_NAMES is refused only where it would make a pane (runs-over-store.ts startRun): a start that joins its
+ *  live pane takes it. */
 export function paneNameIssues(body: Record<string, unknown>): InputIssue[] {
   if (body.pane_name === undefined) return [];
   if (body.pane === undefined) return [{ field: "pane_name", reason: "not_an_option", message: "pane_name names a pane: it is sent with pane", fix: "Send pane, or remove pane_name." }];

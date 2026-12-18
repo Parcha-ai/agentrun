@@ -2128,6 +2128,8 @@ export type DeleteAgentArchilResponse = {
   } | null;
 };
 
+/** EXPERIMENTAL: delete a named pane's folder (DELETE /agents/{agent_id}/panes/{name}). */
+
 /** Disconnect future native jobs while retaining source configuration and history (POST /agents/{agent_id}/native/disconnect). */
 export type DisconnectNativeResponse = {
   native: {
@@ -9754,6 +9756,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   createAgent: {"method":"POST","path":"/agents","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteAgent: {"method":"DELETE","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   deleteAgentArchil: {"method":"DELETE","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteAgentPane: {"method":"DELETE","path":"/agents/{agent_id}/panes/{name}","pathParams":["agent_id","name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   disconnectNative: {"method":"POST","path":"/agents/{agent_id}/native/disconnect","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   discoverNative: {"method":"POST","path":"/native/discover","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   forgetSignIn: {"method":"DELETE","path":"/agents/{agent_id}/sign-ins/{key}","pathParams":["agent_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10025,6 +10028,8 @@ export function resources(call: Call) {
       deleteAgent: (agentId: string, options?: RequestOptions): Promise<void> => call("deleteAgent", [agentId], undefined, undefined, options),
       /** Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil). */
       deleteAgentArchil: (agentId: string, options?: RequestOptions): Promise<DeleteAgentArchilResponse> => call("deleteAgentArchil", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: delete a named pane's folder (DELETE /agents/{agent_id}/panes/{name}). */
+      deletePane: (agentId: string, name: string, options?: RequestOptions): Promise<void> => call("deleteAgentPane", [agentId, name], undefined, undefined, options),
       /** Disconnect future native jobs while retaining source configuration and history (POST /agents/{agent_id}/native/disconnect). */
       disconnectNative: (agentId: string, options?: RequestOptions): Promise<DisconnectNativeResponse> => call("disconnectNative", [agentId], undefined, undefined, options),
       /** Discover existing native projects on this source machine without running a model (POST /native/discover). */

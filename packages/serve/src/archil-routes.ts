@@ -43,7 +43,7 @@ import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { deleteDisk, getDisk, listOneDisk } from "./workspace/archil-disks.js";
 import { archilWorkspace, spillFolderOf } from "./workspace/archil.js";
-import { agentDirName } from "./workspace/paths.js";
+import { agentDirName, paneFoldersKey } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
@@ -459,7 +459,23 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
+  /** EXPERIMENTAL (pane-folders.ts): agent `agentId`'s folder of named pane folders, wt/<agent>, on the disk its panes
+   *  work on (pane-folder.ts paneDiskOf): its workspace's, made and available, else its own. Undefined in Mode 1 (they are
+   *  this machine's), null when the agent has no disk yet (so no pane of it ever made a folder). */
+  async function paneFolders(agentId: string): Promise<Workspace | null | undefined> {
+    const settings = await loadArchilSettings(store, env);
+    if (settings === undefined) return undefined;
+    const placement = archilPlacementEnabled(env);
+    const shared = await workspaceDiskOf(store, (await store.agents.workspace(agentId)) ?? null, settings.region, placement);
+    const disk = shared && !shared.pending ? shared : await agentDiskOf(store, agentId, settings.region, placement);
+    if (disk === undefined) return null;
+    const account = await accountFor(settings, disk.region, "The pane folders' Archil disk can't be reached");
+    const files = (options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: disk.region, s3BaseUrl: account.s3Url, key: account.control.key });
+    // A hold another client has on a path (a pane's mount) is waited on this long, as a run folder's removal waits.
+    return archilWorkspace(files, paneFoldersKey(agentId), { region: disk.region, queueMs: 5_000 });
+  }
+
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles, paneFolders };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;

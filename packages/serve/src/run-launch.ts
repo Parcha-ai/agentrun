@@ -219,6 +219,10 @@ export interface RunLaunch {
   /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
    *  store names it, Runs.create `pane`). Kept as `pane_name`. */
   readonly paneName?: string;
+  /** EXPERIMENTAL (pane-names.ts paneFoldersOn): its start gave each pane name a folder of its own, so its runner mounts
+   *  its name's (paths.ts paneFolderKey, the name the store gave it: Runs.paneNameOf). Absent: the agent's one workspace
+   *  folder, as every pane before. Kept as `pane_folders`. */
+  readonly paneFolders?: true;
   /** The pane's extra MCP servers as pinned at start. Credentials stay in the launch seal. */
   readonly paneMcpPin?: McpPin;
   /** The region the pane's computer check used when the launch disk does not record it. */
@@ -399,6 +403,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
     ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
+    ...(launch.pane && launch.paneFolders ? { pane_folders: true } : {}),
     ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
     ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
@@ -530,6 +535,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
     ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
+    ...(pane && stored.pane_folders === true ? { paneFolders: true as const } : {}),
     ...(paneMcpPin ? { paneMcpPin } : {}),
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };

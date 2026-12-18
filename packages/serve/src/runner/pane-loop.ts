@@ -35,6 +35,7 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { claimedPaneFolder } from "../pane-folders.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
@@ -557,11 +558,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
                 : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
               : undefined;
-            // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
-            // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
+            // The agent's workspace, not the run's folder, so its work (its repository's checkout) outlives each run. Where its
+            // start gave each pane name a folder of its own (pane-names.ts paneFoldersOn, launch `pane_folders`), its name's:
+            // wt/<agent>/<name>, main the agent's workspace (paths.ts paneFolderKey), found again by the next pane of the name.
+            // Else every pane of the agent mounts the one folder, and one is live at once (the start's rule, Runs.create `pane`).
+            const paneName = launch.paneFolders ? await host.store.runs.paneNameOf(claim.runId) : undefined;
+            const paneFolder = { folder: "agent" as const, ...(paneName !== undefined ? { pane: paneName } : {}) };
             const ws = archil === undefined
-              ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
+              ? await openRunWorkspace({ mode: 1, ...paneFolder, agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
+              : await openRunWorkspace({ mode: 2, ...paneFolder, ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
             // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
             const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });
@@ -658,6 +663,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const borrowFrom = cloning ? await mirrored : undefined;
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
+              ...(launch.paneFolders ? { ownCheckout: true } : {}),
               ...(borrowFrom !== undefined ? { mirror: borrowFrom } : {}),
               signal: held.signal,
               ...(mode === 2 && noExec
@@ -674,6 +680,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
+            if (paneName !== undefined && paneName !== "main") await claimedPaneFolder(ws.workspace, host.store.settings, run.agentId, paneName).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its folder's markers were not tidied: ${(error as Error)?.message ?? error}`));
             // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's

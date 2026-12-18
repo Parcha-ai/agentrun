@@ -42,6 +42,7 @@
         "GET /runs/{run_id}/graph",
         "GET /runs/{run_id}/trace",
         "GET /agents/{agent_id}/panes",
+        "DELETE /agents/{agent_id}/panes/{name}",
         "GET /rollouts",
         "GET /runs/{run_id}/rollouts",
         "GET /runs/{run_id}/usage/live",
@@ -686,6 +687,8 @@
         "ErrorCode.too_many_scripts",
         "ErrorCode.script_call_unasked",
         "ErrorCode.pane_limit",
+        "ErrorCode.pane_not_deletable",
+        "ErrorCode.pane_not_found",
         "RunErrorCode.computer_unavailable",
         "RunErrorCode.runner_refused",
         "RunErrorCode.harness_not_allowed",
@@ -6932,7 +6935,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: the agent's panes that have not ended",
-        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
+        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Where `max_panes` is 1 every pane mounts the agent's one workspace folder; above 1 (or null) each pane started since mounts a folder of its own name, `wt/<agent>/<name>` (`main` the agent's workspace), kept after the pane ends until DELETE /agents/{agent_id}/panes/{name} removes it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -7019,6 +7022,65 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/agents/{agent_id}/panes/{name}": {
+      "delete": {
+        "x-agentrun-serve": "panes/2",
+        "operationId": "deleteAgentPane",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: delete a named pane's folder",
+        "description": "On a server that gives each pane name a folder of its own (`AGENTRUN_PANES_PER_AGENT` above 1, or no maximum), a pane other than `main` works in `wt/<agent>/<name>` on its workspace's disk (under the server's data directory in Mode 1), which outlives the pane: a start of the name later finds its checkout and branch. This removes that folder, with its exec spill folder and its `sync.json` (the modes and links a synced sandbox recorded) beside it, and the name's record, so the next start of the name begins in a fresh checkout; while the folder is being removed a start of the name is `409 agent_not_runnable`, retryable. A pane whose start names its own Archil disk (`archil_disk`) keeps the agent's one folder there. Refused `409 pane_not_deletable` while the pane is live (`details.reason` `live`) or stopping (`stopping`, retryable: until it has ended and its sandbox, which mounts the folder, is let go; also when a pane of the name started while this delete ran, or another delete is removing the folder, `details.run_id` then naming the run whose folder it is), each with `details.run_id`, and for `main` (`main`: its folder is the agent's own workspace); nothing is removed. `404 pane_not_found` for a name with neither a pane nor a folder, and on a server whose panes all share the agent's one folder (an unknown agent is `404 not_found`). A pane an earlier build named `work` keeps its spill folder where a pane named `exec-out` has its folder: deleting either is refused (`live`, retryable, naming the other's run) while the other has not ended or its sandbox is not let go, and never removes the other's folder. Each path is renamed beside itself (`<path>.removing-<token>`, a folder first marked with a `.removing-<token>` file, a pane's `sync.json` naming its run) and only that is removed, so a delete that stalls past its hold removes nothing of a pane started since and never puts a deleted pane's files back where a later pane of the name works; a later pane's folder it renamed is put back within moments; on an Archil disk the rename runs in the disk's exec, so where the disk's region has none the delete is `424` before it takes anything, the name left as it was. A removal that fails before it renamed anything puts the name back as it was (an ended pane kept as long as before). A delete asked again after one was cut short finishes what that one left (each tombstone of the name whose delete no longer holds it, a folder only with its marker, a `sync.json` only when the run it names is no pane now) before it lets the name go. It acts on the disk the agent's panes work on now (its workspace's, else its own): a pane whose folder is on a disk the agent no longer uses is forgotten without removing that folder.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentId"
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The pane's name (`pane_name` at its start).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The folder and the name's record are removed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "424": {
+            "description": "`upstream_failed`: the disk could not be read (the agent's folder of pane folders a link, which is never followed, included) or did not remove the folder (on an Archil disk, one whose region runs no exec; or another remover took the name over). Where the name's record is gone by then, delete it again to remove what is left.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         },
         "x-agentrun-audience": "customer"
@@ -62274,6 +62336,27 @@
                   }
                 }
               },
+              "pane_not_deletable": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "live",
+                      "stopping",
+                      "main"
+                    ],
+                    "description": "`live`: the pane works in the folder; `stopping`: it has not ended yet, or it has and its sandbox, which mounts the folder, is still being let go (retryable); `main`: its folder is the agent's own workspace."
+                  },
+                  "run_id": {
+                    "type": "string",
+                    "description": "The pane's run, for `live` and `stopping`."
+                  }
+                }
+              },
               "external_body_conflict": {
                 "type": "object",
                 "additionalProperties": false,
@@ -63050,7 +63133,9 @@
           "script_jail_off",
           "too_many_scripts",
           "script_call_unasked",
-          "pane_limit"
+          "pane_limit",
+          "pane_not_deletable",
+          "pane_not_found"
         ],
         "x-agentrun-serve": "harnesses/1"
       },
@@ -68741,7 +68826,7 @@
           "pane_name": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
+            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A new pane takes neither `work` nor `exec-out`, which the server names its own folders (422 `not_allowed`, nothing made); a live pane an earlier build named so, not asked to stop, is still joined. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A pane whose start names its own `archil_disk` has no folder of its own there (it mounts the agent's, as `main` does), and neither has a pane started while the agent had one live pane at most, so a start of a new name, or of `main`, that would mount the agent's folder where another live pane of the agent mounts it (the same disk, or either naming none) is 409 `pane_limit` too, `details.max_panes` 1 and `details.panes` naming that pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
             "x-agentrun-serve": "panes/1"
           },
           "mcp_grants": {
@@ -76156,7 +76241,7 @@
           "pane_name": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
+            "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A new pane takes neither `work` nor `exec-out`, which the server names its own folders (422 `not_allowed`, nothing made); a live pane an earlier build named so, not asked to stop, is still joined. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A pane whose start names its own `archil_disk` has no folder of its own there (it mounts the agent's, as `main` does), and neither has a pane started while the agent had one live pane at most, so a start of a new name, or of `main`, that would mount the agent's folder where another live pane of the agent mounts it (the same disk, or either naming none) is 409 `pane_limit` too, `details.max_panes` 1 and `details.panes` naming that pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way.",
             "x-agentrun-serve": "panes/1"
           }
         },

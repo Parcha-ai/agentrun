@@ -4,6 +4,7 @@ import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { paneNameIssues, panesPerAgentOf } from "./pane-names.js";
+import { deleteAgentPane, localPaneFolders, type PaneFoldersOf, removePaneFolders } from "./pane-folders.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService } from "./source-sync/service.js";
@@ -307,7 +308,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder } from "./workspace/paths.js";
+import { DISK_DIR, paneFoldersKey, recordingsFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
@@ -2377,6 +2378,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
   const stopUploadRetention = startUploadRetention(archilFiles, store, uploadRetention, log);
   if (stopUploadRetention) stops.unshift(stopUploadRetention);
+  // EXPERIMENTAL (pane-folders.ts): the folders of an agent's named panes, on its pane disk in Mode 2, else here.
+  const paneFolders: PaneFoldersOf = async (agentId) => {
+    const onDisk = await archil.paneFolders(agentId);
+    return onDisk === undefined ? localPaneFolders(data)(agentId) : onDisk ?? undefined;
+  };
   const documents = options.documents ?? process.env[DOCUMENTS_ENV];
   if (documents !== undefined && !(await stat(documents).then((info) => info.isDirectory(), () => false))) throw new Error(`the documents directory ${documents} is not a directory`);
   // The CLI harnesses, each installed on first use into the data's harnesses directory (harness-install.ts): one install
@@ -3372,6 +3378,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
+      // EXPERIMENTAL (pane-folders.ts): its named panes' folders, wt/<agent>, here or on the disk its panes worked on.
+      await removeHeld(join(data, DISK_DIR, paneFoldersKey(agentId)), AGAIN);
+      await notYetWith(async () => {
+        const onDisk = await archil.paneFolders(agentId);
+        if (onDisk) await removePaneFolders(onDisk).catch((error: unknown) => { throw new ApiError("upstream_failed", `Its pane folders could not be removed: ${String((error as Error)?.message ?? error).slice(0, 300)}`); });
+      }, ["unavailable", "upstream_failed"]);
       await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
     },
@@ -4546,6 +4558,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listAgentPanes":
         return await agentReads.listAgentPanes(res, id);
+      case "deleteAgentPane": {
+        await needAgent(id);
+        await deleteAgentPane({ store, env, folders: paneFolders }, id, decodeRouteParam(second!, found.name));
+        res.writeHead(204, { "cache-control": "no-store" });
+        return void res.end();
+      }
       case "setCurrent": {
         return await agentWrites.setCurrent(req, res, id);
       }

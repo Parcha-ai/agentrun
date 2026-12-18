@@ -15495,6 +15495,7 @@ OPERATIONS: dict[str, Operation] = {
     "createAgent": Operation(method="POST", path="/agents", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "deleteAgent": Operation(method="DELETE", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "deleteAgentPane": Operation(method="DELETE", path="/agents/{agent_id}/panes/{name}", path_params=("agent_id", "name"), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "forgetSignIn": Operation(method="DELETE", path="/agents/{agent_id}/sign-ins/{key}", path_params=("agent_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -15770,6 +15771,10 @@ class AgentsResource(Group):
     def delete_agent_archil(self, agent_id: str, *, timeout: float | None = None) -> DeleteAgentArchilResponse:
         """Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil)."""
         return self._call("deleteAgentArchil", (agent_id,), None, None, timeout=timeout)
+
+    def delete_pane(self, agent_id: str, name: str, *, timeout: float | None = None) -> None:
+        """EXPERIMENTAL: delete a named pane's folder (DELETE /agents/{agent_id}/panes/{name})."""
+        return self._call("deleteAgentPane", (agent_id, name), None, None, timeout=timeout)
 
     def disconnect_native(self, agent_id: str, *, timeout: float | None = None) -> DisconnectNativeResponse:
         """Disconnect future native jobs while retaining source configuration and history (POST /agents/{agent_id}/native/disconnect)."""

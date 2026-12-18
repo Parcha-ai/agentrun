@@ -2184,6 +2184,71 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// EXPERIMENTAL (pane-names.ts paneFoldersOn): where each pane name has a folder of its own (its start said so in its
+// launch, `pane_folders`), a pane mounts wt/<agent>/<name> (paths.ts paneFolderKey), its own checkout and branch, and the
+// folder outlives it: the next pane of the name finds its checkout and branch where it left them.
+test("named pane folders: two live panes of one agent mount wt/<agent>/<name> each, each its own checkout and branch; a restart of feat-x reopens its folder on its branch", { timeout: 180_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  const pull = pullRepo(gh, "acme/widgets");
+  const site = await gitHttp(t, gh);
+  const data = scratch(t, "pane-named");
+  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  t.after(() => store.close().catch(() => {}));
+  await store.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", repo: "acme/widgets", pane_folders: true };
+  const start = (runId, name) => store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1", pane: { name, max: 4 } }, { body: launch });
+  const folderOf = (name) => join(data, "disk", "wt", agentDirName("agent-1"), name);
+  const cloned = (name) => until(() => existsSync(join(folderOf(name), ".git", "HEAD")) && git(folderOf(name), "rev-parse", "HEAD") === pull.base, `${name}'s checkout cloned`);
+  const stopped = async (runId) => {
+    await sendCommand(store, runId, { kind: "stop" });
+    await until(async () => (await store.runs.get(runId)).state === "stopped", `${runId} stopped`);
+  };
+
+  await start("run-x", "feat-x");
+  const first = await paneRun(t, { started: { data, store, runId: "run-x" }, hosted: { githubWeb: site.url } });
+  await cloned("feat-x");
+  // The session's work on its own branch, in its own folder.
+  git(folderOf("feat-x"), "checkout", "-q", "-b", "feat-x");
+  writeFileSync(join(folderOf("feat-x"), "x.txt"), "x\n");
+  // A second name beside it, live at once, claimed by the same runner.
+  await start("run-y", "feat-y");
+  await cloned("feat-y");
+  await until(() => first.sandbox.made.workspaces.length === 2, `both panes made their sandbox: ${first.logged.join("\n")}`);
+  assert.deepEqual(first.sandbox.made.workspaces.slice().sort(), [folderOf("feat-x"), folderOf("feat-y")], "each pane mounts its name's folder");
+  assert.equal(git(folderOf("feat-y"), "symbolic-ref", "HEAD"), "refs/heads/main", "feat-y's checkout is its own, on main");
+  assert.equal(existsSync(join(folderOf("feat-y"), "x.txt")), false, "feat-y sees none of feat-x's work");
+  assert.equal(git(folderOf("feat-x"), "symbolic-ref", "HEAD"), "refs/heads/feat-x", "feat-x keeps its branch");
+  assert.equal(existsSync(join(data, "disk", "agents", agentDirName("agent-1"), "workspace", ".git")), false, "the agent's own workspace (main's) is not cloned into");
+  await stopped("run-x");
+  await stopped("run-y");
+  await first.runner.close();
+
+  // feat-x again: its folder found as it was left, nothing cloned, on its branch.
+  await start("run-x2", "feat-x");
+  const again = await paneRun(t, { started: { data, store, runId: "run-x2" }, hosted: { githubWeb: site.url } });
+  await until(() => again.logged.some((line) => line.includes("pane run-x2: no clone made")), `the restart found its checkout: ${again.logged.join("\n")}`);
+  await until(() => again.sandbox.made.workspaces.length === 1, "its sandbox made");
+  assert.deepEqual(again.sandbox.made.workspaces, [folderOf("feat-x")]);
+  assert.equal(git(folderOf("feat-x"), "symbolic-ref", "HEAD"), "refs/heads/feat-x");
+  assert.equal(readFileSync(join(folderOf("feat-x"), "x.txt"), "utf8"), "x\n");
+  await stopped("run-x2");
+});
+
+test("named pane folders off: a named pane whose start gave names no folders (no `pane_folders` in its launch) mounts the agent's one workspace, as every pane before", { timeout: 120_000 }, async (t) => {
+  const data = scratch(t, "pane-unnamed");
+  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  t.after(() => store.close().catch(() => {}));
+  await store.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
+  await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1", pane: { name: "feat-x" } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex" } });
+  const { sandbox, logged } = await paneRun(t, { started: { data, store, runId: RUN } });
+  await until(() => sandbox.made.workspaces.length === 1, `its sandbox made: ${logged.join("\n")}`);
+  assert.deepEqual(sandbox.made.workspaces, [join(data, "disk", "agents", agentDirName("agent-1"), "workspace")]);
+  assert.equal(existsSync(join(data, "disk", "wt")), false, "no named folder is made");
+  await sendCommand(store, RUN, { kind: "stop" });
+  await until(async () => (await store.runs.get(RUN)).state === "stopped", "the stop ends the pane");
+});
+
 test("a pane in a workspace started with github operator: its repository is cloned with the run's operator token on the server's side, push_branch and open_pull_request are offered, and Codex's own environment holds no GitHub credential", { timeout: 120_000 }, async (t) => {
   const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
   const { hookServer } = await import("./trigger-support.mjs");
