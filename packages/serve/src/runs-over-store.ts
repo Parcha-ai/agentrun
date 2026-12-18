@@ -50,7 +50,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneRemoving, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneRemoving, PaneStopping, PANE_MAIN, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -970,6 +970,31 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
+/** Whether pane `name` of `launch` mounts the agent's one folder: a pane with no folder of its own (pane-names.ts
+ *  paneFoldersOn off, or on a disk its start names), and main, whose folder is the agent's. */
+const mountsAgentFolder = (launch: Pick<RunLaunch, "paneFolders">, name: string): boolean => launch.paneFolders !== true || name === PANE_MAIN;
+
+/** EXPERIMENTAL: a named pane start that would mount the agent's one folder on its disk (no folder of its own on a disk
+ *  its start names, or main) while another live pane of the agent mounts that same folder on the same disk: refused
+ *  (409 pane_limit, naming that pane) before the start reserves or holds anything. The agent's maximum of live panes
+ *  counts folders of their own; two panes in one folder would meet at its mount's hold. Read under no lock, as livePanes
+ *  is: a start that races past it meets that hold at its claim. A start that joins a live pane (its name's, or with no
+ *  name the newest) mounts nothing new, and one with no disk named yet is none of these. */
+async function refuseSharedFolder(store: Store, agentId: string, launch: RunLaunch, paneMax: number): Promise<void> {
+  const name = launch.paneName;
+  const diskId = launch.archilDisk?.diskId;
+  if (!launch.pane || paneMax <= 1 || name === undefined || diskId === undefined || !mountsAgentFolder(launch, name)) return;
+  const holders: { name: string; runId: string }[] = [];
+  for (const live of await store.runs.livePanes(agentId)) {
+    if (live.name === name) continue;
+    const held = readLaunchBody((await store.runs.launch(live.runId).catch(() => undefined))?.body);
+    if (held?.archilDisk?.diskId === diskId && mountsAgentFolder(held, live.name)) holders.push(live);
+  }
+  const [first] = holders;
+  if (first === undefined) return;
+  throw new ApiError("pane_limit", `This agent's pane ${first.name} (run ${first.runId}) works in the agent's own folder on the Archil disk ${diskId}, and this pane would too: a pane whose start names its archil_disk has no folder of its own, as main has none, so one such pane is live on a disk at once. Join it with its pane_name, start this pane without archil_disk (it gets a folder of its own), or stop that one first (\`agentrun runs stop ${first.runId}\`).`, { details: { max_panes: 1, panes: holders.map((one) => ({ name: one.name, run_id: one.runId })) } });
+}
+
 export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
@@ -1005,6 +1030,10 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
+  // How many of the agent's panes may be live at once (pane-names.ts): the operator's, held at 1 while every pane mounts
+  // the agent's one folder, and at one a disk among the panes that mount the agent's folder there (refuseSharedFolder).
+  const paneMax = paneMaxOf(deps.planeEnv());
+  await refuseSharedFolder(store, entry.agent.id, launch, paneMax);
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1023,9 +1052,6 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     await reserved?.release();
     throw error;
   }
-  // How many of the agent's panes may be live at once (pane-names.ts): the operator's, held at 1 while every pane mounts
-  // the agent's one folder.
-  const paneMax = paneMaxOf(deps.planeEnv());
   try {
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
@@ -1533,7 +1559,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(pane && typeof body.pane_name === "string" ? { paneName: body.pane_name } : {}),
     // Where each pane name has a folder of its own (pane-names.ts), said in the launch: its runner mounts what this chose.
     // Not on a disk the start names itself (archil_disk, kind launch), where no delete or janitor reaches its folders: a
-    // pane there keeps the agent's one folder, as before.
+    // pane there keeps the agent's one folder, as before, and is live alone in it (startRun refuseSharedFolder).
     ...(pane && paneFoldersOn(deps.planeEnv()) && archilDisk?.kind !== "launch" ? { paneFolders: true as const } : {}),
   };
   return { launch, revision };

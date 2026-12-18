@@ -1,15 +1,18 @@
 // EXPERIMENTAL (pane-names.ts paneFoldersOn): the folders of an agent's named panes, wt/<agent>/<name> (paths.ts
 // paneFolderKey), on the disk its panes work on: under this machine's data directory in Mode 1, on its workspace's disk
 // (else its own) in Mode 2 (archil-routes.ts paneFolders). A folder outlives its pane, so the next pane of the name finds
-// its checkout and branch. It goes in two ways, never while a pane of its name has not ended:
-// - DELETE /agents/{agent_id}/panes/{name} (deleteAgentPane): 409 pane_not_deletable while that pane is live or stopping,
-//   and for main, whose folder is the agent's own workspace; else the folder and the store's row of the name go.
+// its checkout and branch. It goes in two ways, never while a pane of its name has not ended, nor while its sandbox (which
+// mounts the folder) is still being let go after its end:
+// - DELETE /agents/{agent_id}/panes/{name} (deleteAgentPane): 409 pane_not_deletable while that pane is live or stopping
+//   (its sandbox's release among it), and for main, whose folder is the agent's own workspace; else the folder and the
+//   store's row of the name go.
 // - the janitor (sweepPaneFolders, jobs/pane-folder-janitor.ts): a folder whose pane has ended, or that has none, and that
 //   neither its pane nor anything else changed for the days the operator keeps them (AGENTRUN_PANE_FOLDER_DAYS).
 // Both take the name in the store first (Runs.forgetPane, under the agent's pane lock, only once its run has ended): a
 // mark that refuses every start of the name while the folder and its exec spill folder beside it (archil.ts
 // spillFolderOf) are removed, so no pane mounts a folder under removal. The mark goes once both are (Runs.releasePane). A
 // removal cut short keeps it: the name's next DELETE, or the janitor's next sweep, finishes the removal.
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ApiError } from "./errors.js";
 import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn } from "./pane-names.js";
@@ -22,8 +25,13 @@ import { type Entry, isWorkspaceError, type Workspace } from "./workspace/worksp
 /** Agent `agentId`'s folder of named pane folders (wt/<agent>) as a Workspace; undefined where no disk holds it yet. */
 export type PaneFoldersOf = (agentId: string) => Promise<Workspace | undefined>;
 
-/** Mode 1's: under this machine's data directory, `<data>/disk/wt/<agent>`. */
-export const localPaneFolders = (data: string): PaneFoldersOf => async (agentId) => localWorkspace(join(data, DISK_DIR, paneFoldersKey(agentId)));
+/** Mode 1's: under this machine's data directory, `<data>/disk/wt/<agent>`; undefined while it is not there (no pane of
+ *  the agent has had a folder yet). Any other failure to read it (a folder it can't open, a disk's error) is thrown. */
+export const localPaneFolders = (data: string): PaneFoldersOf => async (agentId) => {
+  const root = join(data, DISK_DIR, paneFoldersKey(agentId));
+  const there = await lstat(root).then(() => true, (error: unknown) => ((error as NodeJS.ErrnoException)?.code === "ENOENT" ? false : Promise.reject(error)));
+  return there ? localWorkspace(root) : undefined;
+};
 
 const SPILL = ".exec-out";
 
@@ -55,14 +63,28 @@ function stillLive(name: string, pane: Pick<KeptPane, "runId" | "stopping">): Ap
     : new ApiError("pane_not_deletable", `The pane ${name} (run ${runId}) is live, working in its folder: stop it first (\`agentrun runs stop ${runId}\`), then delete it.`, { details: { reason: "live", run_id: runId } });
 }
 
+/** The refusal of pane `name`'s delete once its run has ended while a computer of it is not yet let go (stillHeld). */
+function stillReleasing(name: string, runId: string): ApiError {
+  return new ApiError("pane_not_deletable", `The pane ${name} (run ${runId}) has ended and its sandbox, which mounts its folder, is still being let go: delete it again in a moment.`, { retryable: true, details: { reason: "stopping", run_id: runId } });
+}
+
+/** Whether a computer run `runId` made is not let go yet: one whose delete its provider has not answered ok (store
+ *  computer_intervals, ended_at null). A pane's run ends before its sandbox's release does (runner/pane-loop.ts makeBox),
+ *  and that sandbox mounts the pane's folder until then. One whose delete failed stays open until the run's end sweep or
+ *  the computer janitor ends it. */
+async function stillHeld(store: PaneFolderDeps["store"], runId: string): Promise<boolean> {
+  return (await store.computerIntervals.forRun(runId)).some((one) => one.endedAt === null);
+}
+
 export interface PaneFolderDeps {
-  readonly store: { readonly runs: Pick<Store["runs"], "keptPanes" | "forgetPane" | "releasePane" | "removingPanes"> };
+  readonly store: { readonly runs: Pick<Store["runs"], "keptPanes" | "forgetPane" | "releasePane" | "removingPanes">; readonly computerIntervals: Pick<Store["computerIntervals"], "forRun"> };
   readonly folders: PaneFoldersOf;
 }
 
 /** DELETE /agents/{agent_id}/panes/{name}: pane `name`'s folder of agent `agentId` (already read) removed, with the store's
  *  row of the name, once no pane of it is live or stopping. 404 pane_not_found where names have no folders (`env`), and for
- *  a name with neither a row nor a folder; 409 for main and for a pane that has not ended; 424 when the disk can't be read
+ *  a name with neither a row nor a folder; 409 for main, for a pane that has not ended, and (retryable) for one whose
+ *  sandbox is still being let go (stillHeld); 424 when the disk can't be read
  *  or does not remove it (the name stays taken, refusing its starts, until a delete asked again finishes). */
 export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: NodeJS.ProcessEnv }, agentId: string, name: string): Promise<void> {
   if (!paneFoldersOn(deps.env)) throw new ApiError("pane_not_found", `This server gives pane names no folders of their own (${PANES_PER_AGENT_ENV} is 1): every pane works in the agent's one workspace, so there is no pane folder to delete.`);
@@ -71,11 +93,13 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   if (!PANE_NAME.test(name)) throw unknown();
   const kept = (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name);
   if (kept && !isFinalRunState(kept.state)) throw stillLive(name, kept);
+  if (kept && (await stillHeld(deps.store, kept.runId))) throw stillReleasing(name, kept.runId);
   const failed = (what: string) => (error: unknown): never => {
     throw new ApiError("upstream_failed", `The pane ${name}'s folder ${what}: ${String((error as Error)?.message ?? error).slice(0, 300)}. Delete it again to finish.`);
   };
-  const folders = await deps.folders(agentId);
-  // Only a folder the disk says is not there is absent: a disk that can't be read is 424, never a 404.
+  // Only a folder the disk says is not there is absent (no root of the agent's folders: none of them is): a disk that
+  // can't be read is 424, never a 404.
+  const folders = await deps.folders(agentId).catch(failed("could not be read"));
   const there = folders === undefined ? false : (await folders.stat(name).catch(failed("could not be read"))) !== undefined;
   const removing = (await deps.store.runs.removingPanes(agentId)).includes(name);
   if (kept === undefined && !there && !removing) throw unknown();
@@ -129,6 +153,8 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
       const pane = kept.get(name);
       // A pane of the name that has not ended (live, parked or stopping) works in it: never touched.
       if (pane !== undefined && !isFinalRunState(pane.state)) continue;
+      // Nor while a sandbox of its ended pane is still let go: it mounts the folder until then (stillHeld).
+      if (pane !== undefined && (await stillHeld(deps.store, pane.runId))) continue;
       if (!removing.has(name)) {
         // Its last use: its pane's end, and the latest change the disk tells of it, its checkout's git files among them (a
         // disk's file API lists a folder with no time). An age nothing tells (no pane's end, no time) is never old.

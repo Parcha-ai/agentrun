@@ -1133,6 +1133,43 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000aa"), entryOf(), { input: { content: "hi" }, archil_disk: named }));
 });
 
+// Named pane folders on (AGENTRUN_PANES_PER_AGENT above 1), a pane whose start names its own archil_disk gets no folder of
+// its own (pane_folders): it mounts the agent's one folder on that disk, which one box holds at a time. A second such start
+// on the same disk is refused at admission, nothing reserved or held; another disk, or the same once the first has ended,
+// is admitted.
+test("named pane folders on: a second named pane on the same explicit archil_disk is refused (409 pane_limit) before any reservation or hold; another disk, or the same disk once the first has ended, starts", async () => {
+  const store = await freshStore();
+  const held = [];
+  let next = 0;
+  const deps = startDeps({
+    planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "2" }),
+    pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }),
+    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
+    paneDiskOf: async () => undefined,
+    readyFiles: async (ids) => ids,
+    files: { hold: async (runId) => void held.push(runId), release: async () => {} },
+    callerRunId: true,
+    newRunId: () => `run-p${++next}`,
+  });
+  const start = (name, disk) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name, archil_disk: { disk_id: disk }, file_ids: ["file-1"] });
+  const first = await start("feat-a", "dsk-00000000000000d1");
+  assert.equal((await store.runs.launch(first.id)).body.pane_folders, undefined, "a pane on a disk its start names keeps the agent's one folder");
+  await assert.rejects(start("feat-b", "dsk-00000000000000d1"), (e) => e.code === "pane_limit" && e.status === 409
+    && JSON.stringify(e.extra.details) === JSON.stringify({ max_panes: 1, panes: [{ name: "feat-a", run_id: first.id }] })
+    && /dsk-00000000000000d1/.test(e.message) && /archil_disk/.test(e.message));
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [first.id], "no run made");
+  assert.deepEqual(held, [first.id], "the refused start held no files");
+  assert.equal(await store.settings.get("run.id_reserved.run-p2"), undefined, "nor reserved its run id");
+  // Another disk: its own agent folder there, admitted (two live panes, the maximum).
+  const other = await start("feat-c", "dsk-00000000000000d2");
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name).sort(), ["feat-a", "feat-c"]);
+  // The first pane ended: the disk's agent folder is free, and a start of a new name on it is admitted.
+  const claim = await store.claim(first.id, "runner-a");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  const again = await start("feat-b", "dsk-00000000000000d1");
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => [one.name, one.runId]).sort(), [["feat-b", again.id], ["feat-c", other.id]]);
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });
