@@ -12,7 +12,7 @@ async function setup(t) {
   const { api, baseUrl, board } = await pairedBoard(t);
   async function start(source, content) {
     const target = { kind: "start_run", agent_id: "responder", input: { content }, max_cost_usd: 0.5 };
-    const res = await api("POST", "/triggers", { name: "Device reaction", source, target });
+    const res = await api("POST", "/triggers", { name: content, source, target });
     assert.equal(res.status, 201, res.body.error?.message);
     return res.body;
   }
@@ -64,17 +64,18 @@ test("one signed mail notification makes one dance with the mail cue, even on re
 
 test("one paired double clap makes one dance and only on the subscribed computer", { timeout: 120_000 }, async (t) => {
   const { api, start, check, board } = await setup(t);
-  const { id } = await start({ kind: "device", event: "board.double_clap", computer: board.computer }, "Dance once.");
+  const source = { kind: "device", event: "board.double_clap", computer: board.computer };
+  const { id } = await start(source, "Dance once.");
   const event = { id: "ab".repeat(16), gap_ms: 450, peak: 2000 };
   board.arm();
   const result = await board.doubleClap(event);
   assert.equal(result.status, 202);
   assert.equal(result.body.firings.length, 1);
   await check(id, "clap", 2);
+  const later = await start(source, "Dance on the next clap.");
   board.arm();
-  const replay = await board.doubleClap(event);
-  assert.equal(replay.status, 202);
-  assert.deepEqual(replay.body.firings, result.body.firings);
+  await assert.rejects(board.doubleClap(event), /already used/i);
+  assert.deepEqual(await firings(api, later.id, 0), []);
   assert.equal((await firings(api, id, 1)).length, 1);
   assert.equal((await api("GET", "/agents/responder/runs")).body.runs.length, 1);
 });

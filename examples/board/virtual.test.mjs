@@ -72,7 +72,7 @@ async function endpoints(t, onEvent) {
     for (const socket of ws.clients) socket.terminate();
     ws.close();
   });
-  return { server, ws, computer, token, hello };
+  return { server, ws, computer, token, hello, http };
 }
 
 async function paired(t, onEvent) {
@@ -171,13 +171,17 @@ test("only pair on loopback and never forward the code through a redirect", asyn
   assert.equal(tries, 1);
 });
 
-test("the CLI reads a one-time code from stdin and prints only the virtual computer selection", { timeout: 5000 }, async (t) => {
-  const { server, ws, computer, token } = await endpoints(t);
-  ws.on("connection", (socket) => {
+test("the CLI pairs once, prints one selection and reattaches on each runner handoff", { timeout: 5000 }, async (t) => {
+  const { server, ws, computer, token, http } = await endpoints(t);
+  let pairs = 0, sockets = 0;
+  http.on("request", () => pairs++);
+  ws.on("connection", (socket, req) => {
+    assert.equal(req.headers.authorization, `Bearer ${token}`);
+    sockets++;
     socket.send(JSON.stringify({ jsonrpc: "2.0", id: "cli", method: "hello" }));
     socket.once("message", () => {
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "ping", params: {} }));
-      socket.once("message", () => socket.close(1000));
+      socket.once("message", () => socket.close(sockets < 3 ? 1001 : 1000));
     });
   });
   const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
@@ -187,6 +191,7 @@ test("the CLI reads a one-time code from stdin and prints only the virtual compu
   child.stderr.on("data", (chunk) => { errors += chunk; });
   child.stdin.end(code + "\n");
   assert.equal((await once(child, "close"))[0], 0, errors);
+  assert.deepEqual({ pairs, sockets }, { pairs: 1, sockets: 3 });
   assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
   assert.ok(!errors.includes(token) && !errors.includes(code));
 });
@@ -283,10 +288,14 @@ test("a runner handoff preserves the pending reading and its original expiry", a
   assert.equal(await readPeak(call, clap.id), 0);
 });
 
-test("a replayed event can return its firing but cannot refresh an expired peak", async (t) => {
+test("a reused event ID cannot be posted again or refresh an expired peak", async (t) => {
   let now = 100;
   t.mock.method(performance, "now", () => now);
-  const { board, call } = await paired(t, (_, res) => res.writeHead(202).end(JSON.stringify(accepted)));
+  const sent = [];
+  const { board, call } = await paired(t, (body, res) => {
+    sent.push(JSON.parse(body).id);
+    res.writeHead(202).end(JSON.stringify(accepted));
+  });
   board.arm();
   await board.doubleClap(clap);
   now += 90_000;
@@ -294,7 +303,8 @@ test("a replayed event can return its firing but cannot refresh an expired peak"
   board.arm();
   await board.doubleClap({ ...clap, id: "b".repeat(32) });
   board.arm();
-  assert.deepEqual(await board.doubleClap(clap), { status: 202, body: accepted });
+  await assert.rejects(board.doubleClap(clap), /already used/i);
+  assert.deepEqual(sent, [clap.id, "b".repeat(32)]);
   assert.equal(await readPeak(call, clap.id), 0);
   assert.equal(await readPeak(call), 0);
 });
@@ -311,9 +321,12 @@ test("a refusal or redirect consumes the gesture, exposes no peak and never rese
   assert.equal(await readPeak(call, clap.id), 0);
   await assert.rejects(board.doubleClap(clap), /arm/i);
   board.arm();
-  assert.deepEqual(await board.doubleClap(clap), { status: 307, body: null });
+  await assert.rejects(board.doubleClap(clap), /already used/i);
+  board.arm();
+  const next = { ...clap, id: "b".repeat(32) };
+  assert.deepEqual(await board.doubleClap(next), { status: 307, body: null });
   assert.equal(await readPeak(call), 0);
-  assert.deepEqual(seen, [clap.id, clap.id]);
+  assert.deepEqual(seen, [clap.id, next.id]);
 });
 
 test("a run arriving during the event POST waits for acceptance before reading the clap", async (t) => {
@@ -432,7 +445,7 @@ test("a refusal preserves the status without exposing the device credential or a
   });
   for (let i = 0; i < 2; i++) {
     board.arm();
-    const { status, body } = await board.doubleClap(clap);
+    const { status, body } = await board.doubleClap({ ...clap, id: String(i).repeat(32) });
     assert.equal(status, 403);
     assert.ok(body === null);
   }

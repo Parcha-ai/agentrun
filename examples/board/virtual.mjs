@@ -176,14 +176,12 @@ async function connect(endpoint, computer, token, state) {
       throw new Error("Invalid double clap");
     }
     armedUntil = 0;
-    // Only this gesture can receive its peak. A new arm detaches the old reading even mid-POST.
+    // A new subscription could act on a replay. Consume the ID before sending, even if the reply is lost.
+    if (state.seen.has(id)) throw new Error("Double clap ID already used");
+    if (state.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
+    state.seen.add(id);
     const reading = { id, peak: 0, expires: now + 90_000 };
-    // A replay can also return 202. Never renew its reading or evict IDs to make room.
-    if (!state.seen.has(id)) {
-      if (state.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
-      state.seen.add(id);
-      state.snapshot = reading;
-    }
+    state.snapshot = reading;
     reading.delivery = post(endpoint, "/events", { id, type: "board.double_clap", gap_ms, peak }, token).then(reply => {
       if (reply.status === 202) reading.peak = peak;
       return reply;
@@ -278,12 +276,24 @@ async function main(server = "http://127.0.0.1:7340") {
     code = line.trim();
     break;
   }
-  const board = await startVirtualBoard({ server, code });
+  const enrolled = await enrollVirtualBoard({ server, code });
+  let board = await enrolled.connect();
   console.log(JSON.stringify({ kind: "embedded", provider: board.computer }));
-  process.once("SIGINT", board.close);
-  process.once("SIGTERM", board.close);
-  const status = await board.closed;
-  if (status !== 1000 && status !== 1001) throw new Error(`Virtual Board disconnected (${status})`);
+  let stopping = false;
+  function stop() {
+    stopping = true;
+    board.close();
+  }
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  for (;;) {
+    const status = await board.closed;
+    if (stopping || status === 1000) return;
+    if (status !== 1001) throw new Error(`Virtual Board disconnected (${status})`);
+    // The server releases the socket when a separate runner takes ownership.
+    board = await enrolled.connect();
+    if (stopping) return board.close();
+  }
 }
 
 if (isMain(import.meta)) {
