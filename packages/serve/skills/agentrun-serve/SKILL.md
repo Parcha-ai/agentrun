@@ -531,9 +531,14 @@ When this happens while you fan out runs, stop starting new ones at the first re
 runs already started. Tell the person their plan and what the next one unlocks, for example "Your plan runs 3 at once;
 auto top-up of $25 or more runs up to 10", and open `details.top_up_url` for them, or give it to them when you cannot
 open a browser. The payment happens on that page, in their own session: never ask for a card number, bank details or a
-wallet key in chat, and leave `details.reload` to a payment tool the person connected and approves. Start the rest once
-runs end, for a limit on runs, or once the person says the workspace is funded.
+wallet key in chat, and leave `details.reload` to a payment tool the person connected and approves. When to start the
+rest depends on the refusal:
+
+- `concurrency_limit_exceeded`: once runs end.
+- `agentrun_rate_limited`: a run ending frees nothing in the window. Wait `error.retry_after_ms` (else
+  `details.window_seconds`) before the next start.
+- `402` or `403`: once the person says the workspace is funded.
 
 A refusal with no `details.next_tier` is one a top-up would not raise: the caller is on the paid plan already, or the
-limit is a job owner's (`details.counted_for` `owner`) or set for this account (`details.limit_source`). Wait for runs
-to end, or point the person at `details.contact` when it is there.
+limit is a job owner's (`details.counted_for` `owner`) or set for this account (`details.limit_source`). Start the rest
+as the list above says, or point the person at `details.contact` when it is there.
