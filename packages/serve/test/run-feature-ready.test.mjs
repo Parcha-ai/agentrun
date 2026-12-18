@@ -5,7 +5,7 @@
 // nothing here is consulted. No key, no network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agent, answered, serve, withEnv } from "./support.mjs";
+import { agent, answered, flowAgent, serve, withEnv } from "./support.mjs";
 
 const { scopedRunFeatures, turnBudgetUnready, TURN_FEATURES } = await import("../dist/run-feature-ready.js");
 const { knowsTurnBudget, TURN_BUDGET_FLOOR } = await import("../dist/runner/presence.js");
@@ -274,7 +274,7 @@ test("R12 (server): a protected pane start never joins a live pane of its host s
   const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "pi", host_scope: hostScope, model_key: "not-a-secret-run" }, { "idempotency-key": key });
   await livePane("pane-unprotected");
   const refused = await start("join-unprotected");
-  assert.notEqual(refused.status, 202, JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(refused.body));
   assert.match(JSON.stringify(refused.body), /not held to a turn budget/);
   // Ended (never claimed, a cancel ends it), and a pane held to a turn budget live in its place: joined, as before.
   await store.command("pane-unprotected", { kind: "cancel" });
@@ -282,4 +282,24 @@ test("R12 (server): a protected pane start never joins a live pane of its host s
   const joined = await start("join-protected");
   assert.equal(joined.status, 200, JSON.stringify(joined.body));
   assert.deepEqual([joined.body.run_id, joined.body.existing], ["pane-protected", true]);
+});
+
+test("R13 (server): with the turn switch on, a host-scoped workflow start is refused before anything is read, held or made; one with no host scope starts as before", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1", ...GATEWAY }, SWITCHES);
+  const { api, store } = await serve(t, { runner: false, faux: undefined, usageAdapters: adapters });
+  await answered(api("POST", "/agents", flowAgent("flow")), 201);
+  const start = (key, fields) => api("POST", "/agents/flow/runs", { input: { question: "Why?" }, ...fields }, { "idempotency-key": key });
+  const WORDS = "This workflow can't run with a turn budget yet.";
+  // Not ready (no runner): refused in its own words, never the readiness 503 whose retry could not help.
+  const early = await answered(start("early", { host_scope: hostScope, model_key: "not-a-secret-run" }), 422);
+  assert.deepEqual([early.body.error.message, early.body.error.retryable, early.body.error.fields?.[0]?.field], [WORDS, false, "host_scope"]);
+  // Ready: refused the same.
+  await runnerSays(store, TURN_BUDGET_FLOOR);
+  const ready = await answered(start("ready", { host_scope: hostScope, model_key: "not-a-secret-run" }), 422);
+  assert.equal(ready.body.error.message, WORDS);
+  assert.equal(ready.headers?.["retry-after"] ?? ready.headers?.get?.("retry-after") ?? undefined, undefined, "no Retry-After");
+  assert.equal((await store.runs.list({ agentId: "flow" })).length, 0, "nothing made, so nothing held or sent");
+  // No host scope: an ordinary start, unchanged.
+  const plain = await answered(start("plain", {}), 202);
+  assert.equal(Object.hasOwn((await store.runs.launch(plain.body.run_id)).body, "features"), false);
 });

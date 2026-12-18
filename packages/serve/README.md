@@ -1076,6 +1076,8 @@ together, and only while the server can hold a turn budget. That takes all of th
 The server checks this at each capabilities read and each start; it isn't fixed at startup. With
 `AGENTRUN_TURN_BUDGET_V1` on, a start with `host_scope` starts under a turn budget or doesn't start at all:
 
+- A workflow's start returns 422 at `host_scope` ("This workflow can't run with a turn budget yet."), before
+  readiness is read, and nothing is made.
 - Without its own `model_key`, the start returns 422 at `model_key`.
 - While the server isn't ready, the start returns 503 `unavailable` (`details.reason`: `turn_budget_not_ready`), and
   nothing is made. Retry with the same key once it's ready.
@@ -1084,6 +1086,8 @@ The server checks this at each capabilities read and each start; it isn't fixed 
   cap stored. A model or tool that a capped start can't price is refused at the start, and a metered job with no
   price of its own is held against the guard. A monid call whose charge comes back unknown stops the run, as it stops a
   capped run, in a process of its own too.
+- A pane start joins a live pane of its host scope only if that pane is held to a turn budget too. Otherwise it returns
+  409 `agent_not_runnable`: end the live pane, then start again.
 
 A media start with `host_scope` follows the same rule. It may then leave out `max_cost_usd`, and runs under the $1,000
 turn guard, which isn't stored as its cap. With the setting off, starts are unchanged.

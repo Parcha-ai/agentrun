@@ -1361,6 +1361,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A host-scoped start on a server whose turn switch is on is held to a turn budget or not started: its host always
   // sends the run's own key, so a start without one is the host's fault and starts nothing either.
   const scopedStart = !!hostScope && !heldUsage && deps.scopedRunFeatures !== undefined;
+  // A workflow's priced calls can't wait for its turn's usage yet, so one held to a turn budget would fail at its first:
+  // refused here, before readiness is read or anything is held.
+  if (scopedStart && revision.kind === "workflow") throw invalid([{ field: "host_scope", reason: "not_allowed", message: "This workflow can't run with a turn budget yet." }]);
   if (scopedStart && !ownModelKey) throw invalid([{ field: "model_key", reason: "missing", message: "A host-scoped start on this server is held to a turn budget: send the run's own model_key." }]);
   const runFeatures = scopedStart ? await deps.scopedRunFeatures!() : deps.runFeatures;
   const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
