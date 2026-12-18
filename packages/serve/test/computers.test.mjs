@@ -61,6 +61,10 @@ test("an environment variable with a key's name overrides the saved one: source 
 const kindOf = (view, kind) => view.kinds.find((one) => one.kind === kind);
 const providerOf = (view, kind, id) => kindOf(view, kind).providers.find((one) => one.id === id);
 
+// What a Docker sandbox takes of an agent's own image (the Docker descriptor's `images`): a name from the operator's
+// AGENTRUN_DOCKER_IMAGES, never a build.
+const DOCKER_OWN_IMAGES = { names: "an image this server's operator lists in AGENTRUN_DOCKER_IMAGES (a registry ref or a local tag), sized as the operator lists it", builds: false };
+
 test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a desktop, phone or browser is any provider's, ready once its keys are saved", async (t) => {
   const { routes } = await setup(t);
   const view = await routes.view();
@@ -73,7 +77,7 @@ test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a deskt
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", own_images: DOCKER_OWN_IMAGES, shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "sandbox", "daytona").metered, true, "metered as the kind registry says");
   assert.equal(providerOf(view, "sandbox", "daytona").ready, false);
   // Archil's provider keeps an agent's sandbox, but this server keeps no sandbox for an agent (computer-setting.ts
@@ -443,7 +447,7 @@ test("a Docker daemon that answers: Docker is ready", async (t) => {
   const { store } = await storeOn(t);
   const routes = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", answers: async () => ({ up: true }) });
   const view = await routes.view();
-  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
+  assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", own_images: DOCKER_OWN_IMAGES, shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "desktop", "docker").ready, true);
 });
 

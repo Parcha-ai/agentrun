@@ -5366,6 +5366,10 @@ export type ListComputersResponse = {
       };
       network?: string;
       images?: Array<string>;
+      own_images?: {
+        names: string;
+        builds: boolean;
+      };
       persistent?: {
         images?: Array<string>;
       };
@@ -5882,6 +5886,10 @@ export type SaveComputerKeysResponse = {
   };
   network?: string;
   images?: Array<string>;
+  own_images?: {
+    names: string;
+    builds: boolean;
+  };
   persistent?: {
     images?: Array<string>;
   };

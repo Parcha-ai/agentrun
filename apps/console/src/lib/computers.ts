@@ -68,8 +68,27 @@ export function refusal(field: CarriedField, value: unknown, kind: ComputerKindV
     if (!provider.gpu.types.includes(gpu.type)) return off(`${provider.name} has no ${gpu.type}`);
     return gpu.count <= provider.gpu.max ? undefined : off(`${provider.name} gives at most ${provider.gpu.max} per computer`);
   }
-  if (field === "image") return provider.images?.includes(value as string) ? undefined : off(`${provider.name} does not offer "${value}" for a ${kind.kind}`);
+  if (field === "image") {
+    if (typeof value === "string" && provider.images?.includes(value)) return undefined;
+    if (takesOwnImage(kind, provider, value)) return undefined;
+    return off(typeof value === "string" ? `${provider.name} does not offer "${value}" for a ${kind.kind}` : `${provider.name} builds no image from a spec`);
+  }
   return provider.persistent ? undefined : off(`${provider.name}'s ${kind.kind} keeps no computer between runs`);
+}
+
+/** Whether `provider`'s `kind` starts from an image of the agent's own (its served `own_images`): a sandbox alone, by name,
+ *  or from a spec where the provider builds one. The server holds the name to its own rules (Docker's: the operator's
+ *  AGENTRUN_DOCKER_IMAGES), so a name the console takes can still be refused at the run's start. */
+export function takesOwnImage(kind: Pick<ComputerKindView, "kind">, provider: Pick<ProviderView, "own_images"> | undefined, image: unknown): boolean {
+  const own = provider?.own_images;
+  if (kind.kind !== "sandbox" || !own) return false;
+  return typeof image === "string" ? image.trim() !== "" : image !== undefined && own.builds;
+}
+
+/** `computer` starting from `image`, an image of its own by name; an empty one takes the image off, back to the default. */
+export function withImage(computer: Computer, image: string): Computer {
+  const { image: _image, ...rest } = computer as Computer & { image?: unknown };
+  return image === "" ? (rest as Computer) : ({ ...rest, image } as Computer);
 }
 
 /** `next` with each setting `from` has that `next`'s kind and provider can take; the ones they can't are `dropped`. */
