@@ -83,13 +83,19 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
-export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
+export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string, claimEpoch = 1): Promise<NodeJS.ProcessEnv> {
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   // A recovered learning step must not fall back to the run's account
   // when the previous runner had an operator binding and this one does not.
   // Only the host can read the allowance. The child receives the refusal.
-  if (runId && !held() && !hostedJev(base)?.provider && deps.store.settings) {
-    const row = await deps.store.settings.get(jevAllowanceKey(runId)) as JevAllowanceRow | undefined;
+  if (claimEpoch > 1 && runId && !held() && !hostedJev(base)?.provider && deps.store.settings) {
+    let row: JevAllowanceRow | undefined;
+    try {
+      row = await deps.store.settings.get(jevAllowanceKey(runId)) as JevAllowanceRow | undefined;
+    } catch {
+      // Unread payer evidence blocks Jev alone and says nothing about whether the job ended.
+      bindJev(base, { ...hostedJev(base), route: "unavailable" });
+    }
     if (row?.learning) bindJev(base, { ...hostedJev(base), route: "unavailable", operatorEnded: true });
   }
   const needs = await needsOf(revision);

@@ -2434,7 +2434,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         keyedRead.catch(() => undefined);
         const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
         if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, capped, revisionRow as unknown as Revision);
-        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
+        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId, claim.epoch);
         const keyed = (await keyedRead) !== undefined;
         // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
         // runs can spend the server's monid account outside the run's grants and cap.

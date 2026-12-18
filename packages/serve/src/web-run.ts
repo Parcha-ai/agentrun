@@ -321,7 +321,9 @@ function replayBody(provider: string, path: string, body: unknown) {
 
 export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
-    if (fee.by === "jev" && hostedJev(env)?.operatorEnded) throw new PaidRefused("Operator Jev is unavailable during learning.");
+    if (fee.by === "jev" && hostedJev(env)?.route === "unavailable") {
+      throw new PaidRefused(hostedJev(env)?.operatorEnded ? "Operator Jev is unavailable during learning." : "Jev is unavailable for this claim.");
+    }
     const tools = directWeb.get(env);
     if (tools === undefined) {
       const binding = fee.by === "jev" ? hostedJev(env) : undefined;

@@ -401,12 +401,12 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
   // on TypeSafe's route the base is always given, read from `env` by the rule a saved key's check takes it by
   // (typesafeBase), so the key goes where it was checked.
   const jev = handed[JEV_KEY_ENV] !== undefined ? { apiKey: handed[JEV_KEY_ENV], baseURL: typesafeBase(env) } : handed[JEV_OPENROUTER_KEY_ENV] !== undefined ? { provider: "openrouter" as const, apiKey: handed[JEV_OPENROUTER_KEY_ENV] } : undefined;
-  const ended = hostedJev(env)?.operatorEnded;
-  if (!ended && jev) {
+  const unavailable = hostedJev(env)?.route === "unavailable";
+  if (!unavailable && jev) {
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = jevProvider({ ...jev, ...(faux ? { fetch: faux } : {}) });
     chargedBy.jev = "provider" in jev ? "openrouter" : "typesafe";
-  } else if (!ended && allowGatewayJev && jevGatewayBase(env) !== undefined) {
+  } else if (!unavailable && allowGatewayJev && jevGatewayBase(env) !== undefined) {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = gatewayJevProvider(jevProvider, jevGatewayBase(env)!, jevRunKeyOf(env), faux);

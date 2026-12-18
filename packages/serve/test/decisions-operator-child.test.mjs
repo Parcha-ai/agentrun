@@ -1184,6 +1184,11 @@ for (const recovery of [false, true]) test(`claim allowance read on an unbound r
   if (!recovery) return;
   assert.equal(hostedJev(env)?.route, "unavailable");
   assert.equal(hostedJev(env)?.operatorEnded, undefined);
+  const { held } = decisionTurn({ store, env }, claim);
+  const child = childJev({ TYPESAFE_API_KEY: JEV_KEY }, held.child);
+  const { webPay } = await import("../dist/web-run.js");
+  await assert.rejects(webPay(child, false)({ by: "jev", usd: 0.01 }, async () => assert.fail()),
+    /Jev is unavailable for this claim/);
   const registry = await decisionProvidersIn(withJevRunKey({ ...env, PARALLEL_API_KEY: CANARY }, () => "run-test"));
   assert.ok(registry.providers.parallel);
   await assert.rejects(judgeFromProviders(registry)({ ...ask, provider: "jev", decisionId: "blocked", signal: t.signal }),
