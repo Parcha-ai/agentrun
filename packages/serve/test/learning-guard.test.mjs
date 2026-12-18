@@ -1056,15 +1056,22 @@ test("while it learns, an uncapped protected run is admitted up to the guard, ne
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "claude-sonnet-5-5", AGENT_MODEL_PRICE: "1,2" };
 const SWITCHES = ["AGENTRUN_LIVE_USAGE_V1", "AGENTRUN_TURN_BUDGET_V1", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"];
 
-/** The refusal a learning start with a run key and no cap gets on a server with the turn switch `on` (host-scoped) or
- *  off (a server with every switch off takes no host scope), its request id left out. */
-async function refusedAt(t, on, pane) {
+const { TURN_BUDGET_FLOOR } = await import("../dist/runner/presence.js");
+const ADAPTERS = { tools: () => {}, gateway: () => {}, usageChanged: async () => {} };
+
+/** The refusal a learning start with a run key and no cap gets on a server with the turn switch `on` (host-scoped unless
+ *  `scoped` is false) or off (a server with every switch off takes no host scope), its request id left out. With the
+ *  switch on, the server holds turn budgets (usage adapters and a runner past the floor) unless `unready`; `twin` then
+ *  makes the same start host-scoped once the refusal is read, for the row to check. */
+async function refusedAt(t, on, pane, { unready = false, scoped = on, status = pane === "on" ? 422 : 400, twin } = {}) {
   withEnv(t, { ...(on ? { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1" } : {}), ...(pane === "on" ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}), ...GATEWAY }, SWITCHES);
-  const { api, store } = await serve(t, { learning: "on", runner: false, faux: undefined });
+  const { api, store } = await serve(t, { learning: "on", runner: false, faux: undefined, ...(on && !unready ? { usageAdapters: ADAPTERS } : {}) });
+  if (on) await store.runners.put({ runner: "remote", incarnation: "remote-1", refused: null, version: TURN_BUDGET_FLOOR, slots: 1 });
   await answered(api("POST", "/agents", agent("summary", { model: "agent-model/claude-sonnet-5-5" })), 201);
-  const body = { input: { content: "Summarize." }, ...(on ? { host_scope: SCOPE } : {}), ...(pane ? { pane: "codex" } : {}), model_key: "not-a-secret-run", learning: LEARNING };
-  const refused = await answered(api("POST", "/agents/summary/runs", body, { "idempotency-key": "learn" }), pane === "on" ? 422 : 400);
+  const body = { input: { content: "Summarize." }, ...(scoped ? { host_scope: SCOPE, turn_rates: { "*": 1 } } : {}), ...(pane ? { pane: "codex" } : {}), model_key: "not-a-secret-run", learning: LEARNING };
+  const refused = await answered(api("POST", "/agents/summary/runs", body, { "idempotency-key": "learn" }), status);
   assert.equal((await store.runs.list({ agentId: "summary" })).length, 0, "nothing was made");
+  if (twin) await twin(() => api("POST", "/agents/summary/runs", { ...body, host_scope: SCOPE, turn_rates: { "*": 1 } }, { "idempotency-key": "learn-scoped" }), store);
   const { request_id, ...error } = refused.body.error;
   assert.ok(request_id);
   return error;
@@ -1075,9 +1082,21 @@ test("a start that asks to learn with no cap gets learning_needs_cap with the tu
   assert.equal(off.code, "learning_needs_cap");
 });
 
-test("with the turn switch on, a host-scoped start the server pins no turn budget for is refused in the same words", async (t) => {
+test("with the turn switch on, a start the server pins no turn budget for is refused in the same words; its host-scoped twin is held to the guard", async (t) => {
+  // A host-scoped start on a switch-on server is held to a turn budget or refused as not ready, so only an unscoped one
+  // goes unpinned here; the twin is the guard-bound learning run, admitted with no cap.
   const off = { code: "learning_needs_cap", message: (await import("../dist/learning-setting.js")).RUN_LEARNING_NEEDS_CAP, retryable: false };
-  assert.deepEqual(await refusedAt(t, true), off);
+  const twin = async (start, store) => {
+    const held = await answered(start(), 202);
+    assert.equal((await store.runs.launch(held.body.run_id)).body.features?.turn_budget_v1, true);
+  };
+  assert.deepEqual(await refusedAt(t, true, undefined, { scoped: false, twin }), off);
+});
+
+test("with the turn switch on and no usage adapters, the same start is refused as not ready before its cap is read", async (t) => {
+  const refused = await refusedAt(t, true, undefined, { unready: true, status: 503 });
+  assert.deepEqual([refused.code, refused.retryable, refused.details?.reason], ["unavailable", true, "turn_budget_not_ready"]);
+  assert.match(refused.message, /usage adapters/);
 });
 
 test("with the pane experiment on, a pane start that asks to learn with no cap is refused on learning, never sent to add a cap", async (t) => {
