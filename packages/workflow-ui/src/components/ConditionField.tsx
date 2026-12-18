@@ -108,6 +108,14 @@ function Predicate({ value, names, write, mechanical = false }: {
   const key = kind === "no_new_items" ? "key" : "path";
   const many = kind === "in" ? "values" : "pages";
   const entries = list(rule[many]);
+  // Rows can hold unfinished edits, even when two saved values are equal. Only a removal shifts their indices.
+  const [retainedKeys, setRetainedKeys] = useState<number[]>([]);
+  const rowKeys = retainedKeys.slice(0, entries.length);
+  while (rowKeys.length < entries.length) rowKeys.push((rowKeys.at(-1) ?? -1) + 1);
+  const remove = (index: number) => {
+    setRetainedKeys(rowKeys.filter((_, i) => i !== index));
+    set(many)(entries.filter((_, i) => i !== index));
+  };
   return <div className="space-y-3">
     <Picker label={w.condition} value={kind} className="w-full" placeholder={kind || w.pickOne}
       options={choices.map(value => ({ value, label: w[`condition_${value}`] }))}
@@ -126,10 +134,10 @@ function Predicate({ value, names, write, mechanical = false }: {
     {(kind === "in" || kind === "quote_missing") && <>
       {entries.map((entry, index) => {
         const change = (v: unknown) => set(many)(entries.with(index, v));
-        return <div key={index} className="space-y-1">
+        return <div key={rowKeys[index]} className="space-y-1">
           {kind === "in" ? <Scalar value={entry} write={change} /> :
             <PathChoice names={names} label={w.conditionPages} value={entry} write={change} />}
-          {entries.length > 1 && <Button type="button" size="xs" onClick={() => set(many)(entries.filter((_, i) => i !== index))}>{w.conditionRemove}</Button>}
+          {entries.length > 1 && <Button type="button" size="xs" onClick={() => remove(index)}>{w.conditionRemove}</Button>}
         </div>;
       })}
       <Button type="button" size="xs" onClick={() => set(many)([...entries, ""])}>{w.conditionAdd}</Button>

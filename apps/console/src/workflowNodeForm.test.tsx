@@ -2038,6 +2038,22 @@ describe("conditions and required fields in the step panel", () => {
     expect(at(onDoc.mock.lastCall![0], path).until).toEqual({ predicate: "field_equals", path: "", value: false });
   });
 
+  it("keeps an unfinished number with its value when another row is removed", async () => {
+    const rule = { predicate: "in", path: "topic", values: [1, 2, 3] };
+    const doc = setField(allKinds, gate, "when", rule).doc;
+    const onDoc = vi.fn<Edit>();
+    const when = fieldOf(mount(doc, gate, { onDoc }), "when");
+    const numbers = () => [...when.querySelectorAll<HTMLInputElement>("input[inputmode=decimal]")];
+    const second = numbers()[1]!;
+    await type(second, "2e");
+    await leave(second);
+    await press(buttonNamed(when, "Remove value"));
+    expect(numbers().map(input => input.value)).toEqual(["2e", "3"]);
+    await type(second, "2e1");
+    await enter(second);
+    expect(at(onDoc.mock.lastCall![0], gate).when).toEqual({ ...rule, values: [20, 3] });
+  });
+
   it("keeps both poll tests mechanical and preserves the interval and deadline", async () => {
     const path = "/root/steps/1";
     const call = { node: "call", label: "fetch", via: "tool", tool: "fetch", as: "result", out: "Verdict", deadline_s: 60 };
