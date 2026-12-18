@@ -106,6 +106,9 @@ export interface AgentRepoOptions {
   /** EXPERIMENTAL: the workspace's mirror of the repository (repo-mirror.ts), a key from its disk's root, where an
    *  Archil exec runs the clone: the clone borrows its objects (alternates at /ws/<key>/objects) and needs no token. */
   readonly mirror?: string;
+  /** EXPERIMENTAL (pane-names.ts paneFoldersOn): the workspace is this pane's own checkout, the folder of its name, which
+   *  no other live pane of the agent mounts: its thread is told so, not that every pane shares it. */
+  readonly ownCheckout?: boolean;
   /** GitHub's site: a test's own. Absent, https://github.com. */
   readonly web?: string;
   readonly signal?: AbortSignal;
@@ -203,15 +206,20 @@ mv "$t" .git || { rm -rf "$t"; exit 10; }
 printf 'cloned %s %s\\n' "$branch" "$sha"
 `;
 
-/** The clone's words for a pane's first thread, once it is cloned or found. */
-function repoNote(repo: string | undefined, said: string): string {
-  return `This workspace is the agent's own: every pane of the agent works in it, and what is here stays between them. ${said}${repo ? ` ${PUSH_WORDS}` : ""}`;
+/** The clone's words for a pane's first thread, once it is cloned or found: a workspace every pane of the agent shares,
+ *  or (`own`) this pane's own checkout, where another pane's uncommitted work is not. */
+function noteOf(repo: string | undefined, said: string, own: boolean): string {
+  const where = own
+    ? "This workspace is this pane's own checkout, the folder of its name: each named pane of the agent has its own, so another pane's uncommitted work is not here, and this pane's is not in theirs (share work by committing and pushing it)."
+    : "This workspace is the agent's own: every pane of the agent works in it, and what is here stays between them.";
+  return `${where} ${said}${repo ? ` ${PUSH_WORDS}` : ""}`;
 }
 
 /** The agent's repository cloned into its workspace's root, once: nothing when a .git is there. Never throws for a clone
  *  that could not be made (a stop's abort aside): the pane's first thread is told why. */
 export async function cloneAgentRepo(options: AgentRepoOptions & { readonly execIn?: CloneExecIn }): Promise<AgentRepoNote> {
   const { workspace, repo } = options;
+  const repoNote = (named: string | undefined, said: string): string => noteOf(named, said, options.ownCheckout === true);
   const at = await workspace.stat(".git").catch((error: unknown) => {
     if (isWorkspaceError(error) && error.code === "ESCAPE") return { kind: "link" as const };
     throw error;

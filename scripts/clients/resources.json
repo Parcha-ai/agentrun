@@ -44,6 +44,7 @@
     "unarchiveAgent": ["agents", "unarchive"],
     "listRuns": ["agents", "runs"],
     "listAgentPanes": ["agents", "panes"],
+    "deleteAgentPane": ["agents", "delete-pane"],
     "listRevisions": ["revisions", "list"],
     "getAgentPackage": ["agents", "package"],
     "getRevisionSkills": ["revisions", "skills"],

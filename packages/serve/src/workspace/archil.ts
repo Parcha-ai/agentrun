@@ -144,6 +144,9 @@ export type ArchilWorkspaceOptions = {
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
+  /** The run whose folder this is, written in its sync.json as `run_id` (no reader of its modes and links reads it): a pane
+   *  folder's removal tells the sync.json it read from a later pane's by it (pane-folders.ts removeFolder). */
+  readonly metaRunId?: string;
 };
 
 /** Why an Archil workspace made without what a mount needs is not put in a computer. */
@@ -252,6 +255,7 @@ class ArchilWorkspace implements Workspace {
   readonly #image: ArchilImage | undefined;
   readonly #onCleanupFailed: (message: string) => void;
   readonly #region: string | undefined;
+  readonly #metaRunId: string | undefined;
   readonly #mountToken: (() => string | Promise<string>) | undefined;
   readonly #view: boolean;
   readonly #viewToken: (() => string | Promise<string>) | undefined;
@@ -282,6 +286,7 @@ class ArchilWorkspace implements Workspace {
     this.#view = options.view === true;
     this.#viewToken = options.viewToken;
     this.#tell = options.tell ?? NO_TELL;
+    this.#metaRunId = options.metaRunId;
   }
 
   /** A disk API failure as a WorkspaceError (failed), Archil's words told to this workspace's run. */
@@ -295,6 +300,10 @@ class ArchilWorkspace implements Workspace {
   }
 
   /** The segments of `path`, which must name something below the root. */
+  static regionOf(work: Workspace): string | undefined {
+    return work instanceof ArchilWorkspace ? work.#region : undefined;
+  }
+
   static #below(path: string, what: string): string[] {
     const segments = relativeSegments(path);
     if (segments.length === 0) throw new WorkspaceError("REFUSED", `the workspace's root is a directory, not ${what}`, { path: "" });
@@ -1115,7 +1124,7 @@ class ArchilWorkspace implements Workspace {
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
       meta: async (folder) => {
         try {
-          await this.#put(meta, () => this.#disk.putObject(meta, Buffer.from(JSON.stringify(folder))));
+          await this.#put(meta, () => this.#disk.putObject(meta, Buffer.from(JSON.stringify(this.#metaRunId === undefined ? folder : { ...folder, run_id: this.#metaRunId }))));
           return { ok: true, value: undefined };
         } catch (error) {
           return refusedAs(this.#failed(error, "", "the folder's sync.json: write"));
@@ -1211,6 +1220,16 @@ const SYNC_META_MAX = 32 * 1024 * 1024;
  *  ".../runs/<run>/work" keeps them in ".../runs/<run>/sync.json"; any other root in "<root>.sync.json". */
 export const syncMetaOf = (root: string): string => (root.endsWith("/work") ? `${root.slice(0, -"/work".length)}/sync.json` : `${root}.sync.json`);
 
+/** The run a sync.json's bytes name (ArchilWorkspaceOptions.metaRunId); undefined for one an earlier build wrote. */
+export function syncMetaRunOf(bytes: Uint8Array): string | undefined {
+  try {
+    const runId = (JSON.parse(Buffer.from(bytes).toString("utf8")) as { run_id?: unknown })?.run_id;
+    return typeof runId === "string" ? runId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** sync.json's bytes as a FolderMeta: each mode a whole permission number, each link's target text; anything else in it
  *  is left out. Bytes that are no JSON object throw in words. */
 function folderMetaOf(bytes: Uint8Array): FolderMeta {
@@ -1243,4 +1262,8 @@ function extraMounts(mounts: Readonly<Record<string, string>>): Record<string, s
 }
 
 export const archilWorkspace = (disk: ArchilDisk, root: string, options?: ArchilWorkspaceOptions): ArchilWorkspace => new ArchilWorkspace(disk, root, options);
+
+/** The region an Archil Workspace was made with (its options' `region`); undefined for any other Workspace, or one made
+ *  with none. */
+export const archilRegionOf = (work: Workspace): string | undefined => ArchilWorkspace.regionOf(work);
 export type { ArchilWorkspace };

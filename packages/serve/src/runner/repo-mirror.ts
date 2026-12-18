@@ -178,26 +178,34 @@ export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "work
   return { ...(current === undefined ? {} : { current: generationKey(repo, current) }), said };
 }
 
-/** Every mirror (a key from the disk's root) a workspace on the disk borrows from: each agent's workspace's
- *  .git/objects/info/alternates, its /ws/<key>/objects lines. Undefined when one could not be read: then nothing is
- *  removed. */
+/** Every mirror (a key from the disk's root) a workspace on the disk borrows from: each agent's workspace's, and each named
+ *  pane's folder's (wt/<agent>/<name>, pane-folders.ts), .git/objects/info/alternates, its /ws/<key>/objects lines.
+ *  Undefined when one could not be read: then nothing is removed. */
 async function borrowersOf(open: (key: string) => Workspace): Promise<Set<string> | undefined> {
-  const agents = open("agents");
   const named = new Set<string>();
-  let listed;
-  try {
-    listed = await agents.list("");
-  } catch {
-    return undefined;
-  }
-  for (const entry of listed) {
-    if (entry.kind !== "dir") continue;
-    const text = await agents.read(`${entry.name}/workspace/.git/objects/info/alternates`).then((bytes) => Buffer.from(bytes).toString("utf8"), (error: unknown) => (isWorkspaceError(error, "NOT_FOUND") ? "" : undefined));
-    if (text === undefined) return undefined;
+  const listOf = async (folder: Workspace, dir: string, absent: boolean) => folder.list(dir).catch((error: unknown) => (absent && isWorkspaceError(error, "NOT_FOUND") ? [] : undefined));
+  const borrowed = async (folder: Workspace, checkout: string): Promise<boolean> => {
+    const text = await folder.read(`${checkout}/.git/objects/info/alternates`).then((bytes) => Buffer.from(bytes).toString("utf8"), (error: unknown) => (isWorkspaceError(error, "NOT_FOUND") ? "" : undefined));
+    if (text === undefined) return false;
     for (const line of text.split("\n")) {
       const found = new RegExp(`^${WORKSPACE_VIEW}/(repos/.+)/objects$`).exec(line.trim());
       if (found) named.add(found[1]!);
     }
+    return true;
+  };
+  const agents = open("agents");
+  const listed = await listOf(agents, "", false);
+  if (listed === undefined) return undefined;
+  for (const entry of listed) if (entry.kind === "dir" && !(await borrowed(agents, `${entry.name}/workspace`))) return undefined;
+  // A layout from before wt/ was made has none.
+  const panes = open("wt");
+  const dirs = await listOf(panes, "", true);
+  if (dirs === undefined) return undefined;
+  for (const dir of dirs) {
+    if (dir.kind !== "dir") continue;
+    const names = await listOf(panes, dir.name, true);
+    if (names === undefined) return undefined;
+    for (const name of names) if (name.kind === "dir" && !(await borrowed(panes, `${dir.name}/${name.name}`))) return undefined;
   }
   return named;
 }

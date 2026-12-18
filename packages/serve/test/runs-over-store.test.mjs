@@ -1133,6 +1133,114 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000aa"), entryOf(), { input: { content: "hi" }, archil_disk: named }));
 });
 
+/** startDeps with named pane folders (`env`, or a function of it) for an e2b sandbox agent: a disk a start names is its
+ *  launch disk, and its panes keep none of their own. */
+const paneDeps = (env, more = {}) => startDeps({ planeEnv: typeof env === "function" ? env : () => env, pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }), launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }), paneDiskOf: async () => undefined, ...more });
+
+test("named pane folders on: a second named pane on the same explicit archil_disk is refused (409 pane_limit) before any reservation or hold; another disk, or the same disk once the first has ended, starts", async () => {
+  const store = await freshStore();
+  const held = [];
+  let next = 0;
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "2" }, {
+    readyFiles: async (ids) => ids,
+    files: { hold: async (runId) => void held.push(runId), release: async () => {} },
+    callerRunId: true,
+    newRunId: () => `run-p${++next}`,
+  });
+  const start = (name, disk) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name, archil_disk: { disk_id: disk }, file_ids: ["file-1"] });
+  const first = await start("feat-a", "dsk-00000000000000d1");
+  assert.equal((await store.runs.launch(first.id)).body.pane_folders, undefined, "a pane on a disk its start names keeps the agent's one folder");
+  await assert.rejects(start("feat-b", "dsk-00000000000000d1"), (e) => e.code === "pane_limit" && e.status === 409
+    && JSON.stringify(e.extra.details) === JSON.stringify({ max_panes: 1, panes: [{ name: "feat-a", run_id: first.id }] })
+    && /dsk-00000000000000d1/.test(e.message) && /archil_disk/.test(e.message));
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [first.id], "no run made");
+  assert.deepEqual(held, [first.id], "the refused start held no files");
+  assert.equal(await store.settings.get("run.id_reserved.run-p2"), undefined, "nor reserved its run id");
+  // Another disk: its own agent folder there, admitted (two live panes, the maximum).
+  const other = await start("feat-c", "dsk-00000000000000d2");
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name).sort(), ["feat-a", "feat-c"]);
+  // The first pane ended: the disk's agent folder is free, and a start of a new name on it is admitted.
+  const claim = await store.claim(first.id, "runner-a");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  const again = await start("feat-b", "dsk-00000000000000d1");
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => [one.name, one.runId]).sort(), [["feat-b", again.id], ["feat-c", other.id]]);
+});
+
+test("named pane folders on: a start that names a live pane joins it whatever disk it names; a new name on a disk another live pane's agent folder is on is still refused", async () => {
+  const store = await freshStore();
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
+  const start = (name, disk) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name, archil_disk: { disk_id: disk } });
+  const featA = await start("feat-a", "dsk-00000000000000d1");
+  const featB = await start("feat-b", "dsk-00000000000000d2");
+  // feat-a asked again on feat-b's disk: it joins feat-a, which mounts nothing new (Runs.create PaneLive).
+  const joined = await start("feat-a", "dsk-00000000000000d2");
+  assert.deepEqual([joined.id, joined.existing], [featA.id, true]);
+  await assert.rejects(start("feat-c", "dsk-00000000000000d2"), (e) => e.code === "pane_limit" && JSON.stringify(e.extra.details) === JSON.stringify({ max_panes: 1, panes: [{ name: "feat-b", run_id: featB.id }] }));
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name).sort(), ["feat-a", "feat-b"]);
+  // A pane never counts against itself: feat-b asked on its own disk joins it, and feat-b asked to stop before any runner
+  // claimed it is ended by a start of its name on that disk, which takes its place.
+  assert.deepEqual([(await start("feat-b", "dsk-00000000000000d2")).id], [featB.id]);
+  await store.command(featB.id, { kind: "stop", body: {} });
+  const again = await start("feat-b", "dsk-00000000000000d2");
+  assert.notEqual(again.id, featB.id);
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => [one.name, one.runId]).sort(), [["feat-a", featA.id], ["feat-b", again.id]]);
+});
+
+test("named pane folders on, a local agent (no disk named): a pane started while one pane at most was live works in the agent's one folder, so main started once more are let live is refused (409 pane_limit); a new name, with a folder of its own, starts", async () => {
+  const store = await freshStore();
+  let env = {};
+  const deps = paneDeps(() => env);
+  const start = (name) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name });
+  const featX = await start("feat-x");
+  assert.equal((await store.runs.launch(featX.id)).body.pane_folders, undefined, "started at one live pane: the agent's one folder");
+  env = { AGENTRUN_PANES_PER_AGENT: "4" };
+  await assert.rejects(start("main"), (e) => e.code === "pane_limit" && e.status === 409 && JSON.stringify(e.extra.details) === JSON.stringify({ max_panes: 1, panes: [{ name: "feat-x", run_id: featX.id }] }));
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name), ["feat-x"], "no run made");
+  const featY = await start("feat-y");
+  assert.equal((await store.runs.launch(featY.id)).body.pane_folders, true);
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name).sort(), ["feat-x", "feat-y"]);
+});
+
+test("a reserved pane name (work, exec-out) makes no new pane (422), and a live pane an earlier build made in it is still joined; once it is asked to stop, its name makes no new pane", async () => {
+  const store = await freshStore();
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
+  const start = (name) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name });
+  const reserved = (e) => e.code === "input_invalid" && e.status === 422 && e.extra.fields?.[0]?.field === "pane_name" && e.extra.fields[0].reason === "not_allowed";
+  for (const name of ["work", "exec-out"]) await assert.rejects(start(name), reserved);
+  assert.deepEqual(await store.runs.livePanes("a1"), [], "no run made");
+  // An earlier build's live pane named work (its launch one a join reads).
+  await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, pane: "codex", pane_folders: true } });
+  const joined = await start("work");
+  assert.deepEqual([joined.id, joined.existing], ["run-w", true]);
+  await assert.rejects(start("exec-out"), reserved, "another reserved name with no live pane is still refused");
+  await store.command("run-w", { kind: "stop", body: {} });
+  await assert.rejects(start("work"), reserved, "a stopping pane is not joined: the start would make a new one");
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.runId), ["run-w"]);
+});
+
+test("a reserved pane name is checked again under create's pane lock: a live legacy work pane that ends between the start's read and the lock makes no new pane of the name (422)", async () => {
+  const store = await freshStore();
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
+  await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  // The pane ends after every read of the start, just before its create takes the lock.
+  const runs = new Proxy(store.runs, { get(target, key) {
+    if (key === "create") return async (...args) => {
+      await target.update(await store.claim("run-w", "runner-a"), { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+      return target.create(...args);
+    };
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const hooked = new Proxy(store, { get(target, key) {
+    if (key === "runs") return runs;
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  // A body the start's fast path does not join (labels), so it reaches create.
+  await assert.rejects(startRun(hooked, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: "work", labels: { team: "a" } }), (e) => e.code === "input_invalid" && e.status === 422 && e.extra.fields?.[0]?.field === "pane_name");
+  assert.deepEqual([(await store.runs.livePanes("a1")).length, (await store.runs.list({ agentId: "a1" })).map((run) => run.id)], [0, ["run-w"]], "no pane made");
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });

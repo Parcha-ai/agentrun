@@ -1426,6 +1426,30 @@ export interface Runs {
   /** EXPERIMENTAL: each of agent `agentId`'s panes that has not ended (create's `pane`), newest first, a pane asked to stop
    *  or cancel among them (`stopping`). Read under no lock, as livePane is. */
   livePanes(agentId: string): Promise<LivePane[]>;
+  /** EXPERIMENTAL: the name of the pane run `runId` is (create's `pane`), or undefined when it is none, or one an earlier
+   *  build made (its agent's pane `main`). A pane's runner reads it to mount its name's folder (paths.ts paneFolderKey). */
+  paneNameOf(runId: string): Promise<string | undefined>;
+  /** EXPERIMENTAL: each of agent `agentId`'s panes the store keeps by name, ended or not (a name's row stays after its pane
+   *  ends, until a start of the name takes its place or forgetPane drops it): its name, run and state, whether it is
+   *  stopping, and when its run ended (null while it has not). Read under no lock. */
+  keptPanes(agentId: string): Promise<KeptPane[]>;
+  /** EXPERIMENTAL: agent `agentId`'s pane `name` taken for its folder's removal, under the agent's pane lock: refused
+   *  (`live`) while a pane of the name has not ended (a stopping one too); else its row becomes a mark with no run
+   *  (`taken`), made where there was none, which no listing shows and which refuses every start of the name
+   *  (PaneRemoving) until releasePane drops it, so no pane mounts the folder while it is removed. `expect`, when given: the
+   *  run the caller read as the name's (null: none; "": a mark of a removal unfinished), and nothing is taken (`live`) when
+   *  the name's row is no longer that, so a pane started (and ended) since the read keeps its folder. */
+  forgetPane(agentId: string, name: string, expect?: string | null): Promise<"taken" | "live">;
+  /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` dropped, once its folder is removed: a start of
+   *  the name makes a new pane again. A pane of the name is never dropped here. */
+  releasePane(agentId: string, name: string): Promise<void>;
+  /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` turned back into run `runId`'s row, the one it
+   *  replaced, for a removal that changed nothing of the folder: the name is kept as it was (its ended pane listed, its
+   *  folder kept as long as before). Only a mark is turned back; anything else of the name stays. */
+  restorePane(agentId: string, name: string, runId: string): Promise<void>;
+  /** EXPERIMENTAL: the names of agent `agentId`'s panes forgetPane took and releasePane has not let go yet: folders whose
+   *  removal has not finished (a DELETE of the name asked again finishes them). */
+  removingPanes(agentId: string): Promise<string[]>;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
@@ -2936,6 +2960,24 @@ export class ConversationMoved extends Error {
 
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
+/** Runs.create with `pane`: agent `agentId`'s pane `name` has its folder being removed (Runs.forgetPane): no pane of the
+ *  name is made until that ends (Runs.releasePane). Nothing was written. */
+export class PaneRemoving extends Error {
+  constructor(readonly agentId: string, readonly paneName: string) {
+    super(`agent ${agentId}'s pane ${paneName} has its folder being removed: no pane of the name is started until it is`);
+    this.name = "PaneRemoving";
+  }
+}
+
+/** Runs.create with `pane.joinOnly`: agent `agentId` has no live pane named `paneName`, not asked to stop, to join, and
+ *  the start may make none of the name. Nothing was written. */
+export class PaneJoinOnly extends Error {
+  constructor(readonly agentId: string, readonly paneName: string) {
+    super(`agent ${agentId} has no live pane ${paneName} to join, and no new pane of the name is made`);
+    this.name = "PaneJoinOnly";
+  }
+}
+
 /** Runs.create with `pane`: agent `agentId`'s pane, run `runId`, has a stop or a cancel asked of it and has not ended: no
  *  pane of its name is made until it ends (one queued and never claimed is ended by that start instead), nor one of
  *  another name while the agent's panes that have not ended, all of them stopping, fill its maximum. Nothing was
@@ -2966,8 +3008,10 @@ export class PaneLimit extends Error {
 }
 
 /** The pane a start makes or joins (Runs.create `pane`): its `name` (absent: the agent's newest live pane's, else
- *  PANE_MAIN) and how many of the agent's panes may be live at once (`max`; absent: 1; Infinity: no maximum). */
-export type PaneStart = { readonly name?: string; readonly max?: number };
+ *  PANE_MAIN) and how many of the agent's panes may be live at once (`max`; absent: 1; Infinity: no maximum).
+ *  `joinOnly`: a name no new pane takes (pane-names.ts RESERVED_PANE_NAMES): with no live pane of it, not asked to stop,
+ *  to join, the start is refused (PaneJoinOnly), checked under the pane lock. */
+export type PaneStart = { readonly name?: string; readonly max?: number; readonly joinOnly?: boolean };
 
 /** The name of a pane started with none while its agent has no live pane, and of a pane made before panes had names. */
 export const PANE_MAIN = "main";
@@ -2975,6 +3019,9 @@ export const PANE_MAIN = "main";
 /** One of an agent's panes that has not ended (Runs.livePanes): its name, its run, the run's state, and whether a stop or
  *  a cancel was asked of it. */
 export type LivePane = { readonly name: string; readonly runId: string; readonly state: string; readonly stopping: boolean };
+/** One of an agent's panes the store keeps by name (Runs.keptPanes), as LivePane, ended or not: `endedAt` is when its run
+ *  ended, null while it has not. */
+export type KeptPane = LivePane & { readonly endedAt: number | null };
 
 export class RunPurged extends Error {
   constructor(readonly runId: string, readonly made: string) {
