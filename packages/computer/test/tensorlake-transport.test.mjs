@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -100,6 +101,67 @@ test("the native client checks the supplied host key before creating the master"
 	} }), /host key verification failed/);
 	assert.deepEqual(checked, ["test host"]);
 	assert.throws(() => client.connect(config), /host key verification failed/);
+});
+
+test("the client's directory is gone after its end even when its entries vanish while the end removes them", async (t) => {
+	// The master unlinks its control socket as it exits, while end() removes the directory. Here another process unlinks
+	// 400 entries, and each end starts once that process has removed the first and before it reaches the last, so the
+	// end's removal runs while entries vanish: a recursive rmSync that finds one gone partway through its walk returns
+	// without an error and leaves the directory (Node 24). The overlap rests on the scheduler: the end's removal is one
+	// synchronous call that nothing here can pause. So rounds run until 20 have overlapped, 300 at most, and a round whose
+	// unlinks did not overlap its end (all done before the end, or none) still checks the directory but is not counted.
+	const parent = mkdtempSync(join(tmpdir(), "tl-ends-"));
+	const tmp = process.env.TMPDIR;
+	t.after(() => {
+		if (tmp === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = tmp;
+		rmSync(parent, { recursive: true, force: true });
+	});
+	const names = Array.from({ length: 400 }, (_, i) => `entry${String(i).padStart(3, "0")}`);
+	let overlapped = 0;
+	let round = 0;
+	for (; round < 300 && overlapped < 20; round++) {
+		process.env.TMPDIR = mkdtempSync(join(parent, "round-"));
+		const client = new certificateSsh.Client();
+		const sock = new PassThrough();
+		client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: () => true });
+		const [name] = readdirSync(process.env.TMPDIR);
+		const directory = join(process.env.TMPDIR, name);
+		for (const entry of names) writeFileSync(join(directory, entry), "");
+		// rm takes the sorted glob in order: entry000 goes first, entry399 last.
+		const unlinking = spawn("rm", ["-f", ...names], { cwd: directory });
+		const unlinked = new Promise((done) => unlinking.on("close", done));
+		const until = Date.now() + 5_000;
+		while (existsSync(join(directory, names[0])) && Date.now() < until);
+		const live = !existsSync(join(directory, names[0])) && existsSync(join(directory, names.at(-1)));
+		client.end();
+		await unlinked;
+		sock.destroy();
+		if (live) overlapped++;
+		assert.ok(!existsSync(directory), `round ${round}: the directory is left after end()`);
+	}
+	t.diagnostic(`the unlinks overlapped ${overlapped} of ${round} ends`);
+});
+
+test("the client ends and says so when its directory was removed while it was open", async (t) => {
+	const parent = mkdtempSync(join(tmpdir(), "tl-gone-"));
+	const tmp = process.env.TMPDIR;
+	t.after(() => {
+		if (tmp === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = tmp;
+		rmSync(parent, { recursive: true, force: true });
+	});
+	process.env.TMPDIR = parent;
+	const client = new certificateSsh.Client();
+	const sock = new PassThrough();
+	t.after(() => sock.destroy());
+	client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: () => true });
+	const [name] = readdirSync(parent);
+	rmSync(join(parent, name), { recursive: true, force: true });
+	let closed = 0;
+	client.on("close", () => closed++);
+	assert.doesNotThrow(() => client.end());
+	assert.equal(closed, 1);
 });
 
 test("a certificate login always requires a valid host pin before a tunnel opens", async () => {
