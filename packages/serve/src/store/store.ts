@@ -2948,6 +2948,15 @@ export class PaneRemoving extends Error {
   }
 }
 
+/** Runs.create with `pane.joinOnly`: agent `agentId` has no live pane named `paneName`, not asked to stop, to join, and
+ *  the start may make none of the name. Nothing was written. */
+export class PaneJoinOnly extends Error {
+  constructor(readonly agentId: string, readonly paneName: string) {
+    super(`agent ${agentId} has no live pane ${paneName} to join, and no new pane of the name is made`);
+    this.name = "PaneJoinOnly";
+  }
+}
+
 export class PaneStopping extends Error {
   constructor(readonly agentId: string, readonly runId: string) {
     super(`agent ${agentId}'s pane, run ${runId}, is still stopping: no second is started beside it`);
@@ -2974,8 +2983,10 @@ export class PaneLimit extends Error {
 }
 
 /** The pane a start makes or joins (Runs.create `pane`): its `name` (absent: the agent's newest live pane's, else
- *  PANE_MAIN) and how many of the agent's panes may be live at once (`max`; absent: 1; Infinity: no maximum). */
-export type PaneStart = { readonly name?: string; readonly max?: number };
+ *  PANE_MAIN) and how many of the agent's panes may be live at once (`max`; absent: 1; Infinity: no maximum).
+ *  `joinOnly`: a name no new pane takes (pane-names.ts RESERVED_PANE_NAMES): with no live pane of it, not asked to stop,
+ *  to join, the start is refused (PaneJoinOnly), checked under the pane lock. */
+export type PaneStart = { readonly name?: string; readonly max?: number; readonly joinOnly?: boolean };
 
 /** The name of a pane started with none while its agent has no live pane, and of a pane made before panes had names. */
 export const PANE_MAIN = "main";

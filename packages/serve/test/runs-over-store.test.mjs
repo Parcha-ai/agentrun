@@ -1232,6 +1232,29 @@ test("a reserved pane name (work, exec-out) makes no new pane (422), and a live 
   assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.runId), ["run-w"]);
 });
 
+test("a reserved pane name is checked again under create's pane lock: a live legacy work pane that ends between the start's read and the lock makes no new pane of the name (422)", async () => {
+  const store = await freshStore();
+  const deps = startDeps({ planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "4" }), pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }) });
+  await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  // The pane ends after every read of the start, just before its create takes the lock.
+  const runs = new Proxy(store.runs, { get(target, key) {
+    if (key === "create") return async (...args) => {
+      await target.update(await store.claim("run-w", "runner-a"), { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+      return target.create(...args);
+    };
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const hooked = new Proxy(store, { get(target, key) {
+    if (key === "runs") return runs;
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  // A body the start's fast path does not join (labels), so it reaches create.
+  await assert.rejects(startRun(hooked, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: "work", labels: { team: "a" } }), (e) => e.code === "input_invalid" && e.status === 422 && e.extra.fields?.[0]?.field === "pane_name");
+  assert.deepEqual([(await store.runs.livePanes("a1")).length, (await store.runs.list({ agentId: "a1" })).map((run) => run.id)], [0, ["run-w"]], "no pane made");
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });

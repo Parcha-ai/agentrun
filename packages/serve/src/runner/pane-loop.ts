@@ -33,6 +33,7 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { claimedPaneFolder } from "../pane-folders.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
@@ -626,6 +627,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
+            if (paneName !== undefined && paneName !== "main") await claimedPaneFolder(ws.workspace, host.store.settings, run.agentId, paneName).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its folder's markers were not tidied: ${(error as Error)?.message ?? error}`));
             // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's

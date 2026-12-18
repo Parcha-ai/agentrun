@@ -50,7 +50,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneRemoving, PaneStopping, PANE_MAIN, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneJoinOnly, PaneLimit, PaneLive, PaneRemoving, PaneStopping, PANE_MAIN, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -1036,8 +1036,8 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (joined) return joined;
   }
   // A reserved name (pane-names.ts RESERVED_PANE_NAMES) makes no new pane; its live pane an earlier build made, not asked
-  // to stop, is joined still (here above, or at create). Read under no lock: should that pane end between this read and
-  // create's lock, create makes the name's pane anew, in the folder the old one had.
+  // to stop, is joined still (here above, or at create). Refused here before any work, and again under create's pane lock
+  // (`joinOnly`, PaneJoinOnly), where a pane of it that ended since this read is found ended.
   const paneNamed = isObject(body) && typeof body.pane_name === "string" ? body.pane_name : undefined;
   if (paneNamed !== undefined && RESERVED_PANE_NAMES.includes(paneNamed) && !(await store.runs.livePanes(entry.agent.id)).some((one) => one.name === paneNamed && !one.stopping)) throw invalid([reservedPaneName(paneNamed)]);
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
@@ -1066,7 +1066,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   try {
     const labels = labelsOf(body.labels);
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax, ...(launch.paneName !== undefined && RESERVED_PANE_NAMES.includes(launch.paneName) ? { joinOnly: true } : {}) } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
@@ -1077,6 +1077,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // as it is now. A start of a pane of another CLI is refused: the live one is not the session it asked for.
     // Its pane asked to stop and not ended (claimed once: a queued one never claimed the store ended for this start): refused
     // until it has, said in a line, the pane still listed. Retryable, unlike the code's other refusals.
+    if (error instanceof PaneJoinOnly) throw invalid([reservedPaneName(error.paneName)]);
     if (error instanceof PaneRemoving) throw new ApiError("agent_not_runnable", `This agent's pane ${error.paneName} has its folder being removed (DELETE /agents/{agent_id}/panes/{name}, or the server's clean-up of an idle one): start it again once that has finished.`, { retryable: true });
     if (error instanceof PaneStopping) throw new ApiError("agent_not_runnable", `This agent's pane (run ${error.runId}) is still stopping: start again once it has ended (agentrun runs get ${error.runId} shows it).`, { retryable: true, details: { reason: "pane_stopping", run_id: error.runId } });
     // Past the agent's maximum of live panes, none of the name asked: refused, naming each live one and how to join it.

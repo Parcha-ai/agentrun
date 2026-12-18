@@ -4,7 +4,7 @@
 // schema race in separate transactions.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PaneLimit, PaneLive, PaneStopping } from "../dist/store/index.js";
+import { PaneJoinOnly, PaneLimit, PaneLive, PaneStopping } from "../dist/store/index.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 
@@ -241,4 +241,17 @@ test("a pane an earlier build made (an agent_panes row, no name) is the agent's 
   } finally {
     await check.close();
   }
+});
+
+test("a join-only start (joinOnly) joins its name's live pane (PaneLive) and makes none of the name: with no live pane of it, or one asked to stop (even queued, which it leaves as it is), it is refused (PaneJoinOnly), nothing written", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const joinOnly = (id) => pane(store, id, "agent-1", "rev-1", { name: "work", max: 4, joinOnly: true });
+  await assert.rejects(joinOnly("w-1"), (error) => error instanceof PaneJoinOnly && error.paneName === "work");
+  assert.equal(await store.runs.get("w-1"), undefined);
+  await named(store, "w-0", "work", 4);
+  await assert.rejects(joinOnly("w-2"), (error) => error instanceof PaneLive && error.runId === "w-0");
+  await store.command("w-0", { kind: "stop", body: {} });
+  await assert.rejects(joinOnly("w-3"), (error) => error instanceof PaneJoinOnly);
+  assert.deepEqual([(await store.runs.get("w-0")).state, await store.runs.get("w-3")], ["queued", undefined], "the stopping pane is left as it was");
 });

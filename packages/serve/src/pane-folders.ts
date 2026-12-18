@@ -26,7 +26,8 @@ import { ApiError } from "./errors.js";
 import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn, RESERVED_PANE_NAMES } from "./pane-names.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { KeptPane, Store } from "./store/index.js";
-import { spillFolderOf, syncMetaOf } from "./workspace/archil.js";
+import { archilRegionOf, spillFolderOf, syncMetaOf, syncMetaRunOf } from "./workspace/archil.js";
+import { archilHasExec } from "./workspace/archil-mount-credential.js";
 import { localFolderOf, localWorkspace } from "./workspace/local.js";
 import { DISK_DIR, paneFoldersKey } from "./workspace/paths.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/workspace.js";
@@ -79,9 +80,46 @@ async function listed(folders: Workspace): Promise<Entry[]> {
 
 /** What a remover renames a path of wt/<agent> to before it removes it: `<path>.removing-<its token>`, in the same
  *  folder, a name no pane, spill folder or sync.json has (ownerOf owns none). A token starts with the time its hold was
- *  taken (removerOf), so the janitor tells an old one. */
+ *  taken (removerOf), so the janitor tells an old one. Before a folder is renamed, its remover writes its marker in it,
+ *  `.removing-<token>` (markerOf): a tombstone holds its remover's marker only when it is what that remover marked. */
 const TOMBSTONE = ".removing-";
 const TOMBSTONE_OF = /^(.+)\.removing-((\d+)-[0-9a-f-]{36})$/;
+const markerOf = (folder: string, token: string): string => `${folder}/${TOMBSTONE}${token}`;
+const MARKER_OF = /^\.removing-(\d+-[0-9a-f-]{36})$/;
+
+/** Whether `token` holds pane `name` of agent `agentId`, or a name it shares a folder with (RESERVED_PANE_NAMES). */
+async function tokenHolds(settings: Pick<Store["settings"], "get">, agentId: string, name: string | undefined, token: string): Promise<boolean> {
+  const names = [...new Set([...(name === undefined ? [] : [name]), ...RESERVED_PANE_NAMES])];
+  return (await Promise.all(names.map((one) => settings.get(removerKey(one, agentId))))).some((one) => isRemoverHold(one) && one.token === token);
+}
+
+/** The markers (removeFolder) in folder `dir` of `work` whose remover holds pane `name` no more: one that stopped
+ *  between marking the folder and renaming it. Removed; any other file stays. */
+async function clearMarkers(work: Workspace, dir: string, settings: Pick<Store["settings"], "get">, agentId: string, name: string): Promise<void> {
+  for (const entry of await work.list(dir)) {
+    const token = MARKER_OF.exec(entry.name)?.[1];
+    if (entry.kind === "file" && token !== undefined && !(await tokenHolds(settings, agentId, name, token))) await work.remove(dir === "" ? entry.name : `${dir}/${entry.name}`, { force: true });
+  }
+}
+
+/** Named pane `name`'s folder as its claim opens it (runner/pane-loop.ts): a checkout's `.git/info/exclude` names the
+ *  removers' markers (local to it, never committed), so a marker never shows in its git status, and a marker whose
+ *  remover holds the name no more is removed. */
+export async function claimedPaneFolder(work: Workspace, settings: Pick<Store["settings"], "get">, agentId: string, name: string): Promise<void> {
+  if ((await work.stat(".git"))?.kind === "dir") {
+    const exclude = ".git/info/exclude";
+    const text = (await work.stat(exclude)) === undefined ? "" : Buffer.from(await work.read(exclude)).toString("utf8");
+    if (!text.split("\n").includes(`${TOMBSTONE}*`)) await work.write(exclude, `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${TOMBSTONE}*\n`);
+  }
+  await clearMarkers(work, "", settings, agentId, name);
+}
+
+/** Why `folders` renames nothing (renameIn), so no folder of it is removed: an Archil disk whose region has no serverless
+ *  exec. Asked before a removal holds or takes a name, which stays usable. */
+function noRenameIn(folders: Workspace): string | undefined {
+  const region = archilRegionOf(folders);
+  return region !== undefined && !archilHasExec(region) ? `its Archil disk's region ${region} has no serverless exec, which a pane folder's removal renames it with` : undefined;
+}
 
 /** `from` of wt/<agent> renamed `to` in that folder, in one step, never over something at `to`: false when nothing is at
  *  `from`. This machine's folder by rename(2); a disk's by `mv` in its exec (its file API has no rename), so a region
@@ -107,19 +145,50 @@ async function renameIn(folders: Workspace, from: string, to: string): Promise<b
  *  so a removal cut short leaves the folder a DELETE asked again still finds.
  *  Each is first renamed to this remover's tombstone (TOMBSTONE), its hold checked again, and only then is the tombstone
  *  removed: never the path itself, so a remover that stalls past its hold, and finds it taken over (a later pane of the
- *  name may have its folder at the path by then), removes nothing a later pane has. It renames the tombstone back where
- *  the path is free again, else leaves it to the janitor, and stops. */
-async function removeFolder(folders: Workspace, name: string, remover: Remover, others: readonly string[] = []): Promise<void> {
+ *  name may have its folder at the path by then), removes nothing a later pane has: a later pane's (no marker of its own
+ *  in it, a sync.json naming another run) goes back at once; its own only while its name is still marked, else it is
+ *  left to the janitor. `runId`: the run whose end this removal checked. */
+async function removeFolder(folders: Workspace, name: string, remover: Remover, others: readonly string[], step: { renamed: boolean }, marked: () => Promise<boolean>, runId: string | undefined): Promise<void> {
   const { spill, meta } = besideOf(name);
   for (const path of [spill, meta, name]) {
     if (others.includes(path)) continue;
     await remover.check();
+    const found = await folders.stat(path);
+    if (found === undefined) continue;
+    // A folder is marked while the hold is this remover's (checked after): a tombstone without the mark is not its own.
+    const marker = found.kind === "dir" ? markerOf(path, remover.token) : undefined;
+    if (marker !== undefined) {
+      await folders.write(marker, remover.token);
+      try {
+        await remover.check();
+      } catch (lost) {
+        await folders.remove(marker, { force: true }).catch(() => undefined);
+        throw lost;
+      }
+    }
     const tomb = `${path}${TOMBSTONE}${remover.token}`;
     if (!(await renameIn(folders, path, tomb))) continue;
+    step.renamed = true;
+    if (marker !== undefined && (await folders.stat(`${tomb}/${marker.slice(path.length + 1)}`)) === undefined) {
+      // Not what this remover marked: a later pane's (its hold taken over meanwhile). Back at once, whatever the hold, and
+      // never removed by anyone (the janitor neither: it holds no marker).
+      const back = await renameIn(folders, tomb, path).catch(() => false);
+      throw new Error(`another remover took the pane ${name} over, and ${path} was a later pane's by then: ${back ? "renamed back" : `its path taken again, kept as ${tomb}`}`);
+    }
     try {
+      // Still held after the rename: what was renamed is this remover's (a hold lost is never regained, and only another
+      // remover's takeover lets a pane of the name start).
       await remover.check();
     } catch (lost) {
-      await renameIn(folders, tomb, path).catch(() => false);
+      // Lost between its check and this one. A file (sync.json) is its own when it names the run this removal read
+      // (`runId`); one that names another, or none (an earlier build's), is a later pane's: back at once where it was.
+      if (marker === undefined && (runId === undefined || syncMetaRunOf(await folders.read(tomb)) !== runId)) {
+        const back = await renameIn(folders, tomb, path).catch(() => false);
+        throw new Error(`${(lost as Error).message}, and ${path} was a later pane's by then: ${back ? "renamed back" : `its path taken again, kept as ${tomb}`}`);
+      }
+      // Its own goes back only while the name is still taken for its removal (its mark), never to a later pane of the
+      // name; else it is left to the janitor.
+      if ((await marked().catch(() => false)) && (await renameIn(folders, tomb, path).catch(() => false)) && marker !== undefined) await folders.remove(marker, { force: true }).catch(() => undefined);
       throw lost;
     }
     await folders.remove(tomb, { recursive: true, force: true });
@@ -262,6 +331,14 @@ function nameMoved(name: string, now: KeptPane | undefined, read: KeptPane | und
   return new ApiError("pane_not_deletable", `The pane ${name} changed while it was being deleted (a pane of the name started since): delete it again to remove it as it is now.`, { retryable: true, details: { reason: "stopping", ...(runId !== undefined ? { run_id: runId } : {}) } });
 }
 
+/** A removal that failed before it renamed anything (removeFolder `step`) lets the name go, its mark dropped while its
+ *  hold is still this remover's: nothing of the folder changed, so a later DELETE or sweep starts again, and a start of
+ *  the name meanwhile finds the folder as it was. */
+async function untake(store: PaneFolderDeps["store"], agentId: string, name: string, remover: Remover, step: { readonly taken: boolean; readonly renamed: boolean }): Promise<void> {
+  if (!step.taken || step.renamed) return;
+  await remover.check().then(() => store.runs.releasePane(agentId, name), () => undefined).catch(() => undefined);
+}
+
 /** DELETE /agents/{agent_id}/panes/{name}: pane `name`'s folder of agent `agentId` (already read) removed, with the store's
  *  row of the name, once no pane of it is live or stopping. 404 pane_not_found where names have no folders (`env`), and for
  *  a name with neither a row nor a folder; 409 for main, for a pane that has not ended, and (retryable) for one whose
@@ -284,6 +361,8 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   const there = folders === undefined ? false : (await folders.stat(name).catch(failed("could not be read"))) !== undefined;
   const removing = (await deps.store.runs.removingPanes(agentId)).includes(name);
   if (kept === undefined && !there && !removing) throw unknown();
+  const noRename = folders === undefined ? undefined : noRenameIn(folders);
+  if (noRename !== undefined) throw new ApiError("upstream_failed", `The pane ${name}'s folder can't be removed in this region: ${noRename}. The name stays as it was: its next start finds its folder.`);
   // A name an earlier build made whose folder another's spills into (sharersOf): refused while that one works there.
   const all = await deps.store.runs.keptPanes(agentId);
   const sharers = sharersOf(name, [...all.map((one) => one.name), ...(await deps.store.runs.removingPanes(agentId))]);
@@ -293,15 +372,20 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   // it now is waited out, never joined.
   const remover = await removersOf(deps.store.settings, agentId, [name, ...sharers], kept?.runId);
   if ("busy" in remover) throw new ApiError("pane_not_deletable", `The pane ${name}'s folder is being removed by another delete or the server's clean-up: ask again once that has finished.`, { retryable: true, details: { reason: "stopping", ...(remover.runId !== undefined ? { run_id: remover.runId } : {}) } });
+  const step = { taken: false, renamed: false };
   try {
     // Taken only while the name's row is still the run whose end and release were checked above (none, or a removal's
     // mark, as read): a pane of the name started since, ended or not, keeps its folder.
     if ((await deps.store.runs.forgetPane(agentId, name, kept?.runId ?? (removing ? "" : null))) === "live") {
       throw nameMoved(name, (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name), kept);
     }
-    if (folders !== undefined) await removeFolder(folders, name, remover, sharers).catch(failed("was not removed"));
+    step.taken = true;
+    if (folders !== undefined) await removeFolder(folders, name, remover, sharers, step, async () => (await deps.store.runs.removingPanes(agentId)).includes(name), kept?.runId).catch(failed("was not removed"));
     await remover.check().catch(failed("was not removed"));
     await deps.store.runs.releasePane(agentId, name);
+  } catch (error) {
+    await untake(deps.store, agentId, name, remover, step);
+    throw error;
   } finally {
     await remover.release();
   }
@@ -336,6 +420,12 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
     }
     const removing = new Set(await deps.store.runs.removingPanes(id));
     if (folders === undefined || (entries.length === 0 && removing.size === 0)) continue;
+    // A disk that renames nothing removes nothing: no name of it is held or taken.
+    const noRename = noRenameIn(folders);
+    if (noRename !== undefined) {
+      deps.log?.(`the pane folders of agent ${id} are not swept: ${noRename}`);
+      continue;
+    }
     const kept = new Map((await deps.store.runs.keptPanes(id)).map((one) => [one.name, one]));
     // Each pane name with a folder, a spill folder or a sync.json here (ownerOf; main has none: a sync.json beside no
     // folder is one a removal before it kept), and each whose removal is unfinished.
@@ -347,6 +437,8 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
     for (const name of removing) names.set(name, 0);
     for (const [name, listedAt] of names) {
       const pane = kept.get(name);
+      // A marker a remover left in the folder (removeFolder) once it holds the name no more.
+      if (entries.some((entry) => entry.kind === "dir" && entry.name === name)) await clearMarkers(folders, name, deps.store.settings, id, name).catch((error: unknown) => deps.log?.(`the markers in the pane folder ${name} of agent ${id} were not cleared: ${(error as Error)?.message ?? error}`));
       // A pane of the name that has not ended (live, parked or stopping) works in it: never touched.
       if (pane !== undefined && !isFinalRunState(pane.state)) continue;
       // Nor while a sandbox of its ended pane is still let go: it mounts the folder until then (stillHeld).
@@ -362,27 +454,33 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
       if (await blockingSharer(deps.store, [...kept.values()], sharers)) continue;
       const remover = await removersOf(deps.store.settings, id, [name, ...sharers], pane?.runId);
       if ("busy" in remover) continue;
+      const step = { taken: false, renamed: false };
       try {
         // Taken only while the name's row is still what this read (a pane started and ended since keeps its folder).
         if ((await deps.store.runs.forgetPane(id, name, pane?.runId ?? (removing.has(name) ? "" : null))) === "live") continue;
-        await removeFolder(folders, name, remover, sharers);
+        step.taken = true;
+        await removeFolder(folders, name, remover, sharers, step, async () => (await deps.store.runs.removingPanes(id)).includes(name), pane?.runId);
         await remover.check();
         await deps.store.runs.releasePane(id, name);
         removed.push(`${id}/${name}`);
       } catch (error) {
+        await untake(deps.store, id, name, remover, step);
         deps.log?.(`the pane folder ${name} of agent ${id} could not be removed: ${(error as Error)?.message ?? error}`);
       } finally {
         await remover.release();
       }
     }
     // A tombstone (removeFolder) a remover left, as old as a folder kept idle, whose token holds no name any more: one
-    // that lost its hold with the path taken again, or whose process went down while it removed it.
+    // that lost its hold, or whose process went down while it removed it. Only a folder holding its remover's marker: one
+    // without (another pane's folder a remover could not rename back, a file) is never removed, only told.
     for (const entry of entries) {
       const found = TOMBSTONE_OF.exec(entry.name);
       if (found === null || now - Number(found[3]) < deps.keepMs) continue;
-      const owner = ownerOf({ ...entry, name: found[1]! });
-      const holds = await Promise.all([...new Set([...(owner === undefined ? [] : [owner]), ...RESERVED_PANE_NAMES])].map((one) => deps.store.settings.get(removerKey(one, id))));
-      if (holds.some((one) => isRemoverHold(one) && one.token === found[2])) continue;
+      if (await tokenHolds(deps.store.settings, id, ownerOf({ ...entry, name: found[1]! }), found[2]!)) continue;
+      if ((await folders.stat(markerOf(entry.name, found[2]!)).catch(() => undefined)) === undefined) {
+        deps.log?.(`the tombstone ${entry.name} of agent ${id} is kept: it holds no marker of its remover, so it may be another pane's`);
+        continue;
+      }
       try {
         await folders.remove(entry.name, { recursive: true, force: true });
         removed.push(`${id}/${entry.name}`);
