@@ -95,13 +95,53 @@ test("pi-box: an abort kills the program in the sandbox and throws the signal's 
   assert.equal(methods().length, before, "nothing started");
 });
 
-test("pi-box: abort releases the caller before a start reply and stops the daemon's late process", { timeout: 5_000 }, async (t) => {
+function daemon(t) {
   const readable = new PassThrough();
   const writable = new PassThrough();
   const client = new DaemonClient({ readable, writable });
   t.after(() => client.close());
   const requests = [];
   writable.on("data", (chunk) => requests.push(JSON.parse(chunk.toString())));
+  return { client, requests, readable };
+}
+
+test("a start answered 1 ms before the deadline lets a longer command finish", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const start = Promise.withResolvers();
+  const read = Promise.withResolvers();
+  const calls = [];
+  const client = { call(method) {
+    calls.push(method);
+    if (method === "process.start") return start.promise;
+    if (method === "process.read") return read.promise;
+    assert.equal(method, "process.wait");
+    return Promise.resolve({ ok: true, value: { running: false, exitCode: 7 } });
+  } };
+  const result = boxRun(client, ["true"]);
+  t.mock.timers.tick(29_999);
+  start.resolve({ ok: true, value: { id: "ready" } });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(60_000);
+  read.resolve({ ok: true, value: { data: "", nextOffset: 0, exited: true } });
+  assert.equal((await result).exitCode, 7);
+  assert.deepEqual(calls, ["process.start", "process.read", "process.read", "process.wait"]);
+});
+
+test("a start answered 1 ms after the deadline gets one KILL and no replay", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { client, requests, readable } = daemon(t);
+  const result = boxRun(client, ["true"]).catch((error) => error.message);
+  t.mock.timers.tick(30_000);
+  assert.match(await Promise.race([result, new Promise((resolve) => setImmediate(resolve, "pending"))]), /timed out/);
+  t.mock.timers.tick(1);
+  readable.write(JSON.stringify({ jsonrpc: "2.0", id: requests[0].id, result: { id: "late" } }) + "\n");
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map((r) => r.method), ["process.start", "process.signal"]);
+  assert.deepEqual(requests[1].params, { id: "late", signal: "KILL" });
+});
+
+test("pi-box: abort releases the caller before a start reply and stops the daemon's late process", { timeout: 5_000 }, async (t) => {
+  const { client, requests, readable } = daemon(t);
   const stop = new AbortController();
   const running = boxRun(client, ["true"], { signal: stop.signal });
   assert.equal(requests[0].method, "process.start");

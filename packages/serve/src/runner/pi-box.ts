@@ -43,6 +43,23 @@ const value = <T>(result: Result<T>, what: string): T => {
 
 const abortError = (signal: AbortSignal) => (signal.reason instanceof Error ? signal.reason : new Error("aborted"));
 
+/** A start can take effect even when its reply never arrives. */
+export class ProcessStartTimeout extends Error {}
+
+// Bound only the wait for an ID. The box is already acquired, and the command itself can run longer.
+const START_WAIT_MS = 30_000;
+async function waitForStart<T>(started: Promise<T>, signal?: AbortSignal): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new ProcessStartTimeout(
+    "Sandbox process start timed out. The command may have run. Check its effects before retrying.",
+  )), START_WAIT_MS);
+  try {
+    return await until(started, signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** `argv` run in the sandbox to its end: its output to the callbacks as it comes, both streams read to their last byte. */
 export async function boxRun(client: ComputerClient, argv: readonly string[], options: BoxRunOptions = {}): Promise<BoxEnd> {
   const { signal } = options;
@@ -53,7 +70,7 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
   const started = client.call("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) });
   let stderr = "";
   try {
-    const { id } = value(await wait(started), "process.start");
+    const { id } = value(await waitForStart(started, signal), "process.start");
     if (signal?.aborted) throw abortError(signal);
     const feed = async (bytes: Uint8Array) => {
       for (let at = 0; ; at += MAX_CHUNK_BYTES) {
