@@ -563,7 +563,7 @@ The receipt reports the module SHA-256, timing, an integer result or rejection r
 Check `effectsApplied` for hardware confirmation. When `hello.features["wasm.simulated"] === true`,
 the surface adds `simulated: true` to every Wasm receipt and requires `effectsApplied: false`, even if
 a virtual speaker ran. Otherwise the surface omits `simulated`. A receipt cannot set its own mode.
-WAT nesting is limited to 64 levels. The client waits up to 30 seconds for a Wasm reply. A lost reply or a mismatched receipt leaves the outcome uncertain. The surface never resends the call.
+Folded WAT expressions and flat control instructions share a limit of 64 nested levels. The client waits up to 30 seconds for a Wasm reply. A lost reply or a mismatched receipt leaves the outcome uncertain. The surface never resends the call.
 
 ### Play one voice clip with a Wasm call
 

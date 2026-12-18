@@ -36,13 +36,11 @@ interface WatCompiler {
 
 const loadWatCompiler = () => vendorSdk<{ default(): Promise<WatCompiler> }>("WAT compilation", "wabt").then((sdk) => sdk.default());
 
-
-async function compileWat(source: unknown): Promise<string> {
-	if (typeof source !== "string" || source.length > MAX_WASM_MODULE_BYTES || Buffer.byteLength(source) > MAX_WASM_MODULE_BYTES || !source.trim()) {
-		throw new SurfaceError("invalid", "wat must be nonempty WebAssembly text of at most 16 KiB");
-	}
-	// Bound folded expressions before parsing. Strings and comments can contain literal parentheses.
-	let depth = 0, comment = 0;
+// A folded control opens with "(" and a flat one with its keyword. Skip WAT comments,
+// quoted names and strings before counting tokens, so labels and literal text do not nest.
+function checkWatNesting(source: string): void {
+	const stack: ("folded" | "flat")[] = [];
+	let comment = 0, head = false;
 	for (let i = 0; i < source.length; i++) {
 		if (source.startsWith("(;", i)) { comment++; i++; }
 		else if (comment) {
@@ -50,11 +48,31 @@ async function compileWat(source: unknown): Promise<string> {
 		} else if (source.startsWith(";;", i)) {
 			while (i < source.length && source[i] !== "\n") i++;
 		} else if (source[i] === '"') {
+			head = false;
 			while (++i < source.length && source[i] !== '"') if (source[i] === "\\") i++;
-		} else if (source[i] === "(") depth++;
-		else if (source[i] === ")") depth--;
-		if (depth > 64 || comment > 64) throw new SurfaceError("invalid", "wat nesting exceeds 64 levels");
+		} else if (source[i] === "(") {
+			stack.push("folded");
+			head = true;
+		} else if (source[i] === ")") {
+			if (stack.at(-1) === "folded") stack.pop();
+			head = false;
+		} else if (!/\s/.test(source[i])) {
+			const start = i;
+			while (i + 1 < source.length && !/[\s();"]/.test(source[i + 1])) i++;
+			const word = source.slice(start, i + 1);
+			if (!head && ["block", "loop", "if", "try", "try_table"].includes(word)) stack.push("flat");
+			if ((word === "end" || word === "delegate") && stack.at(-1) === "flat") stack.pop();
+			head = false;
+		}
+		if (stack.length > 64 || comment > 64) throw new SurfaceError("invalid", "wat nesting exceeds 64 levels");
 	}
+}
+
+async function compileWat(source: unknown): Promise<string> {
+	if (typeof source !== "string" || source.length > MAX_WASM_MODULE_BYTES || Buffer.byteLength(source) > MAX_WASM_MODULE_BYTES || !source.trim()) {
+		throw new SurfaceError("invalid", "wat must be nonempty WebAssembly text of at most 16 KiB");
+	}
+	checkWatNesting(source);
 	// Each call gets its own compiler state, including after a failed parse.
 	const wabt = await loadWatCompiler();
 	try {

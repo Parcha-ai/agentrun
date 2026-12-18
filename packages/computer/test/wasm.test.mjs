@@ -105,3 +105,32 @@ test("the WAT nesting limit refuses the input before dispatch and leaves later c
 	assert.equal((await surface.call("wasm.run", { wat, tool: "answer" })).value.result, 42);
 	assert.equal(calls.length, 1);
 });
+
+test("flat and folded WAT control flow share a nesting limit", async () => {
+	const { surface, calls } = device();
+	for (const open of ["block ", "loop ", "i32.const 0 if "]) {
+		const flat = open.repeat(63) + "end ".repeat(63);
+		await assert.rejects(surface.call("wasm.run", { wat: "(module (func " + flat + "))" }), /nesting/);
+	}
+	const folded = "( (; head ;) block ".repeat(31), flat = "loop(; label ;)".repeat(32);
+	for (const mixed of [
+		folded + flat + "end ".repeat(32) + ")".repeat(31),
+		flat + folded + ")".repeat(31) + "end ".repeat(32),
+	]) {
+		await assert.rejects(surface.call("wasm.run", { wat: "(module (func " + mixed + "))" }), /nesting/);
+	}
+	assert.equal(calls.length, 0);
+
+	// The module and function use two levels. Labels, strings, comments and siblings add no control depth.
+	const sibling = "block $block end $block ";
+	const note = "block ".repeat(70);
+	const prefix = '(module (func (export "run") (export "' + note + '") (result i32) ;; ' + note + '\n(; (; ' + note + ' ;) ;) ';
+	const valid = prefix + sibling.repeat(70) + "(; skip ;)" + "(block ".repeat(31) + "loop ".repeat(31) + "end ".repeat(31) + ")".repeat(31) + " i32.const 42))";
+	const accepting = createSurface({
+		async call(method, { module }) {
+			const data = Buffer.from(module, "base64");
+			return { ok: true, value: { ...receipt, moduleBytes: data.length, moduleSha256: createHash("sha256").update(data).digest("hex") } };
+		},
+	}, hello);
+	assert.equal((await accepting.call("wasm.run", { wat: valid, tool: "answer" })).value.result, 42);
+});
