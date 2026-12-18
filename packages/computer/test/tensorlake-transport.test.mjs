@@ -105,8 +105,9 @@ test("the native client checks the supplied host key before creating the master"
 
 test("the client's directory is gone after its end even when its entries vanish while the end removes them", async (t) => {
 	// The master unlinks its control socket as it exits, while end() removes the directory. Here another process unlinks
-	// 400 entries during each end, as often as that race could ever come: a recursive rmSync that finds one gone
-	// partway through its walk returns without an error and leaves the directory (Node 24), and 30 ends make that sure.
+	// 400 entries, and each end starts once that process has removed the first and before it reaches the last, so the
+	// end's removal runs while entries vanish: a recursive rmSync that finds one gone partway through its walk returns
+	// without an error and leaves the directory (Node 24). A round whose unlinks did not overlap its end is not counted.
 	const parent = mkdtempSync(join(tmpdir(), "tl-ends-"));
 	const tmp = process.env.TMPDIR;
 	t.after(() => {
@@ -114,6 +115,8 @@ test("the client's directory is gone after its end even when its entries vanish 
 		else process.env.TMPDIR = tmp;
 		rmSync(parent, { recursive: true, force: true });
 	});
+	const names = Array.from({ length: 400 }, (_, i) => `entry${String(i).padStart(3, "0")}`);
+	let overlapped = 0;
 	for (let round = 0; round < 30; round++) {
 		process.env.TMPDIR = mkdtempSync(join(parent, "round-"));
 		const client = new certificateSsh.Client();
@@ -121,15 +124,21 @@ test("the client's directory is gone after its end even when its entries vanish 
 		client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: () => true });
 		const [name] = readdirSync(process.env.TMPDIR);
 		const directory = join(process.env.TMPDIR, name);
-		for (let i = 0; i < 400; i++) writeFileSync(join(directory, `entry${i}`), "");
-		const unlinking = spawn("sh", ["-c", 'rm -f entry*'], { cwd: directory });
+		for (const entry of names) writeFileSync(join(directory, entry), "");
+		// rm takes the sorted glob in order: entry000 goes first, entry399 last.
+		const unlinking = spawn("rm", ["-f", ...names], { cwd: directory });
 		const unlinked = new Promise((done) => unlinking.on("close", done));
-		await new Promise((resume) => setTimeout(resume, Math.random() * 2));
+		const until = Date.now() + 5_000;
+		while (existsSync(join(directory, names[0])) && Date.now() < until);
+		const live = !existsSync(join(directory, names[0])) && existsSync(join(directory, names.at(-1)));
 		client.end();
 		await unlinked;
 		sock.destroy();
+		if (live) overlapped++;
 		assert.ok(!existsSync(directory), `round ${round}: the directory is left after end()`);
 	}
+	t.diagnostic(`the unlinks overlapped ${overlapped} of 30 ends`);
+	assert.ok(overlapped >= 20, `the unlinks overlapped only ${overlapped} of 30 ends`);
 });
 
 test("a certificate login always requires a valid host pin before a tunnel opens", async () => {
