@@ -861,6 +861,18 @@ for (const flag of ["turn_budget_v1", "tool_admission_v1"]) test("no protected r
     /isolated runner/i);
 });
 
+test("an isolated booking cannot acknowledge a report saved before delivery", async () => {
+  const { isolatedHeldFor } = await import("../dist/runner/run-child-host.js");
+  const awaiting = { job: { step: "step", usd: 1000000, rate: 1, ceilingUsd: 3, reported: 1 } };
+  const store = { settings: { get: async () => ({ epoch: 1, settled: 1000000, open: {}, awaiting }) } };
+  const reads = { claim: { runId: "run", epoch: 1 }, launch: {}, run: {}, revision: { body: {} }, claimed: {} };
+  const { ledger } = isolatedHeldFor({ store, env: {} }, reads, text => text, () => {});
+  const seen = [];
+  await ledger.over({ async amend(key, _price, delivery) { seen.push([key, delivery?.acknowledge]); } })
+    .amend("job", () => assert.fail("already priced"));
+  assert.deepEqual(seen, [["job", undefined]]);
+});
+
 test("concurrent MCP admissions only share their own parent booking once", { timeout: 10000 }, async () => {
   const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { bookToolDecision } = await import("../dist/paid-calls.js");
