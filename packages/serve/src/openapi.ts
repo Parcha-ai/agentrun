@@ -200,7 +200,7 @@ const BROWSER_SENDS_NOTE_PARAMETER: Json = {
 /** Only a saved agent's pane can opt into this server's 1Password connection. */
 const PANE_ONEPASSWORD_PARAMETER: Json = {
   name: "AgentRun-OnePassword", in: "header", required: false,
-  description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.",
+  description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token and a saved agent's pane without a shell policy. The server token may name a person with AgentRun-Caller. Send only the mode here. Changing the mode requires a new pane.",
   schema: { type: "string", enum: ["token_in_box"] },
   "x-agentrun-serve": "op/1",
 };
@@ -1804,6 +1804,19 @@ const HELD_NETWORK = {
   ],
   description: "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot.",
 };
+const HELD_CAPACITY_ROW = closedWith({
+  type: { type: "string" },
+  regions_with_capacity: { type: ["array", "null"], items: { type: "string" }, description: "Null when unknown. An empty list means a successful check found none." },
+}, {
+  startable: { type: "boolean", description: "False for a vendor shape this adapter cannot launch. Omitted means startable." },
+  gpu: HELD_GPU, aliases: { type: "array", items: { type: "string" } },
+  cpus: { type: "number" }, memory_gb: { type: "number" }, arch: { enum: ["amd64", "arm64"] },
+  usd_per_hour: { type: "number" }, billing: { type: "string" }, observed_at: { type: "string" },
+});
+const HELD_AVAILABILITY = closedWith({
+  source: { enum: ["vendor", "declared"] }, evidence: { enum: ["capacity", "catalog", "quota", "unknown"] },
+  read_at: { type: "string", format: "date-time" }, rows: { type: "array", items: HELD_CAPACITY_ROW },
+}, { error: { type: "string" } });
 const HELD_PICK = closedWith({
   network: HELD_NETWORK,
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
@@ -1825,8 +1838,8 @@ const HELD_PICK = closedWith({
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
-}, { billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
-const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+}, { availability: HELD_AVAILABILITY, billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
+const HELD_SKIPPED = closedWith({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } }, { availability: HELD_AVAILABILITY });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
 const HELD_TRIED = {
@@ -2392,6 +2405,7 @@ const RUN_LEARNING = {
         promoted: { type: ["boolean", "null"], description: "Whether the kept draft serves the agent's runs, from its promotion records (GET /agents/{agent_id}/learning/promotions): true once promoted, false while held, null while it is checked, before its first claim decides it, or when no attempt passed." },
       }, {
         stopped: { const: "learning_bound", description: "Present only when a request of the turn was refused at learning's safety bound for the run (its cap and max($2, 2x the cap) past it), by the run's model key, or at its free-request limit: its last attempt's error says so in the refusal's words. Never the run's cap alone, which bounds the agent's work and not its learning." },
+        repick: { ...closedWith({ outcome: { enum: ["rewritten", "unreached", "refused"] } }, { rules: { type: "array", items: { type: "string" }, description: "With `refused`: the rules the checks refused the rewrite by (`too_large`, `workflow`, ...)." } }), description: "Present only when the agent's `learning.repick` was on and the kept draft has an answer re-pick loop: what became of that loop. `rewritten`: committed with its second pass reading the run's fetched pages. `unreached`: the loop is not one the rewrite reaches (its body is not one model step writing the answer, or a name the rewrite adds is taken). `refused`: the rewrite failed the checks the draft passed. With `unreached` and `refused` the draft is committed as compiled, and its re-pick reads its own facts alone.", "x-agentrun-serve": "repickstatus/1" },
       }), { type: "null" }], description: "The run's compile turn, when its end-of-run step wrote the agent's job as a learned workflow (the agent has its `draft_after` completed runs, its `serve_after` when that is left out, and no learned workflow yet, or its workflow's promotion held it, once per hold); null when the run compiled nothing." },
       draft_errors: { type: "array", items: { type: "string" }, description: "What the checks refused of a compiled draft that never passed after its retries, cut of the host's secrets; empty when none." },
       compile: { oneOf: [
@@ -3582,6 +3596,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "region", in: "query", required: false, description: "Where the caller is: rows measured there rank first.", schema: { type: "string", minLength: 1 } },
         { name: "image", in: "query", required: false, description: "An image the computer starts from: only providers that may start it are picked (a pick's `images`).", schema: { type: "string", minLength: 1 } },
         { name: "isolation", in: "query", required: false, schema: HELD_ISOLATION },
+        { name: "live", in: "query", required: false, description: "Read current vendor capacity where supported. This reserves nothing.", schema: { type: "boolean", default: false } },
         { name: "gpu_type", in: "query", required: false, description: "With gpu_count: a GPU type a provider declares.", schema: { type: "string", minLength: 1 } },
         { name: "gpu_count", in: "query", required: false, description: "With gpu_type: how many.", schema: { type: "integer", minimum: 1 } },
         { name: "size", in: "query", required: false, description: "A sandbox's size by name: only providers that have one of that name are picked.", schema: HELD_SIZE_NAME },
@@ -6347,12 +6362,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "webhook/1",
     },
     workspaces: {
-      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "echoed", "routes"],
+      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "echoed", "accounts", "routes"],
       properties: {
         header: { const: "AgentRun-Workspace", description: "The request header that names a request's workspace: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, sent with a server token." },
         enforced: { type: "boolean", description: "Whether this server keeps workspaces apart: true on an API-only server (AGENTRUN_API_ONLY=1), where a request that names a workspace reaches that workspace's agents, runs, imported template packages, files and MCP servers alone (and the shared MCP servers' names), another workspace's reading as missing (404), and is refused any operation outside `routes` (403 not_scoped). False on any other server, which refuses the header (400). A proxy that forwards one tenant's requests checks this first, on each instance it sends to: a server of an earlier build ignores the header." },
         required_for_tokens: { type: "boolean", description: "Whether a request without the header is refused (403) for some token: true when the server names the tokens that must send it (AGENTRUN_WORKSPACE_TOKENS). False when every token may leave it out, and a request without it is served every workspace's rows." },
         echoed: { type: "boolean", description: "Whether every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the request's workspace exactly: JSON, an event stream, a file's bytes, `HEAD`, an idempotent replay and an error alike. True wherever `enforced` is; false on a server that refuses the header. No answer to a request without the header carries it, nor one refused before it is served in its workspace (a malformed name, no server token, an operation outside `routes`). A proxy that forwards one tenant's requests may require the header on each answer below 400 once the instance said `echoed`: an answer without it, or naming another workspace, came from a server that did not keep the request in its workspace. A server of an earlier build leaves this field out.", "x-agentrun-serve": "workspaces/2" },
+        accounts: { type: "boolean", description: "Whether a request in a workspace may name the workspace's account in the `AgentRun-Account` header: an opaque name of the same form, the same for every workspace one owner holds, sent beside `AgentRun-Workspace` with a server token. True wherever `enforced` is. It scopes nothing (no read, list or write changes by it) and no answer carries it back; the work every workspace shares, the MCP listing check's worker, is taken in turns by account first and by workspace within each, so the workspaces of one account share one turn. The header is refused (400) on a server that is not API-only, without `AgentRun-Workspace`, malformed, or on a request no server token opened. A server of an earlier build leaves this field out, and takes a request that sends the header as if it did not.", "x-agentrun-serve": "workspaces/3" },
         routes: { type: "array", items: { type: "string" }, description: "The operationIds a request in a workspace is served, sorted." },
       },
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
@@ -6623,6 +6639,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Features.mcp_client.server_grant_leaves_out_retyped");
   // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
   fields.push("Features.workspaces.echoed");
+  // workspaces/3: a request in a workspace may name its account, whose workspaces share one listing-check turn
+  // (Features.workspaces.accounts).
+  fields.push("Features.workspaces.accounts");
   // webhookenv/1: capabilities' webhooks.env says the webhook is the one the server was started with.
   fields.push("Features.webhooks.env");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {

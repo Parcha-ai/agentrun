@@ -229,6 +229,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/agy`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_AGY_AGENT, else the agent agy)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
+- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
 - `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
@@ -269,6 +270,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/claude`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
+- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
 - `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
@@ -362,6 +364,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its latest conversation
+- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
 - `--new` (boolean, this CLI's own): with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given
 - `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
@@ -438,6 +441,7 @@ Route: `GET /computers/providers`.
 - `--region STRING` (string): Where the caller is: rows measured there rank first.
 - `--image STRING` (string): An image the computer starts from: only providers that may start it are picked (a pick's `images`).
 - `--isolation container|gvisor|microvm|vm|machine` (string, one of these)
+- `--live` (boolean): Read current vendor capacity where supported. This reserves nothing.
 - `--gpu-type STRING` (string): With gpu_count: a GPU type a provider declares.
 - `--gpu-count INTEGER` (integer): With gpu_type: how many.
 - `--size STRING` (string): A sandbox's size by name: only providers that have one of that name are picked.
@@ -1218,6 +1222,24 @@ Route: none, it runs on this machine.
 - `--data DIR` (string, this CLI's own): the data directory of the AgentRun to open (default ~/.agentrun)
 - `--setup-only` (boolean, this CLI's own): open nothing once the owner's password is set (the installer's last step)
 
+## panes
+
+### `agentrun panes ls`
+
+EXPERIMENTAL: the agent's panes that have not ended, each with its name, run, CLI, state and folder.
+
+Route: `GET /agents/{agent_id}/panes`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)
+
+### `agentrun panes rm NAME`
+
+EXPERIMENTAL: remove the agent's pane NAME and its folder, once it has ended (never main).
+
+Route: `DELETE /agents/{agent_id}/panes/{name}`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)
+
 ## pi
 
 ### `agentrun pi`
@@ -1228,6 +1250,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi, PATCH
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
+- `--pane NAME` (string, this CLI's own): the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one
 - `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: pi's thinking level at the session's start (default: the agent's)
@@ -1539,7 +1562,7 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--agentrun-fetch-group STRING` (string): The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header.
 - `--agentrun-browser-sends STRING` (string): The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header.
 - `--agentrun-browser-sends-note STRING` (string): The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`.
-- `--agentrun-onepassword token_in_box` (string, one of these): Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.
+- `--agentrun-onepassword token_in_box` (string, one of these): Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token and a saved agent's pane without a shell policy. The server token may name a person with AgentRun-Caller. Send only the mode here. Changing the mode requires a new pane.
 - `--effort low|medium|high` (string, one of these): How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note.
 - `--max-cost-usd NUMBER` (number): This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`.
 - `--quote-id STRING` (string): Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`.

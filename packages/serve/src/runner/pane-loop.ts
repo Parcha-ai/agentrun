@@ -1,3 +1,4 @@
+import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
@@ -31,7 +32,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -63,7 +64,7 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, PaneUnprepared, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
@@ -76,11 +77,14 @@ import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import type { PaneSlot } from "./run-child-host.js";
+import { bindDirectWeb } from "../web-run.js";
+import { directFor } from "../direct-tools.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { repoMintOf } from "./repo-token.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
@@ -343,6 +347,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let scratchHome: string | undefined;
           let paneSlot: PaneSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
+          // The repository's mirror keep (keepMirrors, below), which may run on behind the pane with the run's token: its own
+          // signal, cut with the claim's, and cut and waited out before the claim's holds go (finally), so it never fetches
+          // or removes a generation after the token is revoked or the disk let go.
+          const keeping = new AbortController();
+          const keepCut = () => keeping.abort(held.signal.reason);
+          held.signal.addEventListener("abort", keepCut, { once: true });
+          let mirrored: Promise<string | undefined> | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
@@ -399,6 +410,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await Promise.allSettled([...bookings]);
           };
+          const reports = drainReportsFor(launch.features) ? new EndReports(deps.signal) : undefined;
           const settlePaid = async () => {
             boxPaid.never();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
@@ -582,24 +594,36 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // for that one repository the agent never sees; every thread is told what was found or made, or why not.
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
+            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
+            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made before the
+            // repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens its pull
+            // requests with them (repo-token.ts), on the server's side alone.
+            const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
+              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              : undefined;
+            holds.hold({ github: operatorGithub });
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
+            const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
+            if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
             const repoAccess = {
               workspace: ws.workspace,
               repo: launch.repo,
-              ...(github?.mint ? { mint: github.mint } : {}),
-              ...(github?.revoke ? { revoke: github.revoke } : {}),
+              ...(repoMint?.mint ? { mint: repoMint.mint } : {}),
+              ...(repoMint?.revoke ? { revoke: repoMint.revoke } : {}),
               hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
               ...(host.githubWeb ? { web: host.githubWeb } : {}),
             };
             // The run's repository kept as a full bare mirror at repos/<owner>/<name>.git on the workspace's disk, in
             // generations (repo-mirror.ts keepMirrors), told in the runner's log. Only where Archil runs the exec: in a
             // region with none, no mirror is kept (no computer is started for it). The pane waits for it only when its
-            // workspace has no .git yet: then the clone borrows from the newest whole generation (agent-repo.ts).
-            let mirrored: Promise<string | undefined> | undefined;
+            // workspace has no .git yet: then the clone borrows from the generation this keep fetched with the run's own token
+            // (agent-repo.ts), and from none when the keep failed.
             if (paneDisk !== undefined && archil !== undefined && !noExec && launch.repo !== undefined && mirrorKey(launch.repo) !== undefined) {
               const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
               const open = (key: string) => archilWorkspace(archil.disk, key, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
-              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: held.signal }).then(
+              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: keeping.signal }).then(
                 (kept) => (kept.said.forEach(say), kept.current),
                 (error: unknown) => (say(`no mirror kept: ${(error as Error)?.message ?? error}`), undefined),
               );
@@ -683,6 +707,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // server's git and GitHub on the agent's behalf. modelEnv's own properties are copied whole (a key read later is
             // a getter), and modelEnv itself stays the model's alone.
             const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
+            bindDirectWeb(webEnv, directFor(host, launch, claim));
             Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
             // Each web call and each call of an agent's server asked of the run's one gate first, as a headless run's is
             // (adapter-run-spec.ts adapterRunGate): the tool settings read at each call (a deny saved since stops it; an MCP
@@ -790,7 +815,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
@@ -832,9 +857,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
             panePaid = {
+              ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: async (key, price) => (await openTools()).amend?.(key, price),
+              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -1000,14 +1027,6 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
-            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
-            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
-            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = paneGetsOperatorToken(launch.github, toolSettings)
-              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
-              : undefined;
-            holds.hold({ github: operatorGithub });
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
@@ -1055,7 +1074,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // What the CLI is told, said once per start (sizes and which parts, never the words): a pane that misses a layer
             // shows it here.
             paneLog(`${driver.name} is told ${Buffer.byteLength(common.instructions)} bytes of instructions: ${layersRead === undefined ? "no workspace disk" : `workspace disk layers ${common.instructions.includes(LAYERS_LEAD) ? "in" : "none"}`}`);
-            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) });
+            // Its start's failure is before the session: no model was called, so it is the run's setup (PaneUnstarted: its
+            // jail's probe, its spawn, its initialize), never the CLI's own error nor its model's.
+            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) }).catch((error: unknown): never => {
+              throw new PaneUnstarted(error);
+            });
             clock.touched(Date.now());
 
             // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
@@ -1176,6 +1199,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped();
             await settlePaid();
+            if (reports) await reports.finish();
             const patch = { costUsd: spend() };
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;
@@ -1208,6 +1232,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
+            if (reports) await reports.finish();
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;
@@ -1237,6 +1262,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
+            // A mirror keep still under way stops now, and is waited out, before the token and the disk it uses go. A fetch cut
+            // short updates no ref; the next keep removes its half-written pack (repo-mirror.ts).
+            keeping.abort(new Error("the pane's claim is ending"));
+            held.signal.removeEventListener("abort", keepCut);
+            await mirrored?.catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
             // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
             holds.releasePassed();

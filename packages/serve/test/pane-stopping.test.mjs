@@ -1,9 +1,9 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane with a stop (or a cancel) asked of it is no pane to join. A
 // pane start right after `agentrun runs stop` makes a fresh pane where the old one was never claimed (queued: no
-// workspace mounted, nothing to tear down), ending the old one as its stop would, so it is no longer listed. Where the old
-// one was claimed (it still runs, or parked) the start is refused in one line saying it is still stopping (409
-// agent_not_runnable, details.reason pane_stopping, retryable), never joined to a run that is ending, never a second pane
-// on the workspace beside it, and the stopping pane stays listed until it ends.
+// workspace mounted, nothing to tear down), ending the old one as its stop would, so it is no longer listed and its
+// timeline shows "Run cancelled". Where the old one was claimed (it still runs, or parked) the start is refused in one
+// line saying it is still stopping (409 agent_not_runnable, details.reason pane_stopping, retryable), never joined to a
+// run that is ending, never a second pane on the workspace beside it, and the stopping pane stays listed until it ends.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { paneServer } from "./pane-server.mjs";
@@ -23,6 +23,10 @@ test("a pane start right after a stop of the agent's pane that holds nothing (qu
   // The old pane ended as its stop ends a pane, so the listing holds the fresh one alone.
   const old = await server.store.runs.get(first.body.run_id);
   assert.deepEqual([old.state, old.outcome], ["stopped", "cancelled"]);
+  // Its timeline says so, as a cancelled pane's does: one "Run cancelled" phase, at its end.
+  const timeline = await server.api("GET", `/runs/${first.body.run_id}/timeline`);
+  assert.equal(timeline.status, 200, JSON.stringify(timeline.body));
+  assert.deepEqual(timeline.body.rows.filter((row) => row.kind === "phase" && row.summary === "Run cancelled").map((row) => row.timestamp), [new Date(old.endedAt).toISOString()]);
   const listed = await server.api("GET", "/agents/coder/panes");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.deepEqual(listed.body.panes.map((one) => one.run_id), [next.body.run_id]);

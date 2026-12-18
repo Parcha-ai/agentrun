@@ -32,7 +32,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name"] as const;
 
-// A host-only launch option. No credential travels in this header or the run's launch.
+// A server token can opt in for a named caller. No credential travels in this header or the run's launch.
 const PANE_ACCESS_HEADER = "agentrun-onepassword";
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
@@ -62,7 +62,6 @@ interface RunCreateDeps<Handed> {
   readonly log?: (line: string) => void;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byServerToken(req: IncomingMessage): boolean;
-  byHost(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
@@ -81,7 +80,7 @@ interface RunCreateDeps<Handed> {
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  byServerToken, byHost,
+  byServerToken,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor,
@@ -127,14 +126,14 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     const body = await bodyOf(req);
     const mode = req.headers[PANE_ACCESS_HEADER];
     if (mode !== undefined) {
-      if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set AgentRun-OnePassword.");
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set AgentRun-OnePassword.");
       if (mode !== "token_in_box" || agent !== "saved" || !isObject(body) || body.pane === undefined) {
         throw invalid([{ field: "AgentRun-OnePassword", reason: "not_allowed", message: "Send AgentRun-OnePassword once with value token_in_box when starting a saved agent's pane." }]);
       }
     }
     // Reserve this name before looking up a replay. A body must never impersonate the host's fingerprint below.
     if (isObject(body) && body.onepassword !== undefined) {
-      throw invalid([{ field: "onepassword", reason: "not_allowed", message: "Only the host can grant a pane its 1Password connection, through the AgentRun-OnePassword header." }]);
+      throw invalid([{ field: "onepassword", reason: "not_allowed", message: "Only a server token can grant a pane 1Password access through the AgentRun-OnePassword header." }]);
     }
     // Check the caller before idempotency, including on a retry. A server token can act for a named person.
     if (isObject(body) && body.mcp_grants !== undefined) {

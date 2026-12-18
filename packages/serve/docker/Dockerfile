@@ -360,6 +360,16 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gn
       libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
       -lm -pthread -o /opt/ffmpeg/bin/agentrun-audio-samples \
  && /usr/bin/test -s /opt/ffmpeg/bin/agentrun-audio-samples
+# A native build also checks the process limits and syscall allowlist at
+# the first input read. The instrumented executable stays in this stage.
+COPY packages/serve/docker/audio-samples-limits.c /tmp/audio/
+RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+      cd /tmp/audio && gcc -std=c17 -O2 -static -I. audio-samples.c audio-samples-limits.c \
+        -Wl,--wrap=setrlimit,--wrap=alarm,--wrap=av_max_alloc,--wrap=fread \
+        libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+        -lm -pthread -o limits || exit 1; \
+      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73; \
+    fi
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/

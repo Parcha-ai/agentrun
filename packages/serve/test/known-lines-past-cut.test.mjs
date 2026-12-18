@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KINDS, keys, storeOf } from "./fixtures/paid-no-figure.mjs";
+import { call } from "./tool-admission-support.mjs";
 
 const { billableOfRead, knownLinesOverStore, paidPartsOverStore } = await import("../dist/store-view.js");
 
@@ -65,4 +66,17 @@ test("the run read: billable_usd and the job its learning's room is read against
   assert.deepEqual(billableOfRead(0.05, 0.05, 0.01), { billable_usd: 0.04, usd: 0.05 }, "known figures: usd less absorbed, as ever");
   assert.deepEqual(billableOfRead(0.05, 0.05, 0), { billable_usd: 0.05, usd: 0.05 }, "nothing absorbed: usd itself");
   assert.deepEqual(billableOfRead(0.05, 0.05, 0.01, lines), { billable_usd: 0.04, usd: 0.05 }, "known figures win over any known lines");
+});
+
+test("an absorbed keyed cut beside a live pending report cannot expose a partial bill", async () => {
+  const entries = [...KINDS["lost-claim-cut"](),
+    e(9, "runner.request", { turn: 3, model: "paid:search", paid: true, heldUsd: 0.5 }),
+    e(9, "runner.pending", { turn: 3, awaitingCharge: { key: "tool-booking:search:1" } }),
+    e(9, "runner.turn", { turn: 3, usd: null, cut: true })];
+  const store = storeOf(entries);
+  assert.deepEqual(await knownLinesOverStore(store, "run_1"), { usd: 0.023, billable_usd: 0.023 });
+  const { body } = await store.runs.launch();
+  store.runs.launch = async () => ({ body: { ...body, host_scope: call.host_scope, features: { live_usage_v1: true } } });
+  assert.deepEqual(await paidPartsOverStore(store, "run_1"), { tools_usd: null, absorbed_usd: null });
+  assert.equal(await knownLinesOverStore(store, "run_1"), undefined);
 });
