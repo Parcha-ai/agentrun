@@ -1,6 +1,6 @@
 // scripts/helm-push-retry.sh against a stub helm: a push whose tag could not find the manifest it had just uploaded is tried again, a
 // bounded number of times; any other failure, and the last try, end with helm's exit status. The stub fails the first FAILS tries
-// with FAIL_WITH, then succeeds.
+// with FAIL_WITH, then succeeds. A stub sleep records each wait instead of waiting.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
@@ -28,10 +28,17 @@ if [ "$n" -le "\${FAILS:-0}" ]; then printf '%s\\n' "$FAIL_WITH" >&2; exit "\${F
 echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"
 `);
     await chmod(join(dir, 'bin/helm'), 0o755);
-    const done = await exec('bash', [script, ...args], { env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_RETRY_SECONDS: '0', ...env } })
+    await writeFile(join(dir, 'bin/sleep'), `#!/bin/sh
+echo "$*" >> "${dir}/sleeps"
+`);
+    await chmod(join(dir, 'bin/sleep'), 0o755);
+    // An env value of undefined leaves that variable unset, so the script's default applies.
+    const merged = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_RETRY_SECONDS: '0', ...env };
+    for (const name of Object.keys(merged)) if (merged[name] === undefined) delete merged[name];
+    const done = await exec('bash', [script, ...args], { env: merged })
       .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
-    const calls = (await readFile(join(dir, 'calls'), 'utf8').catch(() => '')).split('\n').filter(Boolean);
-    return { ...done, calls };
+    const lines = async name => (await readFile(join(dir, name), 'utf8').catch(() => '')).split('\n').filter(Boolean);
+    return { ...done, calls: await lines('calls'), sleeps: await lines('sleeps') };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -52,6 +59,22 @@ test('a push whose tag could not find the manifest it uploaded is tried again un
   assert.equal(stdout.split('\n').filter(line => line === TAG_RACE).length, 2, 'each failed try\'s output is printed');
   assert.match(stdout, /try 1 of 4\): trying again in 0 s\./);
   assert.match(stdout, /try 2 of 4\): trying again in 0 s\./);
+});
+
+test('with HELM_PUSH_RETRY_SECONDS unset, the waits between tries grow by 15 s each, and none follows the last try', async () => {
+  const { status, stdout, calls, sleeps } = await run({ FAILS: '9', FAIL_WITH: TAG_RACE, HELM_PUSH_RETRY_SECONDS: undefined });
+  assert.equal(status, 1);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(sleeps, ['15', '30', '45']);
+  assert.match(stdout, /try 3 of 4\): trying again in 45 s\./);
+  const once = await run({ FAILS: '1', FAIL_WITH: TAG_RACE, HELM_PUSH_RETRY_SECONDS: undefined });
+  assert.equal(once.status, 0);
+  assert.deepEqual(once.sleeps, ['15']);
+});
+
+test('a push that succeeds, or fails for another reason, does not wait', async () => {
+  assert.deepEqual((await run({ HELM_PUSH_RETRY_SECONDS: undefined })).sleeps, []);
+  assert.deepEqual((await run({ FAILS: '9', FAIL_WITH: 'Error: chart file not found', HELM_PUSH_RETRY_SECONDS: undefined })).sleeps, []);
 });
 
 test('the tag race on every try ends after HELM_PUSH_TRIES tries with helm\'s status and a warning', async () => {
