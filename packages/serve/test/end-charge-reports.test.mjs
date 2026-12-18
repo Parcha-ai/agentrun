@@ -13,7 +13,7 @@ import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
-import { paidPartsOverStore } from "../dist/store-view.js";
+import { healedOverStore, paidPartsOverStore, viewOverStore } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
 
@@ -275,7 +275,7 @@ test("a keyed booking uses its decision guard before and after the turn is cut",
 
 // Leave the first claim at the settle append, or refuse that write and
 // lose the runner on the reopened session's cut. Only its journal survives.
-async function retryEnd(t, live, mode, end = "stop") {
+async function retryEnd(t, live, mode, end = "stop", heal) {
   const { store, file, clock } = await queued(t, live);
   const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
   const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
@@ -283,7 +283,8 @@ async function retryEnd(t, live, mode, end = "stop") {
   const writer = await sessions.open(TOOL_SESSION);
   const tools = runCap({ ...cap, sessions });
   const child = await tools.tools(writer);
-  const report = mode === "report" || mode === "ack" || mode === "above";
+  const stall = mode === "stalled";
+  const report = stall || mode === "report" || mode === "ack" || mode === "above";
   const paid = report ? runnerLedger(store, claim, 20, () => {}).over(child) : child;
   const receipt = { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 };
   const batch = mode === "batch" ? { call: "one", tool: "fal.submit_jobs" } : {};
@@ -359,19 +360,26 @@ async function retryEnd(t, live, mode, end = "stop") {
   }
   clock.now += 60_001;
   const second = await storeOn(t, { file, clock, role: "runner" });
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
   let refused = false;
-  if (end === "unread report") {
+  if (end === "unread report" || stall) {
     const settings = second.store.settings;
     const get = settings.get.bind(settings);
     t.mock.method(settings, "get", async key => {
       if (key !== runnerLedgerKey(runId)) return get(key);
       refused = true;
+      if (stall) {
+        reading.resolve();
+        await resume.promise;
+        return get(key);
+      }
       throw new Error("report unavailable");
     });
   }
   const ended = Promise.withResolvers();
   let starts = 0;
   const runner = startRunner({ store: second.store, now: () => clock.now, name: "second", pollMs: 20,
+    ...(stall && { releaseMarginMs: 100 }),
     createLoop() {
       starts++;
       if (end === "stop") throw new Error("unexpected loop");
@@ -382,11 +390,33 @@ async function retryEnd(t, live, mode, end = "stop") {
       };
     },
     onEvent(event) {
+      if (stall && event.type === "handed-back" && event.cause === "end_retry") ended.resolve();
+      if (stall && event.type === "error" && event.step === "end") return;
       if (event.type === "error") ended.reject(new Error(event.message));
       if (event.type === "ended") ended.resolve();
     },
   });
   try {
+    if (stall) {
+      await reading.promise;
+      // Keep the ledger read outstanding until the end-only claim has gone.
+      let timer;
+      try {
+        await Promise.race([ended.promise, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+        const row = await store.runs.get(runId);
+        assert.equal(row.runner, null);
+        assert.equal(row.costUsd, null);
+        assert.ok(row.backoffUntil > clock.now);
+        const stop = (await store.commands(runId, 0)).find(command => command.kind === "stop");
+        assert.deepEqual([stop.tries, stop.takenAt, starts], [2, null, 0]);
+      } finally {
+        clearTimeout(timer);
+        resume.resolve();
+      }
+      await runner.close();
+      assert.equal((await records(store)).some(e => e.kind === "runner.charge"), false);
+      return;
+    }
     await ended.promise;
     // The retry runner also finishes sampling after announcing the end.
     await runner.close();
@@ -401,6 +431,22 @@ async function retryEnd(t, live, mode, end = "stop") {
       if (mode === "above" || end === "unread report") {
         assert.equal(refused, end === "unread report");
         assert.equal(row.costUsd, refused ? null : 2.6);
+        if (heal) {
+          const get = store.settings.get.bind(store.settings);
+          const unavailable = t.mock.method(store.settings, "get", async key => {
+            if (key === runnerLedgerKey(runId)) throw new Error("report still unavailable");
+            return get(key);
+          });
+          const read = async () => {
+            if (heal === "sweep") return healedOverStore(store, runId);
+            return (await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd;
+          };
+          const first = await read();
+          assert.deepEqual([first, (await store.runs.get(runId)).costUsd], [heal === "sweep" ? false : null, null]);
+          unavailable.mock.restore();
+          assert.equal(await read(), heal === "sweep" ? true : 1.5);
+          assert.equal((await store.runs.get(runId)).costUsd, 1.5);
+        }
         assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);
         assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 0);
         return;
@@ -466,6 +512,12 @@ for (const end of ["stop", "failure"]) {
 }
 test("a failed loop leaves cost unknown when the committed report cannot be read",
   t => retryEnd(t, false, "report", "unread report"));
+for (const heal of ["view", "sweep"]) {
+  test("the " + heal + " defers healing a lost amendment until its lower report can be read",
+    t => retryEnd(t, false, "report", "unread report", heal));
+}
+test("a stop retry releases the claim while its report read is stalled", { timeout: 20_000 },
+  t => retryEnd(t, false, "stalled"));
 test("a stop during a failed parked resume applies the committed lower report",
   t => retryEnd(t, false, "report", "parked stop"));
 test("retry stop applies the committed lower report without live usage", t => retryEnd(t, false, "report"));
