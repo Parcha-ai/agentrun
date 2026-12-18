@@ -3424,6 +3424,34 @@ test("a fal reservation blocks an independent step even before the child records
   await spend(run.paid, 1);
 });
 
+for (const provider of ["fal", "example"]) test(`only fal blocks a new step on reclaim before the child journals its booking (provider=${provider})`, async t => {
+  const old = await protectedRun(t);
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  const booking = old.ledger.over({ ...old.child, admit: async request => {
+    paused.resolve(request.ledgerId);
+    await resume.promise;
+    throw new Error("handoff interrupted");
+  } });
+  const flight = booking.admit({ ...another("handoff", 3), chargedBy: provider });
+  try {
+    const id = await Promise.race([paused.promise, flight.then(() => assert.fail("child admission never reached"))]);
+    assert.equal((await old.writer.read()).some(e => e.kind === "runner.request"), false);
+    old.clock.now += 251;
+    const owner = await old.store.claim(runId, "successor", { leaseMs: 60000 });
+    assert.ok(owner.epoch > old.claim.epoch);
+    const { store } = await storeOn(t, { file: old.file, clock: old.clock, role: "runner" });
+    const next = await old.open(owner, store);
+    assert.equal(await next.ledger.spentUsd(), 3);
+    const { row } = await next.snapshot(false);
+    assert.equal(row.charges[id].micros, 3000000);
+    if (provider === "fal") await assert.rejects(spend(next.paid, 1), /still unknown/);
+    else await spend(next.paid, 1);
+  } finally {
+    resume.resolve();
+    await assert.rejects(flight);
+  }
+});
+
 test("a missing key without a handoff never proves permanent receipt loss", async t => {
   const run = await protectedRun(t);
   await run.paid.admit({ ...another("live", 3), chargedBy: "fal", pending: true, pendingEstimate: true, tool: "fal.submit_jobs" });
