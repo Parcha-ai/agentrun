@@ -311,7 +311,8 @@ has not taken by then, or held when the reader went away, are said in one record
 off (or when its record could not be sent in time) that note is written once to the other stream instead, when that
 stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
 write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
-and the exit code is the same either way. The template eval's runner never writes it to stdout, which is the eval's report.
+and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that
+was not sent took the rest of it. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a

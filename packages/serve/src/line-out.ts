@@ -414,36 +414,49 @@ const writesWithoutWaiting = (fd: number): boolean => {
   }
 };
 
+/** What a file's write of the note is waited for at least, past the close's bound if need be: the exit does not wait for a
+ *  write in flight, and the note can reach it with the bound spent (a record not sent within it, an event loop held by
+ *  the logs module's first load or an export of many records). */
+const FILE_NOTE_MS = 100;
+
 /** With records off, the note of what a close let go has no record to go in: it is written once to the one of stdout and
  *  stderr that let nothing go (its stream holds nothing, or it is a file) and that its caller did not keep it off
- *  (`letGo` holds both). A file's is made only while its writer holds nothing: it is then the writer's one write, off the
- *  event loop, waited for until `deadline`, and the exit leaves a write in flight to finish on its own. Behind a write
- *  that has not returned (a disk that stalls), the exit would write it at once on the process's one thread (drainSync),
- *  so it is said nowhere. A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
- *  a reader gone) is given up, never waited for or tried again, so the close's bound stays. A terminal's is not made,
- *  since a write to one can wait (writesWithoutWaiting). With both streams letting bytes go, or the other a terminal,
- *  there is nowhere to write it, and it is said nowhere. */
+ *  (`letGo` holds both). A file's is made only while its writer holds nothing: it is then the writer's one write, off
+ *  the event loop, waited for until `deadline` (FILE_NOTE_MS at least), since the exit does not wait for a write in
+ *  flight. Behind a write that has not returned (a disk that stalls), the exit would write it at once on the process's
+ *  one thread (drainSync), so it is said nowhere. A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a
+ *  write the fd does not take at once (EAGAIN, a reader gone) is given up, never waited for or tried again, so the
+ *  close's bound stays. A terminal's is not made, since a write to one can wait (writesWithoutWaiting). With both
+ *  streams letting bytes go, or the other a terminal, there is nowhere to write it, and it is said nowhere. */
 async function noteWithoutLogs(note: string, letGo: ReadonlySet<number>, deadline: number): Promise<void> {
   const line = Buffer.from(`${note}\n`);
   if (line.length > NOTE_BYTES) return;
+  const to = noteTarget(letGo);
+  if (!to) return;
+  if (to.writer) {
+    to.writer.line(note);
+    await to.writer.flush(Math.max(FILE_NOTE_MS, deadline - Date.now()));
+    return;
+  }
+  try {
+    fs.writeSync(to.fd, line);
+  } catch {
+    // EAGAIN or a reader gone: the note is let go too.
+  }
+}
+
+/** Where noteWithoutLogs writes the note: the first of stdout and stderr not in `letGo`, with its LineWriter when it is
+ *  a file (one that holds nothing), or undefined when it can take no note (a terminal, a file still writing). */
+function noteTarget(letGo: ReadonlySet<number>): { fd: number; writer: LineWriter | null } | undefined {
   for (const fd of [1, 2]) {
     if (letGo.has(fd)) continue;
     const writer = writerFor(fd);
-    if (writer) {
-      if (writer.queued > 0) return;
-      writer.line(note);
-      await writer.flush(Math.max(0, deadline - Date.now()));
-      return;
-    }
-    if (!writesWithoutWaiting(fd)) return;
-    try {
-      fs.writeSync(fd, line);
-    } catch {
-      // EAGAIN or a reader gone: the note is let go too.
-    }
-    return;
+    if (writer) return writer.queued > 0 ? undefined : { fd, writer };
+    return writesWithoutWaiting(fd) ? { fd, writer: null } : undefined;
   }
+  return undefined;
 }
+
 
 /** Resolves once every line queued for stdout and stderr is written and every log record shipped is sent
  *  (flushLogRecords), or `boundMs` from now (false) if some still wait. A stdout or stderr that is a pipe or a terminal
@@ -494,6 +507,7 @@ export async function flushLines(boundMs: number, { keepOff = [] }: { keepOff?: 
   // A note whose record was not sent within the bound goes where it would with logs off, since the process exits next:
   // the note may have been the first record, its module loading only now and ending with no shipper (it did not load, or
   // every endpoint was refused, which flushLogRecords answers as nothing left to send), or not loaded or sent in time.
+  // A file's write is waited for FILE_NOTE_MS at least, though the record took the rest of the bound.
   if (!sent || !shipping?.ready) await noteWithoutLogs(note, letGo, deadline);
   return [...(await filesWritten), ...streamsWritten, await records, sent].every(Boolean);
 }

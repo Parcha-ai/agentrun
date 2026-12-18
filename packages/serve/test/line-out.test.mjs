@@ -330,7 +330,7 @@ test("a runner stopped with its stderr a pipe no one reads and its stdout a file
  *  off). Each pipe's reader: "read" reads from the start; "held" reads only once the child exited; "cut" (stderr) reads
  *  until 64 KiB came once the child says it is stopping, then closes its end, a reader that goes away partway through
  *  the close. Returns the exit code, how long the flush took and what it answered, and every line read of each. */
-async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, keepOff }) {
+async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, keepOff, fileDelayMs = 100 }) {
   const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
   const script = `
     // Each fd a write of the fd's own was made to (fs.writeSync), said with the flush's answer.
@@ -340,7 +340,7 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, k
     fs.writeSync = (fd, ...rest) => (wrote.push(fd), writeSync(fd, ...rest));
     if (${stdout === "file"}) {
       const write = fs.write;
-      fs.write = (fd, ...rest) => (fd === 1 ? setTimeout(() => write(fd, ...rest), 100) : write(fd, ...rest));
+      fs.write = (fd, ...rest) => (fd === 1 ? setTimeout(() => write(fd, ...rest), ${fileDelayMs}) : write(fd, ...rest));
     }
     if (${stdout === "stalled"}) {
       const write = fs.write;
@@ -366,7 +366,7 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, k
   if (endpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
   if (logsEndpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = logsEndpoint;
   // "device": stdout is /dev/null, a character device standing in for a terminal; "file": the regular file `file`, each
-  // write to it answered 100 ms late, so a note still in flight at the exit is lost; "stalled": the regular file `file`,
+  // write to it answered `fileDelayMs` late, so a note still in flight at the exit is lost; "stalled": the regular file `file`,
   // its one line before the close a write that never returns (a disk that stalls). `keepOff`: flushLines'.
   const device = stdout === "device" ? openSync("/dev/null", "w") : stdout === "file" || stdout === "stalled" ? openSync(file, "w") : undefined;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", device ?? "pipe", "pipe", "ipc"], env });
@@ -485,6 +485,27 @@ test("with records off and stdout a file whose write never returns, the note is 
   // Queued behind the stalled write, the note would be written at once by the exit (drainSync), on the process's thread.
   assert.equal(readFileSync(file, "utf8"), "");
   assert.deepEqual(said.wrote, []);
+});
+
+test("with records on and a collector that never answers, the note's record leaves the file its share: the note is in stdout's file after the exit", { timeout: 60_000 }, async (t) => {
+  // Takes each export and never answers it, so the note's record waits out whatever it is given.
+  const silent = createServer(() => {});
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    silent.closeAllConnections();
+    silent.close();
+  });
+  const dir = mkdtempSync(join(tmpdir(), "line-out-silent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stdout");
+  const { exit, said } = await closedWithPipes({ stdout: "file", stderr: "held", file, fileDelayMs: 30, logsEndpoint: `http://127.0.0.1:${silent.address().port}/v1/logs` });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // No bound asserted: the logs module's first load and the export of 22,000 records hold the event loop, so its timers
+  // fire late here (the refused endpoint's row says the same). What it checks is the share the file's write is left.
+  const lines = notes(readFileSync(file, "utf8").split("\n"));
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
 });
 
 test("a close told to keep its note off stdout (a stdout that carries a report) writes nothing there, with records off and stderr letting bytes go", { timeout: 60_000 }, async () => {
