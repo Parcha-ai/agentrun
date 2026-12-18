@@ -71,9 +71,15 @@ test("local receipts last through recovery and expire on the next claim's first 
   assert.equal((await read()).local.length, 5);
   await store.release(first);
   const next = await store.claim("run", "next");
-  const book = jevAllowance(store, next, {}, () => {});
+  let writes = 0;
+  const settings = {
+    get: key => store.settings.get(key),
+    replaceIf: (...args) => { writes++; return store.settings.replaceIf(...args); },
+  };
+  const book = jevAllowance({ settings }, next, {}, () => {});
   assert.equal((await read()).local.length, 5);
   await book(0.01);
+  assert.equal(writes, 1);
   const after = await read();
   assert.deepEqual([after.epoch, after.spent, after.local?.length ?? 0], [next.epoch, 110000, 0]);
 });

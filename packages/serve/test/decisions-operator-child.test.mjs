@@ -1013,7 +1013,7 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
   });
 }
 
-for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory"]) {
+for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry"]) {
   test(`local Jev recovery across runner claims — ${arm}`, async t => {
     const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
     const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
@@ -1021,8 +1021,9 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     const { readLaunchBody } = await import("../dist/run-launch.js");
     const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
     const mixed = arm === "contradictory";
-    const protectedTurn = mixed || arm === "protected" || arm === "interrupted correction";
-    const f = await fixture(t, { turnRoom: protectedTurn ? 10000 : undefined,
+    const sibling = arm === "unrelated receipt" || arm === "different completed entry";
+    const protectedTurn = sibling || mixed || arm === "protected" || arm === "interrupted correction";
+    const f = await fixture(t, { turnRoom: sibling ? 20000 : protectedTurn ? 10000 : undefined,
       gateway: arm === "unknown" ? { omitUsage: true } : { cost: arm === "zero" ? 0 : 0.03 } });
     const first = await f.firstClaim();
     const launch = readLaunchBody((await f.store.runs.launch("run")).body);
@@ -1045,6 +1046,12 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         getCap: () => ({ admit: r => admission(r.id), settle: async () => { throw Error("interrupted before journal settlement"); } }),
       });
       await assert.rejects(judge({ ...ask, decisionId: "ask" }), /interrupted before journal/);
+      if (sibling) await assert.rejects(judge({ ...ask, decisionId: "second" }), /interrupted before journal/);
+      if (arm === "different completed entry") {
+        const [one, two] = (await f.operator()).local;
+        await original.writer.append([{ kind: "runner.turn", data: { turn: two.turn, usd: two.usd, recoveredEntry: one.entry } }]);
+        await original.writer.sync();
+      }
     }
     if (arm === "completed") await decisions.settle("ask", { end: "charged", usd: 0.02 });
     if (arm === "other decision") await admission("same-hold");
@@ -1054,6 +1061,10 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     assert.equal(!!request.ledgerId, protectedTurn);
     await original.close();
     const receipt = await f.operator();
+    if (arm === "unrelated receipt") {
+      receipt.local[1].decisionId = "different";
+      await f.store.settings.put("runner-jev.run", receipt);
+    }
     if (arm.startsWith("other ") && receipt?.local) {
       const [local] = receipt.local;
       if (arm === "other epoch") local.epoch++;
@@ -1074,7 +1085,7 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
       next = await f.store.claim("run", "third", { leaseMs: 180000 });
       await assert.rejects(resume(stale, () => {}), /fenced|claim/i);
     }
-    const recovered = ["lost", "protected", "interrupted correction", "stale", "zero"].includes(arm);
+    const recovered = sibling || ["lost", "protected", "interrupted correction", "stale", "zero"].includes(arm);
     if (arm === "interrupted correction") {
       const replace = f.store.settings.replaceIf;
       f.store.settings.replaceIf = async (key, prev, row, ...rest) => {
@@ -1094,7 +1105,17 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         const before = await current.writer.read();
         if (pass) assert.deepEqual(before, once);
         if (!recovered && !pass) assert.deepEqual(before, records);
-        if (mixed) {
+        if (sibling) {
+          const [one, two] = receipt.local;
+          const ledger = await f.ledger();
+          assert.equal(ledger.charges[one.ledgerId].micros, 30000);
+          assert.equal(ledger.charges[two.ledgerId].micros, 10000);
+          assert.equal(ledger.settled, 40000);
+          assert.deepEqual((await f.operator()).local, receipt.local);
+          const answered = before.filter(r => r.kind === "runner.turn").map(r => r.data);
+          assert.deepEqual(answered.filter(r => r.turn === one.turn).map(r => r.usd), [one.usd]);
+          assert.deepEqual(answered.filter(r => r.turn === two.turn), records.filter(r => r.kind === "runner.turn").map(r => r.data));
+        } else if (mixed) {
           // Stand-in for unsent tool recovery. Its proof needs one tool start and no answer or receipt.
           const proof = (await f.ledger()).unsent[request.ledgerId];
           const tools = await current.sessions.read(TOOL_SESSION);
@@ -1124,7 +1145,7 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         once = await current.writer.read();
       } finally { await current.close(); }
     });
-    assert.equal(f.gw.requests.length, arm === "ordinary" ? 0 : 1);
+    assert.equal(f.gw.requests.length, arm === "ordinary" ? 0 : sibling ? 2 : 1);
     assert.equal((await f.operator())?.decisions, undefined);
   });
 }
