@@ -14,6 +14,7 @@ import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
 import { healedOverStore, paidPartsOverStore, viewOverStore } from "../dist/store-view.js";
+import { runReadRoutes } from "../dist/routes/run-read.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
 
@@ -273,6 +274,38 @@ test("a keyed booking uses its decision guard before and after the turn is cut",
   }
 });
 
+// Watch the one runner ledger read, including reads inside a store snapshot.
+async function checkReceiptRead(store, expected, unavailable = false) {
+  let reads = 0;
+  const watched = source => new Proxy(source, {
+    get(target, key) {
+      if (key === "snapshot") return read => target.snapshot(inner => read(watched(inner)));
+      if (key === "settings") return { ...target.settings, async get(name) {
+        if (name === runnerLedgerKey(runId)) {
+          reads++;
+          if (unavailable) throw new Error("report unavailable");
+        }
+        return target.settings.get(name);
+      } };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const from = watched(store);
+  const { runRead } = runReadRoutes({
+    ctx, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }),
+  });
+  const { cost } = await runRead(runId, "");
+  const getReads = reads;
+  const parts = await paidPartsOverStore(from, runId);
+  const [line] = (await runUsageOverStore(from, runId)).lines.filter(line => line.meter === "tools");
+  assert.equal(line.billable, true);
+  assert.deepEqual([cost.tools_usd, parts.tools_usd, line.usd], [expected, expected, expected]);
+  if (!unavailable) assert.deepEqual([cost.usd, cost.billable_usd], [expected, expected]);
+  assert.equal(getReads, 1, "GET shares the report read with its tools breakdown");
+}
+
 // Leave the first claim at the settle append, or refuse that write and
 // lose the runner on the reopened session's cut. Only its journal survives.
 async function retryEnd(t, live, mode, end = "stop", heal) {
@@ -446,6 +479,11 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
       if (mode === "above" || end === "unread report") {
         assert.equal(refused, end === "unread report");
         assert.equal(row.costUsd, refused ? null : 2.6);
+        if (heal === "unread") {
+          await checkReceiptRead(store, 2.6, true);
+          assert.equal((await store.runs.get(runId)).costUsd, null);
+          return;
+        }
         if (heal && heal !== "view" && heal !== "sweep") {
           let unread = true, checks = 0;
           const get = store.settings.get.bind(store.settings);
@@ -487,6 +525,7 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
           const recovered = mode === "above" ? 2.6 : 1.5;
           assert.equal(await read(), heal === "sweep" ? true : recovered);
           assert.equal((await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd, recovered);
+          await checkReceiptRead(store, recovered);
           assert.equal((await store.runs.get(runId)).costUsd, recovered);
         }
         assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);
@@ -554,6 +593,8 @@ for (const end of ["stop", "failure"]) {
 }
 test("a failed loop leaves cost unknown when the committed report cannot be read",
   t => retryEnd(t, false, "report", "unread report"));
+test("an unread report keeps the priced tool receipt in the run and usage reads",
+  t => retryEnd(t, false, "report", "unread report", "unread"));
 for (const missing of ["unpriced model", "unbooked CLI", "unpriced receipt"]) {
   test("the known subtotal takes a lower report without healing an " + missing,
     t => retryEnd(t, false, "report", "unread report", missing));
