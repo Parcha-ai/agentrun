@@ -30,11 +30,19 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
   await book(store.journal(first), 1, 0.25);
   await store.runs.update(first, { state: "ended", costUsd: 0.25, costUpperBound: fallback });
   const steer = await server.runs.reopen("child", { kind: "steer", body: { text: "Continue." } });
-  let failed = false;
+  if (stop === "parked") {
+    const claim = await store.claim("child", "parking", { leaseMs: 30_000 });
+    await store.take(claim, steer.id);
+    await book(store.journal(claim), 2, 0.125);
+    await store.release(claim, { state: "parked" });
+    await sendCommand(server, "child", { kind: "stop" });
+  }
+  let failedEpoch;
+  const events = [];
   const open = store.journal.bind(store);
   store.journal = (claim) => {
     const journal = open(claim);
-    if (!failed) return journal;
+    if (failedEpoch === undefined || (stop === "retry" && claim.epoch !== failedEpoch)) return journal;
     return new Proxy(journal, {
       get(target, key) {
         if ((unread && key === "scanEntries") || (fallback && key === "commit")) {
@@ -46,13 +54,16 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
     });
   };
   const runner = startRunner({
-    store, name: "second", pollMs: 20,
+    store, name: "second", pollMs: 20, endRetryBackoffMs: 1, endRetryCapMs: 1, endRetryAtCap: 1,
+    onEvent: (event) => events.push(event),
     createLoop: ({ journal }) => ({
       async start(claim) {
-        await store.take(claim, steer.id);
-        await book(journal(claim), 2, 0.125);
-        if (stop) await sendCommand(server, "child", { kind: "stop" });
-        failed = true;
+        if (stop !== "parked") {
+          await store.take(claim, steer.id);
+          await book(journal(claim), 2, 0.125);
+          if (stop) await sendCommand(server, "child", { kind: "stop" });
+        }
+        failedEpoch = claim.epoch;
         throw new DOMException("request record refused", "AbortError");
       },
       async stop() {},
@@ -61,7 +72,8 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
   });
   t.after(() => runner.close());
   await until(async () => (await server.runs.get("child")).state === (stop ? "stopped" : "failed"), "the failed follow-up ends");
-  assert.ok(failed, "the follow-up booked its request before the failure");
+  assert.notEqual(failedEpoch, undefined, "the follow-up booked its request before the failure");
+  if (stop && unread) assert.ok(events.some((event) => event.type === "handed-back" && event.cause === "end_retry"));
   return server;
 }
 
@@ -118,5 +130,19 @@ test("the learning cost series counts the failed run as unknown after an unread 
 
 test("a stop waiting when the loop throws still closes at the whole booking", async (t) => {
   const server = await followUp(t, { stop: true });
+  assert.equal((await server.runs.get("child")).costUsd, 0.375);
+});
+
+// The journal refused the stop's withdrawal scan. The next claim only retries the end.
+// There is no learning deadline, paid session or loop to supply the missing cost.
+for (const stop of ["retry", "unread"]) {
+  test(`an ordinary stop retried without a loop replaces the previous price when the journal ${stop === "retry" ? "recovers" : "stays unreadable"}`, async (t) => {
+    const server = await followUp(t, { stop, unread: true });
+    assert.equal((await server.runs.get("child")).costUsd, stop === "retry" ? 0.375 : null);
+  });
+}
+
+test("a parked follow-up whose resume throws with a stop waiting closes at the whole booking", async (t) => {
+  const server = await followUp(t, { stop: "parked" });
   assert.equal((await server.runs.get("child")).costUsd, 0.375);
 });
