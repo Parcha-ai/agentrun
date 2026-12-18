@@ -995,7 +995,11 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
-  const billed = await billedEntries(store, runId, entries, reportsFor(runRow, checked));
+  const checkedReports = reportsFor(runRow, checked);
+  const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
+  // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
+  if (reports === null) return undefined;
+  const billed = await billedEntries(store, runId, entries, reports);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);
   if (pending?.size) return undefined;
