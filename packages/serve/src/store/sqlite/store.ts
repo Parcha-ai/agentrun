@@ -1191,6 +1191,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly leaseClock?: () => number;
   /** Each claim's one journal, until it is closed. */
   readonly #journals = new Map<string, RunStorage>();
+  readonly #operatorClaims = new Set<string>();
   /** Each claim's JournalLanding, shared by its journals: kept past a close while it still says something (a loss, or lazy
    *  commits not yet proven held), so a journal reopened under the claim, and the claim's flush, are fenced by a loss the
    *  closed one found. Dropped when the claim is released; at most RELEASED_KEPT of closed journals, the oldest first. */
@@ -2979,6 +2980,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.settings = {
+      bindOperatorJev: claim => { this.#operatorClaims.add(journalKey(claim)); },
       settleLateDecision: async (runId, id, epoch, decision) => {
         const frozen = await db.transaction(async tx => {
           await d.lockRow(tx, "runs", "id", runId, "update");
@@ -3968,6 +3970,7 @@ class SqliteStore implements Store, LeaseStore {
       if (cut !== undefined) await tx.run("UPDATE run_attempts SET cut = ?, died = ?, fault = ? WHERE run_id = ? AND epoch = ? AND cut IS NULL", cut, died ?? null, died === undefined ? (fault ?? null) : null, claim.runId, claim.epoch);
     }, { full: true });
     // The released claim's journal is dead (its epoch moved on): the store keeps it no longer, and refuses it from now.
+    this.#operatorClaims.delete(journalKey(claim));
     this.#journals.delete(journalKey(claim));
     this.#landings.delete(journalKey(claim));
     this.#released.delete(claim.runId);
@@ -4015,7 +4018,8 @@ class SqliteStore implements Store, LeaseStore {
       this.#keepLanding(key);
     }, this.where, landing, {
       browserEnded: () => this.#sampleReleased(claim.runId),
-      endPrice: (tx, patch, jobEnd) => this.#priceEnd(tx, claim.runId, patch, true, jobEnd),
+      endPrice: (tx, patch, jobEnd) => this.#priceEnd(tx, claim.runId, patch, true,
+        jobEnd ? (this.#operatorClaims.has(key) ? "operator" : "unbound") : undefined),
     });
     this.#journals.set(key, journal);
     return journal;
@@ -4043,22 +4047,22 @@ class SqliteStore implements Store, LeaseStore {
 
   // Reconcile against the journal in the same transaction that writes the run
   // and learning ledger. Most runs have no host decisions and need no journal scan.
-  async #priceEnd(tx: Tx, runId: string, patch: RunPatch, ending = false, jobEnd = false): Promise<RunPatch> {
+  async #priceEnd(tx: Tx, runId: string, patch: RunPatch, ending = false, jobEnd?: "operator" | "unbound"): Promise<RunPatch> {
     const final = isFinalRunState(patch.state);
     if (!final && !jobEnd) return patch;
     const key = jevAllowanceKey(runId);
     const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
-    if (!row && (!jobEnd || final)) return patch;
+    if (!row && (jobEnd !== "operator" || final)) return patch;
     // Learning may make the first Jev call. Keep the marker across claims,
     // then clear it at finalization so a reopened turn has its own payer.
     const allowance: JevAllowanceRow = row ? JSON.parse(row.value) : { write: randomUUID(), epoch: 0, spent: 0 };
     if (ending) {
       const open = Object.values(allowance.pending ?? {}).filter(hold => !hold.frozen);
-      if (open.length || jobEnd || allowance.learning) {
+      if (open.length || jobEnd === "operator" || (final && allowance.learning)) {
         const cutoff = allowance.learning ?? { turnId: (await readUsageHead(tx, runId))?.turnId };
         for (const hold of open) hold.frozen = cutoff;
         if (final) delete allowance.learning;
-        else allowance.learning = cutoff;
+        else if (jobEnd === "operator") allowance.learning = cutoff;
         // Claims start at epoch one. Remove the marker-only row if Jev was never used.
         if (final && allowance.epoch === 0) await tx.run("DELETE FROM settings WHERE key = ?", key);
         else await tx.run(PUT_SETTING, key, json(allowance), null, this.#now());
