@@ -89,11 +89,28 @@ part= new= new_sig= new_stamp= aside=
 trap 'rm -rf "$part" "$new" "$new_sig" "$new_stamp" "$aside"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# What a call killed outright (no trap runs on KILL) leaves: entries staged or set aside in the folder, and download
-# folders, an hour old or more. Never op, op.sig or the stamp, and never what a call still running has made.
+# What a call killed outright (no trap runs on KILL) leaves: entries it staged or set aside in the folder, and its
+# download folder. Each is named PREFIX.<pid>.XXXXXX by the call that made it; sweep FOLDER PREFIX... removes one only
+# when it is an hour old or more, its pid is no longer a process, and (in the shared temp folder) it is this user's own
+# folder. So nothing else that shares a prefix is touched, nor a call that is paused, and never op, op.sig or the stamp.
+sweep() {
+	folder=$1
+	shift
+	for prefix; do
+		for entry in "$folder/$prefix".*.??????; do
+			pid=${entry#"$folder/$prefix".}
+			pid=${pid%.??????}
+			case "$pid" in '' | *[!0-9]*) continue ;; esac
+			! kill -0 "$pid" 2>/dev/null || continue
+			[ -n "$(find "$entry" -prune -user "$(id -u)" -mmin +60 2>/dev/null)" ] || continue
+			case "$prefix" in agentrun-op) [ -d "$entry" ] && [ ! -L "$entry" ] || continue ;; esac
+			rm -rf "$entry"
+		done
+	done
+}
 if command -v find >/dev/null; then
-	[ ! -d "$dir" ] || find "$dir" -mindepth 1 -maxdepth 1 \( -name '.op.*' -o -name '.aside.*' \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
-	find "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 -name 'agentrun-op.*' -user "$(id -u)" -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+	[ ! -d "$dir" ] || sweep "$dir" .op .op.sig .op.verified .aside
+	sweep "${TMPDIR:-/tmp}" agentrun-op
 fi
 
 # put FILE PATH: FILE, staged in PATH's folder, renamed over PATH, so a call that reads PATH finds the old entry or the
@@ -104,7 +121,7 @@ put() {
 	for try in 1 2 3; do
 		mv -f -T "$1" "$2" 2>/dev/null && return 0
 		if [ -d "$2" ] && [ ! -L "$2" ]; then
-			aside=$(mktemp -d "$dir/.aside.XXXXXX")
+			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX")
 			mv -T "$2/" "$aside/gone" 2>/dev/null || true
 			rm -rf "$aside"
 		fi
@@ -114,7 +131,7 @@ put() {
 
 # put_stamp KIND: the stamp, put after op and op.sig, naming the check KIND (gpg or sha256), op's sum and op's size.
 put_stamp() {
-	new_stamp=$(mktemp "$dir/.op.verified.XXXXXX")
+	new_stamp=$(mktemp "$dir/.op.verified.$$.XXXXXX")
 	printf '%s %s %s\n' "$1" "$sum" "$(wc -c <"$dir/op" | tr -d ' ')" >"$new_stamp"
 	put "$new_stamp" "$stamp"
 }
@@ -140,10 +157,10 @@ gpg) exec "$dir/op" "$@" ;;
 sha256)
 	command -v gpgv >/dev/null || exec "$dir/op" "$@"
 	if [ -f "$dir/op.sig" ] && [ ! -L "$dir/op.sig" ]; then
-		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX")
 		if ! signed "$dir/op" "$dir/op.sig"; then
 			# The stamp first, so no call trusts op from here, then op and op.sig: the next call downloads again.
-			aside=$(mktemp -d "$dir/.aside.XXXXXX")
+			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX")
 			for x in op.verified op op.sig; do mv -T "$dir/$x" "$aside/$x" 2>/dev/null || true; done
 			refused "the cached op, op.sig and stamp were set aside"
 		fi
@@ -156,7 +173,7 @@ sha256)
 esac
 
 for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
-part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX")
 url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
 say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
 curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
@@ -177,11 +194,11 @@ else
 fi
 
 mkdir -p "$dir"
-new=$(mktemp "$dir/.op.XXXXXX")
+new=$(mktemp "$dir/.op.$$.XXXXXX")
 cat "$part/unpacked/op" >"$new"
 chmod 0755 "$new"
 [ "$(sha256sum "$new" | cut -c1-64)" = "$sum" ] || { say "the copy of op in $dir does not read the pinned sha256, so nothing runs"; exit 1; }
-new_sig=$(mktemp "$dir/.op.sig.XXXXXX")
+new_sig=$(mktemp "$dir/.op.sig.$$.XXXXXX")
 cat "$part/unpacked/op.sig" >"$new_sig"
 put "$new" "$dir/op"
 put "$new_sig" "$dir/op.sig"

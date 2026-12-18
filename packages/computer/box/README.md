@@ -74,10 +74,10 @@ was missing. Later calls run the binary from there while it is a regular file an
 A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`, and a
 bad one sets the binary, `op.sig` and the stamp aside and runs nothing. Anything else is downloaded and checked again.
 Each entry is put by renaming a checked copy over its path, so calls racing through a first use each run a whole
-binary, and each call sweeps staging files and download folders that killed calls left an hour or more ago. A failed
-check removes the download, and nothing runs. The first call needs egress to `cache.agilebits.com`, which the server's
-default box allow-list doesn't include: add it to `AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress,
-`op` exits 1 and says so; it doesn't retry.
+binary, and each call sweeps the staging entries and download folders, named by pid, that killed calls left an hour or
+more ago, never a running or paused call's. A failed check removes the download, and nothing runs. The first call
+needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to
+`AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it doesn't retry.
 
 The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
 files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as

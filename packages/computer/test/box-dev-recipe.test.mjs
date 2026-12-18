@@ -636,21 +636,27 @@ test("op puts the stamp only after op: a call that fails putting op leaves no st
   verifiedCache(fx);
 });
 
-test("op sweeps what killed calls left an hour ago or more, staged or set aside in the cache and download folders, and keeps what a running call has made", { skip: NEEDS.gpgv }, (t) => {
+test("op sweeps what killed calls left an hour ago or more, staged or set aside in the cache and download folders, and keeps a running or paused call's, and anything else", { skip: NEEDS.gpgv }, (t) => {
   const fx = opFixture(t);
   assert.equal(fx.run().status, 0);
   const hourAgo = new Date(Date.now() - 61 * 60 * 1000);
-  const old = [join(fx.cache, ".op.old"), join(fx.cache, ".op.verified.old"), join(fx.cache, ".aside.old"), join(fx.root, "agentrun-op.old")];
-  const fresh = [join(fx.cache, ".op.fresh"), join(fx.cache, ".aside.fresh"), join(fx.root, "agentrun-op.fresh")];
-  for (const path of [...old, ...fresh]) {
-    if (/aside|agentrun-op/.test(path)) mkdirSync(join(path, "inside"), { recursive: true });
+  const dead = spawnSync("true").pid;
+  const live = process.pid;
+  const at = (folder, name) => join(folder === "cache" ? fx.cache : fx.root, name);
+  // Swept: a killed call's entries, an hour old.
+  const old = [at("cache", `.op.${dead}.aaaaaa`), at("cache", `.op.sig.${dead}.aaaaaa`), at("cache", `.op.verified.${dead}.aaaaaa`), at("cache", `.aside.${dead}.aaaaaa`), at("tmp", `agentrun-op.${dead}.aaaaaa`)];
+  // Kept: a killed call's fresh entries, a live (or paused) call's old ones, and old entries that only share a prefix.
+  const fresh = [at("cache", `.op.${dead}.bbbbbb`), at("tmp", `agentrun-op.${dead}.bbbbbb`)];
+  const kept = [at("cache", `.op.${live}.cccccc`), at("tmp", `agentrun-op.${live}.cccccc`), at("tmp", "agentrun-op.log"), at("tmp", `agentrun-op.${dead}.notes.txt`), at("tmp", `agentrun-op.${dead}.dddddd`)];
+  for (const path of [...old, ...fresh, ...kept]) {
+    if (/aside|agentrun-op\.\d+\.[a-c]{6}$/.test(path)) mkdirSync(join(path, "inside"), { recursive: true });
     else writeFileSync(path, "staged");
   }
-  for (const path of old) utimesSync(path, hourAgo, hourAgo);
+  for (const path of [...old, ...kept]) utimesSync(path, hourAgo, hourAgo);
   const ran = fx.run();
   assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
   for (const path of old) assert.ok(!existsSync(path), `${path} is swept`);
-  for (const path of fresh) assert.ok(existsSync(path), `${path} is kept`);
+  for (const path of [...fresh, ...kept]) assert.ok(existsSync(path), `${path} is kept`);
   for (const name of ["op", "op.sig", "op.verified"]) assert.ok(lstatSync(join(fx.cache, name)).isFile(), `${name} is untouched`);
 });
 
