@@ -1549,7 +1549,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
         /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
          *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
-        const capHoldOf = (heldUsd: number, provider: string | undefined, meter: import("../turn-rates.js").Meter = "tools"): number => {
+        const capHoldOf = (heldUsd: number, provider: string | undefined, meter: import("../turn-rates.js").Meter): number => {
           const rateOf = specNow?.runCap?.rateOf;
           return rateOf ? heldUsd * rateOf(provider, meter) : heldUsd;
         };
@@ -1796,7 +1796,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (options?.webRatedMicros !== undefined && !absorbedBy(held.provider)) {
                 // capSessions already counts the local web charge at its rate.
                 // Keep only the excess for this and subsequent settled checks.
-                webExcess += Math.max(0, options.webRatedMicros - Math.round(capHoldOf(usd, held.provider) * 1e6));
+                webExcess += Math.max(0, options.webRatedMicros - Math.round(capHoldOf(usd, held.provider, "tools") * 1e6));
                 if (webExcess > 0) overran = true;
               }
             }

@@ -736,9 +736,9 @@ test("review: the ordinary turn response never substitutes the admission project
 });
 
 for (const flag of ["turn_budget_v1", "tool_admission_v1"]) test("no protected reservation can be handed to an isolated process with " + flag, async () => {
-  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { isolatedHeldFor } = await import("../dist/runner/run-child-host.js");
   const launch = { features: { [flag]: true }, turnRates: { "*": 1 } };
-  assert.throws(() => heldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
+  assert.throws(() => isolatedHeldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
     /isolated runner/i);
 });
 

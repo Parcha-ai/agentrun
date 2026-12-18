@@ -10,7 +10,7 @@ import { FAUX_ENV } from "../dist/model.js";
 import { bookToolDecision, bookedIn, carriedLedger, recoverMcpCuts } from "../dist/paid-calls.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { duplexPair } from "node:stream";
-import { heldBindings as heldFor, runChannel } from "../dist/runner/run-child-host.js";
+import { heldFor, runChannel } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { setHeld } from "../dist/runner/held.js";
