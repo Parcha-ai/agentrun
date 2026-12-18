@@ -1154,6 +1154,7 @@ for (const by of ["parallel", "openrouter"]) test("a decision uses its charged m
   assert.equal(Object.values(read().open)[0].usd, 50_000 * expected);
   await decisions.settle("pick", { usd: 0.02 });
   assert.equal(read().settled, 20_000 * expected);
+  assert.equal(decisions.capSpentUsd(), 0.02 * expected, "live spend before reopening");
   assert.equal((await open()).capSpentUsd(), 0.02 * expected);
 });
 
@@ -1174,9 +1175,44 @@ for (const estimate of [0, 0.03]) test("the first priced receipt can exceed an u
     store.settings.replaceIf = replace;
     await paid.amend("receipt", () => assert.fail("already priced"));
   } else assert.equal(await paid.amend("receipt", () => 0.07), 0.07);
+  assert.equal(read().settled, 140_000, "the first receipt replaces the estimate before any retry");
   assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
   assert.equal(await paid.amend("receipt", () => 0.08), undefined);
   await policy.amendReservation(id, 0.08, true);
   assert.deepEqual([read().settled, read().turn.settled, read().charges?.[id]?.micros], [140000, 140000, 140000]);
   assert.equal((await (await policy.turnBudget()).reserve({ meter: "browser", holdUsd: 0.01 })).code, "spend_cap_reached");
+});
+
+for (const change of ["a cap raise", "a smaller tool charge"]) {
+  test("an unpriced model keeps exclusive room after " + change, async () => {
+    const { claim, read, store } = sharedRoom(0.2, { "*": 1 });
+    const policy = claim(1);
+    const { reserve } = await policy.turnBudget();
+    const ask = holdUsd => reserve({ meter: "tools", holdUsd });
+    const tool = change === "a smaller tool charge" ? await ask(0.1) : undefined;
+    const cap = runCap({ ...policy, sessions: memorySessionStore(), capUsd: () => 0.2, modelOf: () => undefined });
+    const { reservation } = await cap.before(askModel);
+    assert.equal(read().open[reservation.id].usd, tool ? 100_000 : 200_000);
+    if (tool) await tool.settle(0.02);
+    else store.commands = async () => [{ kind: "raise", takenAt: 1, refused: null, body: { capUsd: 0.3 } }];
+    assert.equal((await ask(0.05)).code, "spend_cap_reached");
+    await reservation.settle(0.04);
+    assert.ok((await ask(0.05)).id);
+    // The taken raise or returned tool room must actually be available now.
+    assert.equal((await ask(tool ? 0.090001 : 0.210001)).code, "spend_cap_reached");
+    assert.ok((await ask(tool ? 0.09 : 0.21)).id);
+  });
+}
+
+test("a serving resolver leaves a decision at its named token rate", async () => {
+  const { servedProviderOfHost } = await import("../dist/model-charger.js");
+  const { claim, read } = sharedRoom(0.3, { "*": 1, "openrouter/tokens": 1, "azure/tokens": 3 });
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, modelOf: () => undefined, capUsd: () => 0.3, servedBy: servedProviderOfHost });
+  const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+  await decisions.admit({ kind: "decision", id: "choose", inputTokens: 80_000,
+    model: { id: "decider", api: "openrouter", chargedBy: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null } });
+  assert.deepEqual(Object.values(read().open).map(step => step.usd), [80_000]);
+  await decisions.settle("choose", { usd: 0.06 });
+  assert.equal(decisions.capSpentUsd(), 0.06);
 });
