@@ -270,11 +270,11 @@ const json = (schema: unknown, description: string) => ({ description, content: 
 const HEALTH = {
   type: "object", additionalProperties: false, required: ["status", "checks"],
   properties: {
-    status: { enum: ["ok", "degraded", "failing", "warming"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk." },
+    status: { enum: ["ok", "degraded", "failing", "warming", "standby", "draining"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over." },
     checks: {
       type: "object", additionalProperties: false, required: ["store", "disk"],
       properties: {
-        store: { enum: ["ok", "does_not_open", "opening"] },
+        store: { enum: ["ok", "does_not_open", "opening", "standby", "draining"] },
         disk: { enum: ["ok", "below_floor", "cannot_check"] },
         runner: { enum: ["refused"], description: "Present only while every runner here refused to claim any run (its run isolation refused): no run starts until one is started again as `runner_refused` says.", "x-agentrun-serve": "runners/1" },
       },
