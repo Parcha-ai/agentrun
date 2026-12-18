@@ -437,6 +437,30 @@ test("nothing to check it on (no completed run of the agent's it takes): never p
   assert.deepEqual(await replays(), []);
 });
 
+// A replay's launch names who started it (learn/promote.ts ReplayLaunch.initiator): only a claim's check (`server`)
+// keeps its run's open egress. One reserved before it was named (a reservation the old code kept, relaunched after the
+// deploy) is taken as the owner's and fails closed: no open egress, on its run's own list. Each is relaunched here as an
+// interrupted launch is: reserved ten minutes ago, its run never created.
+test("a relaunched replay keeps its run's open egress only when its reservation names the server: one with no initiator (reserved before this version) and an owner's run without it, on the run's list", { timeout: 240_000 }, async (t) => {
+  const { server, start, replaysEnded } = await world(t, { priorExtra: () => ({ egress: "open", box_allow: ["src.example"], box_allow_set: true }) });
+  await start("run-1", "What is six times seven");
+  await replaysEnded(6);
+  const [reserved] = await promotionsOf(server.learning, "agent-1");
+  assert.equal(reserved.launch.initiator, "server", "a claim's check names the server");
+  const { initiator: _named, ...legacy } = reserved.launch;
+  const cases = [["legacy", legacy, undefined], ["server", { ...legacy, initiator: "server" }, "open"], ["owner", { ...legacy, initiator: "owner" }, undefined]];
+  let n = 2;
+  for (const [name, launch, egress] of cases) {
+    const id = `relaunched-${name}`;
+    const record = { ...reserved, at: new Date(Date.now() - 10 * 60_000).toISOString(), runs: [id], inputs: ["prior-0"], replay_id: `relaunch-${name}`, launch };
+    assert.equal((await recordPromotion(server.learning, "agent-1", record, () => true)).won, true);
+    await start(`run-${n++}`, "What is seven times six");
+    const body = await until(async () => (await server.runs.launch(id).catch(() => undefined))?.body, `${name}: its replay run relaunched`);
+    const read = readLaunchBody(body);
+    assert.deepEqual([read.egress, read.boxAllow, read.boxAllowSet], [egress, ["src.example"], true], `${name}: ${JSON.stringify(body)}`);
+  }
+});
+
 // Review on #3032 (PRRT_kwDOUmdVMs64I-7e): every reserved input counts. The server stopped after creating one of a
 // check's 20 replay runs; past the check's deadline the 19 never created are failed inputs, so the one that agreed is
 // 1 of 20, never 1 of 1.

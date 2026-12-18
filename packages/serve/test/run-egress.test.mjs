@@ -602,11 +602,14 @@ test("a labelled grade on a run whose computer has open egress is a server token
   const unchanged = async (run) => JSON.stringify([(await api("GET", `/runs/${run}/learning`)).body.graded ?? null, await server.store.commands(run, 0), (await server.store.runs.get(run)).state]);
 
   const before = await unchanged(open);
-  for (const [who, headers] of [["owner session", ownerHeaders], ["console key", keyHeaders]]) {
-    const refused = await session("PUT", `/runs/${open}/grade`, label, headers);
-    assert.equal(refused.status, 409, `${who}: ${JSON.stringify(refused.body)}`);
-    assert.deepEqual([refused.body.error.code, refused.body.error.details?.reason], ["not_continuable", "open_egress"], who);
-    assert.match(refused.body.error.message, /a grade's label would reopen it for another turn on the open network/);
+  // Right or wrong: a label with a right grade is words the round reads too.
+  for (const body of [label, { ...label, correct: true }]) {
+    for (const [who, headers] of [["owner session", ownerHeaders], ["console key", keyHeaders]]) {
+      const refused = await session("PUT", `/runs/${open}/grade`, body, headers);
+      assert.equal(refused.status, 409, `${who}, correct ${body.correct}: ${JSON.stringify(refused.body)}`);
+      assert.deepEqual([refused.body.error.code, refused.body.error.details?.reason], ["not_continuable", "open_egress"], who);
+      assert.match(refused.body.error.message, /a grade's label would reopen it for another turn on the open network/);
+    }
   }
   assert.equal(await unchanged(open), before, "nothing written: no grade, no reopen");
   // A plain grade asks nothing of the run: kept from the owner as ever.

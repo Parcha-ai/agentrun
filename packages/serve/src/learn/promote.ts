@@ -257,9 +257,10 @@ export interface ReplayLaunch {
   readonly body: unknown;
   readonly handed_from?: string;
   readonly keyed?: true;
-  /** A replay its owner asked for (runner/promotion.ts askReplay), no claim's: its runs take no open egress, which only a
-   *  server token grants (run-egress.ts), and run on their run's list. */
-  readonly owner?: true;
+  /** Who started it: `server`, a claim's check (runner/promotion.ts startCheck), whose runs keep their run's open egress;
+   *  `owner`, a person's ask (askReplay), whose runs take none, which only a server token grants (run-egress.ts), and run
+   *  on their run's list. Absent (a replay reserved before this was kept): taken as the owner's, so it fails closed. */
+  readonly initiator?: "server" | "owner";
 }
 
 /** A tool that stopped a replay's inputs (each a skipped_write row): its catalog name, how many inputs it stopped, and
