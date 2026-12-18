@@ -58,7 +58,7 @@ async function fixture(t, { ceiling, turnRoom, turnRates = { "*": 1 }, live = fa
     }
     return claim;
   };
-  const start = async (exercise, prepare, { isolated = turnRoom === undefined } = {}) => {
+  const start = async (exercise, prepare, { isolated = turnRoom === undefined, onCeiling } = {}) => {
     const claim = await firstClaim();
     await prepare?.(store, claim);
     if (!isolated) {
@@ -84,13 +84,34 @@ async function fixture(t, { ceiling, turnRoom, turnRates = { "*": 1 }, live = fa
           const result = await webOf({ ...env, AGENTRUN_PAGE_GUARD: mode }).guardRead({ url: "https://sample.example/read", form: "text", text });
           return { withheld: result.withheld, retryable: result.retryable, shown: result.show?.("page") };
         };
+        const workflow = async () => {
+          const { memorySessionStore } = await import(${JSON.stringify(import.meta.resolve("@parcha/agentrun-kernel/testing"))});
+          const { DECISION_SESSION, runCap } = await import(${JSON.stringify(import.meta.resolve("@parcha/agentrun-kernel/kernel/cap"))});
+          const { judgeFromProviders } = await import(${JSON.stringify(import.meta.resolve("@parcha/agentrun-dsl"))});
+          const { hostedJev } = await import(${moduleAt("jev-operator")});
+          const { decisionJudge } = await import(${moduleAt("runner/workflow-spec")});
+          const sessions = memorySessionStore();
+          const writer = await sessions.open(DECISION_SESSION);
+          const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined });
+          const decisions = await cap.decisions(writer);
+          const providers = { providers: { jev: hostedJev(env).provider }, default: "jev" };
+          const judge = decisionJudge(judgeFromProviders(providers), { getCap: () => decisions, providers, park: e => { throw e; } });
+          return {
+            run: decisionId => judge({ ...${JSON.stringify(ask)}, decisionId }),
+            spent: () => decisions.spentUsd(),
+            charges: async () => (await writer.read()).filter(r => r.kind === "runner.turn").map(r => r.data.usd),
+          };
+        };
         const outcome = promise => promise.then(() => "ok", e => ({ code: e.code, message: e.message, unsent: e.unsent, retryable: e.retryable }));
-        return { state: "interrupted", evidence: await (${exercise.toString()})({ decide, page, init, env, read, outcome, siftRequest, judgeRequest, ctx }) };
+        return { state: "interrupted", evidence: await (${exercise.toString()})({ decide, page, init, env, read, outcome, siftRequest, judgeRequest, ctx, workflow }) };
       });
     `;
     const deps = { store, data, sealKey: Buffer.alloc(32), env };
     const argv = [process.execPath, "--input-type=module", "-e", child];
-    const loop = childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => lines.push(line), argv })({
+    const loop = childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => {
+      lines.push(line);
+      if (line.includes("event=operator_jev_ceiling")) onCeiling?.();
+    }, argv })({
       signal: t.signal, journal: c => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor(text => text),
     });
     const end = await loop.start(claim);
@@ -305,6 +326,27 @@ test("a child cannot name its price or model, and two concurrent calls share the
   assert.equal(f.lines.filter(line => line.includes("event=operator_jev_ceiling")).length, 1);
 });
 
+test("an unsent workflow decision books zero and can retry once the other decision settles", async t => {
+  // Keep the first reply in flight until the other request hits the ceiling.
+  const f = await fixture(t, { ceiling: String((hold + 5) / 1e6), gateway: { cost: 0.000005, hold: () => true } });
+  const result = await f.start(async ({ workflow, outcome }) => {
+    const { run, spent, charges } = await workflow();
+    const pair = await Promise.all([outcome(run("one")), outcome(run("two"))]);
+    const refusal = pair.find(answer => answer !== "ok");
+    const before = spent();
+    const retry = refusal?.retryable && await outcome(run("retry"));
+    return { refusal, before, retry, after: spent(), charges: await charges() };
+  }, undefined, { onCeiling: f.gw.release });
+  assert.equal(result.before, 0.000005, "only the sent decision counts against the cap");
+  assert.equal(result.refusal.code, "operator_jev_ceiling");
+  assert.equal(result.refusal.unsent, true);
+  assert.equal(result.refusal.retryable, true);
+  assert.equal(result.retry, "ok");
+  assert.equal(result.after, 0.000010);
+  assert.deepEqual(result.charges.sort((a, b) => a - b), [0, 0.000005, 0.000005]);
+  assert.deepEqual([f.gw.requests.length, (await f.operator()).spent, await f.customer()], [2, 10, 10]);
+});
+
 test("a reclaim keeps trusted settlements and does not free unknown spend", async t => {
   for (const unknown of [false, true]) {
     const f = await fixture(t, { ceiling: String((hold + 6) / 1e6), gateway: { unknown } });
@@ -368,6 +410,8 @@ for (const route of ["operator_gateway", "run_gateway"]) {
     assert.equal((await f.operator()).spent, 420);
     const stopped = await f.start(({ page, outcome }) => outcome(page("x".repeat(16000))));
     assert.equal(stopped.code, "operator_jev_ceiling");
+    assert.equal(stopped.unsent, true);
+    assert.equal(stopped.retryable, false);
     assert.equal((await f.operator()).spent, 420);
     assert.equal(seen.length, 1);
     assert.equal(await f.customer(), 0);
