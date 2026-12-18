@@ -112,6 +112,10 @@ test("flat and folded WAT control flow share a nesting limit", async () => {
 		const flat = open.repeat(63) + "end ".repeat(63);
 		await assert.rejects(surface.call("wasm.run", { wat: "(module (func " + flat + "))" }), /nesting/);
 	}
+	for (const newline of ["\r", "\n", "\r\n"]) {
+		const flat = "block ".repeat(63) + "end ".repeat(63);
+		await assert.rejects(surface.call("wasm.run", { wat: "(module (func ;; comment" + newline + flat + "))" }), /nesting/);
+	}
 	const folded = "( (; head ;) block ".repeat(31), flat = "loop(; label ;)".repeat(32);
 	for (const mixed of [
 		folded + flat + "end ".repeat(32) + ")".repeat(31),

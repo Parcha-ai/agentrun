@@ -46,7 +46,7 @@ function checkWatNesting(source: string): void {
 		else if (comment) {
 			if (source.startsWith(";)", i)) { comment--; i++; }
 		} else if (source.startsWith(";;", i)) {
-			while (i < source.length && source[i] !== "\n") i++;
+			while (i < source.length && source[i] !== "\r" && source[i] !== "\n") i++;
 		} else if (source[i] === '"') {
 			head = false;
 			while (++i < source.length && source[i] !== '"') if (source[i] === "\\") i++;
