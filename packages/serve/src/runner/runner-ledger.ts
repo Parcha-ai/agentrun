@@ -269,8 +269,7 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
 
 export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
-  // Round each protected hold up. Multiply as decimals so e.g. a 1.1
-  // multiplier on 100 micros reserves exactly 110, not 111.
+  // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
   function reservationMicros(usd: number, rate = 1): number {
     if (!turnBudget) return micro(usd * rate);
     let coefficient = 1n, power = 6;
