@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
@@ -105,7 +106,7 @@ test("a run not ended shows the spend booked so far from its journal, not its co
   assert.equal((await readRun(store, "working", context)).costUsd, 0.5);
 });
 
-async function stoppedBooking(t, { stored, last = 0.125, unpricedTool = false, state = "stopped" }) {
+async function stoppedBooking(t, { stored, last = 0.125, toolPrice, state = "stopped" }) {
   const { store } = await storeOn(t);
   await agents(store);
   await store.runs.create({ id: "follow", agentId: "agent-1", revisionId: "rev-1" });
@@ -117,14 +118,15 @@ async function stoppedBooking(t, { stored, last = 0.125, unpricedTool = false, s
   for (const [turn, usd] of [[1, 0.25], [2, last]]) {
     writes.push(await entry("runner.request", { turn, model: "example", heldUsd: 0.5 }));
     writes.push(await entry("runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }));
-    if (unpricedTool && turn === 1) writes.push(answer(await journal.mintId(), usd));
+    if (toolPrice !== undefined && turn === 1) writes.push(answer(await journal.mintId(), usd));
   }
-  if (unpricedTool) {
+  if (toolPrice !== undefined) {
     const tools = await journal.mintId();
     writes.push({ type: "conversation", value: { id: tools } });
     writes.push(await entry("agentrun.session.key", { key: TOOL_SESSION, conversation: tools }));
     writes.push(await entry("runner.request", { turn: 1, model: "paid:lookup", heldUsd: 0.5 }, tools));
-    writes.push(await entry("runner.turn", { turn: 1, usd: null, bookedUsd: null, rule: "answered" }, tools));
+    const receipt = toolPrice === null ? {} : { awaitingCharge: { key: "lookup", ceilingUsd: toolPrice } };
+    writes.push(await entry("runner.turn", { turn: 1, usd: toolPrice, bookedUsd: toolPrice, rule: "answered", ...receipt }, tools));
   }
   await commitWrites(journal, writes, context);
   if (state !== "running") await store.runs.update(claim, { state, outcome: state === "stopped" ? "stopped" : null, endedAt: T0, costUsd: stored });
@@ -133,6 +135,13 @@ async function stoppedBooking(t, { stored, last = 0.125, unpricedTool = false, s
   const report = await usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09"));
   const [listed] = await list();
   const read = await readRun(store, "follow", context);
+  if (typeof toolPrice === "number") {
+    const get = store.settings.get.bind(store.settings);
+    t.mock.method(store.settings, "get", async key => {
+      if (key === runnerLedgerKey("follow")) throw new Error("report unavailable");
+      return get(key);
+    });
+  }
   const view = await viewOverStore(store, "follow", { origin: "", serverSecrets: () => [] });
   if (state === "stopped") assert.equal((await store.runs.get("follow")).costUsd, stored);
   return { listed, read, cost: view.cost, total: report.total_usd, unpriced: report.unpriced_runs };
@@ -157,11 +166,16 @@ test("an unpriced booking at a person's stop keeps the known subtotal in usage",
 });
 
 test("an unpriced tool keeps the stopped turn's model bookings in usage even when its last answer is missing", async t => {
-  const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored: 0.25, unpricedTool: true });
+  const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored: 0.25, toolPrice: null });
   assert.deepEqual([listed.costUsd ?? null, read.costUsd ?? null], [null, null]);
   assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 0.375, 1]);
   assert.equal(unpriced, 1);
   assert.equal(total, 0.375);
+});
+
+test("a person's stopped turn keeps its priced tool booking when end recovery cannot read reports", async t => {
+  const { listed, read, cost, total } = await stoppedBooking(t, { stored: null, toolPrice: 0.5 });
+  assert.deepEqual([listed.costUsd, read.costUsd, cost.usd, total], [0.875, 0.875, 0.875, 0.875]);
 });
 
 test("a working run still reads answer spend and a failed run keeps its end cost", async t => {
