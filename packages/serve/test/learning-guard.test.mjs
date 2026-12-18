@@ -360,7 +360,7 @@ test("a run in its own process: its runner's room reads (run-child-host heldFor)
   assert.equal(await room(), 1000 - 200 - 300 - 100);
   assert.equal(await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads: side.roomReads }, 2), 200);
   // An operator decision the runner admits and settles alone ($50), which the turn's counter doesn't count yet: its
-  // settled read (run-child-host's settledSinceCutUsd) takes it off too.
+  // settled read (run-child-host's settledSinceCutRead) takes it off too.
   const decision = side.ledger.over(undefined);
   await decision.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 50, basis: "Jev input" });
   await decision.settle("decision-1", 50);
@@ -593,7 +593,7 @@ test("an operator decision the runner settled alone, which books nothing in the 
   const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
   const { store } = storeOf();
   const room = () => {
-    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+    const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
     reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
     return guardRoomOf(store, "run-1", undefined, [], reads.roomReads);
   };
@@ -610,7 +610,7 @@ test("an operator decision the runner settled alone, which books nothing in the 
   budget = { ...budget, spentUsd: 250, ledgerCharges: { [ledgerId]: { turnId: "turn-1", micros: 50_000_000 } } };
   assert.equal(await room(), 750);
   // No cut given: nothing read, no room.
-  const unread = processRoomReads(async () => ({ ...BUDGET }), () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+  const unread = processRoomReads(async () => ({ ...BUDGET }), () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
   unread.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
   assert.equal(await unread.roomReads.openHoldsUsd(undefined), null);
 });
@@ -633,7 +633,7 @@ test("the settled read is the room's own cut's: a cut that catches up on an oper
     const read = budget;
     budget = after;
     return read;
-  }, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+  }, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
   reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
   const { store } = storeOf();
   // Its cut spent $200 and doesn't count the decision; the settled read against that same cut does: $750, once.
@@ -663,7 +663,7 @@ test("a paid call booked through the runner's ledger and in the run's journal co
     { id: 301 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: n, usd } }];
   const { store } = storeOf();
   const room = (journal) => {
-    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+    const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
     reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
     return guardRoomOf(store, "run-1", undefined, journal, reads.roomReads);
   };
@@ -681,6 +681,75 @@ test("a paid call booked through the runner's ledger and in the run's journal co
   const key = { id: 299, conversationId: 2, kind: "agentrun.session.key", data: { key: "paid", conversation: 2 } };
   budget = { ...budget, journalThrough: { paid: { through: 1, rated: 500_000_000 } } };
   assert.equal(await room([key, ...call(1, 500, { ledgerId }), ...call(2, 100)]), 400);
+});
+
+test("a paid call booked through the runner's ledger after the room's holds read, before its journal read, counts: the room takes off only the bookings the ledger's reads named", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  // The run's process books each call as its kernel does, under the runner's booking id.
+  const ids = [];
+  const child = { admit: async (request) => (ids.push(request.ledgerId), { booked: true }), settle: async () => {} };
+  const paid = ledger.over(child);
+  await paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 500, basis: "list price" });
+  await paid.settle("call-1", 500);
+  const call = (n, usd, ledgerId) => [
+    { id: 300 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: n, tool: "web_fetch", charged_by: "parallel", ledgerId } },
+    { id: 301 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: n, usd } }];
+  const journal = call(1, 500, ids[0]);
+  const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
+  reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  // Between the holds read and the journal read, a second call is admitted on the runner and booked in the journal.
+  const gap = { ...reads.roomReads, openHoldsUsd: async (turn) => {
+    const read = await reads.roomReads.openHoldsUsd(turn);
+    await paid.admit({ id: "call-2", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 300, basis: "list price" });
+    journal.push(...call(2, 300, ids[1]));
+    return read;
+  } };
+  const { store } = storeOf();
+  // The first counted once, by its booking; the second, which neither ledger read named, from the journal: never $500.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, gap), 1000 - 500 - 300);
+  assert.equal(ids.length, 2);
+  // Read again, both are held or settled on the runner and named there: each counted once.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, reads.roomReads), 1000 - 500 - 300);
+});
+
+test("a ledger read that names no bookings takes none off the journal read: a booked call counts twice, never in neither; a read that throws leaves no room", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads, roomReadsOf } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  let ledgerId;
+  const child = { admit: async (request) => ((ledgerId = request.ledgerId), { booked: true }), settle: async () => {} };
+  const paid = ledger.over(child);
+  await paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 300, basis: "list price" });
+  await paid.settle("call-1", 300);
+  const journal = [
+    { id: 302, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, tool: "web_fetch", charged_by: "parallel", ledgerId } },
+    { id: 303, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 300 } }];
+  const { store } = storeOf();
+  const room = (held, settled) => {
+    const reads = processRoomReads(async () => budget, held, () => new Map(), settled);
+    reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+    return guardRoomOf(store, "run-1", undefined, journal, reads.roomReads);
+  };
+  // Both reads name their bookings: once.
+  assert.equal(await room(() => ledger.heldRead(), (turn) => ledger.settledSinceCutRead(turn)), 1000 - 300);
+  // Either read names none: the journal read stays whole, the call counted twice.
+  assert.equal(await room(() => ledger.heldUsd(), (turn) => ledger.settledSinceCutRead(turn)), 1000 - 300 - 300);
+  assert.equal(await room(() => ledger.heldRead(), (turn) => ledger.settledSinceCutUsd(turn)), 1000 - 300 - 300);
+  // An in-process claim's holds read names none either.
+  const turnBudget = async () => ({ ...budget, spentUsd: 300 });
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, roomReadsOf({ paid: { capHeldUsd: () => 0 } }, turnBudget).roomReads), 1000 - 300 - 300);
+  // A read of the bookings that throws: no room.
+  assert.equal(await room(async () => { throw new Error("unread"); }, (turn) => ledger.settledSinceCutRead(turn)), 0);
 });
 
 test("a hold-only step booked through the runner's ledger stays counted from the journal: twice while its claim keeps it, and once a later claim's ledger gives it back, never in neither", async () => {
@@ -709,7 +778,7 @@ test("a hold-only step booked through the runner's ledger stays counted from the
     { id: 301, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 200 } }];
   const { store } = storeOf();
   const room = (ledger) => {
-    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+    const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
     reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
     return guardRoomOf(store, "run-1", undefined, journal, reads.roomReads);
   };
@@ -747,8 +816,8 @@ test("a runner step settled between the room's held and settled reads is counted
   const paid = ledger.over(undefined);
   await paid.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 50, basis: "Jev input" });
   // Its settle lands right after the settled read: held still counts it.
-  const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), async (turn) => {
-    const settled = await ledger.settledSinceCutUsd(turn);
+  const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), async (turn) => {
+    const settled = await ledger.settledSinceCutRead(turn);
     await paid.settle("decision-1", 50);
     return settled;
   });

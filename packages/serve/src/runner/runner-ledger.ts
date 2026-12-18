@@ -194,6 +194,10 @@ export async function committedReports(settings: Store["settings"] | undefined, 
   return Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
 }
 
+/** A read of a runner's ledger with the bookings it counted: `usd`, as the read's own figure says it, and `ids`, the
+ *  booking (`ledgerId`) of each step that figure holds, from the same read of the same row. */
+export type LedgerRead = { readonly usd: number; readonly ids: ReadonlySet<string> };
+
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
@@ -204,12 +208,17 @@ export interface RunnerLedger {
   /** What of that its open steps still hold, in USD as spentUsd says it: each paid step and computer stretch admitted and
    *  not settled yet, at what it was admitted at. */
   heldUsd(): Promise<number>;
+  /** heldUsd, with the booking of each open step it holds, from the same read. */
+  heldRead?(): Promise<LedgerRead>;
   /** What of that it settled that the turn's cut `turn` doesn't count yet, in USD as admission reads it (turnSpendOf, at
    *  admission's own cap read: its settled less what the cut proves of it by booking identity and a computer's sampled
    *  time): a runner-only step (an operator decision, which books nothing in the run's journal) the cut hasn't caught up
    *  with. Read against the caller's cut, never one of its own, so what the cut counts and what this counts are one
    *  read's two halves. Null with no cut given. */
   settledSinceCutUsd?(turn: Budget | undefined): Promise<number | null>;
+  /** settledSinceCutUsd, with the booking of each step whose settle it holds (each charge it keeps by booking, the cut's
+   *  turn's under the guard), from the same read. A charge the cut proves is in `credit` there, so the cut counts it. */
+  settledSinceCutRead?(turn: Budget | undefined): Promise<LedgerRead | null>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -383,6 +392,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   }));
 
   const spentOf = (at: Row): number => at.settled + Object.values(at.open).reduce((sum, step) => sum + step.usd, 0);
+  const heldRead = async (): Promise<LedgerRead> => {
+    await queue;
+    await writes;
+    const at = row ?? (await load());
+    return { usd: (spentOf(at) - at.settled) / 1e6, ids: new Set(Object.values(at.open).flatMap((step) => (step.ledgerId ? [step.ledgerId] : []))) };
+  };
   // A held Jev decision may use the shared pool and TypeSafe's allowance, never the part
   // of another provider's allowance that provider has yet to draw. Rates are already applied.
   const capNow = async (at: Row, tag?: string) => {
@@ -395,6 +410,20 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const reserved = limitsNowOf(limits, commands)!.allowances.reduce((sum, a) =>
       sum + (a.provider === "typesafe" ? 0 : Math.max(0, micro(a.usd) - (paid[a.provider] ?? 0))), 0);
     return cap - reserved / 1e6;
+  };
+  const settledSinceCutRead = async (turn: Budget | undefined): Promise<LedgerRead | null> => {
+    if (!turn) return null;
+    await queue;
+    await writes;
+    const at = row ?? (await load());
+    // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
+    // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
+    // never changes which of the run's or the turn's spend this reads.
+    const explicit = await capNow(at);
+    const { own, credit } = turnSpendOf(at, turn, explicit);
+    // The bookings `own` holds, from the same row: each charge kept by booking, the cut's turn's under the guard.
+    const ids = new Set(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || charge.turnId === turn.turnId).map(([id]) => id));
+    return { usd: Math.max(0, own - credit) / 1e6, ids };
   };
 
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
@@ -743,22 +772,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       return spentOf(at) / 1e6;
     },
     async heldUsd() {
-      await queue;
-      await writes;
-      const at = row ?? (await load());
-      return (spentOf(at) - at.settled) / 1e6;
+      return (await heldRead()).usd;
     },
+    heldRead,
     async settledSinceCutUsd(turn) {
-      if (!turn) return null;
-      await queue;
-      await writes;
-      const at = row ?? (await load());
-      // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
-      // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
-      // never changes which of the run's or the turn's spend this reads.
-      const { own, credit } = turnSpendOf(at, turn, await capNow(at));
-      return Math.max(0, own - credit) / 1e6;
+      return (await settledSinceCutRead(turn))?.usd ?? null;
     },
+    settledSinceCutRead,
     async flush(boundMs) {
       if (pending === 0) return true;
       let timer: NodeJS.Timeout | undefined;

@@ -307,14 +307,17 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
  *  `openHoldsUsd`, what its paid steps and computers hold open now, in the host's USD. */
 export type RoomReads = {
   readonly turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>;
-  /** Given the cut `turn` the room read, so what it reads beside the cut is read against that same cut. */
-  readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | null>;
+  /** Given the cut `turn` the room read, so what it reads beside the cut is read against that same cut. A plain number
+   *  names no booking it counted, so the room takes none off its journal read. */
+  readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | BookingsRead | null>;
 };
+/** A figure read beside the journal with the bookings it counted (`ids`, each a `ledgerId`, from the same read). */
+export type BookingsRead = { readonly usd: number; readonly ids: ReadonlySet<string> };
 type TurnCut = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
 
 /** The room reads of an in-process claim: its turn's counter as its admissions read it (turn-limits.ts turnAdmission),
  *  and the paid steps and computers its own ledger `ledger` (adapter-loop.ts RunLedger) holds open, as its cap reads
- *  them; no holds read without a ledger. */
+ *  them, naming no booking (so the journal read keeps every request); no holds read without a ledger. */
 export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"]): { roomReads: RoomReads } =>
   ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(ledger ? { openHoldsUsd: async () => ledger.paid.capHeldUsd() } : {}) } });
 
@@ -384,7 +387,7 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
 };
 
 /** The room reads of a claim whose run works in its own process (run-child-host.ts heldFor): `turnBudget`, the claim's
- *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldUsd) and on the
+ *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldRead) and on the
  *  process's own (a browser session's reserve is held there alone), the latter as the process hands it with its end step
  *  (`hand`, held.ts HeldEndOfRunInput.openHolds). A computer's stretch is metered on both (compute-cost.ts teeMeter):
  *  counted once, on the runner's, by taking off the process's what both hold open for its provider, never more than either
@@ -392,10 +395,11 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
  *  open, unchanged, from before that read to after it (`runnerStretches`, stretchHolds snapshot; heldThroughout). One
  *  admitted, held again or let go meanwhile is counted in full on the process's side, and never more is taken off than
  *  the runner's figure itself holds. Beside them, what the runner's ledger settled that the turn's cut doesn't count yet
- *  (`runnerSettled`, runner-ledger.ts settledSinceCutUsd, read against the room's own cut): a runner-only step, an
- *  operator decision, books nothing in the run's journal, so until the cut catches up nothing else counts it. Unread: no room. Before it is handed, or where it
- *  can't be read: no room. */
-export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch>, runnerSettled: (turn: TurnCut | undefined) => Promise<number | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+ *  (`runnerSettled`, runner-ledger.ts settledSinceCutRead, read against the room's own cut): a runner-only step, an
+ *  operator decision, books nothing in the run's journal, so until the cut catches up nothing else counts it. Each runner
+ *  read names the bookings it counted, which the room alone takes off its journal read. Unread: no room. Before it is
+ *  handed, or where it can't be read: no room. */
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number | BookingsRead>, runnerStretches: () => ReadonlyMap<string, Stretch>, runnerSettled: (turn: TurnCut | undefined) => Promise<number | BookingsRead | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
   let processHeld: (() => Promise<unknown>) | undefined;
   return {
     roomReads: {
@@ -403,19 +407,25 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
       openHoldsUsd: async (turn) => {
         if (!processHeld) return null;
         const before = runnerStretches();
-        const [own, handed] = await Promise.all([runnerHeld(), processHeld()]);
+        const [ownRead, handed] = await Promise.all([runnerHeld(), processHeld()]);
         // Settled read after held: a step settled between the two is held at the first read, settled at the second, or
         // both, never in neither.
-        const settled = await runnerSettled(turn);
+        const settledRead = await runnerSettled(turn);
         const theirs = processHoldsOf(handed);
-        if (theirs === null || settled === null) return null;
+        if (theirs === null || settledRead === null) return null;
+        const own = typeof ownRead === "number" ? ownRead : ownRead.usd;
+        const settled = typeof settledRead === "number" ? settledRead : settledRead.usd;
         const mine = heldThroughout(before, runnerStretches());
         let both = 0;
         // Never more taken off than the runner's own figure holds; one below nothing holds nothing, never room, and one
         // that isn't a number leaves none (guardRoomOf).
         const held = Math.max(0, own);
         for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
-        return held + Math.max(0, theirs.heldUsd - Math.min(both, held)) + Math.max(0, settled);
+        const usd = held + Math.max(0, theirs.heldUsd - Math.min(both, held)) + Math.max(0, settled);
+        // The bookings the two runner reads counted, each from its own read: named only when both name theirs, so a read
+        // that can't name its bookings leaves every request in the journal read (counted twice at worst, never in neither).
+        if (typeof ownRead === "number" || typeof settledRead === "number") return usd;
+        return { usd, ids: new Set([...ownRead.ids, ...settledRead.ids]) };
       },
     },
     hand: (openHolds) => {
@@ -433,8 +443,8 @@ export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): 
 /** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
  *  ledger's turn counter, store/turn-limits.ts readClaimBudget, read by the claim's own `reads.turnBudget`, never at the
  *  run's epoch read now, which may be a later claim's; in a run's own process, its runner's read, Held.turnBudget),
- *  what the run booked that the counter's cut does not prove yet (but its runner's ledger's bookings, which
- *  `reads.openHoldsUsd` counts, held or settled, by their identity), and what its learning work took beside it
+ *  what the run booked that the counter's cut does not prove yet (but the bookings `reads.openHoldsUsd` names as counted
+ *  there, held or settled), and what its learning work took beside it
  *  (childrenBesideOf), and what its paid steps and computers hold open now (`reads.openHoldsUsd`, its ledger's: newer than the cut, so
  *  the counter holds none of it yet). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
  *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
@@ -452,19 +462,21 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const read = runner ? () => runner.turnBudget() : reads?.turnBudget;
     if (!read) return 0;
     const turn = await read();
-    // What it holds open, read before its journal: a step booked and let go between the two reads is in the journal
-    // read, or held at the holds read, or both (counted twice, never in neither). With no reader of it, no room (never
-    // counted as nothing held). Against the same cut as `turn.spentUsd`: a second read could count something the first
-    // didn't, and drop it from both.
+    // What it holds open, read before its journal: a step booked between the two reads is in the journal read, and the
+    // holds read names only the bookings it counted, so the room takes only those off the journal read. Each step is
+    // counted at least once, twice at worst, never in neither. With no reader of it, no room (never counted as nothing
+    // held). Against the same cut as `turn.spentUsd`: a second read could count something the first didn't, and drop it
+    // from both.
     if (!reads?.openHoldsUsd) return 0;
-    const open = await reads.openHoldsUsd(turn);
+    const holds = await reads.openHoldsUsd(turn);
+    const open = typeof holds === "number" ? holds : holds?.usd ?? null;
     if (open === null || !Number.isFinite(open) || open < 0) return 0;
     const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
     const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
     const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
-    // A request booked through the runner's ledger (its `ledgerId`) is that ledger's to count, held or settled
-    // (`reads.openHoldsUsd`), until the cut counts it by that booking: never counted here too.
-    const own = withoutRunnerBookings(all);
+    // A request whose booking the holds read named as counted (held or settled on the runner's ledger, until the cut
+    // counts it by that booking) is that read's: never counted here too. A read that names none takes none off.
+    const own = typeof holds === "number" || holds === null ? all : withoutRunnerBookings(all, holds.ids);
     const counted = earlier ? own.filter((entry) => !inReflect(earlier, Number(entry.id))) : own;
     const booked = bookedCapSpend(counted, rateOf);
     if (booked === null) return 0;

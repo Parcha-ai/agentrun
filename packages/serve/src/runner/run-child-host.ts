@@ -1108,8 +1108,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // can't be read: no room.
   // Its computers' stretches held on the runner's ledger, which the process's holds too (counted once, on the runner's).
   const runnerStretches = stretchHolds();
-  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => ledger.heldUsd(), () => runnerStretches.snapshot(),
-    async (turn) => (ledger.settledSinceCutUsd ? ledger.settledSinceCutUsd(turn) : null));
+  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => (ledger.heldRead ? ledger.heldRead() : ledger.heldUsd()), () => runnerStretches.snapshot(),
+    async (turn) => (ledger.settledSinceCutRead ? ledger.settledSinceCutRead(turn) : null));
   const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
