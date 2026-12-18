@@ -303,6 +303,11 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 // Shared only within one GET. A follow-up claim must read its own reports.
 export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null };
 
+// Undefined needs a read. Null preserves a failed check in this epoch.
+function reportsFor(row: RunRow, checked?: CheckedReceipts): ReceiptReports | null | undefined {
+  return checked && checked.epoch === row.epoch ? checked.reports : undefined;
+}
+
 interface StoreRun {
   readonly factory?: Omit<FactoryActivity, "controls" | "observation"> & { readonly observation?: FactoryActivity["observation"] };
   readonly native?: Record<string, unknown>;
@@ -947,7 +952,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   // A call the run ended with no figure is left out (withoutAbsorbed), but never one /usage bills: a source whose redirect
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
-  const reports = checked?.epoch === runRow.epoch ? checked.reports : undefined;
+  const reports = reportsFor(runRow, checked);
   const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(paid, true, pending);
@@ -990,7 +995,7 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
-  const billed = await billedEntries(store, runId, entries, checked?.epoch === runRow.epoch ? checked.reports : undefined);
+  const billed = await billedEntries(store, runId, entries, reportsFor(runRow, checked));
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);
   if (pending?.size) return undefined;
@@ -1060,7 +1065,7 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
-  if (ended && checked?.epoch !== runRow.epoch) await usageReports(store, runId, jobEntriesOf(records));
+  if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
