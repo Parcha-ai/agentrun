@@ -1220,8 +1220,8 @@ test("a GPU deadline still releases during runner drain", { timeout: 120000 }, a
   const drain = Promise.withResolvers(), released = Promise.withResolvers();
   const server = await startServe({ data: await scratch(t), port: 0, faux: FAUX, openStore: async () => store,
     balanceHost: { async releaseResource({ resource }) { released.resolve(resource.id); return { resource, billingStoppedAt: clock.now }; } } });
-  const closing = server.close(drain.promise);
-  clock.now += 55000;
+  // Expire only when close waits on the drain, never during unrelated shutdown work.
+  const closing = server.close({ then(done) { clock.now += 55000; return drain.promise.then(done); } });
   try { assert.equal(await Promise.race([released.promise, closing]), "gpu-0"); }
   finally { drain.resolve(); await closing; }
 });
