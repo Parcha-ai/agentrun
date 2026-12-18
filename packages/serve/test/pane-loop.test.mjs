@@ -4084,10 +4084,23 @@ for (const row of absorbedPaneRows) test(`absorbed on a pane's turn budget: ${ro
   const { withEnv } = await import("./support.mjs");
   const { usageDelivery } = await import("../dist/usage-coverage.js");
   withEnv(t, {}, ["AGENTRUN_ABSORBED_PROVIDERS"]);
-  let server, opened, paused = false, answered = false, queue = Promise.resolve();
+  let server, opened, paused = false, queue = Promise.resolve();
   const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
   let feed = async () => {};
   const outcomes = [];
+  // Set, and any sample in flight drained, before the runner's first model request is written: the journal is then never
+  // sampled with that request open, so the cut before the first step is a complete one with no model line.
+  let booking = false;
+  const journalOf = (real) => new Proxy(real, { get(target, key) {
+    if (key === "commit") return async (batches, ...rest) => {
+      if (!booking && batches.flat().some((w) => w.type === "entry" && w.value.kind === RUNNER_RECORDS.request)) {
+        booking = true;
+        await queue;
+      }
+      return target.commit(batches, ...rest);
+    };
+    return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+  } });
   const sample = async () => {
     for (let attempt = 0; attempt < 50; attempt++) {
       await serial(() => feed(true)).catch(() => {});
@@ -4136,14 +4149,13 @@ for (const row of absorbedPaneRows) test(`absorbed on a pane's turn budget: ${ro
     const timer = setInterval(() => {
       if (paused || ticking) return;
       ticking = true;
-      serial(() => feed(async () => !answered && !(await journalEntries(opened.readJournal(RUN), BACKGROUND_CONTEXT)).some((e) => e.kind === RUNNER_RECORDS.request))).catch(() => {}).finally(() => { ticking = false; });
+      serial(() => feed(!booking)).catch(() => {}).finally(() => { ticking = false; });
     }, 150);
     t.after(() => clearInterval(timer));
     return store;
   };
   const tokens = row.tokens ?? 3_000_000;
   const answer = (res) => {
-    answered = true;
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
       { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: tokens, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } } } },
@@ -4152,7 +4164,14 @@ for (const row of absorbedPaneRows) test(`absorbed on a pane's turn budget: ${ro
     res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
   };
   const launched = { ...(row.cap !== undefined && { max_cost_usd: row.cap }), host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
-  const run = await paneRun(t, { storeOpen, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer, hostEnv: { AGENTRUN_ABSORBED_PROVIDERS: "openai" }, hosted: { paneWeb: () => stub } });
+  // Before the runner claims the run, one sample of every source: the pane's first model request then finds a usable cut
+  // however slow the first timer feed is, and is never refused unsent for the lack of one.
+  const ready = async (store) => {
+    await serial(() => feed(true));
+    const { cut } = await store.usageSnapshots.latest(RUN, Date.now());
+    assert.ok(cut?.complete, `a complete cut before the claim: ${JSON.stringify(cut && { complete: cut.complete, sequence: cut.sequence })}`);
+  };
+  const run = await paneRun(t, { storeOpen, journalOf, setup: ready, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer, hostEnv: { AGENTRUN_ABSORBED_PROVIDERS: "openai" }, hosted: { paneWeb: () => stub } });
   server = run.server;
   await until(async () => (await run.entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the call answered: ${run.logged.join("\n")}`);
   assert.equal(outcomes.length, row.steps.length);
