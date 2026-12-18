@@ -89,7 +89,7 @@ export function bindJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined):
 function allowedHostedGateway(base: string): boolean {
   const host = URL.parse(base)?.hostname.toLowerCase().replace(/\.+$/, "");
   return !!host && host !== "typesafe.ai" && !host.endsWith(".typesafe.ai") &&
-    host !== "openrouter.ai" && !host.startsWith("openrouter.ai.");
+    host !== "openrouter.ai" && !host.endsWith(".openrouter.ai") && !host.startsWith("openrouter.ai.");
 }
 
 /** Explicit selection is sticky, even on bad configuration. Only the startup base may receive the operator key. */
