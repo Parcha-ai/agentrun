@@ -7539,11 +7539,12 @@ and says how its figure was reached.
 - `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
   `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
   the unfinished request is excluded even without an `absorbed` tag. While the run is active the deduction uses the same snapshot as `usd`.
-  If an ended job's journal matches its stored bound and only excluded lines are bounded, the bill is exact.
+  An ended job has an exact bill if its journal matches the stored bound and all holds are on excluded
+  requests with a priced retry in the same session and logical turn.
   The run read omits `upper_bound` and reports gross `usd` as null, keeping `so_far_usd` and `unpriced`.
   The usage total keeps its bound. Learning room reserves that whole bound even though the bill counts
-  only the exact billable lines. A bound on a billable line or a mismatch keeps `upper_bound` and leaves
-  `learning_spend.bill_usd` null.
+  only the exact billable lines. If a hold is billable, a retry has no price, or the totals disagree,
+  the run keeps `upper_bound`, reports the full bound in `billable_usd` and leaves `learning_spend.bill_usd` null.
   The `billable/2` exception still applies when an ended run's only unknowns are paid calls marked
   `cut_unpriced` and the remaining costs are exact. Then `billable_usd` gives the known billable lines while
   `usd` stays null. Otherwise an unknown total or excluded cost makes `billable_usd` null.

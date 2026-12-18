@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, infraUsdOf, nonBillableUsdOf, unpricedPaidCalls, usageLinesOf, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { billAtBound, infraUsdOf, nonBillableUsdOf, retriesPriced, unpricedPaidCalls, usageLinesOf, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -932,17 +932,18 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  const booked = ended && bound && runRow.costAtMostUsd === bound.usd
+  if (!ended) return { tools_usd: null, absorbed_usd: nonBillableUsdOf(entries, attempts) };
+  const booked = bound && runRow.costAtMostUsd === bound.usd
     ? usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended })
     : undefined;
   const full = records.entries as unknown as EntryLike[];
   const whole = booked && entries.length !== full.length
     ? usageLinesOf(full, launch, new Map(), { rows: [], at: 0 }, attempts, full, { ended }) : booked;
-  const bill = booked && bound ? billAtBound(bound, booked, whole) : undefined;
+  const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
+    ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(entries, attempts, ended);
-  if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).

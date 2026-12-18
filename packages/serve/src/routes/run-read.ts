@@ -69,7 +69,10 @@ export function runReadRoutes({
     const { learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } = all;
     const usd = cost.upper_bound === true ? cost.usd : all.usd;
     // Keep the whole hold reserved against learning room even if the bill excludes it.
-    const { billable_usd, usd: jobUsd } = exactBill ?? billableOfRead(usd, all.usd, absorbed_usd, known_lines);
+    // Until the journal proves an exact bill, a bound is indivisible.
+    const { billable_usd, usd: jobUsd } = exactBill ?? (cost.upper_bound
+      ? { billable_usd: cost.usd ?? null, usd: null }
+      : billableOfRead(usd, all.usd, absorbed_usd, known_lines));
     // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
     // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
     // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A bound on a billable charge leaves the split unknown.

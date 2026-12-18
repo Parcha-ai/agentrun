@@ -814,6 +814,36 @@ export function nonBillableUsdOf(entries: readonly EntryLike[], attempts: readon
   return infraUsdOf(lines);
 }
 
+/** A takeover can handle a stop without sending anything. Require a priced request
+ *  sent on a later attempt of the same logical turn in the same job session.
+ *  Attribute the send by its request entry, even if another claim booked the cut. */
+export function retriesPriced(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], holds: number): boolean {
+  const claimAt = lastAtOrBelow([...attempts].sort((a, b) => a.epoch - b.epoch), row => row.journalFrom);
+  const sent = new Map<string, RunAttemptRow>();
+  const priced = new Map<string, number>();
+  const cuts: { session: string; attempt: number }[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.request && entry.kind !== RUNNER_RECORDS.turn) continue;
+    const data = entry.data as { turn?: number; paid?: boolean; cut?: boolean; givenBack?: boolean; unsent?: boolean; usd?: number | null };
+    if (entry.conversationId === undefined || data?.turn === undefined) continue;
+    const key = `${entry.conversationId}:${data.turn}`;
+    if (entry.kind === RUNNER_RECORDS.request) {
+      const claim = claimAt(Number(entry.id));
+      if (claim && !data.paid) sent.set(key, claim);
+      continue;
+    }
+    const claim = sent.get(key);
+    if (!claim || data.unsent || data.givenBack) continue;
+    const session = `${entry.conversationId}:${claim.turn}`;
+    const cost = turnCostOf(data);
+    if (cost.atMost && data.cut) cuts.push({ session, attempt: claim.attempt });
+    else if (!data.cut && !cost.atMost && cost.usd !== null && typeof data.usd === "number") {
+      priced.set(session, Math.max(priced.get(session) ?? 0, claim.attempt));
+    }
+  }
+  return cuts.length === holds && cuts.every(cut => (priced.get(cut.session) ?? 0) > cut.attempt);
+}
+
 /** A gross bound can still give an exact bill. Require both the journal and the grouped
  *  lines to reproduce the view's entire bound, including the number and value of holds.
  *  Return only the sum of exact billable charges, never the difference of two bounds. */

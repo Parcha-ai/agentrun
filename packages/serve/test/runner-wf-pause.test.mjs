@@ -338,8 +338,7 @@ test("a request cut by runner shutdown stays in cost but only its completed retr
     assert.equal(cost.cap_usd, 100);
     assert.equal(cost.learning_spend.room_usd, eight(cost.cap_usd - gross), "reserve even the excluded hold against learning room");
 
-    // Two controls on the same journal. A stored total that disagrees, or missing retry
-    // evidence that leaves the hold billable, must keep both the bound and the held bill.
+    // Vary the repair, state, stored amount and retry evidence independently on the same journal.
     const { raw } = await import("./store-target.mjs");
     const db = await raw(join(data, "store.sqlite"), { timeout: 15_000 });
     try {
