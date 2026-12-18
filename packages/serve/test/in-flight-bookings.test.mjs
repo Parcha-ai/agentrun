@@ -8,6 +8,7 @@ import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/c
 import { purgeRun } from "../dist/agent-delete.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "../dist/store-reads/cap.js";
+import { usersOf } from "../dist/run-view.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { readAheadOf } from "../dist/read-ahead.js";
@@ -39,9 +40,13 @@ async function working(t, id = "working", env) {
     ctx: context, readSources: { store }, runReadDepsFor: () => ({ now: () => clock.now, origin: "", serverSecrets: () => [] }),
     learning: "off", learningShown: async () => ({ name: x => x }),
   });
+  const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
+  const timelines = async () => [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)];
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    timelines,
+    cost: async () => (await runRead(id, "")).cost,
     usage: () => usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09")),
     meters: () => metersOverStore(store, id, context),
     async decisions(...charges) {
@@ -95,8 +100,8 @@ async function working(t, id = "working", env) {
       }
     },
     endRound: () => append([entry(1, "agentrun.end", { outcome: "completed" })]),
-    async startTurn(requestId) {
-      const user = entry(1, "pi.user", {});
+    async startTurn(requestId, origin) {
+      const user = entry(1, "pi.user", origin ? { origin } : {});
       user.value.model = [{ role: "user", content: "Continue.", timestamp: 0 }];
       const input = { type: "input", id: ++next, conversationId: 1, entry: user.value.id, requestId };
       await append([user, entry(1, "agentrun.request_started", {}), { type: "submission", value: { ...input, status: "placed" } }]);
@@ -140,11 +145,11 @@ async function working(t, id = "working", env) {
     async request(turn) {
       await append([entry(2, "runner.request", { turn, model: "example", heldUsd: 0.5 })]);
     },
-    async book(turn, usd, bookedUsd = usd) {
+    async book(turn, usd, bookedUsd = usd, free = false) {
       const providerIds = { "request-id": String(turn) };
       await append([
         entry(2, "runner.response", { turn, providerIds }),
-        entry(2, "runner.turn", { turn, usd, bookedUsd, providerIds, rule: "answered" }),
+        entry(2, "runner.turn", { turn, usd, bookedUsd, providerIds, rule: "answered", ...(free && { free }) }),
       ]);
     },
     async answer(turn, total) {
@@ -163,8 +168,7 @@ async function working(t, id = "working", env) {
       return (await runTimeline(store, id, context, { settled: true })).find(row => row.kind === "usage");
     },
     async checkTimeline(usd, requests, first = false) {
-      const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
-      for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
+      for (const rows of await timelines()) {
         const row = rows.find(e => e.kind === "usage");
         assert.ok(row);
         if (first) {
@@ -206,6 +210,42 @@ test("live reads include booked requests before answers arrive and exclude an op
   await run.request(3);
   await run.check(0.375);
 });
+
+test("a pending paid request prevents a free label without spending its hold", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, 0, 0, true);
+  for (const pending of [false, true]) {
+    if (pending) await run.side({});
+    const cost = await run.cost();
+    assert.deepEqual([cost.usd, cost.free], [0, pending ? undefined : true]);
+    for (const rows of await run.timelines()) {
+      const row = rows.find(e => e.kind === "usage");
+      assert.ok(row);
+      assert.deepEqual([row.usage.usd, row.usage.requests, row.usage.free], [0, pending ? 2 : 1, pending ? undefined : true]);
+      assert.equal(row.summary.includes("free model"), !pending);
+    }
+  }
+});
+
+for (const origin of [{ kind: "trigger", trigger_id: "trg-2", source: "webhook", owner: false }, { kind: "server", reason: "cap_raised" }]) {
+  test(`live usage after a ${origin.kind} message counts only the original message`, async t => {
+    const run = await working(t);
+    await run.startTurn(undefined, origin);
+    await run.request(1);
+    await run.book(1, 0.125);
+    for (const rows of await run.timelines()) {
+      const message = rows.find(row => row.kind === "phase" && row.origin === origin.kind);
+      assert.ok(message);
+      assert.equal(message.text, "Continue.");
+      assert.equal(message.trigger?.id, origin.trigger_id);
+      const usage = rows.find(row => row.kind === "usage");
+      assert.ok(usage);
+      assert.equal(usersOf(rows), 1);
+      assert.deepEqual([usage.origin, usage.trigger], [undefined, undefined]);
+    }
+  });
+}
 
 test("a booking before any visible row dates the first usage event from the run start", async t => {
   const run = await working(t);
