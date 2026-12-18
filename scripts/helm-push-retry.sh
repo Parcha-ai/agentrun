@@ -2,8 +2,9 @@
 # helm push "$@" (the release's chart to ghcr), tried again when the registry could not find the manifest the push had just
 # uploaded. helm uploads the chart's blobs and its manifest, then tags that manifest with the chart's version; beta.1063's push
 # (run 50374471719, 21:24:38Z on 2026-12-18) uploaded the manifest and failed the tag with 'failed to perform "Tag" on destination:
-# sha256:...: not found', which left the chart on ghcr under no version. The same chart has the same digest, so trying the push
-# again uploads nothing new and tags it. Any other failure ends it at once with helm's exit status. HELM_PUSH_TRIES tries (4 unless
+# sha256:...: not found', which left the chart on ghcr under no version. A retry pushes the same .tgz, so the same digest: it
+# uploads nothing new and tags it. (Re-running the job packages the chart again under a new digest: beta.1063's re-run tagged
+# sha256:bc17e0dc5bae and left the first manifest untagged.) Any other failure ends it at once with helm's exit status. HELM_PUSH_TRIES tries (4 unless
 # set), waiting HELM_PUSH_RETRY_SECONDS (15 unless set) times the try number between them: 15, 30 and 45 s. Every try's output is
 # printed, in order.
 set -uo pipefail
