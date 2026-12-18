@@ -14,7 +14,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
+import { type Allowance, type TurnBudget, absorbedOn, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest, unknownCharger } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -75,6 +75,9 @@ export interface RunCapOptions {
    *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
    *  the model's own provider, since which deployment serves a request is known only once it answered. */
   servedBy?(host: string): string | undefined;
+  /** The server's own rule (serve's chargerKnown, from the run's launch): whether who charges for a model request is
+   *  known with no deployment named (a direct route's). Read by the absorbed check alone; undefined: never. */
+  chargerKnown?(model: string): boolean;
   /** What the run's model key holds, where it is below the cap (BeforeRequestOptions.modelKeyUsd), read before every
    *  check. Undefined: the cap alone. */
   modelKeyUsd?(): number | undefined;
@@ -204,6 +207,9 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
     ...(options.allowances ? { allowances: options.allowances } : {}),
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
+    // A model request routed as reserve() marks it `routed` (servedBy, below): its charger is unknown until it answers.
+    ...(options.servedBy ? { routes: true } : {}),
+    ...(options.chargerKnown ? { chargerKnown: options.chargerKnown } : {}),
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
     ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
     ...(options.keyGrows ? { keyGrows: options.keyGrows } : {}),
@@ -250,10 +256,20 @@ export function runCap(options: RunCapOptions): RunCap {
     const by = host && deciding.get(request.model)?.chargedBy === host ? host
       : !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
-    if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
+    if (!free && turn?.reserve) {
       const provider = request.paid?.charged_by ?? by;
+      // A step the host absorbs reserves too, against the turn's guard only (never the cap): a second process then sees
+      // it, so two absorbed steps cannot each pass the guard.
+      // One whose charger is unknown until it answers is the cap's until then, whatever its model's provider: `absorbedAs`
+      // the providers absorbed on this turn (the server's set, as absorbedOn reads it; none when the server names none),
+      // absorbed at its settle only if the deployment that served it is one of them.
+      const absorbed = absorbedOn(options.absorbs, turn)(provider);
       const model = !request.paid && !request.model.startsWith(DECISION_KEY);
+      const unknown = model && unknownCharger(!!options.servedBy, request.model, undefined, options.chargerKnown);
+      const absorbedAs = unknown ? (turn.absorbed ?? []).filter((by) => options.absorbs?.(by) === true) : [];
       const reservation = await turn.reserve({
+        ...(absorbed && !unknown && { absorbed: true as const }),
+        ...(absorbedAs.length > 0 && { absorbedAs }),
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
         ...(model && options.servedBy && { routed: true as const }),
@@ -282,14 +298,22 @@ export function runCap(options: RunCapOptions): RunCap {
     let without = rule;
     if (turn?.heldByFlight) {
       const pending = { ...turn.heldByFlight };
+      // The cap's view holds what the server's set leaves billable (TurnBudget.billable): a flight that set absorbs is
+      // in the guard's held figure alone, so it is released from that one only.
+      const serverAbsorbs = new Set(turn.absorbed ?? []);
       let released = 0;
+      let releasedBillable = 0;
       for (const flight of request.inFlight) {
         const id = flight.usageId;
         if (flight.stays || !id || !Object.hasOwn(pending, id)) continue;
         released += pending[id]!;
+        if (flight.chargedBy === undefined || !serverAbsorbs.has(flight.chargedBy) || unknownCharger(!!options.servedBy, flight.model, flight.meter, options.chargerKnown)) {
+          releasedBillable += pending[id]!;
+        }
         delete pending[id];
       }
-      without = makeRule({ ...turn, heldUsd: Math.max(0, turn.heldUsd - released), heldByFlight: pending });
+      without = makeRule({ ...turn, heldUsd: Math.max(0, turn.heldUsd - released), heldByFlight: pending,
+        ...(turn.billable && { billable: { ...turn.billable, heldUsd: Math.max(0, turn.billable.heldUsd - releasedBillable) } }) });
     }
     const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
@@ -320,7 +344,9 @@ export function runCap(options: RunCapOptions): RunCap {
       ...(options.servedBy && { servedBy: options.servedBy }),
       key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
-    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}),
+    // The absorbed check's own reading of who served a model request; allowances and rates keep `servedBy`'s, as ever.
+    ...(options.absorbs && options.servedBy ? { routedBy: options.servedBy, ...(options.chargerKnown && { chargerKnown: options.chargerKnown }) } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.

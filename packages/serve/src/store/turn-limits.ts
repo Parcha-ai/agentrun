@@ -43,7 +43,7 @@ export async function readTurnLimits(tx: Tx, runId: string) {
   const room = (limit: number, used: number) => cut.complete ? Math.max(0, limit - used) : 0;
   return {
     turnId: head.turnId, usageSequence: head.sequence, complete: cut.complete, validUntil: cut.validUntil, stopped,
-    capRemainingMicros: cap === undefined ? null : room(Math.round(cap * 1e6), rated.runMicros),
+    capRemainingMicros: cap === undefined ? null : room(Math.round(cap * 1e6), rated.billable.runMicros),
     ...(head.turnBudgetV1 ? { guardRemainingMicros: room(TURN_GUARD_MICROS, rated.turnMicros) } : {}),
   };
 }
@@ -71,11 +71,25 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),
     ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
       turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate(charge.provider ?? undefined, charge.meter ?? "tools"))),
+      // Who charged it: the cap's credit for a folded booking is what the set of each read leaves billable (runner-ledger.ts).
+      ...(charge.provider !== null && { provider: charge.provider }), ...(charge.fallback && { fallback: true as const }),
+      ...(charge.hostAbsorbed && { hostAbsorbed: true as const }),
     }])) }),
     guardUsd: TURN_GUARD_MICROS / 1e6,
     spentUsd: rated.spentMicros / 1e6,
     heldUsd: (rated.turnMicros - rated.spentMicros) / 1e6,
     earlierUsd: rated.earlierMicros / 1e6,
     earlierHeldUsd: rated.earlierHeldMicros / 1e6,
+    // Additive: the cap's figures (less what the sampling server absorbs) and that server's set. The figures above stay
+    // gross (the guard's), so a runner that reads neither counts absorbed spend against its cap, as before.
+    ...(cut.absorbedProviders && {
+      absorbed: [...cut.absorbedProviders],
+      billable: {
+        spentUsd: rated.billable.spentMicros / 1e6,
+        heldUsd: (rated.billable.turnMicros - rated.billable.spentMicros) / 1e6,
+        earlierUsd: rated.billable.earlierMicros / 1e6,
+        earlierHeldUsd: rated.billable.earlierHeldMicros / 1e6,
+      },
+    }),
   };
 }

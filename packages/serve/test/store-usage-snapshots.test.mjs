@@ -188,7 +188,7 @@ test("a journal observation uses the same snapshot for the turn, attempt and seq
   const sample = await usageJournalSample(store, runId, T0);
   assert.deepEqual(sample, {
     runId, turnId, source: "journal", revision: 1, claimEpoch: 0, observedThrough: iso(T0),
-    complete: true, lines: [], unmatched: [],
+    complete: true, lines: [], unmatched: [], absorbedProviders: [],
   });
   assert.equal(await usage.recordSource(sample), "stored");
   const fresh = await liveUsageOverStore(store, runId, T0);
@@ -298,7 +298,7 @@ test("only a settled runner booking contributes overlap in the pinned journal, n
   assert.deepEqual((await store.runs.turnBudget(claim)).journalThrough,
     { "paid-tools": { through: 2, rated: 400_000_000 } });
   assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
-    { "booked-step": { turnId, micros: 400_000_000 } });
+    { "booked-step": { turnId, micros: 400_000_000, provider: "example" } });
   const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
   const settled = 400_000_000;
   await store.settings.putIfAbsent(runnerLedgerKey(runId), {

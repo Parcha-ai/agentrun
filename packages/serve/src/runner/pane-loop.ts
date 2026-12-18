@@ -34,6 +34,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { absorbedProviders } from "../prices.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -89,6 +90,7 @@ import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 import { PANE_SESSION } from "./pane-session.js";
+import { chargerKnownOf } from "../run-usage.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
@@ -841,7 +843,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            // A provider the host absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap, as on every other
+            // run, by the runner's word (host.env) narrowed to the server's own set on a turn budget (port.ts absorbedOn),
+            // so no runner widens it. A pane with no turn budget absorbs none: its cap counts every provider, as before.
+            const absorbed = admission.turnBudget ? absorbedProviders(host.env) : new Set<string>();
+            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost, chargerKnown: chargerKnownOf(launch) }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, ...(absorbed.size && { absorbs: (provider: string) => absorbed.has(provider) }) });
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
@@ -951,7 +957,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    // Who charges for it (the rule's word), written on its request as every loop's is, so a provider the host
+                    // absorbs is told apart from the run's spend at every later admission.
+                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id }), ...(answer?.chargedBy !== undefined && { charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);

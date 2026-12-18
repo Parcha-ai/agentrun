@@ -117,6 +117,7 @@ import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
+import { chargerKnownOf } from "../run-usage.js";
 
 /** The process paths every native CLI session receives. Conformance uses this same assignment so its subject and a
  *  claimed run differ only in the fixture that supplies the environment and adapter needs. */
@@ -979,6 +980,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
     ...turnAdmission(launch, deps.store, claim),
+    // The server's own rule for who charges a model request with no deployment named: the absorbed check's alone.
+    chargerKnown: chargerKnownOf(launch),
   };
   const cap = launch.features?.turn_budget_v1
     ? { ...turnPolicy(launch, revisionRow.body), followUpOf }

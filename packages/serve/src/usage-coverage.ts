@@ -1,5 +1,6 @@
 import type { HostScope } from "./host-scope.js";
 import { flushToolOutcomes, type ToolHost } from "./tool-admission.js";
+import { absorbedProviders } from "./absorbed.js";
 import { usageJournalSample } from "./run-usage.js";
 import { watchUsage } from "./store/usage-wake.js";
 import type { Store } from "./store/store.js";
@@ -29,8 +30,9 @@ export interface UsageAdapters {
 }
 
 /** A wake is only a hint to read the latest cumulative cut. Replaying the durable head
- * at startup covers a crash on either side of acknowledgement, without a second ledger. */
-export function usageDelivery(store: Store, wake: Wake, signal = new AbortController().signal) {
+ * at startup covers a crash on either side of acknowledgement, without a second ledger.
+ * `absorbed`: the providers this server pays for itself, as its start resolved them (none: every line is the cap's). */
+export function usageDelivery(store: Store, wake: Wake, signal = new AbortController().signal, absorbed: ReadonlySet<string> = new Set()) {
   const sent = new Map<string, number>();
   const active = new Map<string, Promise<void>>();
   const idle = new Map<string, number>();
@@ -62,7 +64,7 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
         // A different runner can append a late charge without a local wake.
         const idleAt = final || run.purgedAt !== null ? cut.sequence : undefined;
         if (idleAt === undefined && !held) {
-          const sample = await usageJournalSample(store, id, now);
+          const sample = await usageJournalSample(store, id, now, absorbed);
           if (!sample || signal.aborted) return;
           if (await store.usageSnapshots.recordSource(sample) === "stale") continue;
         }
@@ -94,7 +96,9 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
 }
 
 export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal: AbortSignal, failed: () => void) {
-  const delivery = usageDelivery(store, adapters.usageChanged, signal);
+  // The server's own absorbed providers, read once here at its start: no run, runner or later change of the
+  // environment widens what its samples leave out of a cap.
+  const delivery = usageDelivery(store, adapters.usageChanged, signal, absorbedProviders(process.env));
   // A lost acknowledgement need not advance usage. Scan the outbox separately
   // so idle runs still retry and a slow sink cannot delay usage notifications.
   const scanReceipts = async (carrier: "mcp" | "web") => {

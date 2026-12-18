@@ -54,6 +54,10 @@ export type BeforeRequest = (request: {
   /** On a run with allowances (runBooking's `charges`), the part of `spentUsd` each provider charged, by the provider
    *  its runner.request names (`charged_by`); the rest of it names none. Absent: none of it is told apart. */
   spentByUsd?: Readonly<Record<string, number>>;
+  /** On a run whose host absorbs providers and whose gateway picks deployments (RunBookingOptions.routedBy): the same
+   *  spend by who is known to have charged it, for the absorbed check alone. A model request's is the deployment its answer
+   *  names; one whose answer names none is under "" (unknown, never absorbed). Allowances and rates read `spentByUsd`. */
+  absorbableSpentByUsd?: Readonly<Record<string, number>>;
   /** Prior on-key spend from the same snapshot, in the key's launch rates. */
   keySpentUsd?: number;
   /** Rated bookings counted in this admission. Session-local numbers are assigned
@@ -302,6 +306,36 @@ export function chargersOf(records: readonly SessionRecord[], servedBy: ((host: 
       const by = typeof data.turn === "number" && typeof data.servedHost === "string" ? servedBy(data.servedHost) : undefined;
       if (by !== undefined) out.set(data.turn as number, by);
     }
+  }
+  return out;
+}
+
+/** Who is known to have charged each turn of a session, for the absorbed check alone (RunBookingOptions.routedBy): a paid
+ *  call's or a decision's `charged_by`; a model request's, the provider of the deployment its runner.turn names
+ *  (`servedHost`), else its `charged_by` where the server's rule knows it with no deployment named (`known`: a direct
+ *  route's), else "" (its gateway's pick, unknown: never an absorbed provider's). chargersOf is unchanged. */
+export function absorbableChargersOf(records: readonly SessionRecord[], routedBy: (host: string) => string | undefined, known?: (model: string) => boolean): Map<number, string> {
+  const out = new Map<number, string>();
+  const models = new Set<number>();
+  records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
+    const data = (r.data ?? {}) as { turn?: unknown; charged_by?: unknown; paid?: unknown; model?: unknown };
+    const turn = typeof data.turn === "number" ? data.turn : i + 1;
+    const by = typeof data.charged_by === "string" && data.charged_by !== "" ? data.charged_by : undefined;
+    const named = data.paid === true || (typeof data.model === "string" && data.model.startsWith("decision:"));
+    if (named) {
+      if (by !== undefined) out.set(turn, by);
+      return;
+    }
+    // A model request: its charger when the server's rule knows it with no deployment named (a direct route), else "".
+    models.add(turn);
+    out.set(turn, by !== undefined && typeof data.model === "string" && known?.(data.model) === true ? by : "");
+  });
+  // The deployment an answer names, where its host is a known one's.
+  for (const r of records) {
+    const data = (r.data ?? {}) as { turn?: unknown; servedHost?: unknown };
+    if (r.kind !== RUNNER_RECORDS.turn || typeof data.turn !== "number" || !models.has(data.turn) || typeof data.servedHost !== "string") continue;
+    const served = routedBy(data.servedHost);
+    if (served !== undefined) out.set(data.turn, served);
   }
   return out;
 }

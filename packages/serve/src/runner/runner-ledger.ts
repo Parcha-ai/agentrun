@@ -78,12 +78,22 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
 type Pending = { fal?: true; fixedRating?: true; by?: string; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
-type Open = { readonly fal?: true; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+/** `absorbedAs`: a step whose charger is unknown until it answers (the kernel's unknownCharger: its gateway may pick the
+ *  deployment), with the providers absorbed on its turn. Held and counted on the cap as billable, and absorbed at its
+ *  settle only when the deployment that served it is one of them (settleTurn's `servedBy`). */
+type Open = { readonly fal?: true; readonly absorbed?: true; readonly absorbedAs?: readonly string[]; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { fal?: true; turnId: string; micros: number; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
-type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; turnId: string };
+/** A charge of a step the host absorbs (`absorbed`) counts on the turn's guard, never the run's cap. `absorbedAs`: an
+ *  inherited charge of a step whose charger was unknown (Open's), billable until its recovered answer names the deployment
+ *  that served it (settleTurn). */
+type Charges = Record<string, { fal?: true; turnId: string; micros: number; absorbed?: true; absorbedAs?: readonly string[]; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
+/** `billableBy`: the part of `run` and `turn` this ledger booked billable (no absorbed step's), as [run, turn] by the
+ *  provider the server's booking names ("" for none, or for a fallback charger: one no set absorbs). It holds no reading of the server's set: the cap's credit is what
+ *  the set of each read leaves billable (billableCredit). Absent: all of `run` and `turn`, as a row written before
+ *  absorbed steps were reserved here had none. */
+type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; billableBy?: Record<string, [number, number]>; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
   return { ...previous, [through]: (previous?.[through] ?? 0) + micros };
@@ -100,7 +110,17 @@ function sampled(booked: Metered, through: number) {
   if (micros) pending[end] = micros;
   return { pending, micros };
 }
-type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+/** `absorbed`, on the run and on its turn: the part of `settled` that steps the host absorbs settled at, written in the
+ *  same row image as `settled`, never apart from it, and at most it. Absent (a row before it, or none absorbed): 0, so
+ *  the cap counts every settled charge. */
+type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; absorbed?: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly absorbed?: number; readonly open: Readonly<Record<string, Open>> };
+/** Whether a step whose charger was unknown (`absorbedAs`: the providers absorbed on its turn when it was admitted) is
+ *  absorbed: only once the deployment that served it is one of them. */
+const servedAbsorbed = (absorbedAs: readonly string[] | undefined, servedBy: string | undefined): boolean =>
+  servedBy !== undefined && absorbedAs?.includes(servedBy) === true;
+/** `at`'s absorbed part (run or turn) moved by `micros` when the charge is absorbed: the field beside `settled`. */
+const absorbedBy = (part: { absorbed?: number }, micros: number, absorbed: boolean | undefined) =>
+  absorbed ? { absorbed: (part.absorbed ?? 0) + micros } : {};
 
 /** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
@@ -123,12 +143,15 @@ export async function journalBookings(store: Pick<Store, "settings">, runId: str
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const folded = row?.folded;
   const ordered = entries.toSorted((a, b) => a.entry - b.entry);
-  const hash = proofHash(ordered);
+  // The proof is the bookings' alone. Which of them this server absorbs is its reading (its set, applied to each booking's
+  // provider), never a booking fact, so a change of the set keeps the proof and the folded credit it names.
+  const proofOf = (list: readonly LedgerCharge[]) => proofHash(list.map(({ hostAbsorbed: _, ...booking }) => booking));
+  const hash = proofOf(ordered);
   const hostCount = ordered.findLastIndex(charge => charge.entry < 0) + 1;
   const hosts = folded?.hostCount ?? 0;
   const journal = (folded?.count ?? 0) - hosts;
   const prefix = folded && hosts <= hostCount && journal <= ordered.length - hostCount &&
-    (folded.count === ordered.length ? hash : proofHash([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
+    (folded.count === ordered.length ? hash : proofOf([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
   const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(hostCount && { hostCount }), ...(prefix && { after: folded.hash }) };
   const ledgerCharges = prefix ? [...ordered.slice(hosts, hostCount), ...ordered.slice(hostCount + journal)] : ordered;
   return { ledgerProof, ...(ledgerCharges.length && { ledgerCharges }) };
@@ -146,12 +169,18 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
     at = { ...at, charges: Object.fromEntries(Object.entries(at.charges).filter(([, charge]) =>
       charge.turnId === turnId || (charge.amendRate !== undefined && !charge.corrected))) };
   }
+  const same = prior?.turnId === turnId;
+  // What this ledger booked billable, by the provider the server's booking names: a row before the split is all billable.
+  const billableOf = (folded: Folded) => Object.entries(folded.billableBy ?? { "": [folded.run, folded.turn] })
+    .map(([by, [run, turn]]): [string, [number, number]] => [by, [run, same ? turn : 0]]);
   if (prior && proof?.hash === prior.hash) {
-    return { row: at, included: guard ? (prior.turnId === turnId ? prior.turn : 0) : prior.run };
+    return { row: at, credit: { run: prior.run, turn: same ? prior.turn : 0, ...billableCredit(billableOf(prior), budget.absorbed) } };
   }
   const extendsPrior = prior && proof?.after === prior.hash;
   let run = extendsPrior ? prior.run : 0;
-  let turn = extendsPrior && prior.turnId === turnId ? prior.turn : 0;
+  let turn = extendsPrior && same ? prior.turn : 0;
+  // The cap's part: this ledger's billable bookings by provider. Which of them the cap credits is the set's of each read.
+  const billableBy = new Map(extendsPrior ? billableOf(prior) : []);
   const charges = { ...at.charges };
   let pendingReceipt = false;
   for (const [id, charge] of Object.entries(charges)) {
@@ -162,16 +191,37 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
     const credit = Math.min(charge.micros, billed.micros);
     run += credit;
     if (charge.turnId === turnId) turn += credit;
+    if (!charge.absorbed) {
+      const by = billed.fallback ? "" : billed.provider ?? "";
+      const [billableRun, billableTurn] = billableBy.get(by) ?? [0, 0];
+      billableBy.set(by, [billableRun + credit, billableTurn + (charge.turnId === turnId ? credit : 0)]);
+    }
     delete charges[id];
   }
-  const included = guard ? turn : run;
+  const credit = { run, turn, ...billableCredit([...billableBy], budget.absorbed) };
   // A concurrent sample may still carry the previous prefix. Keep the
   // checkpoint until the sampler catches up. Amendable steps must stay keyed.
   if (pendingReceipt || !proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
-      Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, included };
-  // Folding credits overlap for admission only. The settled total and provider totals both stay cumulative.
-  const folded = { count: proof.count, ...(proof.hostCount && { hostCount: proof.hostCount }), hash: proof.hash, run, turn, turnId };
-  return { row: { ...at, charges, folded }, included };
+      Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, credit };
+  // Folding credits overlap for admission only. The settled total and provider totals both stay cumulative, and so does
+  // their absorbed part: the fold keeps this ledger's billable bookings by provider beside it, never a credit read
+  // under the set of the sample it folded.
+  const folded: Folded = { count: proof.count, ...(proof.hostCount && { hostCount: proof.hostCount }), hash: proof.hash, run, turn,
+    billableBy: Object.fromEntries(billableBy), turnId };
+  return { row: { ...at, charges, folded }, credit };
+}
+
+/** The cap's credit for this ledger's billable bookings ([run, turn] by provider): those of a provider the server's current
+ *  set leaves billable, as its sample marks a booking (run-usage.ts usageLinesOf: a named provider in its set). */
+function billableCredit(billableBy: readonly [string, [number, number]][], absorbed: readonly string[] | undefined) {
+  const set = new Set(absorbed ?? []);
+  let billableRun = 0, billableTurn = 0;
+  for (const [by, [run, turn]] of billableBy) {
+    if (by && set.has(by)) continue;
+    billableRun += run;
+    billableTurn += turn;
+  }
+  return { billableRun, billableTurn };
 }
 
 /** One read of the provider figures committed before delivery. Redirects and
@@ -190,7 +240,12 @@ export function routedTokenRate(rate: Rate, primary?: string) {
 }
 
 export interface TurnAsk {
+  /** A step of a provider the host absorbs: reserved against the turn's guard only, never the run's cap. */
+  absorbed?: true;
   routed?: true;
+  /** A step whose charger is unknown until it answers, with the providers absorbed on its turn: reserved on the cap and
+   *  the guard, and absorbed at its settle only when the deployment that served it is one of them. */
+  absorbedAs?: readonly string[];
   meter: Meter;
   provider?: string;
   holdUsd: number | null;
@@ -388,6 +443,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     let charges: Charges | undefined;
     const turn = at.turn && { ...at.turn };
     let settled = at.settled;
+    let absorbedPart = at.absorbed ?? 0;
     const by = { ...at.by };
     for (const [id, step] of Object.entries(at.open)) {
       const meter = meters.get(id);
@@ -397,17 +453,21 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (charge === undefined) { unpricedMeter = true; continue; }
       open ??= { ...at.open };
       settled += charge;
+      if (step.absorbed) absorbedPart += charge;
       if (step.by) by[step.by] = (by[step.by] ?? 0) + charge;
       // Match close(): the turn guard counts the charge until its ledger
       // id shows up in measured usage.
-      if (turn) turn.settled += charge;
+      if (turn) {
+        turn.settled += charge;
+        if (step.absorbed) turn.absorbed = (turn.absorbed ?? 0) + charge;
+      }
       if (step.ledgerId && turn && charge > 0) {
         charges ??= { ...at.charges };
-        charges[step.ledgerId] = { turnId: turn.id, micros: charge };
+        charges[step.ledgerId] = { turnId: turn.id, micros: charge, ...(step.absorbed && { absorbed: true as const }) };
       }
       delete open[id];
     }
-    return open ? { ...at, open, settled, ...(Object.keys(by).length && { by }), ...(turn && { turn }), ...(charges && { charges }) } : at;
+    return open ? { ...at, open, settled, ...(absorbedPart && { absorbed: absorbedPart }), ...(Object.keys(by).length && { by }), ...(turn && { turn }), ...(charges && { charges }) } : at;
   };
 
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
@@ -420,6 +480,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
     stored = was;
     let settled = was?.settled ?? 0;
+    let absorbedPart = was?.absorbed ?? 0;
     const by = { ...was?.by };
     let compute = was?.compute;
     const turn = was?.turn && { ...was.turn };
@@ -432,13 +493,18 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (step.unpriced || step.admittedUsd !== undefined || (turnBudget && !step.receipt && was?.epoch === claim.epoch)) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
+      if (step.absorbed) absorbedPart += step.usd;
       if (step.by) by[step.by] = (by[step.by] ?? 0) + step.usd;
       if (step.computeEnd !== undefined) {
         compute = metered(compute, step.computeEnd, step.usd);
         if (turn) turn.compute = metered(turn.compute, step.computeEnd, step.usd);
       }
-      if (turn) turn.settled += step.usd;
-      if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd, ...(step.fal && !step.receipt && { fal: true }),
+      if (turn) {
+        turn.settled += step.usd;
+        if (step.absorbed) turn.absorbed = (turn.absorbed ?? 0) + step.usd;
+      }
+      if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd, ...(step.fal && !step.receipt && { fal: true }), ...(step.absorbed && { absorbed: true as const }),
+        ...(!step.absorbed && step.absorbedAs?.length && { absorbedAs: step.absorbedAs }),
         ...(step.meter && { inherited: { meter: step.meter, ...(step.rate !== undefined && { rate: step.rate }) } }) };
       const { receipt, ...amount } = step;
       // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
@@ -446,7 +512,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const ceiling = kept !== undefined && reservationMicros(kept, step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, ...(absorbedPart && { absorbed: absorbedPart }), open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -517,6 +583,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
     const meter = options?.ask?.meter;
     const unpriced = options?.ask?.holdUsd === null;
+    const absorbed = options?.ask?.absorbed === true;
+    const absorbedAs = options?.ask?.absorbedAs;
     const channel = meter ?? (request.tool === "compute" || request.tool === "browser" ? request.tool : "tools");
     const rate = rateOf?.(request.chargedBy, channel);
     // Reserve the maximum until the gateway replies. A price without a deployment header uses the primary rate.
@@ -530,34 +598,50 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
       const explicit = await capNow(at, request.tag);
-      const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
+      const { row: compact, credit } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, credit: undefined };
       at = compact;
       if (turn && at.turn?.id !== turn.turnId) {
-        // Only the initial turn can inherit an untagged run total.
+        // Only the initial turn can inherit an untagged run total, and its absorbed part with it.
         const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
-        at = { ...at, turn: { id: turn.turnId, settled, ...(settled && at.compute && { compute: at.compute }) } };
+        const absorbedPart = settled ? at.absorbed ?? 0 : 0;
+        at = { ...at, turn: { id: turn.turnId, settled, ...(absorbedPart && { absorbed: absorbedPart }), ...(settled && at.compute && { compute: at.compute }) } };
       }
-      const cap = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
-        ? Math.min(learningCeilingOf(explicit), turn.guardUsd) : explicit ?? turn?.guardUsd;
-      if (cap !== undefined) {
+      // The cut owns sampled computer time. Until it
+      // covers the latest booked stretch, keep the ledger as a lower bound.
+      // Never offset a tool, model or outstanding hold against a time sample.
+      const sample = turn?.compute;
+      let runTime = 0, turnTime = 0;
+      const timed = !!(turn && at.compute);
+      if (turn && at.compute) {
+        const run = sampled(at.compute, sample?.through ?? 0);
+        const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
+        at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
+        runTime = run.micros;
+        turnTime = current.micros;
+      }
+      // What admits the step: the run's own limit, or with none the turn's guard. Under a turn budget an absorbed step is
+      // the guard's alone, and a capped run's other steps are judged by its cap (billable: less what the server and this
+      // ledger absorb) and then by the guard (gross), so neither process of a run passes either. While it compiles, a
+      // model step's cap is the learning ceiling, never past the guard.
+      const capped = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
+        ? Math.min(learningCeilingOf(explicit), turn.guardUsd) : explicit;
+      const checks: { limit: number; guard: boolean; billable: boolean }[] = !turn
+        ? explicit === undefined ? [] : [{ limit: explicit, guard: false, billable: false }]
+        : absorbed || capped === undefined ? [{ limit: turn.guardUsd, guard: true, billable: false }]
+        : [{ limit: capped, guard: false, billable: true }, { limit: turn.guardUsd, guard: true, billable: false }];
+      for (const [index, check] of checks.entries()) {
+        const cap = check.limit;
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
+        // The server's figures for this check: the cap's leave out what it absorbs (an older server's are the same).
+        const reading = turn && (check.billable ? turn.billable ?? turn : turn);
+        const outside = (step: { absorbed?: true }) => check.billable && step.absorbed === true;
         // The runner only sees a subset of all charges. Never subtract
         // unrelated, earlier model spend from this ledger's open holds.
-        const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
-        const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
-        const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
-        // The cut owns sampled computer time. Until it
-        // covers the latest booked stretch, keep the ledger as a lower bound.
-        // Never offset a tool, model or outstanding hold against a time sample.
-        const sample = turn?.compute;
-        let covered = 0;
-        if (turn && at.compute) {
-          const run = sampled(at.compute, sample?.through ?? 0);
-          const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
-          at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
-          covered = explicit === undefined ? Math.min(current.micros, sample?.turn ?? measured)
-            : Math.min(run.micros, sample?.run ?? measured);
-        }
+        const own = turn && check.guard ? at.turn!.settled : check.billable ? at.settled - (at.absorbed ?? 0) : at.settled;
+        const measured = reading ? micro(reading.spentUsd + (check.guard ? 0 : reading.earlierUsd)) : 0;
+        const heldElsewhere = reading ? micro(reading.heldUsd + (check.guard ? 0 : reading.earlierHeldUsd)) : 0;
+        const covered = !timed ? 0 : check.guard ? Math.min(turnTime, sample?.turn ?? measured) : Math.min(runTime, sample?.run ?? measured);
+        const included = !credit ? 0 : check.guard ? credit.turn : check.billable ? credit.billableRun : credit.run;
         const settledCredit = Math.min(included + covered, own, measured);
         // The turn cut already includes the journal. For ordinary capped runs read it under the
         // same lock as admission, since a direct Jev decision has no child-side cap check.
@@ -570,17 +654,18 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         if (turn?.ledgerCharges) {
           for (const step of Object.values(at.open)) {
             const billed = step.ledgerId && turn.ledgerCharges[step.ledgerId];
-            if (billed && (explicit !== undefined || billed.turnId === turn.turnId)) {
+            if (billed && !outside(step) && !(check.billable && billed.hostAbsorbed) && (!check.guard || billed.turnId === turn.turnId)) {
               openCredit += Math.min(step.usd, billed.micros);
             }
           }
         }
-        const open = spentOf(at) - at.settled - Math.min(openCredit, measured - settledCredit);
+        const holding = Object.values(at.open).reduce((sum, step) => outside(step) ? sum : sum + step.usd, 0);
+        const open = holding - Math.min(openCredit, measured - settledCredit);
         // Only unknowns backed by kept reservations overlap the held amount and our tally.
         let reserved = 0;
         for (const [id, amount] of Object.entries(turn?.reservationOverlap ?? {})) {
           const charge = at.charges?.[id];
-          if (charge && charge.turnId === turn?.turnId) reserved += Math.min(amount, charge.micros);
+          if (charge && charge.turnId === turn?.turnId && !outside(charge)) reserved += Math.min(amount, charge.micros);
         }
         // Deduct projected retries and missing answers from our tally once. Keep the holds intact.
         const settled = tally - Math.min(reserved, own - settledCredit);
@@ -589,8 +674,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         // An unpriced request owns all room across raises and reclaims. The hold never sets its price.
         if (Object.values(at.open).some(step => step.unpriced) || (unpriced && room <= 0))
           throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: no room for another step while a request is unpriced.`);
-        if (unpriced) bookedMicros = room;
-        if (bookedMicros > room) {
+        // An unpriced step books all the room of its first limit, and no more than a later one leaves.
+        if (unpriced) bookedMicros = index === 0 ? room : Math.min(bookedMicros, room);
+        const wanted = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
+        if (wanted > room) {
           const least = request.least?.usd;
           if (typeof least === "number" && Number.isFinite(least) && least >= 0 && reservationMicros(least, rate) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
@@ -606,7 +693,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
     }
     const usd = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(turnBudget && !owed && channel === "tools" && isFalBooking(request.chargedBy, request.tool) && { fal: true as const }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(turnBudget && !owed && channel === "tools" && isFalBooking(request.chargedBy, request.tool) && { fal: true as const }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(absorbed && { absorbed: true as const }), ...(!absorbed && absorbedAs?.length && { absorbedAs }), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -639,10 +726,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number, amendable = false): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number, amendable = false, servedBy?: string): Promise<void> => inTurn(async () => {
     const at = row;
-    const step = at?.open[id];
-    if (!at || !step) return;
+    const held = at?.open[id];
+    if (!at || !held) return;
+    // A step whose charger was unknown is absorbed only once the deployment that served it is the provider the host absorbs.
+    const step = servedAbsorbed(held.absorbedAs, servedBy) ? { ...held, absorbed: true as const } : held;
     if (step.unpriced && (usd === null || !Number.isFinite(usd) || usd < 0)) return;
     // Provider actuals cannot reconstruct floors or sponsorship. Keep the
     // registered rating until the host supplies an exact correction.
@@ -655,14 +744,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const given = options?.givenBack ? undefined : options?.awaitingCharge;
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
-    const next: Row = { ...at, settled: at.settled + charge, open,
+    const next: Row = { ...at, settled: at.settled + charge, ...absorbedBy(at, charge, step.absorbed), open,
       ...(step.by && { by: { ...at.by, [step.by]: (at.by?.[step.by] ?? 0) + charge } }),
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
       ...(step.ledgerId && at.turn && (charge > 0 || amendable) && {
-        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
+        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge, ...(step.absorbed && { absorbed: true as const }),
           ...(amendable && step.meter && { amendRate: step.rate }) } },
       }),
-      ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
+      ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge, ...absorbedBy(at.turn, charge, step.absorbed),
         ...(step.computeEnd !== undefined && { compute: metered(at.turn.compute, step.computeEnd, charge) }) } }),
       ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.fal && { fal: true as const }), ...(turnBudget && step.admittedUsd !== undefined && { fixedRating: true as const }), ...(step.by && { by: step.by }), ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
@@ -714,9 +803,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         const micros = first ? actual : Math.min(was.micros, actual);
         if (!first && micros === was.micros) return;
         const released = was.micros - micros;
-        const next = { ...at, settled: at.settled - released,
-          charges: { ...at.charges, [id]: { turnId: was.turnId, micros, amendRate: rate, corrected: true as const } },
-          ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled - released } }) };
+        const next = { ...at, settled: at.settled - released, ...absorbedBy(at, -released, was.absorbed),
+          charges: { ...at.charges, [id]: { turnId: was.turnId, micros, ...(was.absorbed && { absorbed: true as const }), amendRate: rate, corrected: true as const } },
+          ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled - released, ...absorbedBy(at.turn, -released, was.absorbed) } }) };
         await persist(next);
         row = next;
       });
@@ -735,16 +824,20 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const rate = servedBy ? rateOf(servedBy, was.inherited.meter) : was.inherited.rate;
           const micros = reservationMicros(usd, rate);
           const delta = micros - was.micros;
-          const charges = { ...at.charges, [id]: { turnId: was.turnId, micros } };
-          const next = { ...at, charges, settled: at.settled + delta,
-            ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
+          // A step whose charger was unknown is absorbed once its answer names the deployment the host absorbs: its whole
+          // charge, as re-rated, moves into the absorbed part, as close() would have moved it. Else it stays billable.
+          const absorbs = was.absorbed === true || servedAbsorbed(was.absorbedAs, servedBy);
+          const moved = was.absorbed ? delta : micros;
+          const charges = { ...at.charges, [id]: { turnId: was.turnId, micros, ...(absorbs && { absorbed: true as const }) } };
+          const next = { ...at, charges, settled: at.settled + delta, ...absorbedBy(at, moved, absorbs),
+            ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta, ...absorbedBy(at.turn, moved, absorbs) } }) };
           await persist(next);
           row = next;
         });
       }
       const charge = usd !== null && Number.isFinite(usd) && usd >= 0 && servedBy
         ? reservationMicros(usd, rateOf(servedBy, meter)) : undefined;
-      await close(id, usd, undefined, charge, amendable);
+      await close(id, usd, undefined, charge, amendable, servedBy);
       if (!row?.open[id]) kernel.delete(id);
     },
     over(child, rated) {
