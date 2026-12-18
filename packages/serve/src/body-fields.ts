@@ -26,11 +26,12 @@ const NONE = [] as const;
 /** An SDK or CLI learning run's event batch (sdk/runs.ts events). */
 const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
-/** A media launch carries only the program, its input and the backend's ordinary run and spending fields. */
-export const MEDIA_REQUIRED = ["run_id", "input", "media_program", "model_key", "max_cost_usd"] as const;
+/** A media launch carries only the program, its input and the backend's ordinary run and spending fields. Its cap,
+ *  `max_cost_usd`, is required too, but on a host-scoped start under the server's turn budget (routes/media-start.ts). */
+export const MEDIA_REQUIRED = ["run_id", "input", "media_program", "model_key"] as const;
 
 export const BODY_FIELDS = {
-  createMediaRun: [...MEDIA_REQUIRED, "host_scope", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
+  createMediaRun: [...MEDIA_REQUIRED, "max_cost_usd", "host_scope", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.

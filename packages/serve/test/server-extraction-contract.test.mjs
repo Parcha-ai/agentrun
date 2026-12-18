@@ -242,6 +242,9 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.Features.properties.inline_media_program.type, "boolean");
   assert.equal(schemas.RunCreateMedia.additionalProperties, false);
   assert.equal(schemas.RunCreateMedia.properties.definition, undefined);
+  // Its cap may be left out on a host-scoped start under the turn budget (routes/media-start.ts), and says so.
+  assert.deepEqual(schemas.RunCreateMedia.required, ["run_id", "input", "media_program", "model_key"]);
+  assert.match(schemas.RunCreateMedia.properties.max_cost_usd.description, /Required .*except on a start with `host_scope` while the server's turn budget is on/);
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");

@@ -28,8 +28,11 @@ export async function startMedia(
     const given = await bodyOf(req);
     const issues = unknownFields(given, BODY_FIELDS.createMediaRun);
     for (const field of MEDIA_REQUIRED) {
-      if (field === "max_cost_usd" && turnBudget && given.host_scope !== undefined) continue;
       if (given[field] === undefined) issues.push({ field, reason: "missing", message: `Send ${field} for the media run.` });
+    }
+    // A host-scoped start under the turn budget is held to its turn's budget, with no cap of its own.
+    if (given.max_cost_usd === undefined && !(turnBudget && given.host_scope !== undefined)) {
+      issues.push({ field: "max_cost_usd", reason: "missing", message: "Send max_cost_usd for the media run." });
     }
     if (issues.length) throw invalid(issues);
     body = {
