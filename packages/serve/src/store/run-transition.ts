@@ -1,6 +1,8 @@
 // The caller selects and locks the runs, reads the clock and owns the transaction.
 import { claimFence, storeNow, type StoreNow } from "./fence.js";
 import { HAND_BACKS_KEPT_MS } from "./schema.js";
+import { writeUnclaimedEnd } from "./journal/storage.js";
+import type { EndData } from "../runner/journal-kinds.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
 import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
 import type { Claim, ReleasedState, RunState } from "./store.js";
@@ -95,6 +97,10 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     );
     if (!row) return false;
     await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop', 'cancel')", at, id);
+    // Its journal's end, as a pane's stop writes it (pane-loop.ts paneEnd) and the commit that lands a cancelled end marks it
+    // (storage.ts cancelPhase), so its timeline shows "Run cancelled" as any cancelled pane's does. Never claimed, its
+    // journal holds nothing to keep.
+    await writeUnclaimedEnd(tx, id, { state: "stopped", summary: row.summary ?? undefined, outcome: "cancelled", cancelPhase: true } satisfies EndData as never);
     await recordLedger(tx, runOf(row), at);
     // As an end does: its other untaken commands refused, its launch's secrets erased, in this same commit.
     await refuseLeftovers(tx, id, "stopped", at, tx.dialect);

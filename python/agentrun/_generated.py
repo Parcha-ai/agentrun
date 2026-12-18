@@ -597,6 +597,7 @@ __all__ = [
     "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
+    "GetRunLearningResponseObjectCompiledRepick",
     "GetRunLearningResponseObjectGraded",
     "GetRunLearningResponseObjectProblemsItem",
     "GetRunLearningResponseObjectUsed",
@@ -10389,11 +10390,20 @@ class _GetRunLearningResponseObjectCompiledRequired(TypedDict):
 
 class GetRunLearningResponseObjectCompiled(_GetRunLearningResponseObjectCompiledRequired, total=False):
     stopped: Literal["learning_bound"]
+    repick: GetRunLearningResponseObjectCompiledRepick
 
 
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class _GetRunLearningResponseObjectCompiledRepickRequired(TypedDict):
+    outcome: Literal["rewritten", "unreached", "refused"]
+
+
+class GetRunLearningResponseObjectCompiledRepick(_GetRunLearningResponseObjectCompiledRepickRequired, total=False):
+    rules: list[str]
 
 
 class GetRunLearningResponseObjectCompile1(TypedDict):

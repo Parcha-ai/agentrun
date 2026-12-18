@@ -63,7 +63,8 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { endedBy, PaneUnprepared, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -79,8 +80,7 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
-import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
-import { bashPolicyOf } from "../bash-read-only.js";
+import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -457,7 +457,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const sessionHomeReal = await realpath(sessionHome);
             // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
             // the repository cloned (it needs neither).
-            const prepared = driver.prepare ? driver.prepare(host) : Promise.resolve(undefined);
+            // Its failure is the CLI not put in place (PaneUnprepared), never the CLI's own error nor its model's.
+            const prepared = driver.prepare ? driver.prepare(host).catch((error: unknown) => Promise.reject(new PaneUnprepared(error))) : Promise.resolve(undefined);
             prepared.catch(() => undefined);
 
             // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
@@ -998,10 +999,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
-            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
-            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
+            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
+            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
+            const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
@@ -1193,6 +1195,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Drained only behind a stop that held: a session whose stop failed may still be writing.
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
+            // A step before its session (its CLI fetched or installed) whose process a machine's stop ended while its runner
+            // closes, or as it begins to (RUN_GONE_CLOSE_WAIT_MS): the stop signals every process at once and the step's end
+            // is heard first. Handed back as a CLI that ends so is (runner.ts closesUnder), for the next claim to start;
+            // never failed for the machine's stop. A person's stop wins, one that lands in that wait too.
+            if (!session && !stop.snapshot.reason && stopSignalled(error) && (await deps.closesUnder?.())) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
             await paneSlot?.release();
             await settleStopped().catch(() => undefined);
