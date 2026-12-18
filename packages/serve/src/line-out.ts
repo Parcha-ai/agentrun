@@ -396,11 +396,24 @@ const NOTE_BYTES = 4096;
 /** Whether this process's log lines go out as records: off when no endpoint is set, or once their module failed to load. */
 const recordsOn = (): boolean => (shipping === undefined ? logsOn(otelEnv(process.env)) : shipping !== null);
 
+/** Whether a write to `fd` returns at once whatever its reader does: a pipe's or a socket's, which libuv opened
+ *  non-blocking for Node's stream (a full one answers EAGAIN). A terminal's is not: a write to a paused terminal waits for
+ *  it, and with it the process's one thread and the close's bound. */
+const writesWithoutWaiting = (fd: number): boolean => {
+  try {
+    const stat = fs.fstatSync(fd);
+    return stat.isFIFO() || stat.isSocket();
+  } catch {
+    return false;
+  }
+};
+
 /** With records off, the note of what a close let go has no record to go in: it is written once to the one of stdout and
  *  stderr that let nothing go (its stream holds nothing, or it is a file). A file's goes to its queue, written by the
- *  exit. A pipe's or a terminal's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once
- *  (EAGAIN, a reader gone) is given up, never waited for or tried again, so the close's bound stays. With both streams letting
- *  bytes go there is nowhere to write it, and it is said nowhere. */
+ *  exit. A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
+ *  a reader gone) is given up, never waited for or tried again, so the close's bound stays. A terminal's is not made,
+ *  since a write to one can wait (writesWithoutWaiting). With both streams letting bytes go, or the other a terminal,
+ *  there is nowhere to write it, and it is said nowhere. */
 function noteWithoutLogs(note: string, letGo: ReadonlySet<number>): void {
   const line = Buffer.from(`${note}\n`);
   if (line.length > NOTE_BYTES) return;
@@ -408,6 +421,7 @@ function noteWithoutLogs(note: string, letGo: ReadonlySet<number>): void {
     if (letGo.has(fd)) continue;
     const writer = writerFor(fd);
     if (writer) return writer.line(note);
+    if (!writesWithoutWaiting(fd)) return;
     try {
       fs.writeSync(fd, line);
     } catch {
@@ -456,11 +470,16 @@ export async function flushLines(boundMs: number): Promise<boolean> {
     parts.push(`up to ${bytes} unwritten at the close are lost: its reader went away before it took them`);
   }
   const note = `agentrun-serve runner: ${parts.join("; ")}`;
+  const letGo = new Set([...held.map(([fd]) => fd), ...lost.keys()]);
   if (!recordsOn()) {
-    noteWithoutLogs(note, new Set([...held.map(([fd]) => fd), ...lost.keys()]));
+    noteWithoutLogs(note, letGo);
     return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
   }
   shipLine(note, "warn");
-  const sent = flushLogRecords(Math.max(0, deadline - Date.now()));
-  return [...(await filesWritten), ...streamsWritten, await records, await sent].every(Boolean);
+  const sent = await flushLogRecords(Math.max(0, deadline - Date.now()));
+  // A note whose record was not sent within the bound goes where it would with logs off, since the process exits next:
+  // the note may have been the first record, its module loading only now and ending with no shipper (it did not load, or
+  // every endpoint was refused, which flushLogRecords answers as nothing left to send), or not loaded or sent in time.
+  if (!sent || !shipping?.ready) noteWithoutLogs(note, letGo);
+  return [...(await filesWritten), ...streamsWritten, await records, sent].every(Boolean);
 }
