@@ -58,8 +58,8 @@ const fixture = (summary = deriveWrappedSummary(counts)): Wrapped => ({
   unread_files: 1,
   cache: { runs: 12, hit_rate: 0.73, breaks: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, extra_cost_usd: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, unpriced_breaks: 0 },
   secrets: null,
-  days: [],
-  hours: Array.from({ length: 24 }, () => 0),
+  days: counts.days.map((entry) => ({ ...entry, tokens: entry.requests * 10_000 })),
+  hours: [...(counts.requests_by_local_hour ?? [])],
   weekdays: Array.from({ length: 7 }, () => 0),
   active_ms: 0,
   harnesses: [],
@@ -73,13 +73,13 @@ export default meta;
 type Story = StoryObj;
 
 export const PartialCoverage: Story = {
-  render: () => <div className="min-h-screen bg-background text-foreground"><WrappedStory data={fixture()} go={() => {}} /></div>,
+  render: () => <div className="min-h-screen bg-background text-foreground"><WrappedStory data={fixture()} onClose={() => {}} onSetup={() => {}} /></div>,
 };
 
 export const LowData: Story = {
   render: () => {
     const summary = deriveWrappedSummary({ ...counts, qualifying_sessions: 2, requests: 2, tokens: null, days: [{ day: "2026-09-07", requests: 2 }], months: [{ month: "2026-09", qualifying_sessions: 2, requests: 2, active_days: 1 }], harnesses: [{ harness: null, qualifying_sessions: 2 }] });
-    return <div className="min-h-screen bg-background text-foreground"><WrappedStory data={fixture(summary)} go={() => {}} /></div>;
+    return <div className="min-h-screen bg-background text-foreground"><WrappedStory data={fixture(summary)} onClose={() => {}} onSetup={() => {}} /></div>;
   },
 };
 

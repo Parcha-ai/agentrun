@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ProblemCard } from "@/components/Problem";
 import { Button, Chip, Segmented } from "@/components/ui";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
-import { WrappedStory } from "@/components/WrappedStory";
+import { LoadingBriefing, WrappedStory } from "@/components/WrappedStory";
 import { harnessLabel } from "@/lib/agentForm";
 import { type Client, ClientError } from "@/lib/client";
 import { compact, dollars } from "@/lib/format";
@@ -10,7 +10,7 @@ import { type Problem, problem } from "@/lib/problem";
 import { cn } from "@/lib/utils";
 import type { Wrapped } from "@/lib/v2";
 import { CACHE_CAUSE_WORDS, UNWRAPPED_COPY as copy, wrappedToolName } from "@/lib/wrappedCopy";
-import type { WrappedCardRenderer, WrappedStoryCardRenderer } from "@/lib/wrappedShare";
+import type { WrappedCardPlayerFactory } from "@/lib/wrappedCardPlayer";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const card = "border bg-card p-4";
@@ -128,7 +128,7 @@ function StoredDetails({ data }: { data: Wrapped }) {
 
 /** Wrapped: a year of the work under this machine's session files, as the server counted it (GET /v2/wrapped). Numbers
  *  and names only; each section is plain, and a year with nothing in it says so. */
-export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; year?: number; go: (hash: string) => void; cards?: WrappedCardRenderer; storyCards?: WrappedStoryCardRenderer }) {
+export function WrappedPage({ v2, year, go, playerFactory }: { v2: Client; year?: number; go: (hash: string) => void; playerFactory?: WrappedCardPlayerFactory }) {
   const now = new Date().getFullYear();
   const shown = year ?? now;
   const [data, setData] = useState<Wrapped | null>(null);
@@ -160,8 +160,13 @@ export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; y
   const to = (y: number) => go(`#/wrapped?year=${y}`);
 
   const total = data ? data.tokens.input + data.tokens.output + data.tokens.cache_read + data.tokens.cache_write : 0;
+  const recordedSessions = data?.summary.metrics.qualifying_sessions.value ?? data?.sessions ?? 0;
+  const recordedRequests = data?.summary.metrics.requests.value ?? data?.requests ?? 0;
+  const recordedPrompts = data?.summary.work_style.role.basis.total_prompts ?? data?.turns ?? 0;
+  const recordedTokens = data?.summary.metrics.tokens.value;
   const months = data ? MONTHS.map((_, m) => data.days.filter((d) => monthOf(d.day) === m).reduce((n, d) => n + d.tokens, 0)) : [];
-  const noTokens = data ? unrecorded(data) : false;
+  const noTokens = data ? recordedTokens === null || unrecorded(data) : false;
+  const totalRecordedTokens = recordedTokens ?? total;
   // The busiest day by tokens, or by requests in a year whose tokens were not recorded.
   const weight = (d: Wrapped["days"][number]) => (noTokens ? d.requests : d.tokens);
   const busiest = data?.days.reduce<Wrapped["days"][number] | null>((best, d) => (!best || weight(d) > weight(best) ? d : best), null) ?? null;
@@ -200,9 +205,12 @@ export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; y
     </section>
   );
 
+  const closeStory = () => setView("details");
+  const storyError = error && <div className="fixed inset-0 z-dialog flex items-center justify-center overflow-auto bg-overlay p-5"><div className="w-full max-w-xl"><div className="mb-3 flex justify-end"><Button variant="ghost" size="sm" onClick={closeStory}>{copy.close}</Button></div><ProblemCard problem={error} onRetry={() => setTries((n) => n + 1)} /></div></div>;
+  if (view === "story") return error ? storyError : !data ? <LoadingBriefing year={shown} timezone={timezone} sources={readingSources} onClose={closeStory} /> : <WrappedStory data={data} onClose={closeStory} onSetup={() => go("#/agents/connect")} playerFactory={playerFactory} />;
   return (
     <section className="flex h-full min-h-0 flex-col">
-      <header className={cn(pageToolbarClass, "flex-wrap justify-between gap-2 px-5 md:px-6")}>
+      <header className={cn(pageToolbarClass, "flex-wrap justify-between gap-2 px-5 md:px-6") }>
         <h1 className={pageTitleClass}>{copy.pageTitle}</h1>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Segmented size="sm" name="unwrapped-view" label={copy.viewLabel} value={view} onChange={setView} options={[{ value: "story", label: copy.storyView }, { value: "details", label: copy.detailsView }]} />
@@ -215,7 +223,6 @@ export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; y
       <div className="min-h-0 flex-1 overflow-auto" data-page-body>
         {error ? <ProblemCard problem={error} onRetry={() => setTries((n) => n + 1)} />
           : !data ? <LoadingStart timezone={timezone} sources={readingSources} />
-          : view === "story" ? <WrappedStory data={data} go={go} cards={cards} storyCards={storyCards} />
           : data.requests === 0 ? (
             <div className="mx-auto grid max-w-4xl gap-4 p-5 md:p-6">
               <p className="font-sans text-small text-muted-foreground">{copy.detailsIntro}</p>
@@ -232,12 +239,12 @@ export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; y
               <p className="font-sans text-small text-muted-foreground">Read on this machine from its own session files. Nothing leaves it: no prompt, title, path or project is in what the page shows.</p>
               <section className={card} aria-labelledby="w-year">
                 <h2 id="w-year" className={heading}>Your year in tokens</h2>
-                <p className="mt-2 font-mono text-figure font-semibold tabular-nums">{noTokens ? "Tokens not recorded" : `${compact(total)} tokens`}</p>
+                <p className="mt-2 font-mono text-figure font-semibold tabular-nums">{noTokens ? "Tokens not recorded" : `${compact(totalRecordedTokens)} tokens`}</p>
                 {silent.length > 0 && <p className="mt-1 font-sans text-body text-muted-foreground">{silent.join(" and ")} {silent.length === 1 ? "doesn't" : "don't"} record tokens, so {silent.length === 1 ? "its" : "their"} requests count here without them.</p>}
                 {none.length > 0 && <p className="mt-1 font-sans text-body text-muted-foreground">No tokens were recorded for {none.join(" and ")} requests this year, so they count here without them.</p>}
                 <p className="mt-1 font-mono text-body text-muted-foreground">
-                  {data.sessions.toLocaleString("en-US")} sessions · {data.turns.toLocaleString("en-US")} prompts · {data.requests.toLocaleString("en-US")} model requests · {data.unpriced_requests >= data.requests && data.requests > 0 ? "no known price" : dollars(data.cost_usd)}
-                  {data.unpriced_requests > 0 && data.unpriced_requests < data.requests ? ` + ${data.unpriced_requests.toLocaleString("en-US")} requests with no known price` : ""}
+                  {recordedSessions.toLocaleString("en-US")} sessions · {recordedPrompts.toLocaleString("en-US")} prompts · {recordedRequests.toLocaleString("en-US")} model requests · {data.unpriced_requests >= recordedRequests && recordedRequests > 0 ? "no known price" : dollars(data.cost_usd)}
+                  {data.unpriced_requests > 0 && data.unpriced_requests < recordedRequests ? ` + ${data.unpriced_requests.toLocaleString("en-US")} requests with no known price` : ""}
                 </p>
                 {!noTokens && (
                   <>

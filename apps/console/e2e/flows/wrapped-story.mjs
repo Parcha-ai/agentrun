@@ -21,8 +21,8 @@ const response = {
   unread_files: 1,
   cache: { runs: 10, hit_rate: 0.8, breaks: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, extra_cost_usd: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, unpriced_breaks: 0 },
   secrets: null,
-  days: [{ day: "2026-03-02", requests: 100, tokens: 3_000_000 }, { day: "2026-06-03", requests: 140, tokens: 2_300_000 }],
-  hours: Array.from({ length: 24 }, () => 0),
+  days: [{ day: "2026-03-02", requests: 100, tokens: 3_000_000 }, { day: "2026-03-03", requests: 20, tokens: 300_000 }, { day: "2026-04-03", requests: 20, tokens: 300_000 }, { day: "2026-05-03", requests: 20, tokens: 300_000 }, { day: "2026-06-03", requests: 80, tokens: 1_400_000 }],
+  hours: Array.from({ length: 24 }, (_, hour) => hour === 14 ? 240 : 0),
   weekdays: Array.from({ length: 7 }, () => 0),
   active_ms: 7_200_000,
   harnesses: [],
@@ -88,37 +88,44 @@ export default {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#/wrapped`);
-    await page.getByRole("heading", { name: "See how you worked with agents this year." }).waitFor();
-    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 01" }).waitFor();
+    await page.getByRole("heading", { name: "Open your file" }).waitFor();
+    check(await page.locator("canvas").count() === 0, "the story card rendered before the briefing was opened");
     check(wrappedReads === 1, `the story read Wrapped ${wrappedReads} times`);
     check(await page.getByText("Nothing is uploaded.").isVisible(), "the privacy promise is missing");
     check(await page.getByText("Partly read").isVisible(), "partial source coverage is hidden");
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the start step overflows a phone");
-    const stepsFit = await page.locator('ol[aria-label="Story steps"] button').evaluateAll((buttons) => buttons.every((button) => button.scrollWidth <= button.clientWidth));
-    check(stepsFit, "a story step label runs into the next action on a phone");
+    await page.getByRole("button", { name: "Open your file" }).click();
+    await page.locator('canvas[aria-label*="01"]').waitFor();
+    check(await page.locator("img").count() === 0, "the story used an image instead of a live canvas");
 
     const laterApiRequests = [];
     page.on("request", (request) => {
       if (new URL(request.url()).pathname.startsWith("/v2/")) laterApiRequests.push(request.url());
     });
-    await page.getByRole("button", { name: "See my year" }).click();
-    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 02" }).waitFor();
-    await page.getByRole("button", { name: "Field kit" }).click();
+    await page.getByRole("button", { name: "Next card" }).click();
+    await page.locator('canvas[aria-label*="02"]').waitFor();
+    await page.getByRole("button", { name: "Next card" }).click();
+    await page.locator('canvas[aria-label*="09"]').waitFor();
+    await page.getByRole("button", { name: "Next card" }).click();
+    await page.locator('canvas[aria-label*="05"]').waitFor();
+    await page.getByRole("button", { name: "Next card" }).click();
     check(await page.getByText("Claude Code", { exact: true }).isVisible(), "the toolkit display name is missing");
-    check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
-    await page.getByRole("button", { name: "Your codename" }).click();
-    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 07" }).waitFor();
-    check(await page.getByText("The Daylight Double Agent.").isVisible(), "the work style was not revealed");
-    await page.locator('section[aria-label*="Left and Right Arrow"]').focus();
-    await page.keyboard.press("ArrowRight");
+    check(await page.getByText("Not recorded", { exact: true }).first().isVisible(), "unknown harness use is not named as not recorded");
+    await page.getByRole("button", { name: "Next card" }).click();
+    check(await page.getByText("Compiling your file").isVisible(), "the compiling beat is missing");
+    await page.getByRole("button", { name: "Next card" }).click();
+    await page.locator('canvas[aria-label*="07"]').waitFor();
+    check(await page.locator('canvas[aria-label*="07"]').isVisible(), "the work style card was not revealed");
+    await page.getByRole("button", { name: "Skip to share card" }).click();
     await page.getByRole("radiogroup", { name: "Card format" }).waitFor();
     await page.getByText("Square", { exact: true }).click();
     await page.getByRole("switch", { name: "Active days" }).click();
-    await page.getByRole("img", { name: "Preview of your AgentRun Unwrapped share card" }).waitFor();
+    await page.locator('canvas[aria-label*="share"]').waitFor();
+    check(await page.getByText("Every agent has a file. Open yours.").isVisible(), "the share line is missing");
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the share step overflows a phone");
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    check(await page.getByRole("img", { name: "Preview of your AgentRun Unwrapped share card" }).isVisible(), "the share preview is not visible on desktop");
+    check(await page.locator('canvas[aria-label*="share"]').isVisible(), "the share preview is not visible on desktop");
     check(laterApiRequests.length === 0, `story controls made API requests: ${laterApiRequests.join(", ")}`);
     const privacy = await page.evaluate(() => ({
       url: location.href,
