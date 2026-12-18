@@ -10,8 +10,8 @@
 // A run launched with `github: "operator"` (runner/operator-github.ts) gets its operator's GitHub token the same way the
 // pane's tool bridge hands it to the other CLIs' commands: each command Codex starts and each command a person runs is
 // handed the token's variables (GH_TOKEN, no prompts, git's credential helper as GIT_CONFIG_* entries) in that one
-// process's environment, after any keys it asked for, and every token handed is cut from what any command prints, as the
-// keys are. Nothing of it reaches Codex: the token is added to the frame on its way to exec-server, never to the frame
+// process's environment. A command that asks for GH_TOKEN by name gets that key instead. Both values are cut from what
+// any command prints. The token is added to the frame on its way to exec-server, never to the frame
 // Codex sent or to its own environment, and never to a file, an argv, $HOME or a git config. A refused command gets none.
 // The pane gets no `github` under a bash policy (pane-loop.ts), so such a pane's commands get none either.
 //
@@ -97,18 +97,18 @@ export type CodexRelay = {
 /** Every value a command's output is cut of: the keys granted to the agent, and the operator tokens handed. */
 const shownOf = (secrets: PaneSecrets | undefined, github: PaneGithub | undefined) => (): string[] => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])];
 
+/** Keep Codex's variables, add the operator defaults, then let this command's grants override only their own names. */
+async function envOf(github: PaneGithub | undefined, sent: Readonly<Record<string, string>>, granted?: PaneGrant["env"]) {
+  const env = github ? await github.commandEnv(sent) : sent;
+  return granted ? { ...env, ...granted } : env;
+}
+
 /** `github`: the run's operator GitHub tokens (runner/operator-github.ts), for a run launched with `github: "operator"`;
  *  none, no command gets a token. */
 export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS, github?: PaneGithub): CodexRelay {
   const values = shownOf(secrets, github);
   const maskError = lineMask(values);
   const cutting = secrets !== undefined || github !== undefined;
-  // The environment a command starts with: what Codex sent for it (exec-server's `env`, the variables it adds) and the keys
-  // it was granted, then the operator token's variables after them, as the tool bridge orders them (pane-bridge.ts).
-  const envOf = async (sent: unknown, granted?: Record<string, string>) => {
-    const env = { ...(objectOf(sent) as Record<string, string> | undefined), ...granted };
-    return github ? github.commandEnv(env) : env;
-  };
   // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
   // Match each stream and their interleaving once per process. Replay a notification's cut bytes on a read
@@ -170,12 +170,12 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       }
       const argv = params.argv;
       if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return unchanged;
+      const sent = (objectOf(params.env) ?? {}) as Record<string, string>;
       // A command that does not use `agentrun-secret` goes on as Codex sent it, the run's operator token in its env alone
       // (commandEnv answers the same object when the run holds no token: the frame then goes on as it came).
       const asSent = async (): Promise<QueuedFrame> => {
         if (!github) return unchanged;
-        const sent = (objectOf(params.env) ?? {}) as Record<string, string>;
-        const env = await github.commandEnv(sent);
+        const env = await envOf(github, sent);
         return env === sent ? unchanged : { deliver: () => JSON.stringify({ ...message, params: { ...params, env } }) };
       };
       if (!secrets?.tokenInBox && !secretAsk(argv.join(" "))) return asSent();
@@ -196,7 +196,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
           got.audit?.(undefined);
           return expired;
         }
-        const env = await envOf(params.env, got.env);
+        const env = await envOf(github, sent, got.env);
         if (refusedAt.signal.aborted) got.audit?.(undefined);
         return { ...got, env };
       }).catch(() => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read` }));
@@ -292,9 +292,9 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
     active.throwIfAborted();
     const got = await until(secretArgv(command.argv, secrets, active, deadline), active);
     if (got && "refused" in got) return performance.now() < deadline ? got : undefined;
-    // As in the relay, the operator's variables come last. Only audit keys still present at dispatch.
-    const env = got?.env ? { ...command.env, ...got.env } : command.env ?? {};
-    const handed = github && !active.aborted && performance.now() < deadline ? await until(github.commandEnv(env), active) : env;
+    const sent = command.env ?? {};
+    const operator = !active.aborted && performance.now() < deadline ? github : undefined;
+    const handed = await until(envOf(operator, sent, got?.env), active);
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) {
       got?.audit?.(undefined);
@@ -305,7 +305,7 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
       ...command, argv: got?.argv ?? command.argv,
       ...(got?.audit ? { audit: got.audit } : {}),
       ...(remaining < command.timeoutMs ? { timeoutMs: remaining } : {}),
-      ...(got?.env || handed !== env ? { env: handed } : {}),
+      ...(handed !== sent ? { env: handed } : {}),
     };
   } catch (error) {
     if (timeout.signal.aborted || performance.now() >= deadline) return undefined;

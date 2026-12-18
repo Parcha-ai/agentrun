@@ -814,6 +814,101 @@ test("a Codex pane with keys and the operator's token: a command that asks for a
   assert.equal(shown, `${stars(TOKEN)} ${stars(fx.values.envLinear)}\n`);
 });
 
+test("a named GH_TOKEN overrides the operator token at Codex relay dispatch for just that command", async (t) => {
+  const { fx, secrets, audit } = await paneKeys(t, GRANTS, { tokenInBox: new AbortController().signal });
+  const { github } = operatorTokens();
+  const relay = codexRelay(secrets, GRANT_MS, github);
+  const frame = startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- true", "/tmp");
+  const prepared = await relay.prepare(JSON.stringify(frame));
+  const current = await prepared.check();
+  assert.deepEqual(audit, []);
+  const { env } = JSON.parse(prepared.deliver(current())).params;
+  assert.equal(env.GH_TOKEN, fx.values.github);
+  assert.equal(env.OP_SERVICE_ACCOUNT_TOKEN, fx.token);
+  assert.equal(env.GIT_CONFIG_COUNT, "2");
+  assert.deepEqual(audit.filter((line) => line.name === "GH_TOKEN").map((line) => line.outcome), ["granted"]);
+  const shown = chunkOf(relay.outbound(outputFrame("p1", 0, `${fx.values.github} ${TOKEN}`)));
+  assert.equal(shown, `${stars(fx.values.github)} ${stars(TOKEN)}`);
+
+  const next = JSON.parse(await relay.inbound(JSON.stringify(startFrame(2, "p2", "true", "/tmp"))));
+  assert.equal(next.params.env.GH_TOKEN, TOKEN);
+});
+
+test("a named GH_TOKEN overrides the operator token at Codex front dispatch and both values stay masked", async (t) => {
+  const { fx, secrets, audit } = await paneKeys(t);
+  const { github } = operatorTokens();
+  const run = secretRun(async ({ env }, dispatched) => {
+    assert.equal(env.GH_TOKEN, fx.values.github);
+    assert.deepEqual(audit, []);
+    dispatched();
+    assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["GH_TOKEN", "granted"]]);
+    return { exitCode: 0, stdout: env.GH_TOKEN, stderr: TOKEN, timedOut: false };
+  }, secrets, github);
+  const result = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys GH_TOKEN -- true"], cwd: "/tmp", timeoutMs: 10_000 });
+  assert.deepEqual([result.stdout, result.stderr], [stars(fx.values.github), stars(TOKEN)]);
+});
+
+test("a Codex command naming GITHUB_TOKEN keeps the operator's GH_TOKEN", async (t) => {
+  const { fx, secrets } = await paneKeys(t, [{ ...GRANTS[0], name: "GITHUB_TOKEN" }]);
+  const { github } = operatorTokens();
+  const relay = codexRelay(secrets, GRANT_MS, github);
+  const frame = startFrame(1, "p1", "agentrun-secret exec --keys GITHUB_TOKEN -- true", "/tmp");
+  const { env } = JSON.parse(await relay.inbound(JSON.stringify(frame))).params;
+  assert.equal(env.GH_TOKEN, TOKEN);
+  assert.equal(env.GITHUB_TOKEN, fx.values.github);
+});
+
+test("a plain Codex command without either opt-in stays unchanged even when GH_TOKEN is available by name", async (t) => {
+  const { secrets, audit } = await paneKeys(t);
+  const frame = startFrame(1, "p1", "true", "/tmp");
+  const sent = JSON.stringify(frame);
+  assert.equal(await codexRelay(secrets).inbound(sent), sent);
+  const command = { argv: frame.params.argv, cwd: "/tmp", env: frame.params.env, timeoutMs: 10_000 };
+  await secretRun(async (received) => {
+    assert.deepEqual(received, command);
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  }, secrets)(command);
+  assert.deepEqual(audit, []);
+});
+
+// Finish the real grant before moving the clock. The relay must check the answer before it asks for the operator
+// environment, even if the timer has not fired yet or the timer alone has aborted the lookup.
+for (const [when, elapsed] of [["inside the deadline", 999], ["after the deadline", 1_001], ["after the abort", null]]) {
+  test(`the Codex relay checks a grant returned ${when} before preparing the operator environment`, async (t) => {
+    const { fx, secrets, audit } = await paneKeys(t);
+    const { github, asked } = operatorTokens();
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const grant = secrets.grant;
+    t.mock.method(secrets, "grant", async (...args) => {
+      const got = await grant(...args);
+      assert.ok("env" in got);
+      if (elapsed === null) t.mock.timers.tick(1_000);
+      else now = elapsed;
+      return got;
+    });
+    const relay = codexRelay(secrets, 1_000, github);
+    const frame = startFrame(1, "p1", "agentrun-secret exec --keys LINEAR_API_KEY -- true", "/tmp");
+    const sent = await relay.inbound(JSON.stringify(frame));
+    const { argv, env } = JSON.parse(sent).params;
+    if (elapsed === 999) {
+      assert.equal(asked(), 1);
+      assert.deepEqual([env.TERM, env.GH_TOKEN, env.LINEAR_API_KEY], ["dumb", TOKEN, fx.values.envLinear]);
+      assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["LINEAR_API_KEY", "granted"]]);
+      return;
+    }
+    // If the timer won the race, let the grant's continuation finish before checking its audit.
+    if (elapsed === null) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(asked(), 0, "an expired grant must not request the operator token");
+    assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [["LINEAR_API_KEY", "refused", LATE]]);
+    assert.deepEqual(argv.slice(0, 2), ["/bin/sh", "-c"]);
+    assert.match(argv[2], /keys did not answer in 1 s; run the command again/);
+    assert.deepEqual(env, frame.params.env);
+    assert.ok(!sent.includes(fx.values.envLinear) && !sent.includes(TOKEN));
+  });
+}
+
 test("no operator token for a Codex pane without the opt-in or under a bash policy: its frames go on as Codex sent them, and nothing is asked", async () => {
   assert.equal(paneGetsOperatorToken("operator", undefined), true);
   assert.equal(paneGetsOperatorToken("operator", { bash: {} }), true);
