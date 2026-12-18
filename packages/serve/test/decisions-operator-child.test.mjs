@@ -777,3 +777,16 @@ test("a protected web call cannot use an ordinary ranking admission", async t =>
   await assert.rejects(webPay(f.env, false)({ by: "jev", usd: 0.01 }, async () => { sent++; }), /Web admission unavailable/);
   assert.equal(sent, 0);
 });
+
+test("an operator ranking without a host handle refuses before admission and can retry", async () => {
+  const { webPay } = await import("../dist/web-run.js");
+  const env = bindJev({}, { route: "operator_gateway" });
+  const events = [];
+  const paid = { async admit() { events.push("admit"); }, async settle() { events.push("settle"); } };
+  const rank = () => webPay(env, false)({ name: "rank", by: "jev", usd: 0.01, basis: "test" },
+    async () => { events.push("send"); return { billed: true }; });
+  await assert.rejects(bookedIn({ call: "rank", paid }, rank), {
+    code: "operator_jev_unavailable", unsent: true, retryable: true,
+  });
+  assert.deepEqual(events, []);
+});
