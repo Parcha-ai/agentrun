@@ -81,7 +81,7 @@ import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
-import { decisionProvidersIn } from "../decisions.js";
+import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
@@ -1192,8 +1192,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     handed: handedKeys,
     stored: () => storeSecrets(deps.store, deps.sealKey, deps.data),
     log,
-    // A workflow draft's decision nodes are checked against the host's decision providers, on its keys (LS-07).
-    decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }),
+    // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
+    decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
   }), { ...audits, launch, redact: run.redact });
 
   return {

@@ -207,7 +207,13 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const client = await clientOf();
     const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
       const refused = await going();
-      return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
+      if (refused !== undefined) return uncharged({ error: refused });
+      const answer = await client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal);
+      if (signal.aborted || estimateOf(answer) !== undefined || chargeOf(answer) !== null || !capped() ||
+          typeof answer.runId !== "string" || !answer.runId) return answer;
+      // Still inside the original step. Keep its answer (including any error) and settle once.
+      const cost = await client.receiptCost(answer.runId, signal);
+      return cost ? { ...answer, cost } : answer;
     }, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);

@@ -115,9 +115,11 @@ export function daytonaGpu(gpuSnapshot?: string): GpuCapability {
 
 export const DAYTONA = defineProvider({
 	id: "daytona",
+	availability: "gpu",
 	label: "Daytona",
 	keys: [
 		{ name: "DAYTONA_API_KEY", option: "apiKey", required: true },
+		{ name: "DAYTONA_ORGANIZATION_ID", option: "organizationId", required: false },
 		{ name: "DAYTONA_API_URL", option: "apiUrl", required: false },
 		{ name: "DAYTONA_TARGET", option: "target", required: false },
 		{ name: DAYTONA_ARCHIL_EGRESS, option: "archilEgress", required: false },

@@ -14,6 +14,7 @@ import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
+import { stopSignalled } from "../dist/runner/run-death.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 import { wellFormed } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
@@ -305,6 +306,14 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   failing("not json");
   assert.match(run().stderr, /^npm could not fetch the pinned Codex: no reason given$/m);
   assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
+  // npm ended by a machine's stop's signal: the script exits with its status (143), never npm's failure (5), so the
+  // runner reads the stop (run-death.ts stopSignalled) and hands the pane back while it closes.
+  writeFileSync(join(dir, "bin", "npm"), "#!/bin/sh\nkill -TERM $$\nsleep 5\n", { mode: 0o755 });
+  const stopped = run();
+  assert.equal(stopped.status, 143, stopped.stderr);
+  assert.match(stopped.stderr, /^npm was ended by signal 15$/m);
+  assert.doesNotMatch(stopped.stderr, /npm could not fetch/);
+  assert.equal(stopSignalled(Object.assign(new Error("Codex 0.172.0 on the runner: npm was ended by signal 15"), { cause: { code: stopped.status, signal: null, killed: false } })), true);
 });
 
 test("fetches into one cache at once: one refused never touches another's download, and a package in place is never moved, so a printed path stays good", async (t) => {
