@@ -551,7 +551,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const layersRead = keptLayers !== undefined || (paneDisk !== undefined && archil !== undefined)
               ? keptLayers !== undefined
                 ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
-                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
+                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs, openPane ? redact : undefined)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).

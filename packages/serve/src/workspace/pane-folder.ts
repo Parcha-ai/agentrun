@@ -90,13 +90,16 @@ export function paneTakeOver(claim: Pick<ArchilClaim, "takeOverFolder">, options
 /** The most of one instruction file read into a pane's instructions. */
 export const LAYER_BYTES = 64 * 1024;
 
-/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES; undefined when it has neither. */
-async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Promise<string | undefined> {
+/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES; undefined when it has neither. With `cut`, read
+ *  past LAYER_BYTES as far again and cut whole before it is trimmed to LAYER_BYTES. */
+async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?: (text: string) => string): Promise<string | undefined> {
   for (const name of ["AGENTS.md", "CLAUDE.md"]) {
     try {
-      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${LAYER_BYTES - 1}`);
+      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${(cut ? 2 : 1) * LAYER_BYTES - 1}`);
       // 416: an empty file (the range starts past its end).
-      return got.status === 416 ? "" : Buffer.from(got.body).toString("utf8");
+      if (got.status === 416) return "";
+      const text = Buffer.from(got.body).toString("utf8");
+      return cut ? Buffer.from(cut(text)).subarray(0, LAYER_BYTES).toString("utf8") : text;
     } catch (error) {
       if ((error as { status?: unknown })?.status === 404) continue;
       throw error;
@@ -123,13 +126,13 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
 
 /** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
  *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
-export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, cut?: (text: string) => string): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
   const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
       const late = new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), ms); });
-      const got = await Promise.race([layerOf(disk, folder), late]);
+      const got = await Promise.race([layerOf(disk, folder, cut), late]);
       if (got !== LATE) return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
       unread.push(`${folder}/`);
