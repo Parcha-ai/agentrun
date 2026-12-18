@@ -851,6 +851,55 @@ test("known lines reserve an absorbed browser charge once alongside an unpriced 
   assert.deepEqual(await store.snapshot(s => knownLinesOverStore(s, "run_1")), { usd: 0.03, billable_usd: 0.01 });
 });
 
+test("a retry bound including learning keeps an acknowledged tool charge beside a redirect", async t => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest } = await import("../dist/runner/runner-ledger.js");
+  const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })];
+  const retry = reported(7, 2, "m", 0.25, usage(2, 1));
+  const tool = (turn, key, usd) => {
+    const records = paid(turn, "lookup", "tools", usd);
+    records[1].data.awaitingCharge = { key };
+    return records;
+  };
+  const entries = [...retry, ...tool(1, "source", 0.25), ...tool(2, "destination", 0.25), ...tool(3, "own", 0.125),
+    e(9, "runner.charge", { turn: 2, key: "destination", usd: 0.25 }),
+    e(9, "runner.charge", { turn: 3, key: "own", usd: 0.125 }),
+    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }),
+    ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })];
+  const append = async (claim, records, conversations = []) => {
+    const journal = store.journal(claim);
+    const writes = conversations.map(id => ({ type: "conversation", value: { id } }));
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  const own = receiptDigest("own");
+  const reports = { committed: [], mismatches: [
+    { intended: receiptDigest("source"), observed: receiptDigest("destination"), usd: 0.25, refused: true },
+    { intended: own, observed: own, usd: 0.5 },
+  ] };
+  const read = async (runId, usd) => {
+    await queued(store, runId);
+    const initial = await store.claim(runId, "first", { leaseMs: 60_000 });
+    await append(initial, first, [1, 7, 8, 9]);
+    await store.release(initial, { cut: "drain" });
+    const next = await store.claim(runId, "second", { leaseMs: 60_000 });
+    await append(next, entries);
+    await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
+    const { epoch } = await store.runs.get(runId);
+    return store.snapshot(s => paidPartsOverStore(s, runId, undefined,
+      { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 }, { epoch, reports, storedCeiling: false }));
+  };
+  const parts = await read("current", 2.375);
+  assert.equal(parts.tools_usd, 0.625);
+  assert.equal((await read("stale", 2.75)).exactBill, undefined, "a stale bound using the runner amount proves no bill");
+  assert.deepEqual(parts.exactBill, { usd: 1.875, billable_usd: 0.875 });
+});
+
 test("a priced request proves a resend only in the cut session and logical turn", async () => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
   const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),

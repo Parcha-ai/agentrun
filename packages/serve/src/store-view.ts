@@ -955,14 +955,14 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // The job, its full bound and the tools split must use the same checked receipts.
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
-  const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
+  const priced = (rows: EntryLike[]) => billedEntries(store, runId, rows, reports, unpricedPaidCalls(rows).size > 0);
+  const paid = await priced(entries);
   const booked = reports && bound && runRow.costAtMostUsd === bound.usd
     ? usageLinesOf(paid, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended })
     : undefined;
-  const full = booked && entries.length !== records.entries.length
-    ? await billedEntries(store, runId, records.entries as unknown as EntryLike[], reports) : undefined;
-  const whole = full
-    ? usageLinesOf(full, launch, new Map(), { rows: [], at: 0 }, attempts, records.entries as unknown as EntryLike[], { ended }) : booked;
+  const full = records.entries as unknown as EntryLike[];
+  const whole = booked && entries.length !== full.length
+    ? usageLinesOf(await priced(full), launch, new Map(), { rows: [], at: 0 }, attempts, full, { ended }) : booked;
   const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
