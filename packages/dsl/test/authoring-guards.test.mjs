@@ -87,3 +87,18 @@ test('a child output is checked on save even though the parent supplies its inpu
   code.code = 's => ({ reply: { text: s.topic } })';
   assert.deepEqual(check(doc), { ok: true });
 });
+
+test('a child can escalate before reading its output after a code patch', async () => {
+  const child = flow(
+    { node: 'code', label: 'prepare', code: 's => ({ copy: s.topic })' },
+    { node: 'escalate', label: 'review', kind: 'review', stage: 'check', summary: 'Review.',
+      when: { predicate: 'field_equals', path: 'topic', value: 'stop' } },
+  );
+  child.output.path = 'reply';
+  const doc = flow({ node: 'workflow', label: 'sub', workflow: child, input: { topic: 'stop' }, out: 'Answer', as: 'result' });
+  doc.output.path = 'result';
+  assert.equal((await runWorkflow(doc, { topic: 'fruit' }, {})).status, 'escalated');
+  const result = check(doc);
+  assert.equal(result.ok, true);
+  assert.match(result.warnings[0], /at \/root\/steps\/0\/workflow: .*reply/);
+});

@@ -7,7 +7,7 @@ import { Input, Textarea } from "../ui/field";
  *  back), so a reason given for a refused one can go. `one`: a line, not several. `label` names it where no Field does.
  *  `code`: names or JSON, not prose. `enterSaves`: in one of several lines, Enter hands it on and Shift with Enter breaks
  *  the line, and a line break it ends on is dropped (a call's argument, where a stray one would name another file). */
-export function DraftText({ value, onCommit, onRevert, one = false, label, inputMode, placeholder, code = false, enterSaves = false }: { value: string; onCommit: (text: string) => boolean; onRevert?: () => void; one?: boolean; label?: string; inputMode?: "decimal"; placeholder?: string; code?: boolean; enterSaves?: boolean }) {
+export function DraftText({ value, onCommit, onRevert, one = false, label, placeholder, code = false, enterSaves = false }: { value: string; onCommit: (text: string) => boolean; onRevert?: () => void; one?: boolean; label?: string; placeholder?: string; code?: boolean; enterSaves?: boolean }) {
   const [draft, setDraft] = React.useState<string>();
   const text = draft ?? value;
   const revert = () => { setDraft(undefined); onRevert?.(); };
@@ -17,7 +17,7 @@ export function DraftText({ value, onCommit, onRevert, one = false, label, input
     if (said === value) revert(); else if (onCommit(said)) setDraft(undefined);
   };
   const props = {
-    value: text, "aria-label": label, inputMode, placeholder, ...(code ? { spellCheck: false } : {}),
+    value: text, "aria-label": label, placeholder, ...(code ? { spellCheck: false } : {}),
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setDraft(event.target.value), onBlur: commit,
     onKeyDown: (event: React.KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); revert(); }

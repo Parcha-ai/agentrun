@@ -523,6 +523,22 @@ describe("the canvas: undo over what the host and the text write", () => {
 });
 
 describe("the canvas: the selected node's form", () => {
+  it("keeps an unfinished condition in the dialog until corrected or discarded", async () => {
+    const { texts } = await mount(json(flow({ node: "chain", steps: [
+      { node: "escalate", label: "gate", kind: "review", stage: "check", summary: "Check",
+        when: { predicate: "gte", path: "score", n: 1 } },
+    ] })));
+    await edit("gate");
+    const number = document.body.querySelector<HTMLInputElement>("[data-field=when] input[inputmode=decimal]")!;
+    await typeInto(number, "1e");
+    await press(named("Close"));
+    expect(document.activeElement === number).toBe(true);
+    expect(number.value).toBe("1e");
+    await keyOn(number, { key: "Escape" });
+    expect(number.value).toBe("1");
+    await closeDialog();
+    expect(texts).toEqual([]);
+  });
   // The agent writes under its label, and the judge reads that key in its state.
   const keyed = flow({ node: "chain", steps: [
     { node: "agent", label: "draft", instructions: "Write it.", out: "o" },

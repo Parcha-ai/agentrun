@@ -1387,7 +1387,8 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
     const head = workflow.output.path.split(".")[0];
     if (reachability.unknowable) {
       if (authoring && !reached(head) && !written.has(head)) {
-        if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
+        if (mayEscalate) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that each run produces this field unless it escalates.`));
+        else if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
         else unreached("STATE_PATH_UNPRODUCED", "", `output: no step writes "${head}". Save a result under that name or change the output path.`);
       }
     } else {

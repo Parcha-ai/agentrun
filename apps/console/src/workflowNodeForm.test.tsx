@@ -2019,6 +2019,9 @@ describe("conditions and required fields in the step panel", () => {
     await leave(number);
     expect(onDoc.mock.calls).toHaveLength(edits);
     expect(errorOf(host, "until")).toContain("takes a number");
+    await press(buttonNamed(until, "JSON"));
+    expect(document.activeElement).toBe(number);
+    expect(number.value).toBe("2.5e");
     await type(number, "2.5e0");
     await enter(number);
     expect(at(onDoc.mock.lastCall![0], path).until).toEqual({ predicate: "gte", path: "", n: 2.5 });

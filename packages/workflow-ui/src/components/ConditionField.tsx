@@ -1,11 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { WorkflowDocument } from "@dsl/edit";
 import { FIELD_TYPES, MECHANICAL_PREDICATES, WORKFLOW_PREDICATES, type WorkflowPredicateName } from "@dsl/vocabulary";
 import { format, useLabels } from "../labels";
 import { schemaScope, schemasOf } from "../lib/nodeChoices";
 import { nodeAt, readDraft } from "../lib/nodeFields";
 import { completions, pathsInto } from "../lib/stateNames";
-import { DraftText } from "./DraftText";
 import { Button } from "../ui/button";
 import { Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
@@ -34,22 +33,35 @@ function initial(predicate: WorkflowPredicateName): Rule {
 type Write = (value: unknown) => void;
 function Numeric({ label, value, write, fallback }: { label: string; value: unknown; write: Write; fallback?: number }) {
   const words = useLabels();
-  const [error, setError] = useState<string>();
+  const [draft, setDraft] = useState<string>();
+  const saved = typeof value === "number" ? String(value) : "";
+  const result = draft === undefined ? undefined : readDraft(label, { kind: "number", integer: false }, draft, words);
+  const error = !result ? undefined : !result.ok ? result.message
+    : result.value === undefined && fallback === undefined ? format(words.numberError, { name: label }) : undefined;
+  const commit = () => {
+    if (!result?.ok || error) return;
+    setDraft(undefined);
+    if (result.value !== value) write(result.value);
+  };
   return <Field label={label} error={error}>
-    <DraftText one inputMode="decimal" value={typeof value === "number" ? String(value) : ""}
+    <Input inputMode="decimal" value={draft ?? saved} data-invalid-number={error ? "" : undefined}
       placeholder={fallback === undefined ? undefined : String(fallback)}
-      onRevert={() => setError(undefined)}
-      onCommit={draft => {
-        const result = readDraft(label, { kind: "number", integer: false }, draft, words);
-        if (!result.ok || (result.value === undefined && fallback === undefined)) {
-          setError(result.ok ? format(words.numberError, { name: label }) : result.message);
-          return false;
-        }
-        setError(undefined);
-        write(result.value);
-        return true;
+      onChange={event => setDraft(event.target.value)} onBlur={commit}
+      onKeyDown={event => {
+        if (event.key === "Escape" && draft !== undefined) { event.preventDefault(); event.stopPropagation(); setDraft(undefined); }
+        else if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); commit(); }
       }} />
   </Field>;
+}
+
+// Closing the form or switching to JSON unmounts the draft. Keep it visible until corrected or reverted.
+export function focusInvalidCondition(panel: HTMLElement | null) {
+  const input = panel?.querySelector<HTMLInputElement>("input[data-invalid-number]");
+  if (!input) return false;
+  const details = input.closest("details");
+  if (details) details.open = true;
+  input.focus();
+  return true;
 }
 
 function Scalar({ value, write }: { value: unknown; write: Write }) {
@@ -129,6 +141,7 @@ export function ConditionField({ doc, path, field, value, onValue, json }: {
   doc: WorkflowDocument; path: string; field: string; value: unknown; onValue: Write; json: ReactNode;
 }) {
   const w = useLabels();
+  const panel = useRef<HTMLDivElement>(null);
   const [raw, setRaw] = useState(false);
   const poll = field === "poll";
   const node = nodeAt(doc, path);
@@ -143,8 +156,8 @@ export function ConditionField({ doc, path, field, value, onValue, json }: {
     if (next === undefined) delete updated[key];
     onValue(updated);
   };
-  return <div className="space-y-3">
-    <Button type="button" size="xs" onClick={() => setRaw(!raw)}>{raw ? w.buildCondition : w.conditionJSON}</Button>
+  return <div ref={panel} className="space-y-3">
+    <Button type="button" size="xs" onClick={() => { if (!focusInvalidCondition(panel.current)) setRaw(!raw); }}>{raw ? w.buildCondition : w.conditionJSON}</Button>
     {raw ? json : !poll ? <Predicate value={value} names={names} write={onValue} /> : value === undefined
       ? <Button type="button" size="xs" onClick={() => onValue({ until: yes, interval_s: 1, deadline_s: node?.deadline_s ?? 30 })}>{w.conditionPoll}</Button>
       : <>
