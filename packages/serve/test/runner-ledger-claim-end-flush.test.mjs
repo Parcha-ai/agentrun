@@ -316,7 +316,9 @@ async function journalCap(journal) {
 // A report's charge amended while the run's process ends its run: the runner's amend waits on the process, whose charge
 // record lands only through its own next commit. The end commit's flush does not wait on that amend (it could be the very
 // commit the amend's record waits behind), so neither commit waits for the flush's bound. Nor when the amend begins only
-// once that flush waits: queued behind a change, its write held until the flush has armed its bound.
+// once that flush waits: queued behind a change, its write held until the flush has armed its bound. That change (a
+// receipt remembered on step B) is the runner's row, which the flush waits for, and the process's record of it, which the
+// flush does not: that record lands before the end commit or is refused under it, and either way the runner keeps the receipt.
 for (const order of ["charge first", "end first", "end first, the amend queued"]) {
   test(`an amend open as the run's end is staged holds no commit for the flush's bound (${order})`, { timeout: 60_000 }, async (t) => {
     const { store } = await storeOn(t);
@@ -338,6 +340,7 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
     const endCommit = () => journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
     let amended;
     let ended;
+    let remembered;
     if (order === "charge first") {
       await journal("stage", [{ run: { state: "ended" }, effect: end }]);
       amended = await booking.amend(A, () => 1.5);
@@ -347,7 +350,7 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
       let remembering;
       if (queuedAmend) {
         await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-        remembering = booking.rememberCharge("B", { key: "B" });
+        remembering = booking.rememberCharge("B", { key: "B" }).then(() => "written", (error) => String(error?.message ?? error));
         await gate.reached;
         // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
         const realSetTimeout = globalThis.setTimeout;
@@ -362,7 +365,7 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
       if (!queuedAmend) await cap.charge.asked;
       await journal("stage", [{ run: { state: "ended" }, effect: end }]);
       ended = await endCommit();
-      await remembering;
+      remembered = await remembering;
       cap.charge.let();
       amended = await amending;
     }
@@ -379,7 +382,12 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
       // where the end's commit waits for nothing. What the process does about a charge still to come is its own.
       assert.match(amended.error, /no longer the run's/);
       assert.ok(!(await cap.records()).some((record) => record.kind === "runner.charge"));
-      if (!queuedAmend) assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
+      assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
+    }
+    if (queuedAmend) {
+      if (remembered !== "written") assert.match(remembered, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
+      assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered === "written", "and nothing of it is written when refused");
+      assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "the runner keeps B's receipt either way");
     }
   });
 }
