@@ -1,5 +1,6 @@
+import { FalCostLost } from "./paid-receipts.js";
 import { rateOfLimits } from "../run-limits.js";
-import { turnRate } from "../turn-rates.js";
+import { turnRate, UsageCutUnavailable } from "../turn-rates.js";
 import { checkRaise, parkOf, type CapRefused } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Claim, Store } from "../store/store.js";
 import type { RunLaunch } from "../run-launch.js";
@@ -27,7 +28,11 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
     (await owner()).settleTurn(id, usd, servedBy, true);
   const amendReservation = async (id: string, usd: number, unpriced?: boolean) => (await owner()).amendSettled(id, usd, unpriced);
   return { rateOf, keyRateOf: rateOfLimits(launch.limits) ?? (() => 1), recoverReservation, amendReservation, turnBudget: async () => {
-    const budget = await read();
+    const budget = await read().catch(async error => {
+      if (error instanceof UsageCutUnavailable && await (await import("./runner-ledger.js"))
+          .lostFalReceipt(store, claim.runId).catch(() => false)) throw new FalCostLost();
+      throw error;
+    });
     const { routedTokenRate } = await import("./runner-ledger.js");
     const routedRate = (provider?: string) => routedTokenRate(reserving, provider);
     const reserve = async (ask: TurnAsk, compiling?: () => boolean) => {

@@ -302,9 +302,11 @@ export function runCap(options: RunCapOptions): RunCap {
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
-  const keyRate = options.modelKeyUsd && options.keyRateOf;
-  const separate = keyRate && options.rateOf;
-  const sessions = options.rateOf && !separate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  // Even with one rate card, a lost routed answer can count at a different rate against the key.
+  const turnRate = options.rateOf ?? (() => 1);
+  const separate = options.keyRateOf;
+  const keyRate: RateOf | undefined = options.modelKeyUsd && (separate ? by => separate(by) : options.servedBy && turnRate);
+  const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
@@ -313,9 +315,10 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
   } : judge, {
-    ...(keyRate && separate && { keyPricing: {
-      turn: separate,
-      key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
+    ...(keyRate && { keyPricing: {
+      turn: turnRate,
+      ...(options.servedBy && { servedBy: options.servedBy }),
+      key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
     reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
@@ -424,13 +427,15 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     },
     // A receipt stays available to a later claim if this one stops while the
     // runner is returning its price over the channel.
-    async amend(key, price) {
+    async amend(key, price, delivery) {
       if (options.stopped?.aborted) return;
       return reports.track(() => steps.amend(key, async (unitUsd, _receipt, ceilingUsd, evidence, limits) => {
         if (options.stopped?.aborted) return;
         const amount = await chargeWithin(Promise.resolve(price(unitUsd, key, ceilingUsd, evidence, limits)));
         return options.stopped?.aborted ? undefined : amount;
-      }));
+      }, delivery?.acknowledge ? { ...delivery, acknowledge: async (receipt, usd) =>
+        !options.stopped?.aborted && await delivery.acknowledge!(receipt, usd, options.stopped) && !options.stopped?.aborted,
+      } : delivery));
     },
     rememberCharge: steps.rememberCharge,
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
