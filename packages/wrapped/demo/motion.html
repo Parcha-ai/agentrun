@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentRun Wrapped wall motion</title>
+<style>
+  :root { color-scheme: dark; font: 14px system-ui, sans-serif; background: #0b0c0e; color: #edebe4; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+  main { width: min(1120px, 100%); padding: 24px; box-sizing: border-box; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  button, select { color: #edebe4; background: #191a1d; border: 1px solid #3a3c42; border-radius: 6px; padding: 8px 10px; }
+  button { cursor: pointer; }
+  canvas { display: block; width: min(360px, 100%); height: auto; background: #0b0c0e; }
+  .stage { display: grid; place-items: center; min-height: 560px; background: #0b0c0e; }
+  #status { color: #8b8d92; margin: 0 0 12px; }
+</style>
+<main>
+  <div class="controls">
+    <label>Card <select id="card"></select></label>
+    <button id="play">Play</button>
+    <button id="exit">Exit</button>
+    <button id="play-all">Play all</button>
+    <label><input id="reduced" type="checkbox"> reduced motion</label>
+  </div>
+  <p id="status">Ready</p>
+  <div class="stage"><canvas id="wall"></canvas></div>
+</main>
+<script type="module">
+  import { createWrappedCardPlayer } from "../dist/wall/index.js";
+
+  const cards = [
+    { id: "01", format: "portrait", data: { year: 2026 } },
+    { id: "02", format: "portrait", data: { year: 2026, prompts: 18406, weekendActivity: true } },
+    { id: "05", format: "portrait", data: { peakHour: 23, hourlyHeatmap: Array.from({ length: 24 }, (_, hour) => hour === 23 ? 20 : Math.max(1, 20 - Math.abs(hour - 23))) } },
+    { id: "07", format: "portrait", data: { personaName: "The Midnight Double Agent.", personaTagline: "Sleep is unconfirmed intel.\nEvery harness thinks it's the one." } },
+    { id: "09", format: "portrait", data: { year: 2026, activeDays: ["2026-01-02", "2026-02-03", "2026-04-05", "2026-06-07", "2026-08-09", "2026-10-11", "2026-12-17"] } },
+    { id: "share", format: "portrait", data: { schema: "wrapped-share/1", year: 2026, variant: "type_led", work_style: { shift: { id: "night", basis: { kind: "hour_band_share", requests: 62, denominator: 100 } }, role: { id: "multi_harness", basis: { kind: "balanced_harnesses", harnesses: 2, qualifying_sessions: 20 } } }, stats: { active_days: 17, qualifying_sessions: 20, harness_mix: [{ harness: "codex", qualifying_sessions: 12, denominator: 20 }, { harness: "claude-code", qualifying_sessions: 8, denominator: 20 }] } } },
+  ];
+
+  const canvas = document.querySelector("#wall");
+  const select = document.querySelector("#card");
+  const status = document.querySelector("#status");
+  let player;
+  let serial = 0;
+  for (const card of cards) select.add(new Option(card.id, card.id));
+
+  async function load(index) {
+    player?.destroy();
+    const card = cards[index];
+    player = createWrappedCardPlayer(canvas, { ...card, cardId: card.id }, { reducedMotion: document.querySelector("#reduced").checked });
+    status.textContent = `Loading ${card.id}`;
+    await player.ready;
+    status.textContent = `${card.id} ready`;
+    return player;
+  }
+
+  async function play(index) {
+    const current = await load(index);
+    status.textContent = `Playing ${cards[index].id}`;
+    await current.enter();
+    status.textContent = `${cards[index].id} holding`;
+  }
+
+  document.querySelector("#play").onclick = () => play(Number(select.selectedIndex));
+  document.querySelector("#exit").onclick = async () => { await player?.exit(); status.textContent = "Dark"; };
+  document.querySelector("#reduced").onchange = () => play(Number(select.selectedIndex));
+  document.querySelector("#play-all").onclick = async () => {
+    const run = ++serial;
+    for (let index = 0; index < cards.length && run === serial; index++) {
+      select.selectedIndex = index;
+      await play(index);
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await player.exit();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+  };
+  play(0);
+</script>

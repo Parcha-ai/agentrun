@@ -2,3 +2,6 @@ AgentRun
 Copyright 2026 Parcha Labs, Inc.
 
 The boxd computer provider (packages/computer/src/boxd.ts) was contributed by Michiel Voortman.
+
+The Wrapped renderer bundles Geist fonts under the SIL Open Font License 1.1. The license is included at
+dist/wall/assets/Geist-OFL.txt in the published package.

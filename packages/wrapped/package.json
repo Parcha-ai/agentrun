@@ -21,6 +21,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./wall": {
+      "types": "./dist/wall/index.d.ts",
+      "default": "./dist/wall/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -31,10 +35,11 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "rm -rf dist && tsc -p tsconfig.json && cp -R src/wall/assets dist/wall/assets",
     "prepack": "npm run build",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test 'test/*.test.mjs'"
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm run test:types",
+    "test": "node --test 'test/*.test.mjs'",
+    "test:types": "tsc --noEmit --strict --allowJs --target ES2023 --module NodeNext --moduleResolution NodeNext test/wall-types.test.ts"
   },
   "repository": {
     "type": "git",
