@@ -1192,6 +1192,27 @@ test("an unreadable price during a row-only end retries once without the journal
   assert.deepEqual([end?.state, end?.costUsd, end?.costAtMostUsd, scan.mock.callCount()], ["failed", null, null, 1]);
 });
 
+test("an unreadable attempt history ends the run once without a price or bound", async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  await explicitCapTurn(f, claim).decide();
+  const { PgConnection } = await import("../dist/store/postgres/connection.js");
+  const { Connection } = await import("../dist/store/sqlite/connection.js");
+  const prototype = PG_URL ? PgConnection.prototype : Connection.prototype;
+  const { transaction } = prototype;
+  let scans = 0;
+  t.mock.method(prototype, "transaction", function (work, options) {
+    return transaction.call(this, tx => work({ ...tx, all(sql, ...params) {
+      if (!sql.includes("FROM run_attempts ")) return tx.all(sql, ...params);
+      scans++;
+      return tx.all("SELECT missing_column FROM run_attempts");
+    } }), options);
+  });
+  await assert.doesNotReject(f.store.runs.update(claim, { state: "failed", costUsd: 0.25, costUpperBound: true }));
+  const end = await f.store.runs.get("run");
+  assert.deepEqual([end.state, end.epoch, end.costUsd, end.costAtMostUsd, scans], ["failed", claim.epoch + 1, null, null, 1]);
+});
+
 test("a busy pricing read keeps the claim running for a priced retry", async t => {
   const { StoreBusy } = await import("../dist/store/store.js");
   const f = await fixture(t, { gateway: { cost: 0.01 } });
