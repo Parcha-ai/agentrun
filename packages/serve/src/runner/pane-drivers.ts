@@ -26,6 +26,7 @@ import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 const MARK = "agentrun.pane";
 export { PANE_STATE, ROLLOUT };
@@ -87,6 +88,9 @@ export type PaneCommon = {
   /** A request of the CLI's the session's model proxy refused before it was sent (PtyPaneCommon.refused). */
   readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly effort?: string;
+  /** Whether the CLI may start sub-agents of its own, and how many (subagents-setting.ts resolveSubagents). Absent: none,
+   *  as before the setting. */
+  readonly subagents?: SubagentPolicy;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's one activity clock, shared with the loop's own uses (its model requests). */

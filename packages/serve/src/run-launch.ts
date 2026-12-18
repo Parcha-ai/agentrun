@@ -3,6 +3,7 @@ import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
+import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -97,6 +98,13 @@ export interface RunLaunch {
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
   readonly github?: "operator";
+  /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
+   *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
+   *  server's. */
+  readonly subagents?: SubagentsSetting;
+  /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
+   *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
+  readonly subagentsDefault?: SubagentsSetting;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -357,6 +365,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
+    ...(launch.subagents ? { subagents: launch.subagents } : {}),
+    ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -484,6 +494,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
+    ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
+    ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),

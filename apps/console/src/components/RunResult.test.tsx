@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { RunResult } from "@/components/RunResult";
-import type { Run } from "@/lib/v2";
+import { RunResult, rootAnswer } from "@/components/RunResult";
+import type { Run, TimelineRow } from "@/lib/v2";
 
 describe("RunResult", () => {
   it("reads a workflow output's written report as Markdown and keeps the rest as JSON", () => {
@@ -11,6 +11,22 @@ describe("RunResult", () => {
     expect(html).toContain("<h1");
     expect(html).toContain("The rest of the output");
     expect(html).toContain("&quot;tally&quot;");
+  });
+  it("reads the root's answer from the rows, never a sub-agent's that came after it", () => {
+    const run = { kind: "agentic", status: "running", result: null } as unknown as Run;
+    const rows = [
+      { kind: "final_answer", text: "The run answered first." },
+      { kind: "final_answer", text: "A helper's answer.", parent_tool_use_id: "call_1" },
+    ] as unknown as TimelineRow[];
+    const html = renderToStaticMarkup(<RunResult run={run} rows={rows} />);
+    expect(html).toContain("The run answered first.");
+    expect(html).not.toContain("A helper");
+  });
+  it("has no answer when only a helper answered: the helper's is not the root's", () => {
+    const run = { kind: "agentic", status: "completed", result: { final_answer: null } } as unknown as Run;
+    const rows = [{ kind: "final_answer", text: "A helper's answer.", parent_tool_use_id: "call_1" }] as unknown as TimelineRow[];
+    expect(rootAnswer(run, rows)).toBeNull();
+    expect(renderToStaticMarkup(<RunResult run={run} rows={rows} />)).not.toContain("A helper");
   });
 });
 

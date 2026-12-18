@@ -35,11 +35,26 @@ import { claudeProjectFolder } from "./pane-drivers.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
 import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 /** Claude Code's built-in tools a pane offers: the ones that read and run nothing on the runner. Bash's commands run in
  *  the sandbox (its shell prefix); the rest run no tool of their own. Its file, search, web, notebook and skill tools are
  *  off: the pane MCP server's stand in for them. */
 export const CLAUDE_PANE_BUILTINS = ["Bash", "Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop"] as const;
+
+/** The built-ins a pane offers under its sub-agents setting: CLAUDE_PANE_BUILTINS, without `Agent` when the setting turns
+ *  sub-agents off. No setting: all of them, as before it. */
+export function claudePaneBuiltins(subagents?: SubagentPolicy): readonly string[] {
+  return subagents && !subagents.enabled ? CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent") : CLAUDE_PANE_BUILTINS;
+}
+
+/** The pinned CLI's (2.1.286) own bounds on its sub-agents, from the setting: how deep they nest
+ *  (CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH, the CLI's default 3; at the bound an Agent call is refused with "Subagent nesting
+ *  limit reached") and how many run at once (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, its default 20; past it, "Concurrent
+ *  subagent limit reached"). None when they are off (no Agent to call) or there is no setting. */
+export function claudeSubagentEnv(subagents?: SubagentPolicy): Record<string, string> {
+  return subagents?.enabled ? { CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: String(subagents.maxDepth), CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(subagents.maxThreads) } : {};
+}
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
@@ -119,6 +134,9 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
   readonly path?: string;
   /** The pinned CLI (the driver's prepare: harness-install.ts claudeCliOf, checked). */
   readonly binary: string;
+  /** Whether Claude Code may start sub-agents (its Agent tool), and how many (pane-drivers.ts PaneCommon.subagents). Absent:
+   *  Agent offered with the CLI's own bounds, as before the setting. */
+  readonly subagents?: SubagentPolicy;
   /** For tests: the policy (else claude-agent's with the pane's tools). */
   readonly policy?: ProviderPolicy;
 };
@@ -142,9 +160,9 @@ export async function claudePanePolicy(route: Pick<ClaudeAttachOptions["route"],
 
 /** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each
  *  MCP server it is given, by Claude Code's names for them. */
-export function claudeOffered(sandboxTools: readonly string[], sandboxName: string, mcp: ClaudeMcp | undefined): string[] {
+export function claudeOffered(sandboxTools: readonly string[], sandboxName: string, mcp: ClaudeMcp | undefined, builtins: readonly string[] = CLAUDE_PANE_BUILTINS): string[] {
   return [
-    ...CLAUDE_PANE_BUILTINS,
+    ...builtins,
     ...sandboxTools.map((tool) => claudeMcpToolName(sandboxName, tool)),
     ...claudeMcpServers(mcp).flatMap((server) => server.tools.map((tool) => claudeMcpToolName(server.name, tool))),
   ];
@@ -291,7 +309,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
     ...(link ? { command: (command: string) => `${link}${command}` } : {}),
     policy: async (sandboxTools) => {
       if (opts.policy) return opts.policy;
-      return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp));
+      return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp, claudePaneBuiltins(opts.subagents)));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
       await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)], opts.route.model);
@@ -320,6 +338,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ANTHROPIC_DEFAULT_SONNET_MODEL: opts.route.model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: opts.route.model,
         CLAUDE_CODE_SUBAGENT_MODEL: opts.route.model,
+        ...claudeSubagentEnv(opts.subagents),
         CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.outputTokens ?? CLAUDE_PANE_OUTPUT_TOKENS),
         CLAUDE_CODE_SHELL_PREFIX: prefix,
         CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
@@ -344,7 +363,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       const base = [
         "--setting-sources", "user",
         "--strict-mcp-config", "--mcp-config", mcpConfig,
-        "--tools", CLAUDE_PANE_BUILTINS.join(","),
+        "--tools", claudePaneBuiltins(opts.subagents).join(","),
         "--permission-mode", "acceptEdits",
         "--model", opts.route.model,
         ...(opts.effort ? ["--effort", opts.effort] : []),

@@ -309,3 +309,36 @@ function assertNotFailure(line, shape) {
   assert.equal("agentrun.error" in attributes, false);
   assert.doesNotMatch(severityText, /error|fatal/i);
 }
+
+for (const transient of [true, false]) test(`a cached fetch retries a Jev ceiling refusal only for a live reservation (transient=${transient})`, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { bindJev } = await import("../dist/jev-operator.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: ["web_fetch"] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" });
+  const reserve = jevAllowance(store, await store.claim("run", "runner"), {}, () => {});
+  const settle = await reserve(0.5);
+  if (!transient) await settle(0.5);
+  let attempts = 0, sent = 0;
+  const web = webOf(bindJev(run({ AGENTRUN_PAGE_GUARD: "gate" }), {
+    route: "run_gateway", async guard() {
+      attempts++;
+      const done = await reserve(0.001);
+      sent++;
+      await done(0.001);
+      return { wall: null, injection: 0, cost: { usd: 0.001, basis: "reported" } };
+    },
+  }));
+  const options = (await import("./fixtures/fake-network.mjs")).network();
+  const first = await web.fetch(url, options);
+  assert.equal(first.answer.withheld, true);
+  assert.equal(!!first.answer.retryable, transient);
+  assert.equal(sent, 0);
+  if (transient) await settle(0.01);
+  const next = await web.fetch(url, options);
+  assert.equal(next.receipt.cache, "hit");
+  assert.equal(next.answer.ok, transient);
+  assert.equal(attempts, transient ? 2 : 1);
+  assert.equal(sent, transient ? 1 : 0);
+});
