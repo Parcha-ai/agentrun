@@ -267,10 +267,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
 
   // Keep a reclaimed decision open until its own admission proves the
   // operator paid. The answer can arrive after this claim loaded the ledger.
+  const readJev = async () => {
+    try { return await store.settings.get(jevAllowanceKey(claim.runId)) as JevAllowanceRow | undefined; }
+    catch { return undefined; } // No evidence: keep the entire hold.
+  };
   const replayJev = async (at: Row): Promise<Row> => {
     const prior = Object.entries(at.open).filter(([, step]) => step.jevEpoch !== undefined && step.jevEpoch < claim.epoch);
     if (!prior.length) return at;
-    const evidence = await store.settings.get(jevAllowanceKey(claim.runId)) as JevAllowanceRow | undefined;
+    const evidence = await readJev();
     let open: Record<string, Open> | undefined;
     for (const [id, step] of prior) {
       if (evidence?.late?.[id]?.epoch !== step.jevEpoch) continue;
@@ -335,12 +339,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const open: Record<string, Open> = {};
     const prior = Object.entries(was?.open ?? {});
     const jev = prior.some(([, step]) => step.jevEpoch !== undefined)
-      ? await store.settings.get(jevAllowanceKey(claim.runId)) as JevAllowanceRow | undefined : undefined;
+      ? await readJev() : undefined;
     for (const [id, step] of prior) {
       // Once an ordinary decision has answered, a lost ledger write still
       // settles at its hold. Only an outstanding or frozen id can be released.
       const tracked = step.jevEpoch !== undefined &&
-        (jev?.pending?.[id]?.epoch === step.jevEpoch || jev?.late?.[id]?.epoch === step.jevEpoch);
+        (!jev || jev.pending?.[id]?.epoch === step.jevEpoch || jev.late?.[id]?.epoch === step.jevEpoch);
       if (step.admittedUsd !== undefined || tracked) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
@@ -743,14 +747,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     async spentUsd() {
       await queue;
       await writes;
-      return inTurn(async () => {
-        const at = row ? await replayJev(row) : await load();
-        if (at !== row) {
-          await persist(at);
-          row = at;
-        }
-        return spentOf(at) / 1e6;
-      });
+      // Project late releases only. Admission replays them under the claim fence.
+      const at = row ? await replayJev(row) : await load();
+      return spentOf(at) / 1e6;
     },
     async flush(boundMs) {
       if (pending === 0) return true;

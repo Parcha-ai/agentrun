@@ -1051,32 +1051,45 @@ for (const loaded of [false, true]) test(`the successor releases only the frozen
   const journal = f.store.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
   const first = explicitCapTurn(f, claim);
-  await first.ledger.over(undefined).admit(toolStep("other", 0.1));
+  const neighbour = await jevAllowance(f.store, claim, f.env, () => {})(0.001, true);
+  await first.ledger.over(undefined).admit({ ...toolStep(neighbour.id, 0.001), chargedBy: "typesafe", tag: "operator_jev" });
+  await first.ledger.over(undefined).admit(toolStep("other", 0.099));
   const answer = first.decide();
   await Promise.race([sent.promise, answer]);
-  let successor;
+  let successor, settings;
   try {
     await appendJobEnd(journal);
     server.clock.now = claim.until + 1;
     const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
     const next = await store.claim("run", "next");
     successor = runnerLedger(store, next, 1);
+    settings = store.settings;
     if (loaded) {
       assert.ok(await successor.spentUsd() > 0.1);
-      assert.equal((await f.ledger()).settled, 100_000);
+      assert.equal((await f.ledger()).settled, 99_000);
     }
   } finally {
     f.gw.release();
     await answer;
   }
-  assert.equal((await f.operator()).spent, 10_000);
+  assert.equal((await f.operator()).spent, 11_000);
   const [id] = Object.keys((await f.operator()).late);
-  if (!loaded) assert.equal(await successor.spentUsd(), 0.1);
+  const prior = await f.ledger();
+  if (loaded) {
+    const unread = t.mock.method(settings, "get", async () => { throw new Error("unread"); });
+    try { assert.equal(await successor.spentUsd(), (100_000 + hold) / 1e6); }
+    finally { unread.mock.restore(); }
+  }
+  assert.equal(await successor.spentUsd(), 0.1);
+  if (loaded) {
+    assert.ok(prior.open[id]);
+    assert.deepEqual(await f.ledger(), prior, "the read leaves durable reconciliation to admission");
+  }
   await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding/);
   const paid = successor.over(undefined);
   await paid.admit(toolStep("fits", 0.9));
   assert.equal(await successor.spentUsd(), 1);
-  assert.deepEqual(Object.keys((await f.ledger()).open), ["fits"]);
+  assert.deepEqual(Object.keys((await f.ledger()).open).sort(), [neighbour.id, "fits"].sort());
   await assert.rejects(paid.admit(toolStep("extra", 0.001)), /spend_cap_reached/);
 });
 
