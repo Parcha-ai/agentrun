@@ -4041,7 +4041,7 @@ for (const method of ["command/exec", "thread/shellCommand"]) {
   });
 }
 
-for (const outcome of ["unavailable", "recovered", "near deadline"]) {
+for (const outcome of ["unavailable", "unreadable", "recovered", "near deadline"]) {
   test(`a default pane retries a failed mask read without granting the connection: ${outcome}`, { timeout: 30_000 }, async (t) => {
     const { piDriver } = await import("../dist/runner/pane-drivers.js");
     const { lineMask } = await import("../dist/onepassword/screen-mask.js");
@@ -4054,6 +4054,7 @@ for (const outcome of ["unavailable", "recovered", "near deadline"]) {
       store.sealedKeys.get = async (name) => {
         if (name !== key) return get(name);
         if (++reads === 1) {
+          if (outcome === "unreadable") return sealColumn(Buffer.alloc(32, 8), sealedAt.sealedKey(key), value);
           entered = performance.now();
           if (outcome === "near deadline") await new Promise((resolve) => setTimeout(resolve, 9_900));
         } else if (outcome === "near deadline") await end.promise;
@@ -4072,12 +4073,12 @@ for (const outcome of ["unavailable", "recovered", "near deadline"]) {
         assert.ok(started - entered >= 9_990 && started - entered < 10_500);
         assert.ok(logged.some((line) => line.includes("some masks were still loading")) || (reads === 1 && logged.includes(warning)));
       } else {
-        assert.deepEqual(logged.filter((line) => line.includes("not read to cut")), outcome === "unavailable" ? [warning] : []);
+        assert.deepEqual(logged.filter((line) => line.includes("not read to cut")), outcome === "recovered" ? [] : [warning]);
         if (outcome === "recovered") {
           assert.equal(lineMask(secrets.shown)(value), "*".repeat(value.length));
           assert.equal(redact(value), "[redacted]");
         }
-        assert.equal(reads, 2);
+        assert.equal(reads, outcome === "unreadable" ? 1 : 2);
       }
     } finally { end.resolve(); }
   });

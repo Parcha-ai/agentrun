@@ -13,7 +13,7 @@
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "../redact/secrets.js";
-import { getSealedKey, openSealed } from "../server-keys.js";
+import { openSealed } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
 import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
@@ -104,13 +104,16 @@ export class VaultLease {
    *  vault client or making named grants wait behind this lookup. */
   async maskPaneToken(mask: (value: string) => void, deadline: number): Promise<void> {
     if (this.dropped) return;
-    const { env, store, sealKey } = this.deps;
-    const token = env[TOKEN_ENV] || (sealKey && await getSealedKey(store, sealKey, TOKEN_ENV).catch(async (error: unknown) => {
+    const { env: { [TOKEN_ENV]: own }, store, sealKey } = this.deps;
+    const row = own || !sealKey ? undefined : await store.sealedKeys.get(TOKEN_ENV).catch(async (error: unknown) => {
       // Retry one failed read within the pane's original startup budget.
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (this.dropped || performance.now() >= deadline) throw error;
-      return getSealedKey(store, sealKey, TOKEN_ENV);
-    }));
+      return store.sealedKeys.get(TOKEN_ENV);
+    });
+    const opened = row && sealKey ? openSealed(sealKey, TOKEN_ENV, row, undefined) : undefined;
+    if (opened && "unreadable" in opened) throw new Error(opened.unreadable);
+    const token = own || opened?.value;
     if (!this.dropped && token && maskableToken(token)) mask(token);
   }
 
@@ -129,9 +132,7 @@ export class VaultLease {
     }
     if (this.dropped) return ended;
     if (!connection || this.connection !== connection) return { refused: NOT_CONNECTED };
-    if (!maskableToken(connection.token)) {
-      return { refused: "the 1Password connection is not a maskable service account token" };
-    }
+    if (!maskableToken(connection.token)) return { refused: "the 1Password connection is not a maskable service account token" };
     return { value: connection.token };
   }
 

@@ -102,6 +102,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   };
   const given = new Set<string>();
   const held = new Set<string>();
+  let primed = false; // Once startup masks the connection, a named read masks the account it used.
   const { tokenInBox } = deps;
   const maskConnection = (value: string) => {
     if (!held.has(value)) deps.carry([value]);
@@ -119,6 +120,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     ...(tokenInBox ? { tokenInBox } : {}),
     shown: () => [...new Set([...given, ...held])],
     async prime(deadline = Infinity) {
+      primed = true;
       const heldNames: string[] = [];
       const unread: string[] = [];
       const primeNamed = async () => {
@@ -166,16 +168,14 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       // Generations are local to a lease. Keep the same one across the retry.
       const lease = retry?.lease ?? deps.lease();
       const generation = retry?.generation ?? lease.connectionGeneration;
-      const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease, carry: deps.carry, to: PANE_TO });
+      const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease, carry: deps.carry, to: PANE_TO, maskConnection: primed ? maskConnection : undefined });
       const audit = [...got.audit];
       // A lookup can finish after its deadline before the timer's callback gets a turn.
       const stopped = () => signal?.aborted || (deadline !== undefined && performance.now() >= deadline);
       // A discarded read has no named values to pair with a token. It shares the one retry allowed
       // when rotation is first observed by the token lookup below.
       const canRetry = () => !retry && lease.directlyReplaces(generation);
-      if (got.replaced && !stopped() && canRetry()) {
-        return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
-      }
+      if (got.replaced && !stopped() && canRetry()) return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
       if (tokenInBox && !Object.keys(got.refused).length && !stopped()) {
         let token = await connection(lease);
         // Rotation purges the lease, but the named values above may still belong to the previous account.
@@ -197,9 +197,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       // A command that needs the connection gets all requested keys and the token together, or none of them.
       const late = stopped();
       const refused = Object.entries(got.refused);
-      const reason = late ? LATE
-        : refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
-        : undefined;
+      const reason = late ? LATE : refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused" : undefined;
       // Only a delivered grant can suppress a later grant of the same name.
       if (late || refused.length) record(audit, reason);
       if (late) return { refused: `1Password answered after the command was refused: ${audit.map((line) => line.name).join(", ")} given to no command` };

@@ -176,15 +176,19 @@ test("a default pane uses masks from named reads during a slow token lookup and 
   }
 });
 
-test("the connection stays out of default pane commands, including those that request a named key", async (t) => {
-  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
+test("default pane commands keep the connection out of env and mask it after rotation on a named read", async (t) => {
+  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS, [], { lease: () => lease });
+  const next = onePasswordFixture(await scratch(t));
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+  const lease = new VaultLease({ env, maker: (token) => fakeMaker(token === fx.token ? fx.path : next.path)(token) });
   const { sh } = await bridged(t, secrets);
   assert.ok(!carried.includes(fx.token) && !secrets.shown().includes(fx.token));
   await secrets.prime();
+  env.OP_SERVICE_ACCOUNT_TOKEN = next.token;
   for (const prefix of ["", "agentrun-secret exec --keys GH_TOKEN -- "]) {
     assert.deepEqual(await sh(prefix + "printenv OP_SERVICE_ACCOUNT_TOKEN"), { code: 1, out: "" });
   }
-  assert.ok(carried.includes(fx.token) && secrets.shown().includes(fx.token));
+  for (const value of [fx.token, next.token]) assert.ok(carried.includes(value) && secrets.shown().includes(value));
   assert.deepEqual(audit.map((line) => line.name), ["GH_TOKEN"]);
 });
 
