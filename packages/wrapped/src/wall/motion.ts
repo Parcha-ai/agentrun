@@ -211,7 +211,7 @@ export function createWrappedCardPlayer(
   let entryRevealPx = 0;
   let entryTypeAlpha = 0;
   let exitDarkPx = 0;
-  const reducedMotion = settings.reducedMotion ?? prefersReducedMotion();
+  const reducedMotion = settings.reducedMotion === true || prefersReducedMotion();
 
   canvas.width = size.width;
   canvas.height = size.height;
