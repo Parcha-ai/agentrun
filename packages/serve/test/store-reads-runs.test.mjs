@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { viewOverStore } from "../dist/store-view.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
@@ -87,13 +88,14 @@ test("readRun reads one run with its agent's name, or undefined for an unknown r
   assert.equal(await readRun(store, "nope", context), undefined);
 });
 
+const answer = (id, total) => ({ type: "entry", value: { id, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [], usage: { cost: { total } }, timestamp: 0 }] } });
+
 test("a run not ended shows the spend booked so far from its journal, not its cost_usd column", async (t) => {
   const { store } = await storeOn(t);
   await agents(store);
   await store.runs.create({ id: "working", agentId: "agent-1", revisionId: "rev-1" });
   const claim = await store.claim("working", "runner-a", { leaseMs: 60_000 });
   const journal = store.journal(claim);
-  const answer = (id, total) => ({ type: "entry", value: { id, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [], usage: { cost: { total } }, timestamp: 0 }] } });
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, answer(await journal.mintId(), 0.4), answer(await journal.mintId(), 0.1)], context);
   // The run is claimed (state running), its cost_usd column still null: its cost is the booked spend of its two requests.
   assert.equal((await readRun(store, "working", context)).costUsd, 0.5);
@@ -103,18 +105,26 @@ test("a run not ended shows the spend booked so far from its journal, not its co
   assert.equal((await readRun(store, "working", context)).costUsd, 0.5);
 });
 
-async function stoppedBooking(t, { stored, last = 0.125, state = "stopped" }) {
+async function stoppedBooking(t, { stored, last = 0.125, unpricedTool = false, state = "stopped" }) {
   const { store } = await storeOn(t);
   await agents(store);
   await store.runs.create({ id: "follow", agentId: "agent-1", revisionId: "rev-1" });
   const claim = await store.claim("follow", "runner", { leaseMs: 60_000 });
   const journal = store.journal(claim);
-  const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
+  const entry = async (kind, data, conversationId = 1) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
   // The model booking landed before the failed loop could write its answer.
   const writes = [{ type: "conversation", value: { id: 1 } }];
   for (const [turn, usd] of [[1, 0.25], [2, last]]) {
     writes.push(await entry("runner.request", { turn, model: "example", heldUsd: 0.5 }));
     writes.push(await entry("runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }));
+    if (unpricedTool && turn === 1) writes.push(answer(await journal.mintId(), usd));
+  }
+  if (unpricedTool) {
+    const tools = await journal.mintId();
+    writes.push({ type: "conversation", value: { id: tools } });
+    writes.push(await entry("agentrun.session.key", { key: TOOL_SESSION, conversation: tools }));
+    writes.push(await entry("runner.request", { turn: 1, model: "paid:lookup", heldUsd: 0.5 }, tools));
+    writes.push(await entry("runner.turn", { turn: 1, usd: null, bookedUsd: null, rule: "answered" }, tools));
   }
   await commitWrites(journal, writes, context);
   if (state !== "running") await store.runs.update(claim, { state, outcome: state === "stopped" ? "stopped" : null, endedAt: T0, costUsd: stored });
@@ -144,6 +154,14 @@ test("an unpriced booking at a person's stop keeps the known subtotal in usage",
   const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored: 0.25, last: null });
   assert.deepEqual([listed.costUsd ?? null, read.costUsd ?? null, total, unpriced], [null, null, 0.25, 1]);
   assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 0.25, 1]);
+});
+
+test("an unpriced tool keeps the stopped turn's model bookings in usage even when its last answer is missing", async t => {
+  const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored: 0.25, unpricedTool: true });
+  assert.deepEqual([listed.costUsd ?? null, read.costUsd ?? null], [null, null]);
+  assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 0.375, 1]);
+  assert.equal(unpriced, 1);
+  assert.equal(total, 0.375);
 });
 
 test("a working run still reads answer spend and a failed run keeps its end cost", async t => {
