@@ -4,8 +4,10 @@ export type Meter = "tokens" | "tools" | "compute" | "browser";
 export type Rate = (provider: string | undefined, meter?: Meter) => number;
 
 export class UsageCutUnavailable extends Error {
-  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown") {
-    super("The run has no usable usage cut at this revision.");
+  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown" | "turn_rates_unavailable") {
+    super(reason === "turn_rates_unavailable"
+      ? "This run was started without valid turn rates, so it can't run under a turn budget. Start a new run to continue."
+      : "The run has no usable usage cut at this revision.");
     this.name = "UsageCutUnavailable";
   }
 }
@@ -21,7 +23,7 @@ export function turnRatesOf(value: unknown): TurnRates | undefined {
 
 export function turnRate(value: unknown, runId: string, reserving = false): Rate {
   const card = turnRatesOf(value);
-  if (!card) throw new UsageCutUnavailable(runId);
+  if (!card) throw new UsageCutUnavailable(runId, "turn_rates_unavailable");
   const highest = Object.values(card).reduce((a, b) => Math.max(a, b));
   const fallback = card["*"] ?? highest;
   return (provider, meter) => {
