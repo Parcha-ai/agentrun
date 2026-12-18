@@ -119,3 +119,29 @@ test("a person's take-over refused at the cap never pauses the run: the agent go
   assert.match(answered[0] ?? "", /could cost up to \$0\.03/, `the take-over was refused in the cap's words: ${JSON.stringify(answered)}`);
   assert.equal(row.state, "ended", `a take-over's refusal pauses nothing: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
 });
+
+test("only the host's compile request can reserve learning room, and its authority expires", async t => {
+  const script = [{ say: "done" }, { say: "compiled" }, { say: "look back" }];
+  const specOf = sent => piAdapterSpec({ script, tools: {}, hooks: quiet },
+    { fetch: scriptedOrigin(script, sent), price: () => 0.1 });
+  const observed = [], checks = [];
+  const runCap = { capUsd: () => 0.1, modelOf: () => ({ ...FREE, price: { input: 1, output: 1 } }),
+    turnBudget: async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0,
+      reserve: async (_, compiling) => {
+        observed.push(compiling?.() ?? false);
+        if (compiling) checks.push(compiling);
+        return { id: String(observed.length), settle: async () => {} };
+      } }) };
+  const answers = [];
+  const endOfRun = async input => {
+    for (const step of ["compile-1", undefined]) {
+      answers.push(await input.ask("Reflect", { origin: "reflect", step, deadlineMs: 10_000 }));
+    }
+  };
+  const { sent } = await capRun(t, { script, specOf, runCap, endOfRun });
+  assert.deepEqual(observed, [false, true]);
+  assert.equal(checks[0](), false);
+  assert.equal(sent.length, 2);
+  assert.equal(answers[0].ended, true);
+  assert.equal(answers[1].failed.code, "refused");
+});
