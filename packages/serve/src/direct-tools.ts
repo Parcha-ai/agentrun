@@ -47,7 +47,7 @@ export async function recoverDirectCuts(tools: Direct, paid: PaidBooking | undef
 }
 
 export async function flushDirect(tools: Direct) {
-  if (tools) await flushToolOutcomes(tools.journal, tools.host, tools.key, AbortSignal.timeout(5000), tools.log);
+  if (tools) await flushToolOutcomes(tools.journal, tools.host, tools.key, AbortSignal.timeout(5000), tools.log, "web");
 }
 
 export const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");

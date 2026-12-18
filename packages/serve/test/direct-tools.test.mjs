@@ -851,27 +851,28 @@ for (const outage of ["dispatch", "release", "restart"]) test("a web receipt sur
   assert.equal(sends, 1);
 });
 
-for (const capUsd of [0.06, 0.07]) test("a web overrun keeps the child price and checks a cap of " + capUsd + " immediately", async t => {
+for (const [capUsd, rate] of [[0.06, 1], [0.07, 1], [0.12, 2], [0.14, 2]]) test("a web overrun keeps the child price and checks a cap of " + capUsd + " immediately", async t => {
   const { capRun, rootEntries, specCap, quiet } = await import("./adapter-pi-cap-support.mjs");
   const { piAdapterSpec, scriptedOrigin, closeOpenSessions } = await import("./conformance-pi-adapter.mjs");
   t.after(closeOpenSessions);
-  const { direct, events } = await fixture(t);
+  const { direct, events, store } = await fixture(t);
+  direct.runner = runnerLedger(store, claim, undefined, undefined, () => rate);
   let sends = 0;
   const search = pricedSearch(direct, () => sends++);
   const pay = { name: "pay", replaySafe: false, run: async () => { await search(); return "done"; } };
   const script = [{ call: "pay" }, { say: "finished" }];
   const model = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 0, output: 0 }, outputCeiling: 8192 };
-  const run = await capRun(t, { script, cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => model },
+  const run = await capRun(t, { script, cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => model, rateOf: () => rate },
     specOf: sent => piAdapterSpec({ script, tools: { pay }, hooks: quiet }, { fetch: scriptedOrigin(script, sent) }) });
   assert.equal(sends, 1);
   assert.deepEqual(events.map(e => e.actual_provider_micros), [70000]);
-  assert.equal(await direct.runner.spentUsd(), 0.07);
+  assert.equal(await direct.runner.spentUsd(), 0.07 * rate);
   const { journalRecords } = await import("../dist/runner/journal-reader.js");
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { entries } = await journalRecords(run.server.readJournal("run-1"), BACKGROUND_CONTEXT);
   const paid = entries.find(e => e.kind === "runner.request" && e.data.paid);
   assert.deepEqual(entries.filter(e => e.kind === "runner.turn" && e.conversationId === paid.conversationId).map(e => e.data.usd), [0.05]);
   const [end] = await rootEntries(run.server, "agentrun.end");
-  assert.equal(end.state, capUsd < 0.07 ? "failed" : "ended");
-  assert.equal(run.sent.length, capUsd < 0.07 ? 1 : 2);
+  assert.equal(end.state, capUsd < 0.07 * rate ? "failed" : "ended");
+  assert.equal(run.sent.length, capUsd < 0.07 * rate ? 1 : 2);
 });

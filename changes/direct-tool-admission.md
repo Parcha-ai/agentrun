@@ -7,3 +7,5 @@ On runs with tool admission enabled, paid web calls require host coverage before
 Keyless searches and reads spend the same one-use approval as other web calls. A paused Parallel search or extract can resume with a new provider session when the approved request is unchanged.
 
 Protected web fetches count toward the same per-host limits as other reads by the run and by its workspace or fetch group.
+
+A server with a trusted web outcome sink retries pending receipts after the run ends and across restarts. A provider overrun checks the cap immediately while keeping the original web price on the run.

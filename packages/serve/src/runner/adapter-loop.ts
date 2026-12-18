@@ -1759,7 +1759,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // toward admissions. Its hold, kept from its admission until it settles, tells an overrun (a host tool call's paid
         // steps, bookedIn below). An admit its ref had booked already opens no step and is never settled, so it keeps
         // nothing.
-        const holds = new Map<string, number>();
+        const holds = new Map<string, { usd: number; provider?: string }>();
+        let webExcess = 0;
         let overran = false;
         const paidUnder: PaidBooking = {
           rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
@@ -1773,14 +1774,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
           admit: async (request) => {
             const admitted = await paid.admit({ ...request, under: spec.session.key });
-            if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, request.holdUsd);
+            if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, { usd: request.holdUsd, provider: request.chargedBy });
             return admitted;
           },
           settle: async (id, usd, options) => {
             const held = holds.get(id);
             holds.delete(id);
             const settled = await paid.settle(id, usd, options);
-            if (typeof usd === "number" && held !== undefined && Math.round(usd * 1e6) > Math.round(held * 1e6)) overran = true;
+            if (typeof usd === "number" && held) {
+              if (Math.round(usd * 1e6) > Math.round(held.usd * 1e6)) overran = true;
+              if (options?.webRatedMicros !== undefined && !absorbedBy(held.provider)) {
+                // capSessions already counts the local web charge at its rate.
+                // Keep only the excess for this and subsequent settled checks.
+                webExcess += Math.max(0, options.webRatedMicros - Math.round(capHoldOf(usd, held.provider) * 1e6));
+                if (webExcess > 0) overran = true;
+              }
+            }
             const over = overran ? await overCap({ settled: true }) : undefined;
             if (over) await stopRunWith(ledger.pause)(over);
             return settled;
@@ -1821,7 +1830,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (settled) {
             const own = sessionSpendOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed)).chargedUsd;
-            return own === null ? undefined : endPast(others + own, cap);
+            return own === null ? undefined : endPast(others + own + webExcess / 1e6, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).

@@ -100,7 +100,7 @@ export type PaidBooking = {
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
   admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
-  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
+  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly webRatedMicros?: number; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
 /** The provider can charge above its admission hold. Keep that excess on the
  *  original booking, including when a later poll settles the step. */
@@ -401,7 +401,11 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
         if (!Number.isSafeInteger(correctedRatedMicros) || correctedRatedMicros < 0) throw new Error("invalid rated correction");
         rated.set(id, correctedRatedMicros);
       }
-      await paid.settle(id, actualMicros / 1e6, { trackOverage: true });
+      // The web price is the child's charge. Its cap also sees any higher
+      // rated provider cost without changing the price in the journal.
+      const web = "carrier" in c && c.carrier === "web";
+      await paid.settle(id, actualMicros / 1e6, { trackOverage: true,
+        ...(web && correctedRatedMicros !== undefined && { webRatedMicros: correctedRatedMicros }) });
       open.delete(call);
     },
   };
