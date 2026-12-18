@@ -145,3 +145,46 @@ test("a server whose absorbed set empties between samples: the runner's prefix c
   assert.equal(over.figures.spentUsd, 403, "every line once: the server's $403, none of the runner's own on top");
   assert.equal(await refusal(paid.admit(step("billed-3", 1.5, "parallel"))), undefined, "$1.50 fits beside $403");
 });
+
+// A step refused for room while flights hold it is judged again as if they had settled (run-cap.ts roomOf). Under a cap
+// the cap's view reads the server's billable held figure, so a settling billable flight frees room in it as in the guard's.
+async function besideFlight(capUsd, server, flightBy = "parallel") {
+  const sessions = memorySessionStore();
+  let turn = reading({}, {});
+  const judged = Promise.withResolvers();
+  let reads = 0;
+  const run = runCap({ sessions, capUsd: () => capUsd, modelOf: (id) => (id === MODEL.id ? MODEL : undefined), absorbs: (provider) => provider === "openai",
+    turnBudget: async () => { if (++reads === 2) judged.resolve(); return turn; } });
+  const tools = await run.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit(step("first", 3, flightBy));
+  const request = (await sessions.read(TOOL_SESSION)).find((record) => record.kind === "runner.request");
+  turn = { ...server, heldByFlight: { [JSON.stringify([TOOL_SESSION, request.data.turn])]: 3 } };
+  let answer;
+  const second = tools.admit(step("billable-2", 3, "parallel")).then(() => { answer = "admitted"; }, (error) => { answer = error; });
+  await judged.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  return { tools, second, answer: () => answer, settle: (next) => { turn = next; return tools.settle("first", 0); } };
+}
+
+test("under a cap, a billable request beside a billable flight that would fit once it settles waits for it", async () => {
+  const flight = await besideFlight(5, reading({ heldUsd: 3 }, { heldUsd: 3 }));
+  assert.equal(flight.answer(), undefined, `a $3 request beside a $3 billable flight under a $5 cap is answered before the flight settles: ${flight.answer()}`);
+  await flight.settle(reading({}, {}));
+  await flight.second;
+  assert.equal(flight.answer(), "admitted", `once the flight settles, $3 fits the $5 cap: ${flight.answer()}`);
+});
+
+test("under a cap, two billable steps that exceed it even once the flight settles are refused, never kept waiting", async () => {
+  const flight = await besideFlight(5, reading({ spentUsd: 2.5, heldUsd: 3 }, { spentUsd: 2.5, heldUsd: 3 }));
+  await flight.second;
+  assert.ok(flight.answer() instanceof CapRefused, `$3 beside $2.50 spent and a $3 flight passes the $5 cap: ${flight.answer()}`);
+});
+
+test("under a cap, a flight the server absorbs frees no cap room when it settles: a billable hold beside it still refuses", async () => {
+  // The server holds openai's $3 flight in its gross figure only, beside $3 billable another process holds.
+  const flight = await besideFlight(5, reading({ heldUsd: 6 }, { heldUsd: 3 }), "openai");
+  await Promise.race([flight.second, new Promise((resolve) => setTimeout(resolve, 2000))]);
+  const answer = flight.answer();
+  await flight.settle(reading({ heldUsd: 3 }, { heldUsd: 3 }));
+  assert.ok(answer instanceof CapRefused, `$3 beside $3 held billable passes the $5 cap once openai's flight settles: ${answer ?? "kept waiting"}`);
+});

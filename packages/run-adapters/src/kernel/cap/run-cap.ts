@@ -282,14 +282,20 @@ export function runCap(options: RunCapOptions): RunCap {
     let without = rule;
     if (turn?.heldByFlight) {
       const pending = { ...turn.heldByFlight };
+      // The cap's view holds what the server's set leaves billable (TurnBudget.billable): a flight that set absorbs is
+      // in the guard's held figure alone, so it is released from that one only.
+      const serverAbsorbs = new Set(turn.absorbed ?? []);
       let released = 0;
+      let releasedBillable = 0;
       for (const flight of request.inFlight) {
         const id = flight.usageId;
         if (flight.stays || !id || !Object.hasOwn(pending, id)) continue;
         released += pending[id]!;
+        if (flight.chargedBy === undefined || !serverAbsorbs.has(flight.chargedBy)) releasedBillable += pending[id]!;
         delete pending[id];
       }
-      without = makeRule({ ...turn, heldUsd: Math.max(0, turn.heldUsd - released), heldByFlight: pending });
+      without = makeRule({ ...turn, heldUsd: Math.max(0, turn.heldUsd - released), heldByFlight: pending,
+        ...(turn.billable && { billable: { ...turn.billable, heldUsd: Math.max(0, turn.billable.heldUsd - releasedBillable) } }) });
     }
     const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
