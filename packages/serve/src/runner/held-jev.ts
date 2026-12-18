@@ -26,7 +26,10 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     const id = randomUUID();
     const booking = guard ? undefined : paid;
     const settle = await reserve(holdUsd).catch(error => {
-      if (error.code === "operator_jev_ceiling" && (guard || error.retryable === true)) throw error;
+      if (error.code === "operator_jev_ceiling" && guard) throw error;
+      if (error.code === "operator_jev_ceiling" && error.retryable === true) {
+        throw Object.assign(new DecisionProviderError("operator_jev_ceiling", error.message, { unsent: true }), { retryable: true });
+      }
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
     let actual: number | null = 0;

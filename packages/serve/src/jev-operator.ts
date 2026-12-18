@@ -38,7 +38,11 @@ export function childJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined)
     } catch (error) {
       if (error instanceof Error && error.name === "DecisionProviderError") {
         const failure = error as DecisionProviderError;
-        throw new DecisionProviderError(failure.code, failure.message, failure);
+        const rebuilt = new DecisionProviderError(failure.code, failure.message, failure);
+        if ("retryable" in failure && typeof failure.retryable === "boolean") {
+          Object.assign(rebuilt, { retryable: failure.retryable });
+        }
+        throw rebuilt;
       }
       throw error;
     }
