@@ -120,6 +120,27 @@ function readsOf(db: JournalConnection): Pick<SqliteExecutor, "get" | "all"> {
 /** A run's first id to mint: pi's root conversation is 1. */
 export const JOURNAL_FIRST_ID = 2;
 const FIRST_ID = JOURNAL_FIRST_ID;
+/** pi's root conversation, the one every run's first entry is in. */
+const ROOT_CONVERSATION = 1;
+
+/** The journal of a run no runner ever claimed, written by the store in the transaction that ends it in its runner's
+ *  place (run-transition.ts stopUnclaimed): pi's root conversation and one `agentrun.end` entry holding `end`, at the
+ *  first id and seq a journal takes, and the journal's next id and seq after them, as a runner's first commit leaves them.
+ *  Every reader then reads that end as it reads a runner's (the timeline's "Run cancelled" phase reads `cancelPhase` from
+ *  it). Under the journal's key lock, as a commit takes it. A journal that already holds a row is left as it is: false. */
+export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, runId: string, end: JsonValue): Promise<boolean> {
+  await tx.dialect.lockKey(tx as never, `journal:${runId}`);
+  const held = await tx.get<{ one: number }>(`SELECT 1 AS one FROM ${T.recordIds} WHERE run_id = ? UNION ALL SELECT 1 AS one FROM ${T.metadata} WHERE run_id = ? LIMIT 1`, runId, runId);
+  if (held !== undefined) return false;
+  const seq = 1;
+  const entry = { id: FIRST_ID, conversationId: ROOT_CONVERSATION, kind: "agentrun.end", data: end };
+  await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?), (?, ?, ?)`, runId, ROOT_CONVERSATION, "conversation", runId, FIRST_ID, "entry");
+  await tx.run(`INSERT INTO ${T.conversations} (run_id, id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?, ?)`, runId, ROOT_CONVERSATION, null, null, encodeJson({ id: ROOT_CONVERSATION }));
+  await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, FIRST_ID, ROOT_CONVERSATION, null, seq, encodeJson(entry));
+  await tx.run(`INSERT INTO ${T.metadata} (run_id, next_id, next_seq) VALUES (?, ?, ?)`, runId, String(FIRST_ID + 1), seq + 1);
+  return true;
+}
+
 /** The most ids one statement of a batch's id check reads (#readChecks): far under what SQLite or Postgres binds. */
 const ID_READ_GROUP = 1000;
 
