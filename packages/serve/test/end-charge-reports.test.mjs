@@ -8,6 +8,7 @@ import { drainReportsFor } from "../dist/runner/end-reports.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
+import { RELEASE_MARGIN_MS } from "../dist/runner/loop-contract.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
@@ -49,7 +50,7 @@ async function usage(store, clock, final) {
       const sample = await usageJournalSample(store, runId, clock.now);
       assert.equal(sample.complete, final, "journal completeness on refresh " + i);
       assert.equal(new Set(sample.lines.map(l => l.sourceLineId)).size, sample.lines.length);
-      await cuts.recordSource(sample);
+      assert.notEqual(await cuts.recordSource(sample), "stale");
       const current = await liveUsageOverStore(store, runId, clock.now, true);
       assert.equal(current.final, final, current.missing_sources.join());
     }
@@ -117,17 +118,24 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
     ...deps,
     journal: claim => {
       const journal = store.journal(claim);
+      let ending = false;
       const stage = journal.stage.bind(journal);
       journal.stage = patch => {
-        if (patch.run?.state === "stopped") events.push("stage");
+        if (patch.run?.state === "stopped") {
+          ending = true;
+          events.push("stage");
+        }
         return stage(patch);
       };
       const commit = journal.commit.bind(journal);
-      journal.commit = (batches, ...rest) => {
+      journal.commit = async (batches, ...rest) => {
         if (batches.flat().some(part => part.value?.kind === "runner.charge")) {
           events.push("charge");
           if (order === "write") throw new Error("charge refused");
         }
+        // Match the child host's journalTarget. The final commit moves the epoch,
+        // so the ledger must finish acknowledging the charges before that commit.
+        if (ending) assert.ok(await parent.flush(deps.releaseMarginMs ?? RELEASE_MARGIN_MS));
         return commit(batches, ...rest);
       };
       return journal;
@@ -147,6 +155,9 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
   }
   await store.command(runId, { kind: "stop" });
   await ended.promise;
+  // The finishing time sampler can still advance the usage sequence after
+  // "ended". Join it before publishing the test's own samples.
+  await runner.close();
   const billed = order === "early" || (order === "late" && drainReports);
   assert.equal((await store.runs.get(runId)).state, "stopped");
   if (order === "queued") {
@@ -377,6 +388,8 @@ async function retryEnd(t, live, mode, end = "stop") {
   });
   try {
     await ended.promise;
+    // The retry runner also finishes sampling after announcing the end.
+    await runner.close();
     assert.equal(starts, end === "stop" ? 0 : 1);
     const row = await store.runs.get(runId);
     assert.equal(row.state, end === "stop" || end === "parked stop" ? "stopped" : "failed");
@@ -385,7 +398,6 @@ async function retryEnd(t, live, mode, end = "stop") {
     const turns = (await records(store)).filter(e => e.kind === "runner.turn");
     const expected = mode === "committed" ? 1.5 : 2.6;
     if (report) {
-      await runner.close();
       if (mode === "above" || end === "unread report") {
         assert.equal(refused, end === "unread report");
         assert.equal(row.costUsd, refused ? null : 2.6);

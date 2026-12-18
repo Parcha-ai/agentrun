@@ -28,10 +28,10 @@ export const PROCESS_RETAINED_BYTES = 256 * 1024 * 1024;
 export const MAX_READ_WAIT_MS = 30_000;
 
 /** What a computer is (its machine kind): the shape its tools take. Kind sets which groups are Core. */
-export type ComputerKind = "linux" | "desktop" | "android" | "ios" | "browser";
+export type ComputerKind = "linux" | "desktop" | "android" | "ios" | "browser" | "embedded";
 
 /** The platform a computer runs, which the key table and exec need. */
-export type ComputerOs = "linux" | "windows" | "macos" | "android" | "ios";
+export type ComputerOs = "linux" | "windows" | "macos" | "android" | "ios" | "esp-idf";
 
 /**
  * What a computer offers, as one flat list: capabilities().groups, repeated in hello.groups. A sub-flag such as
@@ -52,10 +52,64 @@ export type Group =
 	| "ui"
 	| "cdp"
 	| "stream"
-	| "downloads";
+	| "downloads"
+	| "wasm"
+	| "events";
 
 /** Every group, in the order the protocol lists them. */
-export const GROUPS: readonly Group[] = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads"];
+export const GROUPS: readonly Group[] = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads", "wasm", "events"];
+
+export const MAX_WASM_MODULE_BYTES = 16 * 1024;
+export const WASM_TOOL_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$";
+const wasmToolPattern = new RegExp(WASM_TOOL_PATTERN);
+export const isWasmToolName = (value: unknown): value is string => typeof value === "string" && wasmToolPattern.test(value) && !/\s/.test(value);
+
+export interface WasmRunParams {
+	/** A WebAssembly 1.0 module in standard base64, up to MAX_WASM_MODULE_BYTES decoded. */
+	module: string;
+	/** The guest tool's name as shown on the device and its receipt. Requires wasm.named. */
+	tool?: string;
+	/** The device event whose microphone snapshot this invocation may read. Requires wasm.mic_event. */
+	event?: string;
+}
+
+export interface WasmEffect {
+	kind: "display" | "led" | "pan" | "clip" | "frame" | "wait";
+	value: number;
+}
+
+export interface WasmRunResult {
+	/** SHA-256 of the uploaded module, in lowercase hexadecimal. */
+	moduleSha256: string;
+	/** Time from upload through receipt of the device response. */
+	elapsedMs: number;
+	/** Time spent loading and executing the module, measured in the device firmware. */
+	runtimeUs?: number;
+	/** The guest tool name confirmed by the device, or wasm.run for an unnamed module. */
+	tool?: string;
+	/** The position of this call in the device's current boot session. */
+	sequence?: number;
+	/** Number of bytes hashed and handed to the device runtime. */
+	moduleBytes?: number;
+	/** The device rendered the receipt on its display. */
+	screenRendered?: true;
+	outcome: "completed" | "rejected";
+	result?: number;
+	reason?: string;
+	effects: WasmEffect[];
+	/** Whether device firmware applied the effects to its hardware. */
+	effectsApplied: boolean;
+	/** Set by the surface only when hello advertises wasm.simulated. Hardware effects must be false. */
+	simulated?: true;
+}
+
+/** The binary a wasm.run request carries, once its bounded, canonical encoding is checked. */
+export function wasmModuleOf(module: unknown): Buffer<ArrayBuffer> | undefined {
+	if (typeof module !== "string" || module.length > 4 * Math.ceil(MAX_WASM_MODULE_BYTES / 3)) return undefined;
+	const bytes = Buffer.from(module, "base64");
+	if (bytes.length > MAX_WASM_MODULE_BYTES || bytes.toString("base64") !== module || !bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]))) return undefined;
+	return bytes;
+}
 
 /** The groups a provider answers itself, which a computerd hello never lists. */
 export const PROVIDER_GROUPS: readonly Group[] = ["cdp", "stream", "downloads"];
@@ -67,6 +121,8 @@ export const PROVIDER_GROUPS: readonly Group[] = ["cdp", "stream", "downloads"];
  * Go constant (methods.ProtocolVersion) holds the same value, and a test keeps them equal.
  */
 export const PROTOCOL_VERSION = "0.2";
+/** The additive protocol revision that introduced the embedded kind and wasm group. */
+export const EMBEDDED_PROTOCOL_VERSION = "0.3";
 
 /**
  * Why a hello's protocol version does not work with this one, or undefined. A "<major>.<minor>" with this major works
@@ -126,6 +182,18 @@ export interface HelloResult {
 	device?: Device;
 }
 
+/** The embedded extension's hello requirements, after the base protocol version has been checked. */
+export function embeddedHelloProblem(hello: Pick<HelloResult, "kind" | "protocol" | "os" | "groups">): string | undefined {
+	if (hello.kind !== "embedded") {
+		if (hello.groups.includes("events")) return "only an embedded driver may declare events";
+		return hello.groups.includes("wasm") ? "only an embedded driver may declare wasm" : undefined;
+	}
+	if (Number(hello.protocol.split(".")[1]) < Number(EMBEDDED_PROTOCOL_VERSION.split(".")[1])) return `an embedded driver requires protocol ${EMBEDDED_PROTOCOL_VERSION} or later`;
+	if (hello.groups.length === 1 && hello.groups[0] === "events" && ["esp-idf", "linux", "macos", "windows"].includes(hello.os)) return undefined;
+	if (hello.os !== "esp-idf" || hello.groups.length !== 1 || hello.groups[0] !== "wasm") return "an embedded driver declares esp-idf with the wasm capability alone or events alone";
+	return undefined;
+}
+
 /** What the machine is, the same fields on every OS. Its CPU is hello's arch, its OS's version hello's osVersion. */
 export interface Device {
 	maker: string;
@@ -153,6 +221,14 @@ export interface Features {
  * a driver on any OS lists the same names, and says in the off reason what its OS is missing.
  */
 export const FEATURES = {
+	"events.temperature_f": "the device can report Fahrenheit readings without executing commands",
+	"wasm.named": "wasm.run accepts a guest tool name and the device confirms the name, call sequence and module size in its receipt",
+	"wasm.mic_event": "wasm.run can bind microphone input to one device event id",
+	"wasm.simulated": "wasm.run simulates device effects and always reports effectsApplied as false",
+	"wasm.frame_mono": "wasm.run accepts one 128 by 64 one-bit image in the module and displays it on a frame effect",
+	"wasm.wait_ms": "wasm.run can pause between effects for 1 to 1000 ms each, up to 2000 ms total",
+	"wasm.mic_once_75s": "one call may use the event's microphone snapshot within 75 seconds",
+	"wasm.voice_ulaw8": "wasm.run can play clip 3 from a final board.voice.ulaw8 section in the hashed module",
 	"screen.capture": "screen.shot and screen.watch capture the whole screen; a computer of the screen group that does not list it captures it, and one that lists it off refuses both with its reason (a Mac whose owner has not granted the server it is paired with the screen)",
 	"screen.ahead": "screen.watch takes an after one past the newest frame, an ask ahead that waits for the frame after the one the ask before it answers: a caller keeps two asks in flight, and frames come at the computer's pace, not one each round trip",
 	"apps.background": "apps.launch with background: true opens an app without bringing it to the front",
@@ -950,6 +1026,7 @@ export interface DaemonMethods {
 	"ui.observe": { params: UiObserveParams; result: UiObserveResult };
 	"ui.act": { params: UiActParams; result: UiActResult };
 	"deadline.extend": { params: DeadlineExtendParams; result: DeadlineExtendResult };
+	"wasm.run": { params: WasmRunParams; result: WasmRunResult };
 	"mount.sync": { params: Empty; result: MountSyncResult };
 }
 
@@ -963,6 +1040,7 @@ export type DaemonMethod = keyof DaemonMethods;
 export const DAEMON_METHODS = {
 	hello: true,
 	ping: true,
+	"wasm.run": true,
 	"exec.run": true,
 	"files.read": true,
 	"files.write": true,
