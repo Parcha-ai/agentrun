@@ -266,7 +266,8 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   const body = launchBody({
     title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd: maxCostUsd ?? undefined, limits, defaultTools,
     ...(guarded && { turnRates: limits?.rates ?? { "*": 1 } }),
-    ...(admission ? { features: { tool_admission_v1: true, ...(guarded ? { turn_budget_v1: true } : {}) }, initialTurnId: "first", hostScope: {
+    ...(admission && { features: { tool_admission_v1: true, ...(guarded ? { turn_budget_v1: true } : {}) } }),
+    ...(guarded || admission ? { initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code },
   });

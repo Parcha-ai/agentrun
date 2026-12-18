@@ -2,7 +2,8 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import type { JournalReads, Store } from "../store/store.js";
+import type { UsageTurnBoundary } from "../store/usage-snapshots.js";
+import type { JournalReads, RunAttemptRow, Store } from "../store/store.js";
 import { journalEntries } from "./journal-reader.js";
 import { UsageCutUnavailable } from "../turn-rates.js";
 
@@ -14,13 +15,14 @@ type Entry = Awaited<ReturnType<typeof journalEntries>>[number];
 type Data = {
   turn?: number; ledgerId?: string; paid?: boolean; pendingEstimate?: boolean; pending?: boolean;
   charged_by?: string; tool?: string; usd?: number | null; hold?: boolean; givenBack?: boolean;
+  reservationId?: string; unpricedReservation?: boolean; heldUsd?: number;
   awaitingCharge?: { key?: string; ceilingUsd?: number };
 };
 const data = (e: Entry) => (e.data ?? {}) as Data;
 type Receipt = { ledgerId?: string; turnId?: string; ceilingUsd?: number; reported?: number; fal?: true };
 type Booking = {
   turn?: { id: string };
-  charges?: Record<string, { turnId: string; fal?: true }>;
+  charges?: Record<string, { turnId: string; fal?: true; amendRate?: number }>;
   open: Readonly<Record<string, { ledgerId?: string; fal?: true; receipt?: { key: string } }>>;
   awaiting?: Record<string, Receipt>;
 };
@@ -31,8 +33,8 @@ const pendingCost = (runId: string) => Object.assign(new UsageCutUnavailable(run
 
 // Fold by conversation first. A pending paid request and its turn can straddle
 // a claim fence. Receiptless open steps may already be numeric holds in charges.
-export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJournal" | "runAttempts">>,
-    runId: string, row: Booking, except: ReadonlySet<string>, rated: (usd: number, key: string) => boolean) {
+export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJournal" | "runAttempts" | "usageSnapshots">>,
+    runId: string, row: Booking, except: ReadonlySet<string>, rated: (usd: number, key: string, reservationId?: string) => boolean) {
   // A pending sibling can finish, but waiting can never restore a lost
   // receipt. Check the remaining groups before returning a retryable refusal.
   let pending = false;
@@ -67,6 +69,27 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     group.push(e);
     steps.set(key, group);
   }
+  // The ledger's current turn can change between take and binding. Attribute
+  // each journal entry to the claim that wrote it, even after a follow-up.
+  let attempts: RunAttemptRow[] | undefined;
+  let boundaries: readonly UsageTurnBoundary[] | undefined;
+  const attempt = async (entry: Entry) => {
+    const id = Number(entry.id);
+    if (!store.runAttempts || !Number.isSafeInteger(id) || id <= 0) return;
+    attempts ??= await store.runAttempts.forRun(runId); // ordered by epoch, including empty claims
+    return attempts.findLast(a => a.journalFrom <= id);
+  };
+  const owner = async (entry: Entry) => {
+    const claim = await attempt(entry);
+    if (!claim || !store.usageSnapshots) return;
+    if (!boundaries) {
+      const turns = await store.usageSnapshots.turns(runId);
+      const ids = new Set(turns.map(t => t.turnId));
+      boundaries = ids.size === turns.length && turns.every((t, i) => t.turnId && Number.isSafeInteger(t.afterEpoch) &&
+        (i === 0 ? t.afterEpoch === 0 : t.afterEpoch > turns[i - 1]!.afterEpoch)) ? turns : [];
+    }
+    return boundaries.findLast(t => t.afterEpoch < claim.epoch)?.turnId;
+  };
   const falTurns = new Set<string>();
   for (const [turnKey, group] of steps) {
     const starts = group.filter(e => e.kind === "runner.request");
@@ -75,7 +98,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     falTurns.add(turnKey);
     const request = data(start);
     const id = request.ledgerId;
-    if (starts.length !== 1 || !id || duplicate.has(id)) { pending = true; continue; }
+    if (starts.length !== 1 || typeof id !== "string" || !id || duplicate.has(id)) { pending = true; continue; }
     falIds.add(id);
     if (skipped.has(id)) continue;
     const turns = group.filter(e => e.kind === "runner.turn");
@@ -83,10 +106,21 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     const turn = data(turns[0]!);
     const link = turn.awaitingCharge;
     const key = link?.key;
+    const charge = row.charges?.[id];
     const matching = key && awaiting.get(key);
     if (matching && matching.ledgerId !== id) { pending = true; continue; }
     if (typeof turn.usd === "number" && Number.isFinite(turn.usd) && turn.usd >= 0) {
-      if (link?.ceilingUsd !== undefined && !matching) { pending = true; continue; }
+      // Kernel reservations close without a runner receipt. A later report
+      // can only lower a charge that already covers the entire ceiling.
+      const kernel = turn.reservationId !== undefined || charge?.amendRate !== undefined;
+      if (link?.ceilingUsd !== undefined && (kernel || !matching)) {
+        const original = charge?.turnId;
+        if (!original || await owner(start) !== original || await owner(turns[0]!) !== original ||
+            typeof key !== "string" || !key || turn.reservationId !== id || turn.unpricedReservation || turn.usd <= 0 ||
+            link.ceilingUsd !== turn.usd || !Number.isFinite(request.heldUsd) || turn.usd > request.heldUsd! ||
+            !rated(turn.usd, key, id)) pending = true;
+        continue;
+      }
       if (key && matching) {
         if (matching.reported !== undefined || matching.ceilingUsd !== turn.usd ||
             link?.ceilingUsd !== turn.usd || !rated(turn.usd, key)) { pending = true; continue; }
@@ -94,7 +128,6 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
       }
       continue;
     }
-    const charge = row.charges?.[id];
     // Only an unambiguous estimate cut during handoff proves that the
     // current collector cannot reach its child. An active write can finish.
     if (turn.usd === null && !link && charge && charge.turnId === row.turn?.id &&
@@ -102,9 +135,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
         (request.tool === "fal.submit_jobs" || request.tool === "fal.submit_jobs.single" || request.tool === "fal.submit_job.single") &&
         tools.length === 1 && (tools[0]!.data as { conversation: number }).conversation === Number(start.conversationId) &&
         !group.some(e => e.kind === "runner.pending" || e.kind === "runner.charge") && store.runAttempts) {
-      const attempts = await store.runAttempts.forRun(runId);
-      const attempt = (e: Entry) => attempts.findLast(a => a.journalFrom <= Number(e.id));
-      const from = attempt(start), to = attempt(turns[0]!);
+      const from = await attempt(start), to = await attempt(turns[0]!);
       const receipts = [...awaiting.values()].filter(a => a.ledgerId === id);
       if (from && to && from.turn === to.turn && from.epoch < to.epoch &&
           receipts.length <= 1 && receipts.every(a => a.turnId === charge.turnId && a.reported === undefined) &&

@@ -3441,6 +3441,132 @@ async function pricedFirst(paid) {
   await paid.settle("priced", 0.25, { awaitingCharge: { key: "priced", ceilingUsd: 0.25 } });
 }
 
+test("a full kernel fal ceiling permits work before and after a synced lowering", async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.child);
+  const original = await run.snapshot(false);
+  assert.equal(original.row.awaiting, undefined);
+  assert.equal(original.row.settled, 250000);
+  await spend(run.paid, 1);
+  assert.equal(await run.child.amend("priced", () => 0.1), 0.1);
+  await spend(run.paid, 2);
+  const after = await run.snapshot(true);
+  assert.equal(after.row.settled, 3100000);
+  assert.equal(after.child, 3.1);
+  assert.equal(after.row.charges[Object.keys(original.row.charges)[0]].corrected, true);
+});
+
+for (const state of ["original", "lowered", "wrong owner", "missing boundary", "ambiguous boundary", "missing attempt", "equal starts", "split start", "split end"]) {
+  test(`a kernel fal ceiling must belong to the original turn on both sides of a follow-up (${state})`, async t => {
+    const run = await protectedRun(t);
+    const { store } = run;
+    await pricedFirst(run.child);
+    const lowered = state === "lowered";
+    if (lowered) await run.child.amend("priced", () => 0.1);
+    const { child, row } = await run.snapshot(false);
+    await store.runs.update(run.claim, { state: "ended", summary: "Done.", costUsd: child });
+    const { epoch, endedAt } = await store.runs.get(runId);
+    await run.snapshot(true);
+    const answer = { status: 202, body: {} };
+    await store.runs.reopen(runId, { kind: "steer", body: { content: "Continue." } }, {
+      epoch, endedAt, receipt: { scope: "turn." + runId, key: "more", fingerprint: "more", lifetimeMs: null, answer },
+      turn: { expectedTurnId: row.turn.id, acknowledge: () => answer },
+    });
+    const owner = await store.claim(runId, "second", { leaseMs: 60000 });
+    const next = await run.open(owner);
+    const [a, b] = await store.usageSnapshots.turns(runId);
+    assert.equal(a.turnId, row.turn.id);
+    assert.equal(b.afterEpoch, run.claim.epoch);
+    // Supply damaged evidence only after a real turn transition. Even a
+    // booking that agrees with the current turn may have the wrong owner.
+    if (state === "wrong owner" || state === "split start") {
+      const changed = structuredClone(row);
+      changed.turn.id = b.turnId;
+      Object.values(changed.charges)[0].turnId = b.turnId;
+      await store.settings.replaceIf(runnerLedgerKey(runId), row, changed, owner);
+    }
+    if (state === "missing attempt") t.mock.method(store.runAttempts, "forRun", async () => []);
+    if (state === "missing boundary") t.mock.method(store.usageSnapshots, "turns", async () => [b]);
+    if (state === "ambiguous boundary") t.mock.method(store.usageSnapshots, "turns", async () => [{ ...a, turnId: "other" }, a, b]);
+    if (state === "equal starts") {
+      const [first, second] = await store.runAttempts.forRun(runId);
+      t.mock.method(store.runAttempts, "forRun", async () => [first, { ...second, journalFrom: first.journalFrom }]);
+    }
+    if (state.startsWith("split")) {
+      const [first, second] = await store.runAttempts.forRun(runId);
+      const { journalEntries } = await import("../dist/runner/journal-reader.js");
+      const entries = await journalEntries(store.readJournal(runId), ctx);
+      const end = entries.find(e => e.kind === "runner.turn");
+      t.mock.method(store.runAttempts, "forRun", async () => [first, { ...second, journalFrom: Number(end.id) }]);
+    }
+    if (state !== "original" && !lowered) {
+      await assert.rejects(spend(next.ledger.over(), 1), /still unknown/);
+      await assert.rejects(spend(next.paid, 1), /still unknown/);
+      assert.equal((await next.snapshot(false)).row.settled, 250000);
+      return;
+    }
+    await assert.doesNotReject(spend(next.paid, 1));
+    await assert.doesNotReject(spend(next.paid, 2));
+    const after = await next.snapshot(true);
+    assert.equal(after.row.turn.id, b.turnId);
+    assert.equal(after.row.turn.settled, 3000000);
+    assert.equal(after.row.settled, lowered ? 3100000 : 3250000);
+    assert.equal(after.child, lowered ? 3.1 : 3.25);
+  });
+}
+
+// Start from a durable kernel booking. Each fault breaks one link between the
+// paid request, its priced turn and the runner's original charge.
+for (const fault of ["none", "missing id", "wrong id", "unpriced", "empty key", "over hold", "missing hold",
+  "wrong ceiling", "zero", "missing charge", "other turn", "corrected", "inherited", "no rate", "wrong rate",
+  "under", "over", "same key", "same id", "used key", "missing id with receipt", "duplicate id", "duplicate turn", "second start"]) {
+  test(`kernel fal ceiling requires an exact original booking (fault=${fault})`, async t => {
+    const run = await protectedRun(t);
+    const turnId = (await run.store.usageSnapshots.head(runId)).turnId;
+    const usd = fault === "zero" ? 0 : 0.25;
+    const request = { turn: 1, paid: true, charged_by: "fal", ledgerId: "booking", heldUsd: 0.25 };
+    const turn = { turn: 1, usd, reservationId: "booking", awaitingCharge: { key: "receipt", ceilingUsd: usd } };
+    const charge = { turnId, micros: usd * 2000000, amendRate: 2 };
+    const row = { epoch: run.claim.epoch, settled: charge.micros, open: {}, turn: { id: turnId, settled: charge.micros }, charges: { booking: charge } };
+    const other = { turnId, ledgerId: "booking", ceilingUsd: usd, usd: charge.micros, rate: 2 };
+    switch (fault) {
+      case "missing id": delete turn.reservationId; break;
+      case "wrong id": turn.reservationId = "another"; break;
+      case "unpriced": turn.unpricedReservation = true; break;
+      case "empty key": turn.awaitingCharge.key = ""; break;
+      case "over hold": request.heldUsd = 0.2; break;
+      case "missing hold": delete request.heldUsd; break;
+      case "wrong ceiling": turn.awaitingCharge.ceilingUsd = 0.3; break;
+      case "missing charge": delete row.charges.booking; break;
+      case "other turn": charge.turnId = "other"; break;
+      case "corrected": charge.corrected = true; break;
+      case "inherited": charge.inherited = { meter: "tools", rate: 2 }; break;
+      case "no rate": delete charge.amendRate; charge.micros = 250000; break;
+      case "wrong rate": charge.amendRate = 1; break;
+      case "under": charge.micros--; break;
+      case "over": charge.micros++; break;
+      case "used key":
+        row.awaiting = { receipt: { ...other, ledgerId: "earlier" } };
+        await appendTail(run, "runner.request", { ...request, turn: 2, ledgerId: "earlier" });
+        await appendTail(run, "runner.turn", { turn: 2, usd, awaitingCharge: turn.awaitingCharge });
+        break;
+      case "missing id with receipt": delete turn.reservationId; row.awaiting = { receipt: other }; break;
+      case "same key": row.awaiting = { receipt: other }; break;
+      case "same id": row.awaiting = { another: other }; break;
+      case "duplicate id": await appendTail(run, "runner.request", { turn: 2, ledgerId: "booking" }); break;
+      case "duplicate turn": await appendTail(run, "runner.turn", turn); break;
+      case "second start": await appendTail(run, "runner.request", { turn: 1 }); break;
+    }
+    await appendTail(run, "runner.request", request);
+    await appendTail(run, "runner.turn", turn);
+    await run.store.settings.putIfAbsent(runnerLedgerKey(runId), row, undefined, run.claim);
+    const next = spend(run.ledger.over(), 1);
+    if (fault === "none") await assert.doesNotReject(next);
+    else await assert.rejects(next, /still unknown/);
+    assert.equal((await run.snapshot(false)).row.settled, row.settled + (fault === "none" ? 1000000 : 0));
+  });
+}
+
 test("a lowering-only ceiling alone permits work and leaves stale usage retryable", async t => {
   const run = await protectedRun(t);
   await pricedFirst(run.paid);

@@ -272,7 +272,14 @@ function protectedMicros(usd: number, rate = 1): number {
 
 class AdmissionBusy extends Error { readonly forGood = false; }
 
-const ratedCeiling = (row: Row) => (amount: number, key: string) => {
+const ratedCeiling = (row: Row) => (amount: number, key: string, reservationId?: string) => {
+  if (reservationId !== undefined) {
+    const charge = row.charges?.[reservationId];
+    return !!charge && !charge.corrected && !charge.inherited &&
+      charge.amendRate !== undefined && Number.isFinite(charge.amendRate) && charge.amendRate > 0 &&
+      charge.micros === protectedMicros(amount, charge.amendRate) &&
+      !row.awaiting?.[key] && !Object.values(row.awaiting ?? {}).some(a => a.ledgerId === reservationId);
+  }
   const held = row.awaiting?.[key];
   return !!held && amount > 0 && protectedMicros(amount, held.rate) === held.usd;
 };
@@ -313,7 +320,7 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
   return ledger;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger & TurnReservations {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts" | "usageSnapshots">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
   const reservationMicros = turnBudget ? protectedMicros : (usd: number, rate = 1) => micro(usd * rate);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
