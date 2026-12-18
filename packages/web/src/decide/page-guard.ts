@@ -94,7 +94,7 @@ export async function guardPage(decider: WebDecider | undefined, url: string, re
       ? { url_host: target.host, url_path: target.pathname } : {};
   };
   if (injection === "unjudged") {
-    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", guard_error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
     log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score), ...location(target) });

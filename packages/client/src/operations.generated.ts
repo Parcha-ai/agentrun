@@ -1865,6 +1865,7 @@ export type Features = {
     enforced: boolean;
     required_for_tokens: boolean;
     echoed: boolean;
+    accounts: boolean;
     routes: Array<string>;
   };
   fetch_budget?: {

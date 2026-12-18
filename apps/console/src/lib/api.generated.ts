@@ -792,6 +792,7 @@ export interface components {
       enforced: boolean;
       required_for_tokens: boolean;
       echoed: boolean;
+      accounts: boolean;
       routes: string[];
     };
     fetch_budget?: {
