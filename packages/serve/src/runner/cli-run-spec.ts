@@ -539,7 +539,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // holds.
   const cut = heldRedactor(secretRedactor(runnerSecrets(deps.env)));
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
-  const runImages = runImagesFor(deps, claim.runId, run.stopped ?? run.signal);
+  const runImages = runImagesFor({ ...deps, redact: run.redact }, claim.runId, run.stopped ?? run.signal);
   holds.logTo(log);
   const runRow = await deps.store.runs.get(claim.runId);
   if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);

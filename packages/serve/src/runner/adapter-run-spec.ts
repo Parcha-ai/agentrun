@@ -813,7 +813,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // claim opens (below), too.
   const cut = run.redact;
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
-  const runImages = runImagesFor(deps, claim.runId, run.stopped ?? run.signal);
+  const runImages = runImagesFor({ ...deps, redact: run.redact }, claim.runId, run.stopped ?? run.signal);
   // The spec's step marks (step-marks.ts), on its log: in a run's own process, posted to its runner's (run-child-deps.ts).
   const mark = stepMarks(claim.runId, log);
   let at = stepNow();

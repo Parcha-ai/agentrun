@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as post } from "undici";
-import { unattachable } from "./attach-images.js";
+import { imageBytesWithheld, unattachable } from "./attach-images.js";
 import { signatureOf } from "./standard-webhooks.js";
 import type { LaunchHook } from "./trigger-launch-hook.js";
 
@@ -12,7 +12,7 @@ type Image = { readonly data: string; readonly mimeType: string };
 type Tool = "read" | "computer_screenshot";
 type Uncovered = "native_browser" | "host_browser" | "javascript" | "python" | "other_host";
 type Source = Tool | Uncovered;
-type Outcome = "sent" | "unsupported" | "failed" | "cancelled" | "busy" | "oversize" | "invalid" | "malformed" | "not_covered";
+type Outcome = "sent" | "unsupported" | "failed" | "cancelled" | "busy" | "oversize" | "invalid" | "withheld" | "malformed" | "not_covered";
 export type ImageChannel = "standalone" | "unsupported" | ((tool: Tool, image: Image) => Promise<unknown>);
 export interface RunImages {
   readonly channel: "standalone" | "unsupported" | "available";
@@ -96,6 +96,7 @@ interface Deps {
   readonly env: NodeJS.ProcessEnv;
   readonly log?: (line: string) => void;
   readonly imageChannel?: ImageChannel;
+  readonly redact: (text: string) => string;
 }
 
 export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, child = false): RunImages | undefined {
@@ -123,6 +124,8 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     if (data.length > 4 * Math.ceil(MAX_IMAGE / 3)) return record(tool, "oversize");
     const size = Buffer.byteLength(data, "base64");
     if (size > MAX_IMAGE) return record(tool, "oversize");
+    // Check before either a child relay or a signed POST. The signing host applies its own cut too.
+    if (imageBytesWithheld(data, deps.redact)) return record(tool, "withheld");
     const release = reserve(runId, size);
     if (!release) return record(tool, "busy");
     setImmediate(async () => {

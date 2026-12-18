@@ -26,6 +26,12 @@ export function unattachable(image: { readonly data?: unknown; readonly mimeType
   return undefined;
 }
 
+/** A valid image header does not rule out a held value elsewhere in the decoded bytes. */
+export function imageBytesWithheld(data: string, cut: (text: string) => string): boolean {
+  const bytes = Buffer.from(data, "base64").toString("latin1");
+  return cut(bytes) !== bytes;
+}
+
 /** The text a model is sent in place of an image that cannot be attached. */
 export const notAttached = (why: string): string => `[the image could not be attached: ${why}]`;
 

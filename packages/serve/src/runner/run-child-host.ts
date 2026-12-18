@@ -2660,7 +2660,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
-          const runImages = runImagesFor({ ...deps, log }, claim.runId, loopDeps.signal, true);
+          const runImages = runImagesFor({ ...deps, log, redact: cut }, claim.runId, loopDeps.signal, true);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;
