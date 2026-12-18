@@ -700,6 +700,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
   if (shapeIssues.length) return { ok: false, errors: shapeIssues.map(issue => issue.message), issues: shapeIssues.map(issue => ({ path: issue.path, code: "SHAPE_INVALID", message: issue.message })) };
+  // A valid terminal is the root or the last step of its chain. Desugaring drops a prose path.
+  const steps = workflow.root?.node === "chain" ? workflow.root.steps : undefined;
+  const terminal = steps ? steps.at(-1) : workflow.root;
   workflow = desugarWorkflow(workflow);
   const errors: string[] = [];
   const issues: ValidationIssue[] = [];
@@ -741,8 +744,12 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     for (const key of keys) { reachability.available.add(key); written.add(key); }
   };
   const derivedWarnings: string[] = [];
+  if (terminal?.node === "artifact" && artifactNodeIsProse(terminal) && terminal.path !== undefined) {
+    derivedWarnings.push(formatPointerWarning("ARTIFACT_PROSE_PATH", steps ? `/root/steps/${steps.length - 1}` : "/root",
+      "Path is only used for file artifacts. This step writes the report in report_markdown and creates no workspace file."));
+  }
   /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones or `past` a
-   *  map or a loop. The checks that never stopped at a map or a loop (an artifact's file, a predicate against a code
+   *  map or a loop. The checks that never stopped at a map or a loop (a predicate against a code
    *  node's shape, the output's required fields) pass `past` false and keep their severity. */
   const unreached = (code: ValidationCode, path: string, message: string, past = reachability?.past ?? false): void => {
     if (derived || past) derivedWarnings.push(formatPointerWarning(code, path, message));
@@ -1047,7 +1054,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       case "map":
         if (node.resultPath !== undefined && (typeof node.resultPath !== "string" || !node.resultPath.trim())) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): resultPath must be a non-empty path in the completed item state`);
         if (node.maxConcurrency !== undefined && (!Number.isSafeInteger(node.maxConcurrency) || node.maxConcurrency < 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): maxConcurrency must be a positive safe integer`);
-        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): itemsPath required`);
+        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label?.trim() || "map"}): itemsPath required`);
         checkItemsPath(node, path);
         if (!node.as) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): as required`);
         if (node.onItemFailure !== undefined && node.onItemFailure !== "stop" && node.onItemFailure !== "collect") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): onItemFailure must be "stop" or "collect"`);
@@ -1258,7 +1265,10 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!type) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): artifact type must be a non-empty string`);
         for (const key of ["instructions", "state", "sopSection", "tools", "effort", "thinking"] as const) if (node[key] !== undefined) fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${label}): ${key} is a prose-artifact field; a ${type ?? "file"} artifact has no model in the loop`);
         if (typeof node.path !== "string" || !node.path.trim() || node.path.startsWith("/") || node.path.split("/").includes("..")) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path must be a workspace-relative file`);
-        else if (reachability && !producedFiles.has(node.path)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`, false);
+        // A call's produces are interpolated when it runs; an artifact's path never is, so a placeholder in it names a
+        // file no run makes, even when a produces entry spells the same template.
+        else if (placeholdersOf(node.path).length) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path "${node.path}" holds a placeholder, and an artifact's path is never filled in: name the fixed file an earlier shell call produces`);
+        else if (!producedFiles.has(node.path)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`);
         checkRequires({ label, requires: node.requires }, path);
         if (reachability) { produce("artifact"); typedOutputs.delete("artifact"); }
         return;
@@ -1999,6 +2009,7 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
   if (deps.memo && memoized === undefined && !node.poll && !deps.syntheticEffects) {
     await deps.memo.put(idempotencyKey, effectNode, result);
   }
+  for (const file of produces) (deps as LocatedDeps)[PRODUCED_FILES]?.add(file);
   return { ...state, [node.as]: result };
 }
 
@@ -2508,10 +2519,13 @@ async function runRouteNode(node: RouteNode, state: Record<string, unknown>, wor
 }
 
 const EXECUTION_PATH = Symbol("workflow.executionPath");
+// A declaration on a route that did not run cannot supply a file. A recovery driver instead
+// verifies the actual bytes on commit, including files produced before a resume.
+const PRODUCED_FILES = Symbol("workflow.producedFiles");
 const SCOPED_EFFECTS = Symbol("workflow.scopedEffects");
 /** The map item a scoped copy of deps runs for, so host policy context can name it. */
 const MAP_ITEM = Symbol("workflow.mapItem");
-type LocatedDeps = WorkflowDeps & { [EXECUTION_PATH]?: string; [SCOPED_EFFECTS]?: boolean; [MAP_ITEM]?: MapItem };
+type LocatedDeps = WorkflowDeps & { [PRODUCED_FILES]?: Set<string>; [EXECUTION_PATH]?: string; [SCOPED_EFFECTS]?: boolean; [MAP_ITEM]?: MapItem };
 /** The reserved state key host policy writes under. Engine-owned like every `$`-prefixed key: no node may name it. */
 export const HOST_STATE_KEY = "$host";
 /** Whether a state key is engine-owned: it holds a `$` (`$host`, `<as>$answers`, `<as>$verify`). No node may declare a write to one. */
@@ -3003,6 +3017,10 @@ async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, w
     case "artifact": {
       assertNodeInputs(node, state);
       const type = node.type;
+      const files = (deps as LocatedDeps)[PRODUCED_FILES];
+      if (files && !files.has(String(node.path))) {
+        throw new EffectFailure(`No earlier shell call produced "${node.path}" on this run. Check the steps leading to the artifact.`, null, { code: "effect_produces_missing", detail: { path: node.path } });
+      }
       const artifact: ArtifactState = { path: String(node.path), filename: String(node.path).split("/").pop() as string, type };
       deps.onEvent?.({ type: "artifact.declared", label: node.label, detail: artifact });
       return { ...state, artifact };
@@ -3212,6 +3230,7 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input), reservedNames: "warn" });
   if (!reachable.ok) throw new WorkflowInvalidError(workflow.name, reachable.errors, reachable.issues);
   assertWorkflowCapabilities(workflow.root, deps, workflow);
+  if (!deps.recovery && !(deps as LocatedDeps)[PRODUCED_FILES]) deps = { ...deps, [PRODUCED_FILES]: new Set<string>() } as LocatedDeps;
   if (needsComposedRecovery(workflow.root)) deps = { ...deps, [SCOPED_EFFECTS]: true } as LocatedDeps;
   if (deps.recovery && !deps.recovery.supportsExecutionPaths && needsComposedRecovery(workflow.root)) throw new Error("Composed child workflows require recovery.supportsExecutionPaths: true and stores keyed by executionPath");
   if (Object.prototype.hasOwnProperty.call(input, HOST_STATE_KEY)) throw new WorkflowInputInvalidError(workflow.name, [`input must not contain the reserved "${HOST_STATE_KEY}" key`]);

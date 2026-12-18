@@ -97,6 +97,7 @@ import { type Command, FINAL_STATES, type KeptListing, type RunListing, type Run
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import type { RecordingView } from "./run-recordings.js";
+import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -375,6 +376,7 @@ interface StoreRun {
   readonly outputSchema: unknown;
   /** A workflow run's `output.path`, the state its output selects (`artifact`: its artifact node's file); else undefined. */
   readonly outputSelects: string | undefined;
+  readonly writesReport?: boolean;
   /** What the run's decisions booked (their own session, metrics.ts bookedSpend), undefined when it booked none: the run's cost
    *  adds it to its usage row's, as the timeline adds their receipts. */
   readonly decisions: BookedSpend | undefined;
@@ -608,7 +610,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Whether the run ran unattended, from the revision it is pinned to (approvals "never"), else the default (ask).
   const approvalsMode = approvalsOf((revision?.body as { approvals?: unknown } | undefined)?.approvals);
   const outputSchema = row.kind === "agentic" && !launch?.mediaProgram ? (revision?.body as { outputSchema?: unknown } | undefined)?.outputSchema : undefined;
-  const selects = row.kind === "workflow" ? (revision?.body as { workflow?: { output?: { path?: unknown } } } | undefined)?.workflow?.output?.path : undefined;
+  const workflow = row.kind === "workflow" ? (revision?.body as WorkflowBody | undefined)?.workflow : undefined;
+  const selects = workflow?.output?.path;
+  const last = workflow?.root?.node === "chain" ? workflow.root.steps?.at(-1) : workflow?.root;
+  const writesReport = last?.node === "report" || (last?.node === "artifact" && (last.type === "markdown" || last.type === "report"));
   const outputSelects = typeof selects === "string" ? selects : undefined;
   const terminal = row.state !== "running";
   // Its structured answer, from the final answer as the journal keeps it: never the served text, which a held value
@@ -839,7 +844,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost, ...(extra ? { operatorCost: extra } : {}) } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost, ...(extra ? { operatorCost: extra } : {}) } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1271,7 +1276,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // was cut; else the rows' redactor over what was never cut): served again through redactedAnswer once per that set.
   const servedAnswer = (text: string | null): string | null => (text ? servedOnce(store, runId, text, values, run.since) : text);
 
-  const finalAnswer = part !== "view" || status !== "completed" || row.kind === "workflow" || unshown ? null : answerOf(run.rows) ?? row.summary ?? null;
+  const finalAnswer = part !== "view" || status !== "completed" || unshown ? null
+    : row.kind !== "workflow" ? answerOf(run.rows) ?? row.summary ?? null
+    : run.writesReport ? await workflowReport(store.readJournal(runId), runId, BACKGROUND_CONTEXT) : null;
   // A workflow or media program's output, as its end kept it; an agentic run's, its final answer's structured part when its agent has
   // an output schema and the answer's json block (answer-json.ts jsonBlockOf) meets it (storeRunOf's `structured`), else none. Served as
   // runs.ts serves it (servedOutput): read whole first, so a held value split across two of its fields withholds it as

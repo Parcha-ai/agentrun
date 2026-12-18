@@ -290,6 +290,74 @@ test("compile room is checked under the ledger lock, including scope expiry and 
   assert.ok((await reserve(request, () => true)).id);
 });
 
+test("only a model that fits after the current handoff may wait for it", async () => {
+  const { store, claim, launch, policy, read } = room(0.12);
+  const { reserve } = await policy.turnBudget();
+  const other = await reserve({ meter: "tools", holdUsd: 0.03 });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const parent = protectedLedger(store, claim, launch);
+  const paid = parent.over({ admit: () => { entered.resolve(); return release.promise; } });
+  const started = paid.admit(job);
+  try {
+    await Promise.race([entered.promise, started]);
+    // One cent is free. Only the eight cents being handed off can justify a wait.
+    const model = await reserve({ meter: "tokens", holdUsd: 0.05 });
+    assert.ok(model.refuse);
+    assert.equal(model.waits, true);
+    assert.equal(model.sharedWait, true);
+    for (const request of [{ meter: "tools", holdUsd: 0.05 }, { meter: "tokens", holdUsd: 0.10 }]) {
+      const denied = await reserve(request);
+      assert.ok(denied.refuse);
+      assert.equal(denied.waits, undefined, request.meter);
+      assert.equal(denied.sharedWait, undefined, request.meter);
+    }
+    await assert.rejects(reserve({ meter: "tools", holdUsd: 0.01, ledgerId: other.id }), /Missing parent booking/);
+  } finally {
+    release.resolve();
+    await started;
+  }
+  assert.equal(read().open[other.id].usd, 30_000);
+  assert.equal(read().open[job.id].usd, 80_000);
+  assert.equal(await parent.spentUsd(), 0.11);
+});
+
+test("a child that accepted a booking leaves its hold open but ends the shared wait", async () => {
+  const { store, claim, launch, policy } = room();
+  const parent = protectedLedger(store, claim, launch);
+  const { reserve } = await policy.turnBudget();
+  const paid = parent.over({ admit: async () => ({}) });
+  await paid.admit(job);
+  const result = await reserve({ meter: "tokens", holdUsd: 0.05 });
+  assert.ok(result.refuse);
+  assert.equal(result.waits, undefined);
+  assert.equal(result.sharedWait, undefined);
+  assert.equal(await parent.spentUsd(), job.holdUsd);
+});
+
+test("a compile cannot lend its funded room to a decision, tool or another model request", async () => {
+  const { cap, policy, read } = room();
+  const work = await cap().before({ ...ask, outputTokensAsked: 2000 });
+  await work.reservation.settle(0.1);
+
+  // A fresh session sees the exhausted job cap only at the shared ledger.
+  const sessions = memorySessionStore();
+  const compile = cap({ sessions, compiling: () => true, learningCeilingUsd: learningCeilingOf });
+  const decisions = await compile.decisions(await sessions.open(DECISION_SESSION));
+  for (const chargedBy of ["openrouter", "parallel"]) {
+    await assert.rejects(decisions.admit({ kind: "decision", id: chargedBy, inputTokens: 0, requestUsd: 0.02,
+      model: { id: "pick", api: "openrouter", chargedBy, price: { input: 0, output: 0 }, outputCeiling: null } }), /cap/i);
+  }
+  const tools = await compile.tools(await sessions.open(TOOL_SESSION));
+  await assert.rejects(tools.admit(job), /cap/i);
+  const { reserve } = await policy.turnBudget();
+  await assert.rejects(reserve({ meter: "tokens", holdUsd: 0.02, ledgerId: "other" }, () => true), /Missing parent booking/);
+  assert.ok((await cap().before(ask)).refuse);
+  const result = await compile.before(ask);
+  assert.ok(result.reservation, result.refuse);
+  assert.deepEqual(Object.keys(read().open), [result.reservation.id]);
+  assert.equal(read().open[result.reservation.id].usd, 50_000);
+});
+
 test("an unresolved receipt or a kept hold never invites a shared retry", async () => {
   for (const fields of [{ pending: true, pendingEstimate: true }, { hold: true }]) {
     const { store, claim, launch, policy } = room();

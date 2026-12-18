@@ -1471,6 +1471,11 @@ address that is not loopback, more than one caller), agy is off with OpenCode, G
 The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
 `harness_not_allowed` refusal never names.
 
+Cursor is for a server its owner alone uses. Cursor's CLI takes the key itself, not a short-lived stand-in, so every run
+of Cursor holds the owner's `CURSOR_API_KEY`, and anyone who can start or message a run could have it read. Name `cursor`
+in `AGENTRUN_SERVE_HARNESSES` on a server that serves others only when everyone who reaches it may hold that key. Make a
+separate key for the server, so it can be revoked in Cursor without touching the owner's other uses.
+
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
 those ports is not.
@@ -4100,7 +4105,8 @@ agy) and pi's lines to a person's pi are cut the same way before any viewer, or 
 gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
 their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
 view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
-reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+reads itself (an @-mentioned file or a patch's read) is refused if it contains a held value; any other file is returned
+as it is, so a patch never writes `*`s over a key. That
 cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
@@ -7345,7 +7351,9 @@ a release that reads only the file replays the same answers. If that release pur
 of a newer server forgets the store's answers that name it.
 
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`. When an agent reaches the model's output limit, the runner can ask
+`{output: <the workflow's output>, final_answer: <terminal report or null>}`. A report or prose artifact writes
+`report_markdown` in the completed task. The run read serves that text even when `output.path` selects a different
+value. A prose artifact's `path` creates no workspace file. When an agent reaches the model's output limit, the runner can ask
 it to continue up to twice per run, in the same session and within the remaining budget. Each new request is billed
 normally. The runner joins the fragments before checking the output schema and serving `final_answer`.
 
@@ -7363,7 +7371,8 @@ deliverable a console shows first. What names it travels with the agent, never a
   report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
   that names no string property (`422`, field `definition.output_schema.x-artifact`).
 - An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
-- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report or prose artifact
+  (`field` `final_answer`).
 
 `main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
 `image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at

@@ -60,7 +60,9 @@ test("a negotiated run with no cut cannot fall back to an ordinary launch", asyn
   const tx = await raw(file);
   t.after(() => tx.close());
   await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
-  await assert.rejects(usage.head(runId), { name: "UsageCutUnavailable" });
+  await assert.rejects(usage.head(runId), {
+    name: "UsageCutUnavailable", message: "The run has no usable usage cut at this revision.",
+  });
 });
 
 test("a control cannot advance an incomplete cut", async t => {

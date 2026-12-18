@@ -83,13 +83,25 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
   function hookTimer(began: number) {
     const boundMs = (): number => Math.max(0, Math.min(bound(), (deps.releaseBy?.() ?? Infinity) - began));
+    /** What is left before the cut as the wall clock reads now: the release's bound from when it began, or the close's
+     *  cut (LoopDeps.releaseBy, which a close reads onto the wall clock as it reads now), whichever comes first. A wall
+     *  clock stepped back after the release began then delays only the bound's term, never the close's cut. */
+    const leftAt = (now: number, ms: number = bound(), by: number = deps.releaseBy?.() ?? Infinity): number => Math.min(began + ms - now, by - now);
+    /** Nothing left now (the clock read first, then the bound and the close's cut). */
+    const due = (): boolean => leftAt(Date.now()) <= 0;
+    /** What is left, for the timer (the bound and the close's cut read first, then the clock). */
+    const leftMs = (): number => {
+      const ms = bound();
+      const by = deps.releaseBy?.() ?? Infinity;
+      return leftAt(Date.now(), ms, by);
+    };
     let timer: NodeJS.Timeout | undefined;
-    // The cut comes once Date.now() reads the bound passed, the clock its record reads: a timer runs on the monotonic
-    // clock, which Date.now() may read behind when the timer comes, and the rest is waited for then.
+    // The cut comes once Date.now() reads nothing left, the clock its record reads: a timer runs on the monotonic clock,
+    // which Date.now() may read behind when the timer comes, and the rest is waited for then.
     const late = new Promise<"late">((resolve) => {
       const arm = (): void => {
         clearTimeout(timer);
-        timer = setTimeout(() => (Date.now() - began >= boundMs() ? resolve("late") : arm()), Math.max(0, began + boundMs() - Date.now()));
+        timer = setTimeout(() => (due() ? resolve("late") : arm()), Math.max(0, leftMs()));
       };
       releaseRearm = arm;
       arm();

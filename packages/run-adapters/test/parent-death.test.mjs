@@ -29,6 +29,15 @@ function alive(pid) {
   }
 }
 
+/** Whether `pid` runs the child's own command (STUBBORN), read from /proc. */
+function runsChild(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(1, 3).join('\0') === STUBBORN.join('\0');
+  } catch {
+    return false;
+  }
+}
+
 /** Every process under `root`, read from /proc. */
 function descendants(root) {
   const children = new Map();
@@ -60,6 +69,12 @@ async function host(t, how, { workers = 0, endWorker = false } = {}) {
     // The shim's own child appears a moment after the shim.
     for (let i = 0; i < 100 && descendants(proc.pid).length < (how === 'shim' ? 2 : 1); i++) await new Promise((r) => setTimeout(r, 20));
     tree = descendants(proc.pid);
+    // setpriv sets the parent-death signal and then execs the command. A host that dies before that leaves a child with
+    // no signal set, here as anywhere. The child is watched once it runs the command, so the host dies after that.
+    if (how === 'pdeathsig') {
+      for (const end = Date.now() + 10_000; !tree.every(runsChild) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(tree.every(runsChild), `setpriv ran the child's command within 10 s: ${tree}`);
+    }
     return tree;
   };
   return { proc, first, next, settle };

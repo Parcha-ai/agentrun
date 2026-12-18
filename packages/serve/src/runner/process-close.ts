@@ -12,6 +12,14 @@ export const runnerStopBy = (closedAt: number, stopFrom: number, leaseMs: number
  *  cut's booking and record land while the claims are still renewed. */
 export const runnerReserveMs = (stopMarginMs: number, releaseMarginMs: number = RELEASE_MARGIN_MS): number => Math.max(stopMarginMs, releaseMarginMs);
 
+/** A time said on the wall clock (`by`, ms since the epoch), kept on the monotonic clock from now: each call reads it
+ *  back onto the wall clock as that reads then, so a step of the wall clock after now moves the reading with the clock
+ *  and leaves what is left before it as it was. A run's process keeps its runner's close's releaseBy so (run-child.ts). */
+export const monotonicAt = (by: number, monotonic: () => number = () => performance.now()): (() => number) => {
+  const at = monotonic() + (by - Date.now());
+  return () => Date.now() + (at - monotonic());
+};
+
 /** One runner's shutdown. Claims stop at the start of close. Commands can still reach
  *  held runs during the drain. A kill stops both, even if close is already in progress.
  *  The runner owns the clock, timers, promises, loop signals and store writes. */
@@ -19,6 +27,11 @@ export class ProcessClose {
   private phase: "open" | "closing" | "draining" | "killed" = "open";
   private recoveryLimit = Infinity;
   private releaseLimit: number | undefined;
+  private stopAtMono: number | undefined;
+  private releaseAtMono: number | undefined;
+
+  /** `monotonic`: a clock no wall-clock step moves (performance.now), that the end of the stop's window is kept on. */
+  constructor(private readonly monotonic: () => number = () => performance.now()) {}
 
   get closed(): boolean { return this.phase !== "open"; }
   get killed(): boolean { return this.phase === "killed"; }
@@ -26,6 +39,22 @@ export class ProcessClose {
   get delivering(): boolean { return !this.closed || this.draining; }
   get recoverBy(): number { return this.recoveryLimit; }
   get releaseBy(): number | undefined { return this.releaseLimit; }
+  /** What is left of the stop's window (beginStop), in ms, once it began: the one deadline a cut release's booking and the
+   *  claim's ledger flush after it share. Kept on the monotonic clock from the moment the stop began, as the runner's own
+   *  wait for the window's end (Runner.close's timer, armed then) is, so a step of the wall clock after it moves neither.
+   *  Below 0 once the window is over; undefined before it began. */
+  stopLeftMs(): number | undefined {
+    return this.stopAtMono === undefined ? undefined : this.stopAtMono - this.monotonic();
+  }
+
+  /** When the loops' release is cut (releaseBy), as the wall clock reads it now: the cut is kept on the monotonic clock
+   *  from the moment the stop began, as the window's end is (stopLeftMs), and read back onto the wall clock each time
+   *  it is asked for. A loop's release reads its cut against Date.now() (loop/release.ts hookTimer, endCut,
+   *  holdForRelease), so a step of the wall clock after the stop began moves this with the clock, and the cut still
+   *  comes the same time before the runner's own wait for the window's end does. Undefined before the stop began. */
+  releaseByNow(): number | undefined {
+    return this.releaseAtMono === undefined ? undefined : Date.now() + (this.releaseAtMono - this.monotonic());
+  }
 
   /** Repeated calls return immediately, including a close after a crash. */
   begin(): boolean {
@@ -50,6 +79,10 @@ export class ProcessClose {
     const stopBy = runnerStopBy(closedAt, stopFrom, leaseMs, stopMarginMs, cleanupMs, releaseMarginMs);
     this.recoveryLimit = stopBy;
     this.releaseLimit = stopBy - runnerReserveMs(stopMarginMs, releaseMarginMs);
+    const now = Date.now();
+    const mono = this.monotonic();
+    this.stopAtMono = mono + (stopBy - now);
+    this.releaseAtMono = mono + (this.releaseLimit - now);
     return stopBy;
   }
 

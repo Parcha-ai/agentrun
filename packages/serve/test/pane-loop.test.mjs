@@ -693,15 +693,20 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
-test("a protected pane reopened without rates reports a failed start before any model request", async t => {
-  const { server, requests } = await paneRun(t, { launched: {
-    host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true },
-  } });
-  await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports the missing rate card");
-  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.match(view.error?.message, /no usable usage cut/);
-  assert.equal(requests.length, 0);
-});
+for (const [problem, rates] of [["missing", {}], ["invalid", { turn_rates: { "*": 0 } }]]) {
+  test(`a protected pane reopened with ${problem} turn rates explains why it cannot start before any model request`, async t => {
+    const { server, requests, logged } = await paneRun(t, { launched: {
+      host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...rates,
+    } });
+    await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports unusable turn rates");
+    const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+    const message = "This run was started without valid turn rates, so it can't run under a turn budget. Start a new run to continue.";
+    assert.equal(view.error?.message, message);
+    assert.equal((await server.runs.get(RUN)).summary, message);
+    assert.ok(logged.some(line => line.includes(message)));
+    assert.equal(requests.length, 0);
+  });
+}
 
 /** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
  *  once its first model request is refused, and how many requests reached the model. */
