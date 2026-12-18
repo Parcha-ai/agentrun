@@ -566,9 +566,14 @@ test("a write an amend lets go after the end's ask still has the end's margin at
   assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], `the end commit's wait had the margin the ask left: ${JSON.stringify(bounds)}`);
   assert.equal(bounds[0], END_MARGIN_MS, "the ask took none of it, the end's reads none either");
   assert.equal(ended.result.kind, "stored");
-  assert.equal(await remembering, true, "B's receipt written under the claim");
-  assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "before the end fenced the claim");
+  // The runner's row is what the flush waits for: B's receipt is in it, written under the claim before the end fenced it.
+  assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "B's receipt in the runner's row before the end fenced the claim");
   assert.equal((await store.runs.get(RUN)).state, "ended");
+  // The process's own record of it the flush does not wait for (as in the queued amend rows above): it lands before the
+  // end commit, or is refused under it and nothing of it is written. Either way the runner keeps the receipt.
+  const remembered = await remembering;
+  if (remembered !== true) assert.match(remembered, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
+  assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered === true, "and nothing of it is written when refused");
 });
 
 test("an end's commit has what its ask's wait left of the margin, once: a retried commit, or one no ask came before, has the whole margin", async () => {
