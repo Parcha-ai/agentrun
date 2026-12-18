@@ -91,7 +91,8 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
   const cost = state === "running" ? inFlightBooking(entries, await liveCut(store, runId, context, entries, journal)) : idleBooking(entries, model, state === "idle");
   if (cost) return { usd: cost.atMost ? null : cost.usd, basis: costBasisOf(model) };
   // Before the first model booking, the live total still has to count the same paid turns as the meters.
-  const fallback = state === "running" ? firstPaidBookings(entries) : entries;
+  // Only list and single reads supply a turn. Purge keeps its original journal even if a follow-up reopens the run.
+  const fallback = turn === "running" ? firstPaidBookings(entries) : entries;
   return { usd: await spentOnce(store, runId, fallback), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
