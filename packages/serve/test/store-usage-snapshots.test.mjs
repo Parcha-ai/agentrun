@@ -579,7 +579,7 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
   const read = await store.runs.turnBudget(claim);
   assert.equal(read.heldUsd, 25 / 1e6);
   const ack = turnBudget(cut.admission, cap).turn_budget;
-  assert.equal(ack.turn_spent_micros, 0);
+  assert.equal(ack.turn_spent_micros, null);
   assert.equal(ack.guard_remaining_micros, 1_000_000_000 - 25);
   assert.equal(ack.cap_remaining_micros, room);
   const ask = (id, micros) => ledger.over().admit({ ...basis, id, holdUsd: micros / 1e6 });

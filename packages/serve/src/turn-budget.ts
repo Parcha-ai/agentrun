@@ -79,7 +79,7 @@ export function turnBudget(cut: PinnedUsageCut, capUsd: number | undefined, limi
       turn_id: cut.turnId,
       baseline_sequence: cut.baselineSequence,
       usage_sequence: cut.sequence,
-      turn_spent_micros: spentMicros,
+      turn_spent_micros: cut.reservations ? null : spentMicros,
       guard_remaining_micros: cut.complete ? Math.max(0, TURN_GUARD_MICROS - turnMicros) : 0,
       cap_remaining_micros: capUsd === undefined ? null : cut.complete ? Math.max(0, Math.round(capUsd * 1e6) - runMicros) : 0,
     },

@@ -333,6 +333,7 @@
         "Cost.learning_spend",
         "Cost.plan",
         "RunCreate.host_scope",
+        "RunCreate.turn_rates",
         "RunCreate.operator_system",
         "RunCreate.media_program",
         "RunCreate.revision",
@@ -66852,6 +66853,16 @@
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
           },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
+          },
           "operator_system": {
             "type": "string",
             "minLength": 1,
@@ -74152,6 +74163,16 @@
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
           },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
+          },
           "labels": {
             "type": "object",
             "maxProperties": 16,
@@ -74331,6 +74352,16 @@
             },
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
           },
           "operator_system": {
             "type": "string",
