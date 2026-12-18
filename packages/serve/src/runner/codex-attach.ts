@@ -34,8 +34,8 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
-import { codexRelay, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
-import type { GrantGuard, PaneSecrets } from "../onepassword/pane-secrets.js";
+import { codexRelay, type FrontGuard, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { BridgeOperation } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
@@ -628,13 +628,13 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     });
     // A computer may take minutes to arrive or finish a command. Serialize dispatch and
     // acceptance of the answer with ownership changes, leaving the database free in between.
-    const longCall = async <T>(send: (signal: AbortSignal) => Promise<T>, discard?: (value: T) => Promise<void>, guard?: GrantGuard): Promise<T> => {
+    const longCall = async <T>(send: (signal: AbortSignal, remaining?: number) => Promise<T>, discard?: (value: T) => Promise<void>, guard?: FrontGuard): Promise<T> => {
       const cancel = new AbortController();
       let pending: Promise<T> | undefined;
       try {
         const { answer } = await underClaim(async (readKey, checkClaim) => {
-          if (guard) (await guard(readKey, checkClaim))();
-          const answer = send(AbortSignal.any([endingBridge, cancel.signal]));
+          const remaining = guard ? (await guard(readKey, checkClaim))() : undefined;
+          const answer = send(AbortSignal.any([endingBridge, cancel.signal]), remaining);
           pending = answer;
           answer.catch(() => undefined);
           return { answer };
@@ -860,13 +860,13 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         const { client } = await box.get(() => undefined);
         let dispatched = false;
         try {
-          const r = await longCall((held) => {
+          const r = await longCall((held, remaining) => {
             opts.secrets?.tokenInBox?.throwIfAborted();
             const active = signal ? AbortSignal.any([held, signal]) : held;
             active.throwIfAborted();
             dispatched = true;
             const answer = call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
-              client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
+              client, "exec.run", { argv: [...argv], cwd, timeoutMs: remaining ?? timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
               { signal: active },
             );
             onDispatch();

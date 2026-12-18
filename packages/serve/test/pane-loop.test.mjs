@@ -3457,20 +3457,29 @@ async function bridgeSession(t, underClaim, makeBox, options = {}) {
   return { session, hand };
 }
 
-async function pendingFrontCommand(t) {
+async function pendingFrontCommand(t, { onRead, output } = {}) {
   const { WebSocket } = await import("ws");
   const release = Promise.withResolvers();
   t.after(() => release.resolve());
   const connection = await savedPaneConnection();
+  const acquired = Promise.withResolvers();
   const starts = [];
+  const timeouts = [];
   const client = {
     async call(method, params) {
       if (method !== "exec.run") return { ok: false };
       starts.push(params.env.OP_SERVICE_ACCOUNT_TOKEN);
-      return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+      timeouts.push(params.timeoutMs);
+      return { ok: true, value: { exitCode: 0, stdout: "", stderr: "", ...output?.(params.env.OP_SERVICE_ACCOUNT_TOKEN) } };
     },
   };
-  const { hand } = await bridgeSession(t, (operation) => operation(connection.readKey, async () => {}), async () => {
+  const readKey = async (name) => {
+    const row = await connection.readKey(name);
+    await onRead?.();
+    return row;
+  };
+  const { hand } = await bridgeSession(t, (operation) => operation(readKey, async () => {}), async () => {
+    acquired.resolve();
     await release.promise;
     return { client, release: async () => {} };
   }, { boxBinary: "/fake/codex", secrets: connection.secrets });
@@ -3479,7 +3488,7 @@ async function pendingFrontCommand(t) {
   const got = [];
   ws.on("message", (data) => got.push(JSON.parse(data.toString())));
   await once(ws, "open");
-  return { ...connection, starts, ws, got, release };
+  return { ...connection, starts, timeouts, ws, got, release, acquired: acquired.promise };
 }
 
 for (const change of ["disconnect", "rotation", "no change"]) {
@@ -3495,6 +3504,119 @@ for (const change of ["disconnect", "rotation", "no change"]) {
     assert.deepEqual(starts, current ? [token] : []);
     assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
     if (!current) assert.match(result.stdout, /1Password connection/);
+  });
+}
+
+for (const delay of [0, 400, 1_000, 1_100]) {
+  test(`the Codex bridge charges a final saved-key read of ${delay} ms to the front command's 1000 ms deadline`, { timeout: 20_000 }, async (t) => {
+    let now = 0;
+    const { token, starts, timeouts, audit, ws, got, release } = await pendingFrontCommand(t, { onRead: () => { now += delay; } });
+    t.mock.method(performance, "now", () => now);
+    release.resolve();
+    ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"], timeoutMs: 1_000 } }));
+    const { result } = await until(() => got.find((m) => m.id === 1), "command reply");
+    assert.equal(now, delay);
+    if (delay >= 1_000) {
+      const { LATE } = await import("../dist/onepassword/pane-secrets.js");
+      const { auditData } = await import("../dist/onepassword/audit.js");
+      const { SECRET_AUDIT, timelineOf } = await import("../dist/timeline/index.js");
+      assert.equal(starts.length, 0);
+      assert.equal(result.exitCode, 124);
+      assert.match(result.stdout, /keys did not answer in 1 s; run the command again/);
+      assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+      const timeline = timelineOf(audit.map((line) => ({ kind: SECRET_AUDIT, data: auditData(line, 1) })));
+      assert.ok(timeline.some((row) => row.summary === `Refused OP_SERVICE_ACCOUNT_TOKEN (pane): ${LATE}`));
+    } else {
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(starts, [token]);
+      assert.deepEqual(timeouts, [1_000 - delay]);
+      assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
+    }
+  });
+}
+
+test("the Codex bridge completes an interrupt before a blocked saved-key read returns", { timeout: 20_000 }, async (t) => {
+  const reading = Promise.withResolvers(), finish = Promise.withResolvers();
+  const { starts, audit, ws, got, release } = await pendingFrontCommand(t, {
+    onRead: () => { reading.resolve(); return finish.promise; },
+  });
+  const threadId = "th-1";
+  release.resolve();
+  ws.send(JSON.stringify({ id: 1, method: "thread/shellCommand", params: { threadId, command: "pwd" } }));
+  await reading.promise;
+  try {
+    const turnId = await until(() => got.find((m) => m.method === "turn/started")?.params.turn.id, "turn start");
+    ws.send(JSON.stringify({ id: 2, method: "turn/interrupt", params: { threadId, turnId } }));
+    const done = await until(() => got.find((m) => m.method === "turn/completed"), "interrupt before the read returns", 2_000);
+    assert.equal(done.params.turn.status, "interrupted");
+    assert.deepEqual(audit, []);
+  } finally {
+    finish.resolve();
+  }
+  await until(() => audit.length, "dropped late answer", 2_000);
+  assert.equal(starts.length, 0);
+  assert.deepEqual(audit.map((line) => line.outcome), ["refused"]);
+  assert.match(audit[0].reason, /after the command was interrupted/);
+});
+
+test("the Codex bridge times out a prepared grant before sandbox acquisition completes", { timeout: 20_000 }, async (t) => {
+  const { LATE } = await import("../dist/onepassword/pane-secrets.js");
+  const { acquired, starts, audit, ws, got, release } = await pendingFrontCommand(t);
+  ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"], timeoutMs: 1_000 } }));
+  await acquired;
+  try {
+    const { result } = await until(() => got.find((m) => m.id === 1), "timeout before provisioning finishes", 3_000);
+    assert.equal(result.exitCode, 124);
+    assert.match(result.stdout, /keys did not answer in 1 s; run the command again/);
+    assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+  } finally {
+    release.resolve();
+  }
+  ws.send(JSON.stringify({ id: 2, method: "command/exec", params: { command: ["pwd"] } }));
+  const next = await until(() => got.find((m) => m.id === 2), "the next command");
+  assert.equal(next.result.exitCode, 0);
+  assert.equal(starts.length, 1, "only the next command started");
+  assert.deepEqual(audit.map((line) => line.outcome), ["refused", "granted"]);
+});
+
+for (const delay of [400, 1_100]) {
+  test(`the Codex bridge charges ${delay} ms of sandbox acquisition at dispatch`, { timeout: 20_000 }, async (t) => {
+    const { acquired, starts, timeouts, audit, ws, got, release } = await pendingFrontCommand(t);
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"], timeoutMs: 1_000 } }));
+    await acquired;
+    now = delay;
+    release.resolve();
+    const { result } = await until(() => got.find((m) => m.id === 1), "command after acquisition");
+    if (delay >= 1_000) {
+      const { LATE } = await import("../dist/onepassword/pane-secrets.js");
+      assert.equal(result.exitCode, 124);
+      assert.match(result.stdout, /keys did not answer in 1 s; run the command again/);
+      assert.equal(starts.length, 0);
+      assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+    } else {
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(timeouts, [1_000 - delay]);
+    }
+  });
+}
+
+for (const first of ["stderr", "stdout"]) {
+  test(`the Codex bridge masks a command/exec token split after seven bytes on ${first}`, { timeout: 20_000 }, async (t) => {
+    const second = first === "stdout" ? "stderr" : "stdout";
+    const { ws, got, release, token } = await pendingFrontCommand(t, {
+      output: (value) => ({
+        [first]: Buffer.from(`head ${value.slice(0, 7)}`).toString("base64"),
+        [second]: Buffer.from(`${value.slice(7)} tail`).toString("base64"),
+      }),
+    });
+    release.resolve();
+    ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"] } }));
+    const { result } = await until(() => got.find((m) => m.id === 1), "masked command");
+    assert.equal(result.exitCode, 0);
+    assert.equal(result[first], "head *******");
+    assert.equal(result[second], "*".repeat(token.length - 7) + " tail");
   });
 }
 

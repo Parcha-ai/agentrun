@@ -4092,9 +4092,10 @@ When a command requests named keys, the keys and the token must come from the sa
 connection rotates during lookup, the runner rechecks the grants and reads both again once. A second rotation
 or a refused lookup stops the command before it starts.
 
-For Codex `command/exec` and `!command`, the timeout includes the lookup. If time runs out during lookup,
-the command never starts in the box and `command/exec` reports exit code 124. Interrupting a `!command`
-during lookup ends the turn immediately, even if the connection answers later.
+For Codex `command/exec` and `!command`, the timeout includes preparing credentials, acquiring the sandbox
+and checking the connection at dispatch. The sandbox gets only the time left. If time runs out first,
+the command never starts and `command/exec` reports exit code 124. The timeline records a prepared grant
+as refused. Interrupting a `!command` during these checks ends the turn even if a lookup answers later.
 For model commands, the Codex relay's 30-second grant deadline includes waiting for an earlier sandbox write.
 An expired grant returns exit code 2. The runner checks the connection again at dispatch, after preparing
 the environment and acquiring the sandbox. A disconnect or rotation during that wait returns exit code 2
@@ -4105,8 +4106,8 @@ Use `op run --env-file .env -- <command>` with references in the file. Send outp
 directly to its consumer. Never print a secret or persist the service account token. The runner masks the token and
 named grants in command output, live views and the journal, including base64, base64url and hex forms. In pi
 RPC messages it also masks JSON-escaped values inside strings. It checks stdout and stderr separately and
-together across chunks. Masking cannot protect arbitrary transformations or
-other secrets a command retrieves directly with `op`.
+together across chunks. Codex also checks both possible orders of the completed streams. Masking cannot protect
+arbitrary transformations or other secrets a command retrieves directly with `op`.
 
 ## MCP servers
 
@@ -6211,6 +6212,9 @@ once read; a background process's log) is not cut, and holds a token that stops 
   A secret you grant by name for a command overrides the run's GitHub token for that command.
   Requesting `GITHUB_TOKEN` leaves `GH_TOKEN` unchanged. In pi and Claude Code panes the operator's `GH_TOKEN`
   takes precedence.
+- In Codex, a granted `GIT_CONFIG_COUNT` is merged with the run's Git credential helper. Git keeps the named
+  entries first, then the runner appends two helper entries. The timeline records the count as `merged` and
+  each delivered name and value as `granted`.
 
 ## Uploads
 

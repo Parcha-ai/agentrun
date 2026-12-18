@@ -21,9 +21,12 @@ export function refIn(text: string): { prefix: string; ref: string } | undefined
   return undefined;
 }
 
-/** One reference's grant or refusal, as the run's timeline shows it: the slot's name and where it went, never the value
- *  or the reference. */
-export type SecretAudit = { name: string; to: string; source: "1password" } & ({ outcome: "granted" } | { outcome: "refused"; reason: string });
+/** Record the slot and its destination, never its value or reference. */
+type Slot = { name: string; to: string; source: "1password" };
+type SlotAudit = Slot & ({ outcome: "granted" } | { outcome: "refused"; reason: string });
+
+/** Only dispatch can tell whether a pane combined a granted value with another setting. */
+export type SecretAudit = SlotAudit | (Slot & { outcome: "merged" });
 
 export interface Resolved {
   /** Every slot that has a value: literals as given, references as resolved. */
@@ -32,7 +35,7 @@ export interface Resolved {
   readonly replaced?: true;
   /** Each slot whose reference has no value, and why (no value, never the reference). */
   readonly refused: Record<string, string>;
-  readonly audit: readonly SecretAudit[];
+  readonly audit: readonly SlotAudit[];
 }
 
 /** Whether any of `slots` is a reference: one with none never needs a lease. */
@@ -44,7 +47,7 @@ export async function resolveSlots(slots: Readonly<Record<string, string>>, { le
   // No prototype: a slot named `__proto__` is a slot like any other, never dropped.
   const values = Object.create(null) as Record<string, string>;
   const refused = Object.create(null) as Record<string, string>;
-  const audit: SecretAudit[] = [];
+  const audit: SlotAudit[] = [];
   const refs: [name: string, held: { prefix: string; ref: string }][] = [];
   for (const [name, text] of Object.entries(slots)) {
     const held = refIn(text);

@@ -11,7 +11,7 @@ import { TOKEN_ENV } from "./vault.js";
 /** The caller confirms whether it handed these keys to the command. Masking starts before handoff. */
 export type PaneGrant = {
   readonly env: Record<string, string>;
-  readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string) => void;
+  readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string, merged?: string) => void;
   readonly recheck: (readKey?: SealedKeys["get"]) => Promise<() => boolean>;
 };
 
@@ -92,7 +92,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   const record = (audit: readonly SecretAudit[], reason?: string) => {
     const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
     const changed = lines.filter((line) => {
-      const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
+      const outcome = line.outcome === "refused" ? `refused:${line.reason}` : line.outcome;
       if (audited.get(line.name) === outcome) return false;
       audited.set(line.name, outcome);
       return true;
@@ -155,7 +155,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         // A grant taken back since a command of this claim was given the name: a refusal on the timeline, so it no longer
         // reads as granted, and a grant given back shows again. A name never granted here stays off the timeline (an
         // agent guessing names writes nothing there).
-        const withdrawn = missing.filter((name) => audited.get(name) === "granted");
+        const withdrawn = missing.filter((name) => audited.get(name) === "granted" || audited.get(name) === "merged");
         for (const name of withdrawn) audited.set(name, `refused:${WITHDRAWN}`);
         if (withdrawn.length) deps.audit(withdrawn.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: WITHDRAWN })));
         return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
@@ -207,10 +207,13 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const token = tokenInBox ? got.values[TOKEN_ENV] : undefined;
       return {
         env: got.values,
-        audit: (delivered, why) => {
+        audit: (delivered, why, merged) => {
           if (!delivered) return record(audit, why ?? LATE);
           // Environment preparation can replace a named value before the sandbox receives it.
-          record(audit.filter(({ name }) => delivered[name] === got.values[name]));
+          record(audit.flatMap((line): SecretAudit[] => {
+            if (line.name === merged) return [{ ...line, outcome: "merged" }];
+            return delivered[line.name] === got.values[line.name] ? [line] : [];
+          }));
         },
         async recheck(readKey) {
           const current = await lease.connectionCheck(issued, token, readKey);

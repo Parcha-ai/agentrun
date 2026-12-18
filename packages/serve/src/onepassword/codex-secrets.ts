@@ -44,6 +44,8 @@ const parse = (frame: string): Json | undefined => {
 /** How long the relay waits for the pane's keys to answer a command's grant: every frame after it waits as long. */
 export const GRANT_MS = 30_000;
 
+const expiredMessage = (ms: number) => `${SECRET_PROGRAM}: this pane's keys did not answer in ${ms < 1000 ? `${ms} ms` : `${ms / 1000} s`}; run the command again`;
+
 /** Where a shell command's script is in `argv` (`<shell> -c <script>`: `bash -lc` where the sandbox's shell is bash,
  *  `/bin/sh -c` where it is sh, as a hosted box's is; after `env -u NAME …`, as the front runs a view's command that
  *  unsets variables), and whether its shell is bash; else undefined. */
@@ -97,10 +99,17 @@ export type CodexRelay = {
 /** Every value a command's output is cut of: the keys granted to the agent, and the operator tokens handed. */
 const shownOf = (secrets: PaneSecrets | undefined, github: PaneGithub | undefined) => (): string[] => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])];
 
-/** Keep Codex's variables, add the operator defaults, then let this command's grants override only their own names. */
-async function envOf(github: PaneGithub | undefined, sent: Readonly<Record<string, string>>, granted?: PaneGrant["env"]) {
-  const env = github ? await github.commandEnv(sent) : sent;
-  return granted ? { ...env, ...granted } : env;
+/** Git appends its helper after the named configuration. Other named values, including GH_TOKEN, override defaults. */
+async function envOf(github: PaneGithub | undefined, sent: Readonly<Record<string, string>>, grant?: Partial<PaneGrant>) {
+  const { GIT_CONFIG_COUNT: count, ...named } = grant?.env ?? {};
+  const base = count === undefined ? sent : { ...sent, GIT_CONFIG_COUNT: count };
+  const defaults = github ? await github.commandEnv(base) : base;
+  const env = grant?.env ? { ...defaults, ...named } : defaults;
+  const audit = grant?.audit;
+  if (!audit || count === undefined || defaults.GIT_CONFIG_COUNT === count) return { env, audit };
+  // The delivered count includes the helper. Keep the original grant pending until dispatch.
+  const merged: PaneGrant["audit"] = (delivered, why) => audit(delivered, why, "GIT_CONFIG_COUNT");
+  return { env, audit: merged };
 }
 
 /** `github`: the run's operator GitHub tokens (runner/operator-github.ts), for a run launched with `github: "operator"`;
@@ -175,7 +184,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       // (commandEnv answers the same object when the run holds no token: the frame then goes on as it came).
       const asSent = async (): Promise<QueuedFrame> => {
         if (!github) return unchanged;
-        const env = await envOf(github, sent);
+        const { env } = await envOf(github, sent);
         return env === sent ? unchanged : { deliver: () => JSON.stringify({ ...message, params: { ...params, env } }) };
       };
       if (!secrets?.tokenInBox && !secretAsk(argv.join(" "))) return asSent();
@@ -185,7 +194,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       let timer: NodeJS.Timeout | undefined;
       const refusedAt = new AbortController();
       const deadline = performance.now() + grantMs;
-      const expired = { refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` };
+      const expired = { refused: expiredMessage(grantMs) };
       const late = new Promise<typeof expired>((resolve) => {
         timer = setTimeout(() => (refusedAt.abort(), resolve(expired)), grantMs);
       });
@@ -196,9 +205,9 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
           got.audit?.(undefined);
           return expired;
         }
-        const env = await envOf(github, sent, got.env);
+        const prepared = await envOf(github, sent, got);
         if (refusedAt.signal.aborted) got.audit?.(undefined);
-        return { ...got, env };
+        return { ...got, ...prepared };
       }).catch(() => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read` }));
       const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
       if (!got) return asSent();
@@ -274,10 +283,17 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
   };
 }
 
-/** Only the lookup races the command's clock. Once dispatched the box owns the remaining timeout and
- *  an interrupted call can have an unknown outcome. Undefined means time ran out before dispatch. */
-async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined, github?: PaneGithub): Promise<(FrontCommand & { audit?: PaneGrant["audit"]; guard?: GrantGuard }) | { refused: string } | undefined> {
-  if (!github && !secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return command;
+/** A front command has only the time left at dispatch, after provisioning and the locked key read. */
+export type FrontGuard = (...args: Parameters<GrantGuard>) => Promise<() => number>;
+
+type StartFront = (command: FrontCommand, dispatched: () => void, guard?: FrontGuard) => ReturnType<FrontRun>;
+type FrontResult = Awaited<ReturnType<FrontRun>>;
+
+/** The command owns one deadline through lookup, acquisition and the locked handoff. After dispatch
+ *  the sandbox owns the remaining time and a lost answer can mean an unknown outcome. */
+async function frontCommand(command: FrontCommand, run: StartFront, secrets: PaneSecrets | undefined, github?: PaneGithub): Promise<FrontResult | { refused: string } | undefined> {
+  command.signal?.throwIfAborted();
+  if (!github && !secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return run(command, () => {});
   const { signal, timeoutMs = GRANT_MS } = command;
   if (timeoutMs <= 0) return undefined;
   const deadline = performance.now() + timeoutMs;
@@ -287,33 +303,63 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
   if (secrets?.tokenInBox) stops.push(secrets.tokenInBox);
   const active = AbortSignal.any(stops);
   const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  const timeLeft = () => {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) timeout.abort();
+    active.throwIfAborted();
+    return remaining;
+  };
+  let prepared: PaneGrant["audit"] | undefined;
+  let sent = false;
+  let answer: ReturnType<FrontRun> | undefined;
   try {
-    // A shared lease read may finish later. Stop waiting now and tell the grant to refuse a late answer.
     active.throwIfAborted();
     const got = await until(secretArgv(command.argv, secrets, active, deadline), active);
     if (got && "refused" in got) return performance.now() < deadline ? got : undefined;
-    const sent = command.env ?? {};
-    const operator = !active.aborted && performance.now() < deadline ? github : undefined;
-    const handed = await until(envOf(operator, sent, got?.env), active);
+    prepared = got?.audit;
+    timeLeft();
+    if (!got && !github) return run(command, () => {});
+    const env = command.env ?? {};
+    const { env: handed, audit } = await until(envOf(github, env, got), active);
     // A GitHub lookup can outlive the connection. Refuse before acquiring a box, then check again at handoff.
     const guard = grantGuard(got);
-    const check = operator && guard ? await until(guard(), active) : undefined;
-    const remaining = Math.ceil(deadline - performance.now());
-    if (remaining <= 0) {
-      got?.audit?.(undefined);
-      return undefined;
-    }
-    if (!got && !github) return command;
+    const check = github && guard ? await until(guard(), active) : undefined;
+    const remaining = timeLeft();
     check?.();
-    return {
+    const ready = {
       ...command, argv: got?.argv ?? command.argv,
-      ...(got?.audit ? { audit: got.audit } : {}),
-      ...(guard ? { guard } : {}),
       ...(remaining < command.timeoutMs ? { timeoutMs: remaining } : {}),
-      ...(handed !== sent ? { env: handed } : {}),
+      ...(handed !== env ? { env: handed } : {}),
     };
+    const dispatched = () => {
+      if (sent) return;
+      sent = true;
+      clearTimeout(timer);
+      audit?.(ready.env);
+    };
+    const atDispatch: FrontGuard = async (...args) => {
+      timeLeft();
+      const current = await guard?.(...args);
+      return () => {
+        if (signal?.aborted) audit?.(undefined, "1Password answered after the command was interrupted");
+        const left = timeLeft();
+        current?.();
+        return left;
+      };
+    };
+    // Leave a pending claim transaction to finish its own read. Its guard above prevents a late start.
+    answer = run(ready, dispatched, atDispatch);
+    const result = await until(answer, active);
+    dispatched(); // A completed call also confirms dispatch for runners without a handoff callback.
+    return result;
   } catch (error) {
-    if (timeout.signal.aborted || performance.now() >= deadline) return undefined;
+    // An interrupt after handoff belongs to the running command. Preserve its result or unknown outcome.
+    if (sent && answer) return answer;
+    if (timeout.signal.aborted || performance.now() >= deadline) {
+      prepared?.(undefined);
+      if (!prepared) return undefined;
+      return { exitCode: null, stdout: `${expiredMessage(timeoutMs)}\n`, stderr: "", timedOut: true };
+    }
     if (secrets?.tokenInBox?.aborted) return { refused: `${SECRET_PROGRAM}: the pane has ended` };
     throw error;
   } finally {
@@ -321,34 +367,37 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
   }
 }
 
+/** A completed command reports two buffers without their write order. Mask each on its own and both
+ *  possible joins against the original bytes, so a mark in one pass cannot hide a match in another. */
+function maskResult(result: FrontResult, values: () => readonly string[]): FrontResult {
+  if (!values().length) return result;
+  const out = Buffer.from(result.stdout), err = Buffer.from(result.stderr);
+  const mask = (bytes: Buffer) => byteMask(values)(bytes);
+  if (!out.length || !err.length) return { ...result, stdout: mask(out).toString(), stderr: mask(err).toString() };
+  const forward = mask(Buffer.concat([out, err]));
+  const reverse = mask(Buffer.concat([err, out]));
+  const shown = (bytes: Buffer, first: Buffer, last: Buffer) => {
+    const cut = mask(bytes);
+    for (let i = 0; i < bytes.length; i++) {
+      if (first[i] !== bytes[i] || last[i] !== bytes[i]) cut[i] = 0x2a;
+    }
+    return cut.toString();
+  };
+  return { ...result, stdout: shown(out, forward, reverse.subarray(err.length)), stderr: shown(err, reverse, forward.subarray(out.length)) };
+}
+
 /** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
  *  relay does it, the run's operator GitHub token (`github`) in the environment of each command not refused, and every
  *  value granted to the agent and every token handed cut from both of its streams. A refused command is not run. */
-export function secretRun(run: (command: FrontCommand, dispatched: () => void, guard?: GrantGuard) => ReturnType<FrontRun>, secrets: PaneSecrets | undefined, github?: PaneGithub): FrontRun {
+export function secretRun(run: StartFront, secrets: PaneSecrets | undefined, github?: PaneGithub): FrontRun {
   const values = shownOf(secrets, github);
   const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");
   return async (command) => {
     try {
-      const got = await frontCommand(command, secrets, github);
-      command.signal?.throwIfAborted();
-      if (!got) return { exitCode: null, stdout: "", stderr: "", timedOut: true };
-      if ("refused" in got) return { exitCode: 2, stdout: shown(`${got.refused}\n`), stderr: "", timedOut: false };
-      secrets?.tokenInBox?.throwIfAborted();
-      // Acquiring the box can still fail. Record the grant at the sandbox call, even if its result is lost.
-      const { audit, guard, ...ready } = got;
-      let pending = audit;
-      const dispatched = () => {
-        pending?.(ready.env);
-        pending = undefined;
-      };
-      const ran = await run(ready, dispatched, guard);
-      dispatched(); // A completed call also confirms dispatch for runners without a handoff callback.
-      if (!values().length) return ran;
-      // The front sends each stream to command/exec and joins stdout then stderr for a !command.
-      const mask = commandMask(values);
-      const stdout = mask(Buffer.from(ran.stdout), "stdout").toString();
-      const stderr = mask(Buffer.from(ran.stderr), "stderr").toString();
-      return { ...ran, stdout, stderr };
+      const result = await frontCommand(command, run, secrets, github);
+      if (!result) return { exitCode: null, stdout: "", stderr: "", timedOut: true };
+      if ("refused" in result) return { exitCode: 2, stdout: shown(`${result.refused}\n`), stderr: "", timedOut: false };
+      return maskResult(result, values);
     } catch (error) {
       if (error instanceof StaleGrant) return { exitCode: 2, stdout: shown(`${error.message}\n`), stderr: "", timedOut: false };
       // Preserve typed failures such as CommandOutcomeUnknown unless the message itself needs masking.

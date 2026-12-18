@@ -1383,8 +1383,10 @@ function createProjector(options: TimelineOptions) {
       const name = firstLine(str(data?.name) ?? "").slice(0, 128);
       const to = firstLine(str(data?.to) ?? "").slice(0, 128);
       const vault = str(data?.source) !== "1password" ? "the vault" : "1Password";
-      if (name && data?.outcome === "granted") add(make("phase", conv, base, { summary: `Granted ${name} from ${vault}${to ? ` (${to})` : ""}` }));
-      else if (name && data?.outcome === "refused") add(make("phase", conv, base, { summary: `Refused ${name}${to ? ` (${to})` : ""}: ${firstLine(str(data?.reason) ?? "no reason given")}` }));
+      if (name && (data?.outcome === "granted" || data?.outcome === "merged")) {
+        const action = data.outcome === "merged" ? "Merged" : "Granted";
+        add(make("phase", conv, base, { summary: `${action} ${name} from ${vault}${to ? ` (${to})` : ""}` }));
+      } else if (name && data?.outcome === "refused") add(make("phase", conv, base, { summary: `Refused ${name}${to ? ` (${to})` : ""}: ${firstLine(str(data?.reason) ?? "no reason given")}` }));
     } else if (entry.kind === RUN_RESUMED) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;

@@ -21,6 +21,8 @@ import { pathToFileURL } from "node:url";
 import { fakeMaker } from "../dist/onepassword/fake.js";
 import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
+import { auditData } from "../dist/onepassword/audit.js";
+import { SECRET_AUDIT, timelineOf } from "../dist/timeline/index.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
 import { encodedOutput, onePasswordFixture, savedPaneConnection } from "./fixtures/onepassword.mjs";
@@ -594,6 +596,38 @@ for (const change of ["disconnect", "rotation", "no change"]) {
   });
 }
 
+test("the Codex front refuses a prepared named grant when operator lookup times out", { timeout: 10_000 }, async (t) => {
+  const { secrets, audit } = await paneKeys(t);
+  const command = { argv: ["bash", "-lc", "agentrun-secret exec --keys GH_TOKEN -- true"], cwd: "/tmp", timeoutMs: 1_000 };
+  const started = [];
+  const run = async ({ env }) => {
+    started.push(env);
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  };
+  await secretRun(run, secrets)(command);
+  const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = secretRun(run, secrets, {
+    shown: () => [],
+    async commandEnv(env) {
+      waiting.resolve();
+      await release.promise;
+      return env;
+    },
+  })(command);
+  await waiting.promise;
+  t.mock.timers.tick(command.timeoutMs);
+  assert.equal((await result).timedOut, true);
+  release.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 1, "only the earlier grant was delivered");
+  assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [
+    ["GH_TOKEN", "granted", undefined],
+    ["GH_TOKEN", "refused", LATE],
+  ]);
+});
+
 test("the Codex front gives the sandbox only the time left after looking up named keys", async (t) => {
   const { secrets } = await paneKeys(t, GRANTS, { readMs: () => 50 });
   const run = secretRun(async ({ timeoutMs }) => {
@@ -780,7 +814,7 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
 
 // The run's operator GitHub token (runner/operator-github.ts), as pane-bridge.ts hands it to pi's and Claude Code's
 // commands: here to each command Codex starts through exec-server and each a person runs through the front.
-const { operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
+const { GITHUB_CREDENTIAL_HELPER, operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
 const { codexRelay, GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
 const TOKEN = "not-a-secret-operator-token-0001";
 const MINUTE = 60_000;
@@ -839,6 +873,48 @@ test("a Codex pane with keys and the operator's token: a command that asks for a
   assert.equal(shown, `${stars(TOKEN)} ${stars(fx.values.envLinear)}\n`);
 });
 
+for (const path of ["relay", "front"]) {
+  for (const count of [1, 3]) {
+    test(`the Codex ${path} appends the operator helper after ${count} named Git configuration ${count === 1 ? "entry" : "entries"}`, async (t) => {
+      const config = { GIT_CONFIG_COUNT: String(count).padStart(8, "0") };
+      for (let i = 0; i < count; i++) {
+        config[`GIT_CONFIG_KEY_${i}`] = `example.entry${i}`;
+        config[`GIT_CONFIG_VALUE_${i}`] = `fixture-value-${i}`;
+      }
+      const names = Object.keys(config);
+      const { fx, secrets, audit } = await paneKeys(t, names.map((name) => ({ agent: "triage", name, reference: `op-env://envpanes01/${name}` })));
+      fx.edit(({ environments }) => {
+        environments[0].variables = names.map((name) => ({ name, value: config[name] }));
+      });
+      const { github } = operatorTokens();
+      const command = `agentrun-secret exec --keys ${names.join(",")} -- true`;
+      let env;
+      if (path === "relay") {
+        const frame = startFrame(1, "p1", command, "/tmp");
+        const prepared = await codexRelay(secrets, GRANT_MS, github).prepare(JSON.stringify(frame));
+        const current = await prepared.check();
+        assert.deepEqual(audit, []);
+        env = JSON.parse(prepared.deliver(current())).params.env;
+      } else {
+        await secretRun(async (ready, dispatched) => {
+          assert.deepEqual(audit, []);
+          env = ready.env;
+          dispatched();
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+        }, secrets, github)({ argv: ["bash", "-lc", command], cwd: "/tmp", timeoutMs: 10_000 });
+      }
+      assert.equal(Number(env.GIT_CONFIG_COUNT), count + 2);
+      for (const name of names.slice(1)) assert.equal(env[name], config[name]);
+      for (const index of [count, count + 1]) assert.equal(env[`GIT_CONFIG_KEY_${index}`], "credential.https://github.com.helper");
+      assert.equal(env[`GIT_CONFIG_VALUE_${count}`], "");
+      assert.equal(env[`GIT_CONFIG_VALUE_${count + 1}`], GITHUB_CREDENTIAL_HELPER);
+      assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]).sort(), names.map((name) => [name, name === "GIT_CONFIG_COUNT" ? "merged" : "granted"]).sort());
+      const timeline = timelineOf(audit.map((line) => ({ kind: SECRET_AUDIT, data: auditData(line, 1) })));
+      assert.ok(timeline.some((row) => row.summary === "Merged GIT_CONFIG_COUNT from 1Password (pane)"));
+    });
+  }
+}
+
 test("a named GH_TOKEN overrides the operator token at Codex relay dispatch for just that command", async (t) => {
   const { fx, secrets, audit } = await paneKeys(t, GRANTS, { tokenInBox: new AbortController().signal });
   const { github } = operatorTokens();
@@ -893,6 +969,8 @@ test("a plain Codex command without either opt-in stays unchanged even when GH_T
     assert.deepEqual(received, command);
     return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
   }, secrets)(command);
+  const stopped = secretRun(async () => assert.fail("an interrupted command must not acquire a sandbox"), secrets);
+  await assert.rejects(stopped({ ...command, signal: AbortSignal.abort() }), { name: "AbortError" });
   assert.deepEqual(audit, []);
 });
 
