@@ -138,17 +138,24 @@ test("what the run booked past the prefix the turn's cut proves counts against t
   assert.equal(await guardRoomOf(unknown.store, "run-1"), 0);
 });
 
-test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async () => {
+const attempt = (epoch, journalFrom) => ({ epoch, turn: 1, attempt: 1, journalFrom, claimedAt: epoch * 1000, from: epoch === 1 ? "queued" : "ended" });
+
+/** A run over two turns with a compile round in each. Turn "one" (claim 1): $200 of work, then a $30 compile round, then
+ *  its end. A follow-up opened turn "two" (claim 2): $100 of work, a $20 compile round, its end; a grader's feedback steer
+ *  reopened it on the same turn (claim 3): a $10 round. The cut proves the $300 of work (journalThrough) and counts turn
+ *  two's $100; it never counts a round. */
+function twoTurns() {
   const end = { kind: KINDS.end, data: {} };
   const round = (name, entry) => ({ type: "input", requestId: `${REFLECT_PREFIX}${name}`, entry });
-  const attempt = (epoch, journalFrom) => ({ epoch, turn: 1, attempt: 1, journalFrom, claimedAt: epoch * 1000, from: epoch === 1 ? "queued" : "ended" });
-  // Turn "one" (claim 1): $200 of work, then a $30 compile round, then its end. A follow-up opened turn "two" (claim 2):
-  // $100 of work, a $20 compile round, its end; a grader's feedback steer reopened it on the same turn (claim 3): a $10
-  // round. The cut proves the $300 of work (journalThrough) and counts turn two's $100; it never counts a round.
   const journal = [...booking(1, 200), ...booking(2, 30), end, ...booking(3, 100), ...booking(4, 20), end, ...booking(5, 10), end];
   const submissions = [round("a", 3), round("b", 8), round("c", 11)];
   const turn = { ...BUDGET, turnId: "two", spentUsd: 100, journalThrough: { model: { through: 3, rated: 300_000_000 } } };
   const attempts = [attempt(1, 1), attempt(2, 6), attempt(3, 11)];
+  return { journal, submissions, turn, attempts, entries: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) };
+}
+
+test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async () => {
+  const { journal, submissions, turn, attempts } = twoTurns();
   const placed = storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts });
   assert.equal(await guardRoomOf(placed.store, "run-1"), 1000 - 100 - 20 - 10);
   assert.equal(await keyedCapOf({ store: placed.store, runId: "run-1", launch: guarded }, 10), 87);
@@ -158,6 +165,18 @@ test("an earlier turn's compile rounds never count against a later turn's guard;
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }] }).store, "run-1"), all, "no attempts");
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }, { turnId: "three", afterEpoch: 3 }], attempts }).store, "run-1"), all, "newest boundary not this turn's");
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts: [attempt(2, 6), attempt(3, 11)] }).store, "run-1"), all, "a round no attempt places stays counted");
+});
+
+test("an explicit cap's learning room never reads the guard: every compile round counts, earlier turns' too, as the cap is the run's", async () => {
+  const { journal, submissions, turn, attempts, entries } = twoTurns();
+  const capped = { maxCostUsd: 1000, ...guarded };
+  const placed = storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts });
+  // All $360 the run booked, its three rounds included, under learning's ceiling past the cap.
+  const room = learningCeilingOf(1000) - 360;
+  assert.equal(await learningRoomOf(placed.store, "run-1", capped, entries), room);
+  assert.equal(await learningRoomOf(placed.store, "run-1", capped), room, "the journal read now");
+  assert.equal(await keyedCapOf({ store: placed.store, runId: "run-1", launch: capped }, 10), room / 10);
+  assert.deepEqual(placed.read, [], "the turn's counter is never read under a cap");
 });
 
 test("a turn counter that cannot be read, or learning work whose spend is unknown, leaves no room", async () => {
