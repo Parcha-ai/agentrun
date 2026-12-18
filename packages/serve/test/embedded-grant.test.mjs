@@ -5,9 +5,11 @@ import { makeRevision } from "../dist/agents-store.js";
 import { runnerComputers, runEnv } from "../dist/runner/main.js";
 import { inWorkspace } from "../dist/workspace-scope.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
-import { attachDriver, DRIVER_HELLO } from "./fixtures/attach-driver.mjs";
+import { mintSecret } from "../dist/standard-webhooks.js";
+import { embeddedPairingId } from "../dist/workspace/embedded-grant.js";
+import { attachDriver, DRIVER_HELLO, pairDriver } from "./fixtures/attach-driver.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
-import { until } from "./trigger-support.mjs";
+import { hookServer, until } from "./trigger-support.mjs";
 
 const name = "AGENTRUN_EMBEDDED_GRANT";
 const workspace = "org:one";
@@ -20,12 +22,12 @@ const definition = (computer) => ({ version: 1, name: "Board task", instructions
 const revision = (computer) => makeRevision(definition(computer), {}, undefined);
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 
-async function fixture(t, config = grant) {
+async function fixture(t, config = grant, launchHook) {
   withEnv(t, { [name]: config });
   const token = randomBytes(24).toString("hex");
   const scopedToken = randomBytes(24).toString("hex");
   const server = await serve(t, {
-    apiOnly: true, runner: false, tokens: [{ id: "backend", token }, { id: "scoped", token: scopedToken }], workspaceTokens: ["scoped"],
+    apiOnly: true, runner: false, launchHook, tokens: [{ id: "backend", token }, { id: "scoped", token: scopedToken }], workspaceTokens: ["scoped"],
   });
   const status = async (scope = workspace, headers = {}) => {
     const response = await fetch(server.baseUrl + "/embedded-device", {
@@ -41,11 +43,11 @@ async function fixture(t, config = grant) {
     });
     return { status: response.status, text: await response.text() };
   };
-  async function pair(computer = board, device = hello) {
+  async function pair(computer = board, device = hello, pairingId = "pair-" + computer.provider) {
     const id = computer.provider;
     const credential = "art_" + randomBytes(32).toString("base64url");
     const paired = server.store.pairedComputers;
-    await paired.addCode("pair-" + id, digest(id), Date.now() + 60_000);
+    await paired.addCode(pairingId, digest(id), Date.now() + 60_000);
     assert.ok(await paired.pair(digest(id), { id, name: "Private board", hello: device, labels: { workspace: other }, tokenSha256: digest(credential) }));
     return (hello = device) => {
       const driver = attachDriver({ address: server.url, token: credential, hello });
@@ -54,7 +56,7 @@ async function fixture(t, config = grant) {
       return driver;
     };
   }
-  return { server, send, pair, status };
+  return { server, send, pair, status, scopedToken };
 }
 
 async function reconnect(server, dial) {
@@ -124,6 +126,8 @@ test("one workspace can save its embedded computer, without access to pairing or
   assert.doesNotMatch(list.text, /cmp-|Private board/);
   assert.ok([403, 404].includes((await send(workspace, "/computers/pairings", {})).status));
   assert.ok([403, 404].includes((await send(workspace, "/computers/pair", {})).status));
+  const held = await send(workspace, "/computers/held", { kind: "desktop", provider: board.provider, wait: false });
+  assert.equal(held.status, 422, held.text);
   const offline = await send(workspace, `/agents/${JSON.parse(saved.text).agent_id}/runs`, { input: { content: "Go." } });
   assert.equal(offline.status, 409, offline.text);
   assert.match(offline.text, /not attached/);
@@ -142,6 +146,49 @@ test("a first inline device run uses the incoming workspace before the agent exi
     const answer = await start(scope, scope ? "granted" : "operator");
     assert.equal(answer.status, 202, answer.text);
     assert.equal(await server.store.agents.workspace(JSON.parse(answer.text).agent_id), scope ?? null);
+  }
+});
+
+test("an operator can hold a paired desktop before its first agent exists", async (t) => {
+  const server = await serve(t, { runner: false });
+  const pairing = await server.api("POST", "/computers/pairings", {});
+  assert.equal(pairing.status, 201, JSON.stringify(pairing.body));
+  const paired = await pairDriver({ address: server.url, code: pairing.body.code, name: "desk" });
+  assert.equal(paired.status, 201, JSON.stringify(paired.body));
+  const { computer, token } = paired.body;
+  const driver = attachDriver({ address: server.url, token });
+  t.after(() => driver.stop());
+  driver.start();
+  await until(() => server.attachHub.online(computer), 5000, "attached");
+  const started = await server.api("POST", "/computers/held", { kind: "desktop", provider: computer, wait: false });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.ok(started.body.id);
+});
+
+test("only the granted backend restores a device subscription when unarchiving its agent", async (t) => {
+  const hook = await hookServer(t);
+  const { server, pair, scopedToken } = await fixture(t, grant, { url: hook.url, secret: mintSecret() });
+  await pair(board, { ...hello, device: { maker: "M5Stack", model: "StackChan K151" },
+    features: { "wasm.named": true, "wasm.mic_event": true } }, embeddedPairingId(JSON.parse(grant)));
+  const post = (path, body, extra) => server.api("POST", path, body, {
+    authorization: "Bearer " + scopedToken, "agentrun-workspace": workspace, ...extra,
+  });
+  const saved = await post("/agents", { definition: definition(board) });
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const id = saved.body.agent_id;
+  const made = await post("/triggers", {
+    name: "Clap", source: { kind: "device", event: "board.double_clap", computer: board.provider },
+    target: { kind: "start_run", agent_id: id, input: { content: "Report." }, max_cost_usd: 1 },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const enabled = async () => (await server.store.triggers.get(made.body.id)).enabled;
+  assert.equal(await enabled(), true);
+  for (const backend of [true, false]) {
+    assert.equal((await post("/agents/" + id + "/archive")).status, 200);
+    assert.equal(await enabled(), false);
+    const back = await post("/agents/" + id + "/unarchive", undefined, backend ? {} : { "agentrun-caller": "member" });
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    assert.equal(await enabled(), backend);
   }
 });
 

@@ -148,11 +148,11 @@ export function apiOnlyTriggerSkipped(packageName: string, trigger: { name?: unk
 }
 
 /** Whether an API-only server turns on a trigger whose source is `kind` and whose target is `target` (its PATCH, its
- *  agent's unarchive): only a source of API_ONLY_HOOKED_KINDS aimed at an agent (start_run),
+ *  agent's unarchive): a hooked source (including a device for its granted backend) aimed at an agent,
  *  with the launch hook `hooked`, so each firing goes to the backend. A message_run firing never goes to the hook
  *  (triggers.ts): on, it would open its run on this server's keys. */
-export function apiOnlyTurnsOn(kind: string, target: string, hooked: boolean): boolean {
-  return hooked && API_ONLY_HOOKED_KINDS.has(kind) && target === "start_run";
+export function apiOnlyTurnsOn(kind: string, target: string, hooked: boolean, embedded = false): boolean {
+  return hooked && target === "start_run" && (API_ONLY_HOOKED_KINDS.has(kind) || (embedded && kind === "device"));
 }
 
 /** A trigger body's `source` or `target` kind, when it names one as a string. */
@@ -205,8 +205,7 @@ export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean,
     return [{ field: "source", reason: "not_allowed", message: "Only the workspace backend may change a device subscription." }];
   }
   const issues: InputIssue[] = scoped ? [] : Object.keys(body).filter((key) => key !== "enabled").map((field) => ({ field, reason: "not_allowed", message: `This server's own token turns a trigger on or off alone: send {"enabled": true} or {"enabled": false}, without ${field}. A request in a workspace (${WORKSPACE_NAME}) changes its other fields.` }));
-  if (sent.enabled !== true || apiOnlyTurnsOn(kind, target, hooked)
-    || (scoped && embedded && hooked && kind === "device" && target === "start_run")) return issues;
+  if (sent.enabled !== true || apiOnlyTurnsOn(kind, target, hooked, scoped && embedded)) return issues;
   if (target !== "start_run") {
     issues.push({ field: "enabled", reason: "not_an_option", message: "This trigger messages a run, and triggers here only start an agent's runs, so it is not turned on here. Send the run its messages through the API instead." });
     return issues;

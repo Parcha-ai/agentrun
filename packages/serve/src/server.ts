@@ -3458,8 +3458,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const workspace = agent === undefined ? undefined : await store.agents.workspace(agent);
     // A grant may have changed since save. Check before readiness can disclose a paired computer's name.
     const computer = settingOfDefinition(shape)?.computer;
-    // An external agent's first inline run creates the agent after this check. An existing operator agent has workspace null.
-    const pairedWorkspace = workspace === undefined && agent !== undefined && !noFolder ? workspaceNow() ?? null : workspace;
+    // Inline starts, including agentless holds, can precede the agent's first save. The operator's workspace is null.
+    const pairedWorkspace = workspace === undefined && agent !== undefined ? workspaceNow() ?? null : workspace;
     if (pairedWorkspace !== null && computer && namesPaired(computer) && (held || noFolder || !(await pairedAllowed(pairedWorkspace, computer)))) {
       const message = scopedPairedWords(computer.provider);
       throw new ApiError("agent_not_runnable", message, { fields: [{ field: "definition.computer", reason: "not_an_option", message }] });
@@ -4010,7 +4010,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const agentWrites = agentWriteRoutes({
     store, triggers, revisionOf: agents.revision,
-    restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
+    restoreTriggers: () => Boolean(options.apiOnly && options.launchHook), embeddedBackend,
     editing, needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
     bodyOf, linkOrigin, agentExtra, idempotent, send,
     signIns,
