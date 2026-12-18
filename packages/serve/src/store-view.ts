@@ -59,7 +59,8 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { operatorDecisions } from "./runner/jev-allowance.js";
+import { absorbedUsdOf, billedEntries, paidForCost, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -958,9 +959,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
   const reports = reportsFor(runRow, checked);
   const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(paid, true, pending);
-  if (pending?.size) return { tools_usd: null, absorbed_usd };
+  const billable = await paidForCost(store, runId, paid, launch?.features?.live_usage_v1);
+  if (!billable) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
 }
@@ -1004,9 +1004,8 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
-  const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(billed, true, pending);
-  if (pending?.size) return undefined;
+  const billable = await paidForCost(store, runId, billed, launch?.features?.live_usage_v1);
+  if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
   const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
@@ -1078,6 +1077,7 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
+  if (ended && launch?.features?.live_usage_v1 && unpricedPaidCalls(jobEntriesOf(records)).size) await operatorDecisions(store, runId);
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 

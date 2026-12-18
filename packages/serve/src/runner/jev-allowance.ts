@@ -23,7 +23,7 @@ export function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
-type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[]; pricedRanks?: string[] };
+type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[]; pricedRanks?: string[]; rankUsd?: Record<string, number> };
 type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
 
 export const jevAllowanceKey = (runId: string) => `runner-jev.${runId}`;
@@ -61,8 +61,10 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           ? [...(prev?.unpricedRanks ?? []), decision.rankTag] : prev?.unpricedRanks;
         const pricedRanks = decision.rankTag && decision.usd !== null
           ? [...(prev?.pricedRanks ?? []), decision.rankTag] : prev?.pricedRanks;
+        const rankUsd = decision.rankTag && decision.usd !== null
+          ? { ...prev?.rankUsd, [decision.rankTag]: decision.usd } : prev?.rankUsd;
         next.decisions = { ...prior?.decisions, [claim.epoch]: { billable: decision.billable,
-          calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }), ...(pricedRanks && { pricedRanks }),
+          calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }), ...(pricedRanks && { pricedRanks }), ...(rankUsd && { rankUsd }),
           ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
       }
       if (refused || prior?.reported) next.reported = true;

@@ -337,6 +337,57 @@ function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: nu
   };
 }
 
+const claimOf = (attempts: readonly RunAttemptRow[]) =>
+  lastAtOrBelow(attempts.toSorted((a, b) => a.epoch - b.epoch), row => row.journalFrom);
+
+// A completed booking takes precedence, and each priced host tag covers at most one pending turn.
+function rankedTurns(entries: readonly EntryLike[], pending: Set<string>, claimAt: ReturnType<typeof claimOf>,
+    decisions: NonNullable<Awaited<ReturnType<typeof operatorDecisions>>>) {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  const pricedRanks = new Map<number, Map<string, string | undefined>>();
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.request || Number(e.conversationId) !== paid) continue;
+    const d = e.data as { charged_by?: string; tag?: string; turn?: number } | undefined;
+    if (d?.charged_by !== "typesafe" || typeof d.tag !== "string") continue;
+    const epoch = claimAt(Number(e.id))?.epoch;
+    if (epoch === undefined) continue;
+    const operator = decisions[epoch];
+    if (!operator?.pricedRanks) continue;
+    let ranks = pricedRanks.get(epoch);
+    if (!ranks) pricedRanks.set(epoch, ranks = new Map(operator.pricedRanks.map(tag => [tag, undefined])));
+    const turn = String(e.conversationId) + ":" + d.turn;
+    if (!pending.has(turn)) ranks.delete(d.tag);
+    else if (ranks.has(d.tag) && !ranks.get(d.tag)) ranks.set(d.tag, turn);
+  }
+  const covered = new Map<string, number | undefined>();
+  for (const [epoch, ranks] of pricedRanks) for (const [tag, turn] of ranks) {
+    if (turn) covered.set(turn, decisions[epoch]!.rankUsd?.[tag]);
+  }
+  return covered;
+}
+
+// The cost reader needs the rank's own price, even when its claim also paid for other decisions.
+export async function paidForCost(store: Store, runId: string, entries: EntryLike[], live?: boolean) {
+  if (!live) return withoutAbsorbed(entries, true);
+  const pending = new Set<string>();
+  const paid = withoutAbsorbed(entries, true, pending);
+  if (!pending.size) return paid;
+  const decisions = await operatorDecisions(store, runId);
+  if (!decisions || !store.runAttempts) return;
+  const ranks = rankedTurns(paid, pending, claimOf(await store.runAttempts.forRun(runId)), decisions);
+  for (const turn of pending) if (typeof ranks.get(turn) !== "number") return;
+  const priced: EntryLike[] = [];
+  for (const entry of paid) {
+    const turn = (entry.data as { turn?: number } | undefined)?.turn;
+    const usd = ranks.get(String(entry.conversationId) + ":" + turn);
+    if (usd === undefined || entry.kind !== RUNNER_RECORDS.turn) priced.push(entry);
+    if (usd !== undefined && entry.kind === RUNNER_RECORDS.request) {
+      priced.push({ ...entry, kind: RUNNER_RECORDS.turn, data: { turn, usd } });
+    }
+  }
+  return priced;
+}
+
 type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
 type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
 
@@ -471,8 +522,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A decision Parallel answered on its own API (chargedByParallel) is a paid call Parallel charged at its list price, on
   // Parallel's `tools` line beside its web tools' calls, not a model's tokens: it is on one line, never on both.
   const groups = new Map<string, Group>();
-  const pricedRanks = new Map<number, Map<string, string | undefined>>();
-  const claimAt = options.operator && lastAtOrBelow(attempts.toSorted((a, b) => a.epoch - b.epoch), row => row.journalFrom);
+  const claimAt = options.operator && claimOf(attempts);
   const reported = new Set<string>();
   const estimated = new Set<string>();
   // A decision's tokens are its receipt's: its booking keeps its cost, with no usage (the cap books it at none).
@@ -519,15 +569,6 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const epoch = claimAt?.(Number(e.id))?.epoch;
     const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     const group = groups.get(turnOf(e));
-    // A priced host answer can precede the journal settlement. A completed
-    // booking takes precedence, and each host tag covers at most one pending turn.
-    if (options.overlap && pendingReports?.size && epoch !== undefined && operator?.pricedRanks &&
-        group?.meter === "tools" && group.name === "typesafe" && typeof d.tag === "string") {
-      let ranks = pricedRanks.get(epoch);
-      if (!ranks) pricedRanks.set(epoch, ranks = new Map(operator.pricedRanks.map(tag => [tag, undefined])));
-      if (!group.pendingReport) ranks.delete(d.tag);
-      else if (ranks.has(d.tag) && !ranks.get(d.tag)) ranks.set(d.tag, turnOf(e));
-    }
     // A lost claim can leave a paid request whose host decision never ran.
     if (options.overlap && epoch !== undefined && operator?.unpricedRanks && (group?.absorbed === "cut_unpriced" || group?.pendingReport) &&
         group.name === "typesafe" && typeof d.tag === "string") {
@@ -544,10 +585,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
     if (d.reported === true) reported.add(turnOf(e));
   }
-  if (pricedRanks.size) {
-    const covered = new Set<string>();
-    for (const ranks of pricedRanks.values()) for (const turn of ranks.values()) if (turn) covered.add(turn);
+  if (options.overlap && pendingReports?.size && claimAt && options.operator) {
     // includeOperatorDecisions supplies the price and booking proof from the host.
+    const covered = rankedTurns(entries, pendingReports, claimAt, options.operator);
     entries = entries.filter(e => !covered.has(turnOf(e)));
   }
   // A turn booked with no request of its own (an older record) is its session's: a model's with no name, a paid charge
