@@ -341,25 +341,46 @@ export async function flushLogRecords(boundMs: number): Promise<boolean> {
 const STREAM_LOOK_MS = 10;
 
 /** Resolves true once `stream` (Node's stream: a pipe or a terminal) holds no bytes unwritten, or it closed or failed;
- *  false `boundMs` from now if it still holds some. A process that exits drops what its stream still holds. */
-export function streamWritten(stream: NodeJS.WritableStream & { writableLength: number; destroyed: boolean }, boundMs: number): Promise<boolean> {
-  if (stream.writableLength === 0 || stream.destroyed) return Promise.resolve(true);
+ *  false `boundMs` from now if it still holds some. A process that exits drops what its stream still holds. A stream
+ *  that closes or fails while it holds bytes (its reader went away) writes no more of them: `lost` is told up to how
+ *  many, the most it was seen to hold at its last look. */
+export function streamWritten(stream: NodeJS.WritableStream & { writableLength: number; destroyed: boolean }, boundMs: number, lost?: (bytes: number) => void): Promise<boolean> {
+  if (stream.writableLength === 0) return Promise.resolve(true);
+  if (stream.destroyed) {
+    lost?.(stream.writableLength);
+    return Promise.resolve(true);
+  }
   const deadline = Date.now() + boundMs;
+  let seen = stream.writableLength;
   return new Promise((resolve) => {
     let look: NodeJS.Timeout | undefined;
     const done = (written: boolean) => {
       clearTimeout(look);
-      for (const event of ["drain", "close", "error"]) stream.off(event, ended);
+      for (const [event, listener] of listeners) stream.off(event, listener);
       resolve(written);
     };
-    const ended = () => done(true);
+    const gone = () => {
+      if (seen > 0) lost?.(seen);
+      done(true);
+    };
+    // A pipe whose reader went away says `error` (EPIPE) and then `close`, its buffer already emptied and the stream not
+    // marked destroyed (process.stderr's): what it held then was never written. A close of a stream that emptied first
+    // is the end of a wait that was over.
+    const errored = () => stream.destroyed || Boolean((stream as { errored?: unknown }).errored);
+    const listeners = [
+      ["drain", () => again()],
+      ["error", gone],
+      ["close", () => (stream.writableLength === 0 && !errored() ? done(true) : gone())],
+    ] as const;
     const again = () => {
-      if (stream.writableLength === 0 || stream.destroyed) return done(true);
+      if (stream.writableLength === 0 && !stream.destroyed) return done(true);
+      if (stream.destroyed) return gone();
+      seen = stream.writableLength;
       const left = deadline - Date.now();
       if (left <= 0) return done(false);
       look = setTimeout(again, Math.min(STREAM_LOOK_MS, left));
     };
-    for (const event of ["drain", "close", "error"]) stream.once(event, ended);
+    for (const [event, listener] of listeners) stream.once(event, listener);
     again();
   });
 }
@@ -368,13 +389,43 @@ export function streamWritten(stream: NodeJS.WritableStream & { writableLength: 
  *  note's, a log record of what was let go, so it is sent within the same bound. */
 const STREAM_SHARE = 0.75;
 
+/** The most bytes the note of what a close let go takes when it is written to a stream (noteWithoutLogs): a pipe takes
+ *  a write of at most this many bytes whole or not at all (PIPE_BUF). */
+const NOTE_BYTES = 4096;
+
+/** Whether this process's log lines go out as records: off when no endpoint is set, or once their module failed to load. */
+const recordsOn = (): boolean => (shipping === undefined ? logsOn(otelEnv(process.env)) : shipping !== null);
+
+/** With records off, the note of what a close let go has no record to go in: it is written once to the one of stdout and
+ *  stderr that let nothing go (its stream holds nothing, or it is a file). A file's goes to its queue, written by the
+ *  exit. A pipe's or a terminal's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once
+ *  (EAGAIN, a reader gone) is given up, never waited for or tried again, so the close's bound stays. With both streams letting
+ *  bytes go there is nowhere to write it, and it is said nowhere. */
+function noteWithoutLogs(note: string, letGo: ReadonlySet<number>): void {
+  const line = Buffer.from(`${note}\n`);
+  if (line.length > NOTE_BYTES) return;
+  for (const fd of [1, 2]) {
+    if (letGo.has(fd)) continue;
+    const writer = writerFor(fd);
+    if (writer) return writer.line(note);
+    try {
+      fs.writeSync(fd, line);
+    } catch {
+      // EAGAIN or a reader gone: the note is let go too.
+    }
+    return;
+  }
+}
+
 /** Resolves once every line queued for stdout and stderr is written and every log record shipped is sent
  *  (flushLogRecords), or `boundMs` from now (false) if some still wait. A stdout or stderr that is a pipe or a terminal
  *  holds its lines in Node's stream, whoever wrote them (errLine, a run's output read through output-lines.ts): those
  *  are waited for too (streamWritten), within STREAM_SHARE of the bound, so a process.exit after this does not drop
- *  them. Those its reader has not taken by then are let go with the process, and said in a log record at warn (as
- *  "up to": the count is the stream's at the end of its share, and the reader may take more of it before the exit)
- *  (shipLine, never to the stream that holds them: it has no room), sent within the rest of the bound. */
+ *  them. Those its reader has not taken by then are let go with the process, and those still held when its reader went
+ *  away are lost; both are said in a log record at warn (as "up to": the count is the stream's at the end of its share,
+ *  or at its last look before its reader went, and the reader may take more of it before the exit) (shipLine, never to
+ *  a stream that let bytes go: it has no room), sent within the rest of the bound. With records off it is written to
+ *  the other stream instead (noteWithoutLogs). */
 export async function flushLines(boundMs: number): Promise<boolean> {
   const deadline = Date.now() + boundMs;
   const streams = ([[1, "stdout", process.stdout], [2, "stderr", process.stderr]] as const).filter(([fd]) => writerFor(fd) === null);
@@ -382,11 +433,34 @@ export async function flushLines(boundMs: number): Promise<boolean> {
   // A file's queue has the whole bound, beside the streams' waits: the note waits for the streams alone, so a file
   // whose write never returns does not take the note's part of the bound.
   const filesWritten = Promise.all([...writers.values()].map((writer) => writer?.flush(boundMs) ?? true));
-  const streamsWritten = await Promise.all(streams.map(([, , stream]) => streamWritten(stream, boundMs * STREAM_SHARE)));
-  const held = streams.filter(([, , stream]) => stream.writableLength > 0 && !stream.destroyed);
-  if (held.length === 0) return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
-  const bytes = held.map(([, name, stream]) => `${stream.writableLength} bytes of ${name}`).join(" and ");
-  shipLine(`agentrun-serve runner: up to ${bytes} unwritten at the close are let go: its reader had not taken them within ${Math.round(boundMs * STREAM_SHARE)} ms, and what it takes before the exit is still written`, "warn");
+  const lost = new Map<number, number>();
+  const streamsWritten = await Promise.all(
+    streams.map(([fd, , stream]) =>
+      streamWritten(stream, boundMs * STREAM_SHARE, (bytes) => {
+        lost.set(fd, bytes);
+        // Its reader is gone, so every later write to it fails (EPIPE): a line written in the rest of the close (the
+        // first record's "[otel] logs are on" notice, say) must not end the process with an error no one handles.
+        stream.on("error", () => {});
+      }),
+    ),
+  );
+  const held = streams.filter(([fd, , stream]) => stream.writableLength > 0 && !stream.destroyed && !lost.has(fd));
+  if (held.length === 0 && lost.size === 0) return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
+  const parts: string[] = [];
+  if (held.length > 0) {
+    const bytes = held.map(([, name, stream]) => `${stream.writableLength} bytes of ${name}`).join(" and ");
+    parts.push(`up to ${bytes} unwritten at the close are let go: its reader had not taken them within ${Math.round(boundMs * STREAM_SHARE)} ms, and what it takes before the exit is still written`);
+  }
+  if (lost.size > 0) {
+    const bytes = streams.filter(([fd]) => lost.has(fd)).map(([fd, name]) => `${lost.get(fd)} bytes of ${name}`).join(" and ");
+    parts.push(`up to ${bytes} unwritten at the close are lost: its reader went away before it took them`);
+  }
+  const note = `agentrun-serve runner: ${parts.join("; ")}`;
+  if (!recordsOn()) {
+    noteWithoutLogs(note, new Set([...held.map(([fd]) => fd), ...lost.keys()]));
+    return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
+  }
+  shipLine(note, "warn");
   const sent = flushLogRecords(Math.max(0, deadline - Date.now()));
   return [...(await filesWritten), ...streamsWritten, await records, await sent].every(Boolean);
 }
