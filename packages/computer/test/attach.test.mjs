@@ -116,6 +116,37 @@ test("a second socket from the same computer replaces the first", async () => {
 	driver.close();
 });
 
+test("a Wasm reconnect cannot switch the paired device between simulation and hardware", async () => {
+	class Board extends FakeUiDriver {
+		constructor(simulated) {
+			super();
+			this.simulated = simulated;
+		}
+		hello() {
+			return { protocol: "0.3", version: "1", kind: "embedded", os: "esp-idf", arch: "xtensa", groups: ["wasm"],
+				features: { "wasm.simulated": this.simulated } };
+		}
+	}
+	for (const [simulated, sameMode] of [[true, true], [undefined, false], [false, undefined]]) {
+		const hub = new AttachHub();
+		const original = new Board(simulated);
+		const paired = pairedFor(original);
+		const first = await dial(hub, paired, original);
+		assert.equal(first.accepted.ok, true);
+		const run = hub.connection(paired.id);
+		const changed = await dial(hub, paired, new Board(!simulated));
+		assert.equal(changed.accepted.ok, false);
+		assert.equal(changed.serve.closed.code, ATTACH_CLOSE.mismatch);
+		assert.match(changed.accepted.error.message, /pair it again/);
+		assert.equal(first.serve.closed, undefined);
+		assert.equal((await run.client.call("ping", {})).ok, true);
+		const same = new Board(sameMode);
+		assert.equal((await dial(hub, paired, same)).accepted.ok, true);
+		assert.equal(first.serve.closed.code, ATTACH_CLOSE.replaced);
+		hub.revoke(paired.id, "the test is over");
+	}
+});
+
 test("an older dial whose hello answers after a newer one went live is closed, never put in its place", async () => {
 	const hub = new AttachHub();
 	let answer;

@@ -5,7 +5,7 @@
 // the row with the answer. Another loop, or another door to the channel, uses these three as they are.
 import type { ComputerClient, HelloResult, PortOpen, Result } from "@parcha/agentrun-computer";
 import { type ComputerCallRecord, callRecordOf, unrecorded } from "../computer-calls.js";
-import { type ComputerAnswer, type ComputerCall, PORT_OPEN, PROTOCOL_METHODS } from "../computer-channel.js";
+import { type ComputerAnswer, type ComputerCall, PORT_OPEN, CHANNEL_METHODS } from "../computer-channel.js";
 import type { ComputerHold, HeldComputer } from "../workspace/computer-hold.js";
 import type { RunComputer } from "../workspace/run-tools.js";
 import type { Command } from "./loop-contract.js";
@@ -17,7 +17,7 @@ export type OpenPort = (port: number, signal?: AbortSignal) => Promise<Result<Po
  *  connected with, on a desktop or a phone the person's hold on it (workspace/computer-hold.ts), and its provider's
  *  port where it opens one (PORT_OPEN). A browser is none: it speaks CDP, not the protocol. */
 export type LoopComputer = {
-  readonly kind: "sandbox" | "desktop" | "phone";
+  readonly kind: "sandbox" | "desktop" | "phone" | "embedded";
   readonly client: ComputerClient;
   readonly hello?: HelloResult;
   readonly hold?: ComputerHold;
@@ -41,7 +41,7 @@ export function loopComputerOf(computer: RunComputer | undefined, held: HeldComp
  *  a protocol method, or PORT_OPEN. */
 export function channelCallOf(command: Pick<Command, "body">): ComputerCall | { readonly refused: string } {
   const body = (command.body ?? {}) as { method?: unknown; params?: unknown };
-  if (typeof body.method !== "string" || !(PROTOCOL_METHODS.includes(body.method) || body.method === PORT_OPEN)) return { refused: `${JSON.stringify(body.method ?? null)} is not a computer protocol method.` };
+  if (typeof body.method !== "string" || !(CHANNEL_METHODS.includes(body.method) || body.method === PORT_OPEN)) return { refused: `${JSON.stringify(body.method ?? null)} is not supported on the computer call channel.` };
   // The params come as one JSON text (computer-channel.ts callComputer): an object, or none.
   let params: unknown = {};
   if (body.params !== undefined) {

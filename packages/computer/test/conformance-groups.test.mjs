@@ -92,6 +92,7 @@ test("coreGroups: computerd brings exec, files, processes and network none (a ch
 	assert.deepEqual(coreGroups("desktop", "none"), ["screen", "input.pointer", "input.keys"]);
 	assert.deepEqual(coreGroups("android", "none"), ["screen", "input.touch"]);
 	assert.deepEqual(coreGroups("ios", "none"), ["screen", "input.touch"]);
+	assert.deepEqual(coreGroups("embedded", "none"), ["wasm"]);
 });
 
 test("kindRefusals: only the pairs of kind, os and daemon the spec lists are valid", () => {
@@ -146,7 +147,7 @@ test("KEYS is the spec's table, and a key is a name in it or one printable ASCII
 	]);
 	for (const key of ["enter", "f12", "capslock", "a", "A", "1", "/", "~", "!"]) assert.equal(isKey(key), true, key);
 	for (const key of ["Enter", "Return", "Hyper_Q", " ", "\t", "é", "ab", "", "F13", 1, null]) assert.equal(isKey(key), false, JSON.stringify(key));
-	assert.deepEqual(GROUPS, ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads"]);
+	assert.deepEqual(GROUPS, ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads", "wasm", "events"]);
 });
 
 test("checkActions: the whole batch first: its shape, its length, each key, each action's group, a pixel scroll and the summed wait", () => {
