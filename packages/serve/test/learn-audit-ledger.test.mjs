@@ -767,6 +767,19 @@ test("(r4) a shadow's cap is the served run's learning bound less what it spent:
   assert.ok(shadow.row.costUsd <= 2.7, `within its cap: ${shadow.row.costUsd}`);
 });
 
+test("(r4) a protected served run's shadow cap reads its turn's ledger through the run's spec: $0.50 settled there leaves the shadow $2.20, never the $2.70 its journal alone leaves", { timeout: 240_000 }, async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const w = await world(t, { learning: { audit_every: 1 }, priced: () => 0.3 });
+  // An earlier claim's protected tool call, settled on the turn's ledger at the host's rating: the journal never books it.
+  await w.store.settings.put(runnerLedgerKey("guarded-1"), { epoch: 0, settled: 500_000, open: {} });
+  // The turn's counter, as a usage cut would read it: nothing spent of its guard. This store keeps no cut to read.
+  w.store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, turnId: "turn-1", baselineSequence: 0 });
+  const served = await w.start("guarded-1", "What is six times seven", { max_cost_usd: 1, features: { turn_budget_v1: true }, turn_rates: { "*": 1 }, host_scope: { source: "example", kind: "session", id: "one", version: "1" } });
+  assert.equal(served.state, "ended", JSON.stringify(served));
+  const shadow = await w.shadowOf("guarded-1");
+  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.row.id)).body).maxCostUsd, 2.2, "the $3.00 bound less the $0.30 booked and the $0.50 settled");
+});
+
 test("(r4) a shadow that stops on its cap is `parked`: no verdict, never counted toward the hold (hold_window 1, hold_disagree 1), where an uncapped disagreement holds", { timeout: 300_000 }, async (t) => {
   // The workflow answers these wrong; the agent (and so each shadow) answers 42. The served run's one request is booked
   // at $0.30, every later one at $2.50.
