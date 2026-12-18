@@ -3,6 +3,12 @@
 // has no protocols. A private read/seek cursor handles either moov position.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,7 +20,7 @@
 
 #define MIB (1024 * 1024)
 #define LIMIT (32 * MIB)
-#define MAX_SECONDS 1800
+#define MAX_SECONDS 180
 
 static uint8_t input[LIMIT];
 static int length, cursor, data_start, data_end;
@@ -167,7 +173,9 @@ static double decode(void) {
     if (avcodec_open2(decoder, NULL, NULL) < 0) return 0;
 
     int next = data_start, packets = 0;
-    double seconds = 0;
+    int rate = 0;
+    int64_t samples = 0;
+    double seconds = 0, previous = 0;
     for (;;) {
         int result = av_read_frame(fmt, packet);
         int flush = result == AVERROR_EOF;
@@ -184,7 +192,15 @@ static double decode(void) {
                 frame->sample_rate < 8000 || frame->sample_rate > 96000 ||
                 frame->ch_layout.nb_channels < 1 || frame->ch_layout.nb_channels > 2 ||
                 frame->nb_samples < 1 || frame->nb_samples > 4096) return 0;
-            seconds += (double)frame->nb_samples / frame->sample_rate;
+            // Sum integer samples within each output rate. Adding thousands
+            // of fractional frame durations can put an exact limit over it.
+            if (rate != frame->sample_rate) {
+                previous = seconds;
+                rate = frame->sample_rate;
+                samples = 0;
+            }
+            samples += frame->nb_samples;
+            seconds = previous + (double)samples / rate;
             if (seconds > MAX_SECONDS + 0.25) return 0;
             av_frame_unref(frame);
         }
@@ -204,10 +220,41 @@ static double decode(void) {
     return seconds;
 }
 
+// The helper runs under a syscall allowlist, installed before it reads stdin.
+// Only standard streams, memory management and the single decoder thread's
+// runtime calls are needed. Any failure to install it leaves duration unknown.
+static int isolate(void) {
+#if defined(__x86_64__)
+    const unsigned arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    const unsigned arch = AUDIT_ARCH_AARCH64;
+#else
+#error unsupported audio helper architecture
+#endif
+#define ALLOW(name) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_##name, 0, 1), \
+                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        ALLOW(read), ALLOW(write), ALLOW(close),
+        ALLOW(brk), ALLOW(mmap), ALLOW(munmap), ALLOW(mremap), ALLOW(madvise),
+        ALLOW(clock_gettime), ALLOW(futex), ALLOW(rt_sigreturn),
+        ALLOW(exit), ALLOW(exit_group),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+#undef ALLOW
+    struct sock_fprog program = { .len = sizeof(filter) / sizeof(*filter), .filter = filter };
+    return !prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) &&
+           !prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+}
+
 int main(int argc, char **argv) {
     alarm(6);
     if (!bounded(RLIMIT_AS, 192 * MIB) || !bounded(RLIMIT_CPU, 4) ||
         !bounded(RLIMIT_CORE, 0) || !bounded(RLIMIT_FSIZE, 0)) return 1;
+    if (!isolate()) return 1;
     av_log_set_level(AV_LOG_QUIET);
     av_max_alloc(16 * MIB);
     if (!formats()) return 1;
@@ -217,7 +264,7 @@ int main(int argc, char **argv) {
     }
     if (argc != 1) return 1;
     double seconds = decode();
-    if (seconds > 0) printf("%.6f\n", seconds);
+    if (seconds > 0 && seconds <= MAX_SECONDS) printf("%.6f\n", seconds);
     else puts("unknown");
     return 0;
 }

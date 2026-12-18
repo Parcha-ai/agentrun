@@ -138,6 +138,10 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     let given: boolean;
     try {
       given = callId !== undefined && (await approved(run, catalog, args, callId));
+      // Reject replays before a shared web cache can answer. The atomic spend
+      // at dispatch still decides between concurrent calls.
+      if (given && callId && (catalog === "web_search" || catalog === "web_fetch") &&
+          (await readCalls()).calls.includes(callId)) given = false;
     } catch (error) {
       options.log?.(`run ${claim.runId}: the approval of a call could not be read (${String((error as Error)?.message ?? error).slice(0, 200)})`);
       return { refused: `${asked} needs a person's approval for this call, which could not be read just now; it was not run.` };

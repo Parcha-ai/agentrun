@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
@@ -35,17 +35,18 @@ export async function piPane({ values, args, env, io, cli, target }) {
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default pi agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_PI_AGENT || DEFAULT_AGENT;
-  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback }) : fallback);
-  if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
-  const body = { input: { content: values.task ?? paneTitle("pi", env) }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback, pane: values.pane }) : fallback);
+  if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
+  const body = { input: { content: values.task ?? paneTitle("pi", env) }, pane: "pi", ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
   const { runId, existing } = await startPane({ cli, target, io, say: "agentrun pi", agent, body, missing });
   // The agent's pane already live (one pane per agent): this TUI joins its pi in the session it is in, which every TUI
   // attached shows; a new one would leave the others drawing the session their prompts no longer go to.
-  io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi\n` : `agentrun pi: run ${runId}\n`);
+  const named = values.pane !== undefined ? `, pane ${values.pane}` : "";
+  io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi${named}\n` : `agentrun pi: run ${runId}${named}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say: "agentrun pi", runId, cap }) : undefined;
-  return { runId, open: resume ?? (existing ? undefined : "new"), ...(capLine ? { capLine } : {}) };
+  return { runId, agent, open: resume ?? (existing ? undefined : "new"), ...(capLine ? { capLine } : {}) };
 }
 
 export const PI = {
@@ -56,19 +57,22 @@ export const PI = {
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its session as it was left"],
+    ["--pane NAME", "the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one"],
     ["--task TEXT", "the run's input, as its record names it (default: \"pi · \" and the checkout's GitHub repo, else this folder's name)"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high: pi's thinking level at the session's start (default: the agent's)"],
     ["resume", "pick an earlier session of the pane's, as `pi --resume` does (default: a new session for a pane this starts; joining a live pane, or with --run, the session it is in)"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, pane: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
   restArgs: true,
   /** The TUI's module: all of pi-coding-agent, seconds to import cold (it exports no narrower part to import alone). */
   loadTui: () => import("./pi-tui.mjs"),
   async run({ values, args, env, io, cli }) {
     if (args.length > 1 || (args.length === 1 && args[0] !== "resume")) throw cli.fail(REFUSED, `agentrun pi takes no argument but resume, given ${args.join(" ")}.`);
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun pi takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
-    for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    const named = paneFlagRefusal("agentrun pi", values);
+    if (named) throw cli.fail(REFUSED, named);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
@@ -78,7 +82,7 @@ export const PI = {
     const tui = this.loadTui();
     tui.catch(() => undefined);
     const target = cli.targetOf(values, env);
-    const { runId, open, capLine } = await piPane({ values, args, env, io, cli, target });
+    const { runId, agent, open, capLine } = await piPane({ values, args, env, io, cli, target });
     const path = attachPath(target, runId, "pi");
     const up = { cli, target, io, runId, path, name: "pi", label: "pi session" };
     await paneUp(up);
@@ -119,7 +123,7 @@ export const PI = {
       return leaveWith(io, 0);
     }
     if (result.failed) io.stderr.write(`agentrun pi: ${result.failed.message}\n`);
-    io.stderr.write(`agentrun pi: run ${runId}'s session goes on. To attach again: agentrun pi --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
+    io.stderr.write(`agentrun pi: run ${runId}'s session goes on. To attach again: ${againCommand("agentrun pi", values, runId, agent)}\n  To end it: agentrun runs stop ${runId}\n`);
     return leaveWith(io, result.failed ? 1 : 0);
   },
 };
