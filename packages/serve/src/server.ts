@@ -82,6 +82,7 @@ import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
+import { serverSubagents, subagentsCapability, subagentsIssues } from "./subagents-setting.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
@@ -1016,7 +1017,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
        *  it (both set at the answer, as api_keys.routes is), `echoed` where every answer served in a workspace names it in
        *  the header (onRequest), as `enforced` is, and the operations a scoped request is served (WORKSPACE_ROUTES). */
-      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, echoed: false, routes: [...WORKSPACE_ROUTES].sort() },
+      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, echoed: false, accounts: false, routes: [...WORKSPACE_ROUTES].sort() },
       /** web_fetch's budget of new pages from one host (fetch-budget.ts): `groups`, a run's start takes a fetch group in
        *  `header` (fetch-group.ts) from a server token, which the run's reads are counted under with other runs' when it is
        *  in no workspace. */
@@ -1068,6 +1069,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  it (learning-work.ts learningOverCapOf; else 400 learning_needs_cap). Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
+      /** `subagents` on a definition and a run's start (subagents/1, subagents-setting.ts): whether the agent's harness may
+       *  start sub-agents of its own and how many, read per field from the run, then its revision, then `default` (the
+       *  server's, AGENTRUN_SUBAGENTS_DEFAULT). `panes` and `harnesses` honour it; any other starts none, as before. */
+      subagents: subagentsCapability(env),
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
@@ -2488,6 +2493,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
     runFeatures: readyRunFeatures,
+    subagentsDefault: serverSubagents(env),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
@@ -3911,6 +3917,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
     else if (body.github === GITHUB_OPERATOR && !options.launchHook) issues.push({ field: "github", reason: "not_allowed", message: `github "${GITHUB_OPERATOR}" asks the launch hook's host for the run's GitHub token, and this server has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}).`, fix: `Remove github, or start the run on a server with a launch hook (capabilities.features.github_operator).` });
+    // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
+    if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.file_ids !== undefined && !Array.isArray(body.file_ids)) issues.push({ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" });
     if (body.workflow_first !== undefined && typeof body.workflow_first !== "boolean") issues.push({ field: "workflow_first", reason: "wrong_type", message: "workflow_first is true or false" });
@@ -4182,7 +4190,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

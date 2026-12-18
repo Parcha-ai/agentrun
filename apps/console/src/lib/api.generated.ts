@@ -639,6 +639,11 @@ export interface components {
       answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     max_requests?: number;
   };
   Effort: "low" | "medium" | "high";
@@ -747,6 +752,17 @@ export interface components {
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
+    subagents?: {
+      default: {
+        enabled: boolean;
+        max_depth: number;
+        max_threads: number;
+      };
+      max_depth: number;
+      max_threads: number;
+      panes: string[];
+      harnesses: string[];
+    };
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -791,6 +807,7 @@ export interface components {
       enforced: boolean;
       required_for_tokens: boolean;
       echoed: boolean;
+      accounts: boolean;
       routes: string[];
     };
     fetch_budget?: {
@@ -1456,6 +1473,11 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     github?: "operator";
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -1545,6 +1567,11 @@ export interface components {
         usd: number;
       }[];
       rates?: Record<string, number>;
+    };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
     };
     github?: "operator";
     cap_pricing?: "expected";

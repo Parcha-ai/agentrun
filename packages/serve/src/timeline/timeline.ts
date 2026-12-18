@@ -1359,7 +1359,9 @@ function createProjector(options: TimelineOptions) {
         const child = obj(message.details)?.conversationId;
         if (typeof child === "number") {
           for (const row of adopt(conv, child, id, args, named)) touch(row);
-          add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
+          // A call answered as its child started (`details.spawnOnly`: a spawn whose child runs beside its parent) says
+          // nothing of the child's end: no completion here.
+          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
         }
       }
     } else if (entry.kind === "pi.system") {
