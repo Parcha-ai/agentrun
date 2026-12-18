@@ -1303,7 +1303,7 @@ for (const recovery of [false, true]) test(`claim allowance read on an unbound r
   assert.deepEqual((await runUsageOverStore(store, "run")).lines, []);
 });
 
-for (const resume of ["operator", "run key", "never bound", "completed"]) test(`learning across bindings keeps the original payer boundary (${resume})`, async t => {
+for (const resume of ["operator", "run key", "never bound", "completed", "direct end"]) test(`learning across bindings keeps the original payer boundary (${resume})`, async t => {
   const server = await storeOn(t);
   const f = await fixture(t, { server, gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
@@ -1316,15 +1316,18 @@ for (const resume of ["operator", "run key", "never bound", "completed"]) test(`
   if (resume === "completed") {
     const entry = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end", data: { state: "ended" } };
     await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
+  }
+  const reopened = resume === "completed" || resume === "direct end";
+  if (reopened) {
     await f.store.runs.update(claim, { state: "ended", costUsd: 0 });
     await f.store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } });
   } else server.clock.now = claim.until + 1;
   const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
   const next = await store.claim("run", "recovery");
-  if (resume === "operator" || resume === "completed") {
+  if (resume === "operator" || reopened) {
     const answer = await explicitCapTurn({ ...f, store }, next).held.child.provider.decide(ask,
       { decisionId: "new", signal: t.signal, deadlineMs: 5000 });
-    const post = resume === "operator";
+    const post = !reopened;
     assert.equal(answer.cost_usd, post ? 0 : 0.01);
     assert.equal(answer.operator_paid, post ? true : undefined);
     const row = await f.operator();
