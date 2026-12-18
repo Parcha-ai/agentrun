@@ -309,8 +309,9 @@ A runner's close also waits up to 1.5 s for its stdout and stderr when they are 
 has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
 <n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
 off (or when its record could not be sent in time) that note is written once to the other stream instead, when that
-stream is a file, a pipe or a socket. When both hold bytes, or the other is a terminal (a write to a paused one waits),
-it is said nowhere: there is no channel left, and the exit code is the same either way.
+stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
+write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
+and the exit code is the same either way. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a

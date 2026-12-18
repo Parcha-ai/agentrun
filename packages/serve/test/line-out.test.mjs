@@ -330,7 +330,7 @@ test("a runner stopped with its stderr a pipe no one reads and its stdout a file
  *  off). Each pipe's reader: "read" reads from the start; "held" reads only once the child exited; "cut" (stderr) reads
  *  until 64 KiB came once the child says it is stopping, then closes its end, a reader that goes away partway through
  *  the close. Returns the exit code, how long the flush took and what it answered, and every line read of each. */
-async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file }) {
+async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file, keepOff }) {
   const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
   const script = `
     // Each fd a write of the fd's own was made to (fs.writeSync), said with the flush's answer.
@@ -342,15 +342,20 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file })
       const write = fs.write;
       fs.write = (fd, ...rest) => (fd === 1 ? setTimeout(() => write(fd, ...rest), 100) : write(fd, ...rest));
     }
+    if (${stdout === "stalled"}) {
+      const write = fs.write;
+      fs.write = (fd, ...rest) => (fd === 1 ? undefined : write(fd, ...rest));
+    }
     const { errLine, flushLines, outLine } = await import(${JSON.stringify(lineOut)});
     for (let n = 0; n < 22000; n++) {
       errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
       if (${stdout === "held"}) outLine("line " + String(n).padStart(5, "0") + " " + "y".repeat(84), null);
     }
+    if (${stdout === "stalled"}) outLine("before the close", null);
     process.on("SIGTERM", async () => {
       process.send({ stopping: process.stderr.writableLength });
       const started = Date.now();
-      const flushed = await flushLines(${LINES_FLUSH_MS});
+      const flushed = await flushLines(${LINES_FLUSH_MS}, ${JSON.stringify(keepOff ? { keepOff } : {})});
       process.send({ flushed, ms: Date.now() - started, wrote }, () => process.exit(0));
     });
     process.send({ queued: process.stderr.writableLength });
@@ -361,8 +366,9 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file })
   if (endpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
   if (logsEndpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = logsEndpoint;
   // "device": stdout is /dev/null, a character device standing in for a terminal; "file": the regular file `file`, each
-  // write to it answered 100 ms late, so a note still in flight at the exit is lost.
-  const device = stdout === "device" ? openSync("/dev/null", "w") : stdout === "file" ? openSync(file, "w") : undefined;
+  // write to it answered 100 ms late, so a note still in flight at the exit is lost; "stalled": the regular file `file`,
+  // its one line before the close a write that never returns (a disk that stalls). `keepOff`: flushLines'.
+  const device = stdout === "device" ? openSync("/dev/null", "w") : stdout === "file" || stdout === "stalled" ? openSync(file, "w") : undefined;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", device ?? "pipe", "pipe", "ipc"], env });
   if (device !== undefined) closeSync(device);
   const read = { stdout: [], stderr: [] };
@@ -465,6 +471,29 @@ test("with records off and stdout a regular file, the note goes to its queue and
   const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
   assert.equal(notes(lines).length, 1, JSON.stringify(lines));
   assert.match(notes(lines)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+});
+
+test("with records off and stdout a file whose write never returns, the note is not queued behind it: the exit writes nothing to it, and the close ends within its bound", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "line-out-stalled-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stdout");
+  const { exit, said } = await closedWithPipes({ stdout: "stalled", stderr: "held", file });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // The file's queue takes the whole bound (flushLines), and no more.
+  assert.ok(said.ms < LINES_FLUSH_MS + 500, String(said.ms));
+  // Queued behind the stalled write, the note would be written at once by the exit (drainSync), on the process's thread.
+  assert.equal(readFileSync(file, "utf8"), "");
+  assert.deepEqual(said.wrote, []);
+});
+
+test("a close told to keep its note off stdout (a stdout that carries a report) writes nothing there, with records off and stderr letting bytes go", { timeout: 60_000 }, async () => {
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", keepOff: [1] });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  assert.deepEqual(stdout, []);
+  assert.deepEqual(said.wrote, []);
 });
 
 test("a stream that closes while it holds bytes tells its wait up to how many it held; one that empties, or holds none, tells nothing", async () => {

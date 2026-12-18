@@ -58,6 +58,8 @@ export interface LineWriter {
   drainSync(): void;
   /** Lines dropped and not said yet. */
   readonly dropped: number;
+  /** Bytes queued, the write in flight included (0: it holds nothing). */
+  readonly queued: number;
   /** Undefined while fewer than `limit` bytes are queued (or the fd is gone); else a promise that resolves once fewer
    *  are, the same one for every caller while it waits. */
   room(limit: number): Promise<void> | undefined;
@@ -177,6 +179,9 @@ export function lineWriter(fd: number, { writes = FS_WRITES, maxBytes = LINE_QUE
     },
     get dropped() {
       return dropped;
+    },
+    get queued() {
+      return bytes;
     },
     room(limit) {
       if (bytes < limit || broken) return undefined;
@@ -410,9 +415,11 @@ const writesWithoutWaiting = (fd: number): boolean => {
 };
 
 /** With records off, the note of what a close let go has no record to go in: it is written once to the one of stdout and
- *  stderr that let nothing go (its stream holds nothing, or it is a file). A file's goes to its queue, and is waited for
- *  until `deadline` (the exit writes only what is queued, not a write in flight; a queue with no room for it drops it, as
- *  any line). A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
+ *  stderr that let nothing go (its stream holds nothing, or it is a file) and that its caller did not keep it off
+ *  (`letGo` holds both). A file's is made only while its writer holds nothing: it is then the writer's one write, off the
+ *  event loop, waited for until `deadline`, and the exit leaves a write in flight to finish on its own. Behind a write
+ *  that has not returned (a disk that stalls), the exit would write it at once on the process's one thread (drainSync),
+ *  so it is said nowhere. A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
  *  a reader gone) is given up, never waited for or tried again, so the close's bound stays. A terminal's is not made,
  *  since a write to one can wait (writesWithoutWaiting). With both streams letting bytes go, or the other a terminal,
  *  there is nowhere to write it, and it is said nowhere. */
@@ -423,6 +430,7 @@ async function noteWithoutLogs(note: string, letGo: ReadonlySet<number>, deadlin
     if (letGo.has(fd)) continue;
     const writer = writerFor(fd);
     if (writer) {
+      if (writer.queued > 0) return;
       writer.line(note);
       await writer.flush(Math.max(0, deadline - Date.now()));
       return;
@@ -445,8 +453,8 @@ async function noteWithoutLogs(note: string, letGo: ReadonlySet<number>, deadlin
  *  away are lost; both are said in a log record at warn (the let-go "up to": the count is the stream's at the end of its
  *  share, and the reader may take more of it before the exit; the lost "about": streamWritten's last look) (shipLine, never to
  *  a stream that let bytes go: it has no room), sent within the rest of the bound. With records off it is written to
- *  the other stream instead (noteWithoutLogs). */
-export async function flushLines(boundMs: number): Promise<boolean> {
+ *  the other stream instead (noteWithoutLogs), never one in `keepOff` (a stdout that carries a report). */
+export async function flushLines(boundMs: number, { keepOff = [] }: { keepOff?: readonly number[] } = {}): Promise<boolean> {
   const deadline = Date.now() + boundMs;
   const streams = ([[1, "stdout", process.stdout], [2, "stderr", process.stderr]] as const).filter(([fd]) => writerFor(fd) === null);
   const records = flushLogRecords(boundMs);
@@ -476,7 +484,7 @@ export async function flushLines(boundMs: number): Promise<boolean> {
     parts.push(`about ${bytes} unwritten at the close are lost: its reader went away before it took them`);
   }
   const note = `agentrun-serve runner: ${parts.join("; ")}`;
-  const letGo = new Set([...held.map(([fd]) => fd), ...lost.keys()]);
+  const letGo = new Set([...held.map(([fd]) => fd), ...lost.keys(), ...keepOff]);
   if (!recordsOn()) {
     await noteWithoutLogs(note, letGo, deadline);
     return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
