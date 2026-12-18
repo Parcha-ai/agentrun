@@ -227,20 +227,33 @@ test("harnesses are the ones of the readers it is given, not only the built-in o
 
 test("one timed-out or unavailable source does not block a finished source, and coverage names each result", async (t) => {
   const home = await tempHome(t);
-  const file = join(home, "session.jsonl");
-  await writeFile(file, "fixture");
-  const session = (source) => ({
-    sessions: [{ locator: { file }, session: { source, id: `${source}-1`, file, state: "completed", child: false, turns: [], users: 1, activeMs: 0, copies: 0 }, requests: [{ role: "assistant", text: "", calls: [], at: Date.parse(at(10)), usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 } }] }],
+  const files = [join(home, "session-1.jsonl"), join(home, "session-2.jsonl")];
+  await Promise.all(files.map((file) => writeFile(file, "fixture")));
+  const session = (source, file = files[0]) => ({
+    sessions: [{ locator: { file }, session: { source, id: `${source}-${file.endsWith("1.jsonl") ? 1 : 2}`, file, state: "completed", child: false, turns: [], users: 1, activeMs: 0, copies: 0 }, requests: [{ role: "assistant", text: "", calls: [], at: Date.parse(at(10)), usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 } }] }],
     cursor: 0, read: 1, resumed: false,
   });
+  const progressing = [];
   const readers = {
-    stalled: { source: "stalled", name: "Stalled", harness: "stalled", discover: async () => [{ file }], read: async () => new Promise(() => {}) },
+    progressing: { source: "progressing", name: "Progressing", harness: "progressing", discover: async () => files.map((file) => ({ file })), read: async (locator) => new Promise((resolve) => progressing.push(() => resolve(session("progressing", locator.file)))) },
+    stalled: { source: "stalled", name: "Stalled", harness: "stalled", discover: async () => [{ file: files[0] }], read: async () => new Promise(() => {}) },
     unavailable: { source: "unavailable", name: "Unavailable", harness: "unavailable", discover: async () => { throw new Error("reader unavailable"); }, read: async () => session("unavailable") },
-    finished: { source: "finished", name: "Finished", harness: "finished", discover: async () => [{ file }], read: async () => session("finished") },
+    finished: { source: "finished", name: "Finished", harness: "finished", discover: async () => [{ file: files[0] }], read: async () => session("finished") },
   };
-  const wrapped = await wrappedHome(home, 2026, { sources: ["stalled", "unavailable", "finished"], readers, sourceTimeoutMs: 5, catalog: false });
-  assert.deepEqual([wrapped.sessions, wrapped.requests], [1, 1]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reading = wrappedHome(home, 2026, { sources: ["progressing", "stalled", "unavailable", "finished"], readers, sourceTimeoutMs: 10, catalog: false });
+  while (progressing.length < 1) await new Promise(setImmediate);
+  t.mock.timers.tick(9);
+  progressing[0]();
+  while (progressing.length < 2) await new Promise(setImmediate);
+  t.mock.timers.tick(9);
+  progressing[1]();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(10);
+  const wrapped = await reading;
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [3, 3], "a source whose files make progress for longer than one stall window finishes");
   assert.deepEqual(wrapped.coverage.map(({ source, status, sessions, requests }) => [source, status, sessions, requests]), [
+    ["progressing", "read", 2, 2],
     ["stalled", "timed_out", 0, 0],
     ["unavailable", "unavailable", 0, 0],
     ["finished", "read", 1, 1],

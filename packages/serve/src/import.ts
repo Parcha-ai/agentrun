@@ -208,7 +208,8 @@ export const MAX_CANDIDATES = 500;
 export const IMPORT_HEAP_MB = 2048;
 /** The most threads Wrapped's read of the home starts. */
 const WRAPPED_THREADS = 8;
-/** The most one source can spend discovering and reading session files for a Wrapped snapshot. */
+/** The longest Wrapped lets a source make no progress: discovery or one file read must finish inside it. The limit
+ *  starts again after each finished file, so a large source that keeps making progress reads to its end. */
 export const WRAPPED_SOURCE_TIMEOUT_MS = 10_000;
 
 /** How the import worker reads a year of the home for Wrapped (wrappedHome): on the cores less one, at most

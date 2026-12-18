@@ -101,8 +101,9 @@ export type ParseOptions = {
    *  process as a worker starts, at 3 to 7 the workers run out of memory). A worker that runs out of it gives its file back, which is read on this
    *  thread, and another takes its place; past 2 x threads such losses the rest is read here. */
   workerOldMb?: number;
-  /** Optional deadline for each source's discovery and reads. Used by bounded aggregate views such as Wrapped. A source
-   *  that reaches it is left out while the remaining sources continue. */
+  /** Optional stall limit for each source's discovery and each file read. Used by bounded aggregate views such as
+   *  Wrapped. The limit starts again whenever discovery or a file finishes, so a large source that keeps making progress
+   *  reads to its end. A source that makes no progress for this long is left out while the remaining sources continue. */
   sourceTimeoutMs?: number;
   /** Per-source coverage for a bounded read. When present, a source discovery failure is recorded as unavailable instead
    *  of failing the other sources. */
@@ -373,14 +374,11 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
   // Every session this call read, by source and id, and the sources held to be totalled after the rest.
   const readKeys = new Set<string>();
   const mirroring: { source: string; read: { tops: Part[]; children: (Part & { of: Locator })[] } }[] = [];
-  const sourceDeadlines = new Map<string, number>();
   for (const source of sources) {
     if (unavailableSources.has(source)) continue;
     let read;
-    const deadlineAt = sourceTimeoutMs === undefined ? undefined : Date.now() + sourceTimeoutMs;
-    if (deadlineAt !== undefined) sourceDeadlines.set(source, deadlineAt);
     try {
-      read = await readSource(home, source, readers, env, state, lookups, pricer, whole, ahead.get(source), undefined, deadlineAt);
+      read = await readSource(home, source, readers, env, state, lookups, pricer, whole, ahead.get(source), undefined, sourceTimeoutMs);
     } catch (error) {
       if (error instanceof SourceTimedOut && sourceOutcomes) {
         sourceOutcomes.set(source, { status: "timed_out", unreadFiles: error.files });
@@ -397,7 +395,7 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
       resetSource(state, source);
       // The pool's reads of this source left untaken would hold the read-ahead for nothing.
       pool?.drop(ahead.get(source)?.ids ?? []);
-      read = await readSource(home, source, readers, env, state, lookups, pricer, true, undefined, undefined, deadlineAt);
+      read = await readSource(home, source, readers, env, state, lookups, pricer, true, undefined, undefined, sourceTimeoutMs);
     }
     const { tops, children, unread, files } = read;
     sourceOutcomes?.set(source, {
@@ -427,7 +425,7 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
       // As a source read above: again, each request's tokens kept to the totals.
       resetSource(state, source);
       try {
-        read = await readSource(home, source, readers, env, state, lookups, pricer, true, undefined, undefined, sourceDeadlines.get(source));
+        read = await readSource(home, source, readers, env, state, lookups, pricer, true, undefined, undefined, sourceTimeoutMs);
       } catch (retryError) {
         if (!(retryError instanceof SourceTimedOut) || !sourceOutcomes) throw retryError;
         sourceOutcomes.set(source, { status: "timed_out", unreadFiles: retryError.files });
@@ -459,18 +457,13 @@ class SourceTimedOut extends Error {
   }
 }
 
-async function beforeDeadline<T>(promise: Promise<T>, deadlineAt: number | undefined, files: number): Promise<T> {
-  if (deadlineAt === undefined) return promise;
-  const remaining = deadlineAt - Date.now();
-  if (remaining <= 0) {
-    void promise.catch(() => undefined);
-    throw new SourceTimedOut(files);
-  }
+async function beforeStall<T>(promise: Promise<T>, stallMs: number | undefined, files: number): Promise<T> {
+  if (stallMs === undefined) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
-      new Promise<never>((_, reject) => { timer = setTimeout(reject, remaining, new SourceTimedOut(files)); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(reject, stallMs, new SourceTimedOut(files)); }),
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -612,10 +605,10 @@ export function locatorWriter(state: HomeState | undefined, source: string) {
  *  sorts before one it shares records with). A change of order among locators that share no record reads nothing again.
  *  With `each` (Each), each file is read with its chain and its turns, never through the pool, and the part keeps what
  *  `each` returns. */
-export async function readSource(home: string, source: string, readers: Readers, env: Env | undefined, state: HomeState | undefined, lookups: Map<string, unknown>, pricer: Pricer, whole: boolean, listing?: Listing, each?: Each, deadlineAt?: number): Promise<{ tops: Part[]; children: (Part & { of: Locator })[]; unread: { locator: Locator; error: unknown }[]; files: number }> {
+export async function readSource(home: string, source: string, readers: Readers, env: Env | undefined, state: HomeState | undefined, lookups: Map<string, unknown>, pricer: Pricer, whole: boolean, listing?: Listing, each?: Each, sourceStallMs?: number): Promise<{ tops: Part[]; children: (Part & { of: Locator })[]; unread: { locator: Locator; error: unknown }[]; files: number }> {
   const reader = readerOf(source, readers);
   // The pool's listing, when parseHome read this source ahead (pool.ts); each read is taken below in order, or made again.
-  const { listed, childList, reads: ahead } = listing ?? (await beforeDeadline(listSource(home, source, readers, env), deadlineAt, 0));
+  const { listed, childList, reads: ahead } = listing ?? (await beforeStall(listSource(home, source, readers, env), sourceStallMs, 0));
   const files = listed.length + childList.length;
   // Each locator's place in this pass's order of reading.
   const place = new Map([...listed.map(({ locator }) => locatorKey(locator)), ...childList.map(({ locator }) => locatorKey(locator))].map((key, at) => [key, at]));
@@ -643,7 +636,7 @@ export async function readSource(home: string, source: string, readers: Readers,
         : { turns: false, totals: true, seen, lookups, [DROPS_CURSOR]: !kept, [REQUIRE_NEWLINE]: true };
       let result: ReadResult | undefined;
       try {
-        result = await beforeDeadline(reader.read(locator, cursor, options), deadlineAt, files);
+        result = await beforeStall(reader.read(locator, cursor, options), sourceStallMs, files);
       } catch (error) {
         if (error instanceof SourceTimedOut) {
           writer.moveLocator({ kind: "fail", attempt });

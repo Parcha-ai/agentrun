@@ -196,6 +196,13 @@ with a Remove button, the log says it at the start, and `DELETE` with its id rem
 [API-only](#api-only) server has no owner and serves none of these routes, so it takes no key at all: only the tokens
 it was started with. Its capabilities say `features.api_keys.routes: false`.
 
+### Wrapped reads
+
+`GET /v2/wrapped` waits 15 seconds for its shared home-history read. If the read is still running, it answers retryable
+`503 unavailable`; the read continues, and a later request receives the complete snapshot. A source may run for any
+total time while discovery or one file finishes within each 10-second stall window. A source that stops making progress
+is marked `timed_out`, and the other sources finish.
+
 ## Sandbox in 60 seconds
 
 An agent with a shell, in a Docker container of its own: on a machine with Docker, in a checkout built as above, with

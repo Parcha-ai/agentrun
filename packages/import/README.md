@@ -74,6 +74,10 @@ tokens and time) until its session is totalled; without it, each request is pric
 cost is kept. Each call reads with a pool of its own, at the defaults unless `threads` or `readAhead` is passed: two
 calls at once hold two pools' memory.
 
+When `sourceTimeoutMs` is set, it is a stall limit, not a whole-source deadline. Discovery and each file read must
+finish inside the limit. The limit starts again after every finished file, so a large source that keeps making progress
+reads to its end. A stalled or unavailable source is recorded in `coverage`, and the other sources still finish.
+
 ## Known answer
 
 ```sh
