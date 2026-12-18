@@ -1183,3 +1183,24 @@ for (const estimate of [0, 0.03]) test("the first priced receipt can exceed an u
   assert.deepEqual([read().settled, read().turn.settled, read().charges?.[id]?.micros], [140000, 140000, 140000]);
   assert.equal((await (await policy.turnBudget()).reserve({ meter: "browser", holdUsd: 0.01 })).code, "spend_cap_reached");
 });
+
+test("a Jev decision admitted inside a paid tool's admission owns its own reservation", async () => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store, launch, claim, read } = sharedRoom(1, { "*": 1 });
+  const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 1, hostDecisionCharger: "typesafe" });
+  const child = await cap.tools(await sessions.open(TOOL_SESSION));
+  const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+  const both = parent.over({ ...child, async admit(request) {
+    await decisions.admit({ kind: "decision", id: "nested", inputTokens: 100,
+      model: { ...model, id: "jev", chargedBy: "typesafe", price: { input: 1, output: 0 }, outputCeiling: null } });
+    const { ledgerId, charged_by } = (await sessions.read(DECISION_SESSION)).find(r => r.kind === "runner.request").data;
+    assert.equal(charged_by, "typesafe");
+    assert.ok(request.ledgerId && ledgerId && request.ledgerId !== ledgerId);
+    assert.equal(read().open[ledgerId].meter, "tokens");
+    return child.admit(request);
+  } });
+  await both.admit({ ...job("outer", 0.05), chargedBy: "typesafe" });
+  assert.equal(Object.keys(read().open).length, 2);
+});

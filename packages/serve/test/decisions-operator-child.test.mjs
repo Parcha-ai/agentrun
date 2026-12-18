@@ -1012,3 +1012,118 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
     assert.equal((await f.operator()).spent, cost * 1e6);
   });
 }
+
+for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory"]) {
+  test(`local Jev recovery across runner claims — ${arm}`, async t => {
+    const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+    const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
+    const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+    const { readLaunchBody } = await import("../dist/run-launch.js");
+    const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
+    const mixed = arm === "contradictory";
+    const protectedTurn = mixed || arm === "protected" || arm === "interrupted correction";
+    const f = await fixture(t, { turnRoom: protectedTurn ? 10000 : undefined,
+      gateway: arm === "unknown" ? { omitUsage: true } : { cost: arm === "zero" ? 0 : 0.03 } });
+    const first = await f.firstClaim();
+    const launch = readLaunchBody((await f.store.runs.launch("run")).body);
+    const open = async claim => {
+      const session = await openToolSession(f.store, "run", claim.epoch, claim.runner);
+      const cap = runCap({ sessions: session.sessions, modelOf: () => undefined, capUsd: () => protectedTurn ? 1000 : 0.04,
+        hostDecisionCharger: "typesafe", ...turnAdmission(launch, f.store, claim) });
+      const writer = await session.sessions.open(DECISION_SESSION);
+      return { ...session, writer, decisions: () => cap.decisions(writer, { flush: () => f.store.flush() }) };
+    };
+    const original = await open(first);
+    const decisions = await original.decisions();
+    const model = { id: "jev", api: "openrouter", chargedBy: "typesafe", price: { input: 1, output: 0 }, outputCeiling: null };
+    const admission = id => decisions.admit({ kind: "decision", id, model, inputTokens: 10000 });
+    if (arm === "ordinary") await admission("ask");
+    else {
+      const { child: { provider } } = heldJev(hostedJev(f.env), f.store, first, f.env, "journal", () => {}, async () => true);
+      const judge = decisionJudge(p => provider.decide(ask, { decisionId: p.decisionId, signal: t.signal, deadlineMs: 5000 }), {
+        providers: { default: "jev", providers: { jev: provider }, chargedBy: { jev: "typesafe" } }, park: result => assert.fail(JSON.stringify(result)),
+        getCap: () => ({ admit: r => admission(r.id), settle: async () => { throw Error("interrupted before journal settlement"); } }),
+      });
+      await assert.rejects(judge({ ...ask, decisionId: "ask" }), /interrupted before journal/);
+    }
+    if (arm === "completed") await decisions.settle("ask", { end: "charged", usd: 0.02 });
+    if (arm === "other decision") await admission("same-hold");
+    const records = await original.writer.read();
+    const request = records.find(r => r.kind === "runner.request").data;
+    assert.equal(request.heldUsd, 0.01);
+    assert.equal(!!request.ledgerId, protectedTurn);
+    await original.close();
+    const receipt = await f.operator();
+    if (arm.startsWith("other ") && receipt?.local) {
+      const [local] = receipt.local;
+      if (arm === "other epoch") local.epoch++;
+      if (arm === "other decision") local.decisionId = "same-hold";
+      if (arm === "other ticket") local.turn++;
+      await f.store.settings.put("runner-jev.run", receipt);
+    }
+    if (mixed) await f.store.settings.put(runnerLedgerKey("run"), { ...await f.ledger(),
+      unsent: { [request.ledgerId]: { epoch: first.epoch, turnId: "one" } } });
+    await f.store.release(first);
+    let next = await f.store.claim("run", "replacement", { leaseMs: 180000 });
+    const resume = (claim, body) => createDispatchLoop({ recoveryStore: f.store, launchOf: () => f.store.runs.launch("run"),
+      resolve: () => () => ({ start: async () => { await body(); return { state: "interrupted" }; } }),
+    })({ signal: t.signal, redact: heldRedactor(x => x) }).start(claim);
+    if (arm === "stale") {
+      await f.store.release(next);
+      const stale = next;
+      next = await f.store.claim("run", "third", { leaseMs: 180000 });
+      await assert.rejects(resume(stale, () => {}), /fenced|claim/i);
+    }
+    const recovered = ["lost", "protected", "interrupted correction", "stale", "zero"].includes(arm);
+    if (arm === "interrupted correction") {
+      const replace = f.store.settings.replaceIf;
+      f.store.settings.replaceIf = async (key, prev, row, ...rest) => {
+        if (key === runnerLedgerKey("run") && row.settled === 30000) throw Error("lost reservation correction");
+        return replace.call(f.store.settings, key, prev, row, ...rest);
+      };
+      try { await assert.rejects(resume(next, () => {}), /lost reservation correction/); }
+      finally { f.store.settings.replaceIf = replace; }
+      await f.store.release(next);
+      next = await f.store.claim("run", "third", { leaseMs: 180000 });
+    }
+    let once;
+    for (let pass = 0; pass < 2; pass++) await resume(next, async () => {
+      const current = await open(next);
+      try {
+        const before = await current.writer.read();
+        if (pass) assert.deepEqual(before, once);
+        if (!recovered && !pass) assert.deepEqual(before, records);
+        if (mixed) {
+          // Stand-in for unsent tool recovery. Its proof needs one tool start and no answer or receipt.
+          const proof = (await f.ledger()).unsent[request.ledgerId];
+          const tools = await current.sessions.read(TOOL_SESSION);
+          const starts = tools.filter(r => r.kind === "runner.request" && r.data.ledgerId === request.ledgerId);
+          const group = tools.filter(r => r.data.turn === starts[0]?.data.turn);
+          assert.equal(proof.epoch === first.epoch && proof.turnId === "one" && starts.length === 1 &&
+            !receipt.local?.length && !group.some(r => r.kind === "runner.response" || r.kind === "runner.pending" ||
+              (r.kind === "runner.turn" && !(r.data.usd === 0 && (r.data.unsent || r.data.givenBack)))), false);
+          assert.deepEqual(before, records);
+          assert.equal(sessionSpendOf(before).spentUsd, 0.01);
+          assert.equal((await f.ledger()).open[request.ledgerId].usd, 10000);
+          if (pass) {
+            const budget = await turnAdmission(launch, f.store, next).turnBudget();
+            assert.equal((await budget.reserve({ meter: "tools", holdUsd: 0.000001 })).code, "spend_cap_reached");
+            assert.equal((await f.ledger()).charges[request.ledgerId].micros, 10000);
+          }
+        } else {
+          const reopened = await current.decisions();
+          const expected = recovered ? arm === "zero" ? 0 : 0.03 : arm === "completed" || arm === "other decision" ? 0.02 : 0.01;
+          assert.equal(reopened.spentUsd(), expected);
+          const turns = (await current.writer.read()).filter(r => r.kind === "runner.turn").map(r => r.data);
+          assert.deepEqual(turns.map(r => r.usd), recovered || arm === "completed" ? [expected] : arm === "other decision" ? [null, null] : [null]);
+          if (!recovered && arm !== "completed") assert.ok(turns.every(r => r.cut && r.bookedUsd === 0.01));
+          if (protectedTurn) assert.equal((await f.ledger()).settled, 30000);
+          if (arm === "lost") await assert.rejects(reopened.admit({ kind: "decision", id: "next", model, inputTokens: 20000 }), CapRefused);
+        }
+        once = await current.writer.read();
+      } finally { await current.close(); }
+    });
+    assert.equal(f.gw.requests.length, arm === "ordinary" ? 0 : 1);
+    assert.equal((await f.operator())?.decisions, undefined);
+  });
+}
