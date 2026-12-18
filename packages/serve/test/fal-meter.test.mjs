@@ -3787,4 +3787,18 @@ for (const server of ["fal", "images"]) for (const tool of singleTools) for (con
   assert.equal(line.quantity, 2);
   assert.equal(line.usd, n === 1 ? 0.06 : 0.09);
   assert.equal(run.spent(), line.usd);
+  const { withPaidCosts } = await import("../dist/store-reads/journal.js");
+  const { timelineOf } = await import("../dist/timeline/index.js");
+  const journal = await journalOf(run);
+  assert.equal(costWordsOf([bookedSpend(journal, "paid")]).usd, line.usd);
+  const projected = withPaidCosts(journal);
+  const single = `mcp:${server}/${tool}`;
+  const names = n === 1 ? [single, single] : [single, "fal.submit_jobs", "fal.submit_jobs"];
+  assert.deepEqual(journal.filter(e => e.kind === "runner.request" && !e.data.hold).map(e => e.data.tool),
+    names.map(name => name === single ? `fal.${tool}.single` : name));
+  assert.deepEqual(projected.filter(e => e.kind === "agentrun.tool_cost").map(e => e.data),
+    names.map(tool => ({ tool, charged_by: server, call: "c1", usd: 0.03 })));
+  const rows = timelineOf(projected).filter(row => row.kind === "phase" && row.usage);
+  assert.deepEqual(rows.map(row => [row.tool_name, row.tool_use_id, row.usage.usd, row.summary]),
+    names.map(name => [name, "c1", 0.03, `Tool cost: ${server} charged $0.0300 for ${name}`]));
 });
