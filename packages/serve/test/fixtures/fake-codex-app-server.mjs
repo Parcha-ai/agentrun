@@ -100,7 +100,10 @@ if (mcp) {
   // And a digest of the words as this CLI was given them, which a cut of the mirrored line's text leaves as it is.
   const given = instructions ? JSON.parse(instructions[1]) : null;
   const instructionsSha256 = given === null ? null : createHash("sha256").update(given).digest("hex");
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: given, folder, instructionsSha256 })}\n`);
+  // The names of any GitHub credential variables in its own environment (a pane's CLI is handed none: repo-token.ts), by
+  // name alone, since a value would be cut by the run's redactor before a test could read it.
+  const githubEnv = Object.keys(process.env).filter((name) => /^(GH_|GITHUB_|GIT_CONFIG_|GIT_ASKPASS$)/.test(name)).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: given, folder, instructionsSha256, github_env: githubEnv })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;

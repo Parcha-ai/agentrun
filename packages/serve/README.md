@@ -305,6 +305,14 @@ line (`runner_gauge`) is a record at INFO, one a minute per runner, and `AGENTRU
 of the records as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
+has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
+<n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
+off (or when no collector took its record within the bound: not sent in time, dropped by a full queue, or refused) that note is written once to the other stream instead, when that
+stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
+write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
+and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that
+was not sent took the rest of it. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
@@ -6166,6 +6174,33 @@ key for it and hands the operator no compute provider key.
    it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
    it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
    So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+7. **A pane's repository, in a workspace.** EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`). A pane run that names a
+   repository (its start's `repo`, or its agent's one) has the server clone it, push its branches (the agentrun MCP tool
+   `push_branch`) and open its pull requests (`open_pull_request`). Those use the server's GitHub App, which a run in a
+   workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
+   `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
+   git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
+   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
+   (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
+   exec server instead, and Codex's own process holds none. Where the region runs
+   no command on its own, the clone runs in a sandbox the claim starts from the run's own computer, and that sandbox's
+   git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
+   same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
+   minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
+   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
+   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
+   once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
+   GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the
+   next keep removes what it left half written. On Archil the token also rides in the exec's line, which holds at most
+   1024 bytes: an operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never
+   staged on the disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a
+   command that holds a credential. A repository a run clones, with an operator
+   token or otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository
+   only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
+   gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a

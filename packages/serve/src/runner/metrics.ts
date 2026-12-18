@@ -42,8 +42,8 @@ const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((
 
 /** A batch has an independent booking per submitted job. Count its call once, keeping the
  *  separate requests for pricing, including each job whose cost is still unknown. */
-export function extraBatchItems(entries: readonly EntryLike[]): number {
-  const calls = new Set<string>();
+export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<string>()): number {
+  const previous = calls.size;
   const items = new Map<string, string>();
   for (const entry of entries) {
     const data = entry.data as { tool?: unknown; call?: unknown; givenBack?: boolean; unsent?: boolean } | undefined;
@@ -54,7 +54,7 @@ export function extraBatchItems(entries: readonly EntryLike[]): number {
     }
   }
   for (const call of items.values()) calls.add(call);
-  return items.size - calls.size;
+  return items.size - (calls.size - previous);
 }
 
 /** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
