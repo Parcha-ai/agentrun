@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { listRuns, readRun } from "../dist/store-reads/runs.js";
 import { viewOverStore } from "../dist/store-view.js";
@@ -25,9 +26,20 @@ async function working(t) {
     { type: "conversation", value: { id: 2 } },
     entry(1, "agentrun.session.key", { key: "root", conversation: 2 }),
   ]);
+  const { runRead } = runReadRoutes({
+    ctx: context, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }),
+  });
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    async startTurn() {
+      const user = entry(1, "pi.user", {});
+      user.value.model = [{ role: "user", content: "Continue.", timestamp: 0 }];
+      const input = { type: "input", id: ++next, conversationId: 1, entry: user.value.id };
+      await append([user, entry(1, "agentrun.request_started", {}), { type: "submission", value: { ...input, status: "placed" } }]);
+      return () => append([{ type: "submission", value: { ...input, status: "unanswered", reason: "aborted" } }]);
+    },
     async request(turn) {
       await append([entry(2, "runner.request", { turn, model: "example", heldUsd: 0.5 })]);
     },
@@ -50,11 +62,12 @@ async function working(t) {
       const [listed] = await list();
       const read = await readRun(store, id, context);
       const { cost } = await viewOverStore(store, id, { origin: "", serverSecrets: () => [] });
+      const { cost: served } = await runRead(id, "");
       const report = await usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09"));
       assert.deepEqual({
         listed: listed.costUsd ?? null, single: read.costUsd ?? null, detail: cost.usd,
-        usage: report.total_usd, unpriced: report.unpriced_runs,
-      }, { listed: usd, single: usd, detail: usd, usage: known, unpriced: Number(usd === null) });
+        billable: served.billable_usd, usage: report.total_usd, unpriced: report.unpriced_runs,
+      }, { listed: usd, single: usd, detail: usd, billable: usd, usage: known, unpriced: Number(usd === null) });
       if (usd === null) assert.deepEqual([cost.so_far_usd, cost.unpriced], [known, 1]);
       const row = await store.runs.get(id);
       assert.deepEqual([row.state, row.costUsd], ["running", null]);
@@ -69,6 +82,19 @@ test("live reads include booked requests before answers arrive and exclude an op
   await run.request(2);
   await run.book(2, 0.125);
   await run.request(3);
+  await run.check(0.375);
+});
+
+test("a cut request is unpriced from the abort until its booking arrives", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, 0.25);
+  const abort = await run.startTurn();
+  await run.request(2);
+  await run.check(0.25);
+  await abort();
+  await run.check(null, 0.25);
+  await run.book(2, 0.125);
   await run.check(0.375);
 });
 
