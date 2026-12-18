@@ -848,9 +848,9 @@ async function appendJobEnd(journal) {
   await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
 }
 
-test("a decision outstanding at the job-end marker answers during learning as operator spend", async t => {
+for (const unknown of [false, true]) test(`a decision outstanding at the job-end marker settles during learning as operator spend (unknown=${unknown})`, async t => {
   const sent = Promise.withResolvers();
-  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01, hold() { sent.resolve(); return true; } } });
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { unknown, cost: 0.01, hold() { sent.resolve(); return true; } } });
   const claim = await f.firstClaim();
   const journal = f.store.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
@@ -864,6 +864,7 @@ test("a decision outstanding at the job-end marker answers during learning as op
   });
   await Promise.race([sent.promise, decision]);
   const [id] = Object.keys((await f.operator()).pending);
+  const reserved = (await f.operator()).spent;
   try {
     await appendJobEnd(journal);
   } finally {
@@ -878,17 +879,18 @@ test("a decision outstanding at the job-end marker answers during learning as op
   const [receipt] = receipts;
   assert.equal(receipt.cost_usd, 0);
   assert.equal(receipt.operator_paid, true);
-  const copy = usageLinesOf([
+  const copy = bookedUsd => usageLinesOf([
     { id: 1, conversationId: 8, kind: "runner.request", data: { turn: 1, model: "decision:" + receipt.id } },
-    { id: 2, conversationId: 8, kind: "runner.turn", data: { turn: 1, usd: 0, bookedUsd: 0, rule: "answered" } },
+    { id: 2, conversationId: 8, kind: "runner.turn", data: { turn: 1, usd: 0, bookedUsd, rule: "answered" } },
   ], undefined, new Map([[receipt.id, receipt]]));
-  assert.deepEqual(copy.lines.map(l => [l.charged_by, l.billable, l.usd]), [["typesafe", false, 0]]);
+  assert.deepEqual(copy(0).lines.map(l => [l.charged_by, l.billable, l.usd]), [["typesafe", false, 0]]);
+  assert.equal(copy(0.01).lines[0].billable, true, "a child marker cannot waive a nonzero booking");
   await f.store.runs.update(claim, { state: "ended", costUsd: 0.02, metrics: { path: "agent" } });
   assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
   const row = await f.operator();
-  assert.equal(row.spent, 10_000);
+  assert.equal(row.spent, unknown ? reserved : 10_000);
   assert.deepEqual(row.pending, {});
-  assert.deepEqual(row.late, { [id]: { epoch: claim.epoch, turnId: "one", usd: 0.01, billable: false } });
+  assert.deepEqual(row.late, { [id]: { epoch: claim.epoch, turnId: "one", usd: unknown ? null : 0.01, billable: false } });
   const ledger = await f.ledger();
   await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding admission/);
   assert.deepEqual(await f.ledger(), ledger);
