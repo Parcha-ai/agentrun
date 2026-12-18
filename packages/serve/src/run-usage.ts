@@ -474,6 +474,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const estimated = new Set<string>();
   // A decision's tokens are its receipt's: its booking keeps its cost, with no usage (the cap books it at none).
   const decisionTokens = new Map<string, { input: number; output: number }>();
+  const hostDecisions = new Set<string>();
   // The host of the deployment each model request's gateway said served it, by its turn (its booking's `servedHost`).
   const servedHosts = new Map<string, unknown>();
   // A crash can leave the kernel booking without its receipt. Only the same
@@ -550,7 +551,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
         (group.provider === "jev" && (!operator.bound || mirrored) && named(d.model)?.startsWith("decision:")))) {
       group.at = { ...group.at, billable: group.at.billable && operator.billable };
-      if (group.meter === "tokens") group.chargedBy = { provider: "typesafe", fallback: false };
+      if (group.meter === "tokens") {
+        group.chargedBy = { provider: "typesafe", fallback: false };
+        hostDecisions.add(turnOf(e));
+      }
     }
     if (d.reported === true) reported.add(turnOf(e));
   }
@@ -645,7 +649,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
         const ids = new Map<string, string>();
         let left = actualMicros(billed) ?? 0;
         for (const entry of requests) {
-          if (unused.has(turnOf(entry))) continue;
+          // The child records the tokens. Only includeOperatorDecisions proves which host booking paid for them.
+          if (unused.has(turnOf(entry)) || hostDecisions.has(turnOf(entry))) continue;
           const data = entry.data as { ledgerId?: string; usd?: number; streamed?: boolean };
           if (entry.kind === RUNNER_RECORDS.request && typeof data.ledgerId === "string") ids.set(turnOf(entry), data.ledgerId);
           const id = ids.get(turnOf(entry));

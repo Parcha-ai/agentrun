@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startTypesafeGateway } from "./fixtures/faux-typesafe-gateway.mjs";
-import { CapRefused, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { appendDecision } from "../dist/workflow/decisions.js";
+import { CapRefused, DECISION_SESSION, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { turnBudget } from "../dist/turn-budget.js";
 import { openToolSession } from "./tool-admission-support.mjs";
 import { serve, follow, flowAgent, withEnv } from "./support.mjs";
@@ -218,6 +219,54 @@ for (const cap of [undefined, 0.05]) {
       await assert.rejects(next.decide(), { code: "spend_cap_reached" });
     }
     assert.equal(f.gw.requests.length, cap ? 5 : 4);
+  });
+}
+
+for (const other of [false, true]) {
+  test(`a workflow Jev token line credits only its operator booking (unrelated child id=${other})`, async t => {
+    const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+    const claim = await f.firstClaim();
+    const turn = decisionTurn(f, claim);
+    const { sessions, harness, close } = await openToolSession(f.store, "run", claim.epoch);
+    t.after(close);
+    const writer = await sessions.open(DECISION_SESSION);
+    let childId;
+    if (other) {
+      // A separate host tool and a journal-only model call each cost as much as the decision.
+      // Crediting the tool from a child-supplied id would hide one of those charges.
+      const model = await sessions.open("harness");
+      await model.append([
+        { kind: "runner.request", data: { turn: 1, model: "reader", heldUsd: 0.01 } },
+        { kind: "runner.turn", data: { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" } },
+      ]);
+      const child = turn.ledger.over({ admit: async step => { childId = step.ledgerId; }, settle: async () => {} });
+      await child.admit(toolStep("other", 0.01));
+      await child.settle("other", 0.01);
+      assert.ok(childId);
+    }
+    const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined });
+    const decisions = await cap.decisions({
+      ...writer,
+      append: records => writer.append(records.map(record => other && record.kind === "runner.request"
+        ? { ...record, data: { ...record.data, ledgerId: childId } } : record)),
+    });
+    const model = { id: "jev", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+    await decisions.admit({ kind: "decision", id: "ask", model, inputTokens: 10000 });
+    await turn.decide();
+    await appendDecision(harness, { decision_id: "ask", provider: "jev", model: model.id, cost_usd: 0.01,
+      cost_basis: "reported", usage: { input_tokens: 120, output_tokens: 0 } });
+    await decisions.settle("ask", { end: "charged", usd: 0.01 });
+
+    assert.equal(await turn.spent(), other ? 20_000 : 10_000, "host settlements before sampling");
+    await sampleDecision(f.store);
+    const head = await f.store.usageSnapshots.head("run");
+    const cut = await f.store.usageSnapshots.cut("run", head.sequence);
+    assert.deepEqual(cut.lines.filter(line => line.provider === "jev").map(line =>
+      [line.meter, line.charged_by, line.quantity, line.providerMicros]), [["tokens", "typesafe", "120", 10_000]]);
+    assert.equal(turnBudget(cut).turn_budget.turn_spent_micros, other ? 20_000 : 10_000);
+    assert.equal(await turn.spent(), other ? 30_000 : 10_000, "the next admission counts each charge once");
+    const [booking] = (await f.operator()).decisions[claim.epoch].bookings;
+    assert.deepEqual(cut.ledgerCharges.map(c => [c.id, c.turnId, c.providerMicros]), [[booking.id, "one", 10_000]]);
   });
 }
 

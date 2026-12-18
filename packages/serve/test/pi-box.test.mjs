@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { MAX_CHUNK_BYTES } from "@parcha/agentrun-computer";
+import { DaemonClient, MAX_CHUNK_BYTES } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
@@ -92,6 +93,29 @@ test("pi-box: an abort kills the program in the sandbox and throws the signal's 
   const before = methods().length;
   await assert.rejects(boxRun(client, ["true"], { signal: stop.signal }), /aborted/);
   assert.equal(methods().length, before, "nothing started");
+});
+
+test("pi-box: abort releases the caller before a start reply and stops the daemon's late process", { timeout: 5_000 }, async (t) => {
+  const readable = new PassThrough();
+  const writable = new PassThrough();
+  const client = new DaemonClient({ readable, writable });
+  t.after(() => client.close());
+  const requests = [];
+  writable.on("data", (chunk) => requests.push(JSON.parse(chunk.toString())));
+  const stop = new AbortController();
+  const running = boxRun(client, ["true"], { signal: stop.signal });
+  assert.equal(requests[0].method, "process.start");
+  stop.abort(new Error("stopped while starting"));
+  const late = new Promise((resolve) => {
+    const timer = setTimeout(resolve, 1_500, "still waiting");
+    t.after(() => clearTimeout(timer));
+  });
+  await assert.rejects(Promise.race([running, late]), /stopped while starting/);
+  // Cancelling the wire request would discard the only ID we can use to stop this process.
+  readable.write(JSON.stringify({ jsonrpc: "2.0", id: requests[0].id, result: { id: "late" } }) + "\n");
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map((r) => r.method), ["process.start", "process.signal"]);
+  assert.deepEqual(requests[1].params, { id: "late", signal: "KILL" });
 });
 
 test("pi-box: an abort that lands while the program's start is still answering kills the program once it has an id, and throws the signal's reason", { timeout: 60_000 }, async (t) => {
