@@ -1,5 +1,5 @@
 import { drainReportsFor, queuedReport } from "./end-reports.js";
-import { turnAdmission } from "./turn-limits.js";
+import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
 // they are (Codex's own; `agentrun pi`'s for pi).
@@ -32,7 +32,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -84,6 +84,7 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 
@@ -906,8 +907,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
                   // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
-                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures.
-                  if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures. A pane
+                  // held to its turn's guard with no cap of its own has no raise: a refusal for room is the guard's, in the
+                  // words a run's park at the guard says (turn-limits.ts BUDGET_EXHAUSTED) after the code of a refusal for room, with
+                  // no figures to name one.
+                  if (answer && "refuse" in answer) {
+                    const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
+                    if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
+                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                  }
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
@@ -1045,6 +1053,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 append(MODEL_REQUEST_UNSENT, { status, message: redact(message), at: Date.now() }).catch((error: unknown) => paneLog(`a refused request could not be journaled: ${(error as Error)?.message ?? error}`));
               },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+              // Its sub-agents: the run's setting, then its revision's, then the server's (subagents-setting.ts).
+              subagents: claimSubagents(launch, (revision.body as { subagents?: unknown }).subagents, host.env),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,
               clock,

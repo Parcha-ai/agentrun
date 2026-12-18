@@ -129,9 +129,17 @@ test("a console key or owner session cannot enable the pane token, even on a rep
   const page = { origin, cookie: cookieOf(setup) };
   const key = await session("POST", "/settings/api-keys", { name: "app" }, page);
   assert.equal(key.status, 201);
-  const headers = { ...optIn, "Idempotency-Key": "authorized" };
+  const replay = { "Idempotency-Key": "authorized" };
+  const headers = { ...optIn, ...replay };
   assert.equal((await server.api("POST", path, pane, headers)).status, 202);
   const auth = { authorization: `Bearer ${key.body.api_key}` };
+  await t.test("a console key cannot replay an opted-in run through the reserved onepassword body field", async () => {
+    const body = { ...pane, onepassword: { token_in_box: true } };
+    const refused = await session("POST", path, body, { ...auth, ...replay });
+    assert.equal(refused.status, 422);
+    assert.equal(refused.body.run_id, undefined);
+    assert.equal(refused.headers.get("idempotent-replayed"), null);
+  });
   for (const credential of [auth, page]) {
     const refused = await session("POST", path, pane, { ...credential, ...headers });
     assert.equal(refused.status, 403);

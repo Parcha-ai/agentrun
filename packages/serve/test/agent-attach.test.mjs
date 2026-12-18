@@ -17,7 +17,7 @@ import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { TOKEN_ENV } from "../dist/onepassword/vault.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, codexPaneSetup, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { stopSignalled } from "../dist/runner/run-death.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
@@ -769,8 +769,42 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
 });
 
-test("the session's config turns Codex's sub-agents off, so a V2 model is never told it can spawn agents the policy never offers", () => {
+test("the session's config turns Codex's sub-agents off with no setting or one that says off, so a V2 model is never told it can spawn agents the policy never offers", () => {
   assert.match(sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K" }), /^\[agents\]\nenabled = false\nmax_depth = 0$/m);
+  const off = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: false, maxDepth: 1, maxThreads: 4 } });
+  assert.match(off, /^\[agents\]\nenabled = false\nmax_depth = 0\n$/m);
+  assert.doesNotMatch(off, /max_concurrent_threads_per_session/);
+});
+
+test("the session's config turns Codex's sub-agents on from the setting: depth and Codex 0.172's thread cap (sub-agents at once, the root not counted)", () => {
+  const on = sessionConfig({ model: "openai/gpt-6.1-sol", proxyUrl: "http://x", keyEnv: "K", subagents: { enabled: true, maxDepth: 1, maxThreads: 3 } });
+  assert.match(on, /^\[agents\]\nenabled = true\nmax_depth = 1\nmax_concurrent_threads_per_session = 3\n$/m);
+  assert.equal(on.match(/^\[agents\]$/gm).length, 1, "one agents table");
+});
+
+test("a session's sub-agents setting reaches both its proxy's policy and its config.toml (codexPaneSetup, what codexAttach runs on its options): Codex's collaboration tools only when on, for a code-mode model too", async () => {
+  const { codexPolicy } = await import("@parcha/agentrun-harness-codex");
+  const carrier = { type: "additional_tools", id: "at_1", role: "developer", tools: [
+    { type: "namespace", name: "functions", description: "", tools: [{ type: "custom", name: "exec", format: { type: "text" } }, { type: "function", name: "wait", parameters: {} }] },
+    { type: "namespace", name: "collaboration", description: "", tools: ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"].map((name) => ({ type: "function", name, parameters: {} })) },
+  ] };
+  const body = { model: "gpt-6.1-sol", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }, carrier], tools: [{ type: "function", name: "spawn_agent", parameters: {} }], stream: true };
+  const setupOf = (subagents) => codexPaneSetup({ model: { model: "gpt-6.1-sol" }, ...(subagents ? { subagents } : {}) }, codexPolicy);
+  const namespaces = (setup) => attachPolicy(setup.policy).apply(body, { method: "POST", path: "/v1/responses" }, undefined)
+    .input.find((item) => item.type === "additional_tools").tools.map((namespace) => [namespace.name, namespace.tools.map((tool) => tool.name)]);
+  const agents = (setup) => setup.config("http://127.0.0.1:1/v1", "KEY").split("\n[agents]\n")[1].split("\n\n")[0].split("\n");
+  const off = setupOf({ enabled: false, maxDepth: 1, maxThreads: 4 });
+  assert.deepEqual(namespaces(off), [["functions", ["exec", "wait"]]], "off: as before, exec and wait alone");
+  assert.deepEqual(agents(off), ["enabled = false", "max_depth = 0"]);
+  const none = setupOf(undefined);
+  assert.deepEqual(namespaces(none), [["functions", ["exec", "wait"]]], "no setting: as before");
+  assert.deepEqual(agents(none), ["enabled = false", "max_depth = 0"]);
+  const on = setupOf({ enabled: true, maxDepth: 1, maxThreads: 6 });
+  assert.deepEqual(namespaces(on), [["functions", ["exec", "wait"]], ["collaboration", ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"]]]);
+  assert.deepEqual(agents(on), ["enabled = true", "max_depth = 1", "max_concurrent_threads_per_session = 6"]);
+  // The caller's own policy maker (a test's) stands in for Codex's, setting or not.
+  const own = () => ({ apply: (b) => b });
+  assert.equal(codexPaneSetup({ model: { model: "gpt-6.1-sol" }, subagents: { enabled: true, maxDepth: 1, maxThreads: 4 }, policy: own }, codexPolicy).policy, own);
 });
 
 
