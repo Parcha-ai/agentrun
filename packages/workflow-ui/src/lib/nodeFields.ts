@@ -11,7 +11,7 @@ import { format, workflowLabels } from "../labels";
 // under its label takes no `as` here at all.
 
 import { editableFields, EditError, type EditResult, locate, rename, renameKey, type RenameKeyOptions, type RenameResult, requiredFields, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
-import { AGENT_CONTEXTS, CALL_TRANSPORTS, EFFORT_LEVELS, MODEL_TIERS, THINKING_LEVELS } from "@dsl/vocabulary";
+import { AGENT_CONTEXTS, CALL_TRANSPORTS, EFFORT_LEVELS, MODEL_TIERS, PROSE_ARTIFACT_TYPES, THINKING_LEVELS } from "@dsl/vocabulary";
 import { WORKFLOW_SCHEMA } from "./workflowSchema";
 
 /** One JSON Schema, as much of it as the form reads. */
@@ -109,11 +109,12 @@ function variantOf(schema: WorkflowJsonSchema, node: WorkflowNodeJson): JsonSche
 export function nodeFields(node: WorkflowNodeJson, schema: WorkflowJsonSchema = WORKFLOW_SCHEMA): NodeField[] {
   const variant = variantOf(schema, node);
   const required = requiredFields(node);
-  return editableFields(node).map((name) => {
+  const file = typeof node.type === "string" && node.type.trim() && !(PROSE_ARTIFACT_TYPES as readonly string[]).includes(node.type);
+  return editableFields(node).filter(name => node.node !== "artifact" || name !== "path" || file).map((name) => {
     const own = variant?.properties?.[name];
     const field = own ? resolved(schema, own) : undefined;
     const description = field?.description?.replace(/`/g, "").replace(/\s+/g, " ").trim();
-    return { name, label: fieldLabel(name), required: required.includes(name), input: field ? inputOf(schema, name, field) : { kind: "json" }, ...(description ? { description } : {}) };
+    return { name, label: fieldLabel(name), required: required.includes(name) || (node.node === "artifact" && name === "path"), input: field ? inputOf(schema, name, field) : { kind: "json" }, ...(description ? { description } : {}) };
   });
 }
 
