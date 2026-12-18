@@ -89,8 +89,8 @@ function endpointOf(server) {
   return url.origin + (url.pathname.startsWith("/v2/embedded-device") ? "/v2/embedded-device" : "/v2/computers");
 }
 
-// A store writer can block for ten seconds. Allow for that wait separately on pairing and socket admission.
-const admissionTimeoutMs = 15_000;
+// A store writer can block for ten seconds. Give each POST and the socket admission its own deadline.
+const requestTimeoutMs = 15_000;
 
 // Pairing and clap delivery are single-use. Never follow a redirect or retry a POST.
 function post(endpoint, path, data, token) {
@@ -98,7 +98,7 @@ function post(endpoint, path, data, token) {
     const headers = { "content-type": "application/json" };
     if (token) headers.authorization = `Bearer ${token}`;
     const req = request(endpoint + path, {
-      agent: false, method: "POST", signal: AbortSignal.timeout(path === "/pair" ? admissionTimeoutMs : 5000), headers,
+      agent: false, method: "POST", signal: AbortSignal.timeout(requestTimeoutMs), headers,
     }, async (response) => {
       try {
         let text = "";
@@ -161,7 +161,7 @@ async function connect(endpoint, computer, token, state, signal) {
   signal?.throwIfAborted();
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
-    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: admissionTimeoutMs,
+    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: requestTimeoutMs,
   });
   let armedUntil = 0;
   function arm() {
@@ -205,7 +205,7 @@ async function connect(endpoint, computer, token, state, signal) {
   let phase = "opening";
   const ready = Promise.withResolvers();
   const closed = Promise.withResolvers();
-  const timeout = setTimeout(() => ws.terminate(), admissionTimeoutMs);
+  const timeout = setTimeout(() => ws.terminate(), requestTimeoutMs);
   let lastSeen = performance.now();
   function heard() { lastSeen = performance.now(); }
   const heartbeat = setInterval(() => {

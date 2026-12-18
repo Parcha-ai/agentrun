@@ -371,6 +371,19 @@ async function readPeak(call, event) {
   return result.result;
 }
 
+test("one clap survives a six-second store wait without resending the event", { timeout: 20_000 }, async (t) => {
+  let posts = 0;
+  const { board, call } = await paired(t, (_, res) => {
+    posts++;
+    const reply = setTimeout(() => res.writeHead(202).end(JSON.stringify(accepted)), 6000);
+    res.once("close", () => clearTimeout(reply));
+  });
+  board.arm();
+  assert.deepEqual(await board.doubleClap(clap), { status: 202, body: accepted });
+  assert.equal(posts, 1);
+  assert.equal(await readPeak(call), clap.peak);
+});
+
 test("one arm sends one firmware event and the reviewed guest reads only a fresh matching peak", async (t) => {
   let now = 100;
   t.mock.method(performance, "now", () => now);
