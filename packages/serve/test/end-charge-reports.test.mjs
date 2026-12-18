@@ -299,10 +299,12 @@ async function checkReceiptRead(store, expected, unavailable = false) {
   const { cost } = await runRead(runId, "");
   const getReads = reads;
   const parts = await paidPartsOverStore(from, runId);
-  const [line] = (await runUsageOverStore(from, runId)).lines.filter(line => line.meter === "tools");
+  const { lines, total } = await runUsageOverStore(from, runId);
+  const [line] = lines.filter(line => line.meter === "tools");
   assert.equal(line.billable, true);
   assert.deepEqual([cost.tools_usd, parts.tools_usd, line.usd], [expected, expected, expected]);
   assert.deepEqual([cost.usd, cost.billable_usd], unavailable ? [null, null] : [expected, expected]);
+  assert.deepEqual(total, unavailable ? { usd: null, so_far_usd: 0, unpriced: 1 } : { usd: expected });
   assert.equal(getReads, 1, "GET shares the report read with its tools breakdown");
 }
 
