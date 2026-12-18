@@ -199,6 +199,31 @@ export function createIdempotency({
       if (unkept.get(slot) === record.owner && mine?.answer && mine.fingerprint === fingerprint) return replayOf(req, mine.answer);
       throw inProgress();
     }
+    // A slot this server answered but the store refused to keep (unkept), taken again once that pending row's lease ran
+    // out: the work is done, so its answer is saved under the new row and replayed, never worked a second time. A save
+    // refused again stays unkept under the new row. A delete that forgot a name it names meanwhile frees the key: the
+    // retry is refused as in progress, and the next one finds the slot empty, as after any forgotten answer.
+    const mine = idempotency.get(slot);
+    if (unkept.has(slot) && mine?.answer && mine.fingerprint === fingerprint) {
+      const saved = await records.answer(row, take.owner, { answer: mine.answer, names: namesOf(path, mine.answer.body) }, window).catch((error: unknown) => {
+        said("store save")(error);
+        return "failed" as const;
+      });
+      if (saved === "kept") {
+        unkept.delete(slot);
+        await kept?.(path);
+        return replayOf(req, mine.answer);
+      }
+      if (saved === "failed") {
+        unkept.set(slot, take.owner);
+        return replayOf(req, mine.answer);
+      }
+      if (saved === "forgotten") {
+        unkept.delete(slot);
+        idempotency.delete(slot);
+      }
+      throw inProgress();
+    }
     unkept.delete(slot);
     const lease = setInterval(() => void records.renew(row, take.owner).catch(() => undefined), Math.max(1, Math.floor(window.leaseMs / 3)));
     lease.unref();

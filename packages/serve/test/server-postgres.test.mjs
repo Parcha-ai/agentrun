@@ -471,6 +471,21 @@ test("two servers on one Postgres schema: the same key at once does one effect a
   assert.ok(!rows.some((row) => row.key === replayRow("/agents", "agent-forget")), "no server keeps the answer");
   assert.ok(rows.some((row) => row.scope === "replay.forgotten" && row.key === "agent:forget-me"));
   assert.notEqual((await a.api("POST", "/agents", agent("forget-me"), forgetting)).headers.get("idempotent-replayed"), "true");
+
+  // A trigger's answer the store refuses to keep: once that pending row's lease runs out, a retry on the server that made
+  // it saves the answer and replays it, never making a second trigger; the other server then replays it from the store.
+  await admin(`CREATE FUNCTION ${schema}.refuse_answer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'answer refused'; END $$`);
+  await admin(`CREATE TRIGGER refuse_answer BEFORE UPDATE ON ${schema}.idempotency FOR EACH ROW WHEN (NEW.scope = 'replay' AND NEW.response::json ->> 'state' = 'answered') EXECUTE FUNCTION ${schema}.refuse_answer()`);
+  const refused = { "idempotency-key": "trigger-refused" };
+  const once = await a.api("POST", "/triggers", listening({ name: "refused" }), refused);
+  assert.deepEqual([once.status, once.headers.get("idempotent-replayed")], [201, null], JSON.stringify(once.body));
+  await admin(`DROP TRIGGER refuse_answer ON ${schema}.idempotency`);
+  await new Promise((resolve) => setTimeout(resolve, 2_000)); // past the pending row's 1.5 s lease, which nothing renews
+  const retried = await a.api("POST", "/triggers", listening({ name: "refused" }), refused);
+  assert.deepEqual([retried.status, retried.headers.get("idempotent-replayed"), retried.body.id], [201, "true", once.body.id], JSON.stringify(retried.body));
+  const elsewhere = await b.api("POST", "/triggers", listening({ name: "refused" }), refused);
+  assert.deepEqual([elsewhere.status, elsewhere.headers.get("idempotent-replayed"), elsewhere.body.id], [201, "true", once.body.id], JSON.stringify(elsewhere.body));
+  assert.deepEqual((await b.api("GET", "/triggers")).body.triggers.map((one) => one.name).sort(), ["nightly", "raced", "refused"], "one trigger per key");
 });
 
 /** `request`'s answer once it is no longer 409 idempotency_in_progress (a killed server's pending row held until its lease
