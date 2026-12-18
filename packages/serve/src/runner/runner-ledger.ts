@@ -151,6 +151,12 @@ export async function chargeMismatches(store: Pick<Store, "settings">, runId: st
   return row?.mismatches ?? [];
 }
 
+/** Prices committed before delivery and still awaiting acknowledgement. */
+export async function committedReports(settings: Store["settings"] | undefined, runId: string) {
+  const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
+  return Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
+}
+
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here

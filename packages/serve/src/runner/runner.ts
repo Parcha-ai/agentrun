@@ -1517,7 +1517,10 @@ export function startRunner(options: RunnerOptions): Runner {
           return undefined;
         });
         const receipts = drainReportsFor(readLaunchBody(launch?.body)?.features);
-        if (receipts) await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+        if (receipts) {
+          const { committedReports } = await import("./runner-ledger.js");
+          await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(), await committedReports(store.settings, claim.runId));
+        }
         // Only overdue learning runs also cut model requests. An ordinary
         // stop reads the resulting cost without cutting the other sessions.
         cost = booked || receipts ? await bookedOf(claim, booked) : undefined;

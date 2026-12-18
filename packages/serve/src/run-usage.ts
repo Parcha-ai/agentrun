@@ -576,6 +576,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const lines: RunUsageLine[] = [];
   /** What the ledger booked for each computer provider and resource (computeLinesOf), by its line's key. */
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
+  const batches = new Map<string, Set<string>>();
   for (const group of found.values()) {
     const key = keyOf(group);
     const requests = booking.get(key) ?? [];
@@ -635,8 +636,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           left -= providerMicros;
         }
       }
+      // Priced and pending jobs on separate lines can belong to one invocation.
+      const batchKey = JSON.stringify([attemptKey(group.at), group.name]);
+      const calls = batches.get(batchKey) ?? new Set<string>();
+      if (pendingReports?.size && group.at.billable) batches.set(batchKey, calls);
       const pending = options.boundaries && group.pendingReport ? { pendingReport: true } : {};
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
