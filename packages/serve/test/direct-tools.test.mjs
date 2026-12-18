@@ -949,3 +949,20 @@ for (const mode of ["search", "fetch", "denied", "unpriced"]) test(`protected op
   assert.equal(events[1].actual_provider_micros, 5);
   assert.equal(operator.spent, 5);
 });
+
+test("protected run_gateway refuses ranking before admission even with a handed TypeSafe key", async t => {
+  const { withJevRunKey } = await import("../dist/decisions.js");
+  const { hostedJev } = await import("../dist/jev-operator.js");
+  const { direct, paid, assessed, booked, events } = await fixture(t);
+  const web = withJevRunKey({ AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: "https://gateway.example",
+    TYPESAFE_API_KEY: "direct-test" }, () => "run-test");
+  assert.equal(hostedJev(web).route, "run_gateway");
+  bindDirectWeb(web, direct);
+  let sends = 0;
+  await assert.rejects(bookedIn({ call: "rank", paid }, () => webPay(web, false)(
+    { by: "jev", name: "rank", usd: 0.000005, basis: "input" },
+    async () => { sends++; return { billed: true, providerUsd: 0.000005 }; },
+    { path: "/v1/systemone", body: "{}", signal: t.signal })),
+  { name: "PaidRefused", message: "Web admission unavailable for this route." });
+  assert.deepEqual([sends, assessed.length, booked.length, events.length, await direct.runner.spentUsd()], [0, 0, 0, 0, 0]);
+});

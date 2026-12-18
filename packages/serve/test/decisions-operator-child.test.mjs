@@ -967,6 +967,7 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
     assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending ? 2 : 1);
     const sample = await usageJournalSample(f.store, "run");
     assert.equal(sample.complete, !pending);
+    assert.equal(sample.lines.reduce((sum, line) => sum + Number(line.quantity), 0), pending ? 2 : 1);
     assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : [cost * 1e6]);
     assert.equal((await f.operator()).spent, cost * 1e6);
   });

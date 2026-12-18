@@ -2543,7 +2543,10 @@ For page checks the run sends only bounded text. The runner supplies the questio
 | AGENTRUN_JEV_ROUTE | Workflow decisions and web ranking | Page, browser and MCP result checks |
 | --- | --- | --- |
 | `operator_gateway` | Operator account, including runs without a model key | Operator account |
-| `run_gateway` | Run's own model key. Without one, decisions fail and ranking is skipped. | Operator account |
+| `run_gateway` | Workflow decisions require the run's own model key. Protected direct-web runs skip ranking even with a key. | Operator account |
+
+With `run_gateway` and direct web admission (`tool_admission_v1`), a ranking request is refused before
+dispatch with “Web admission unavailable for this route.” The run's key incurs no ranking charge.
 
 On `operator_gateway`, workflow decisions default to `jev-1.16.0`. A node may explicitly name `jev-1.16.0` or
 `jev-1.14.0`. Serve rejects other models before sending a request. Ranking and guard checks always use
