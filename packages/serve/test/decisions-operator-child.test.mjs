@@ -1862,3 +1862,60 @@ test("a late settlement can consume only the recorded admission, and counts the 
   assert.equal((await f.store.runs.get("run")).costUsd, 0);
   assert.equal((await f.operator()).late[id].usd, 0.02);
 });
+
+test("a protected compile shares the ledger but its extra room cannot fund a host decision", async t => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { learningCeilingOf } = await import("../dist/learning-work.js");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const cap = 0.1, reached = Promise.withResolvers();
+  const f = await fixture(t, { live: true, cap, turnRoom: 1_000_000_000,
+    gateway: { cost: 0.01, hold() { reached.resolve(); return true; } } });
+  const claim = await f.firstClaim();
+  const launch = { maxCostUsd: cap, turnRates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
+  const ledger = protectedLedger(f.store, claim, launch);
+  const policy = turnAdmission(launch, f.store, claim);
+  const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
+  const call = decisionId => held.child.provider.decide(ask, { decisionId, signal: t.signal, deadlineMs: 15000 });
+  const model = { id: "example", api: "openai", chargedBy: "openai", outputCeiling: 4000,
+    price: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0 } };
+  const sessions = memorySessionStore();
+  const options = { ...policy, capUsd: () => cap, modelOf: () => model, sessions,
+    compiling: () => true, learningCeilingUsd: learningCeilingOf };
+  const tokens = turn => runCap(options).before({ key: "chat", label: "chat", model: model.id, turn, maxTurns: null,
+    inputTokensMax: 0, outputTokensAsked: 1000, outputTokensLeast: 1000, spentUsd: 0, inFlight: [] });
+  const first = await tokens(1);
+  assert.ok(first.reservation, first.refuse);
+  const sent = call("first");
+  try {
+    await Promise.race([reached.promise, sent]);
+    const open = (await f.ledger()).open;
+    assert.equal(open[first.reservation.id].usd, 50_000);
+    assert.equal(open[first.reservation.id].jevEpoch, undefined);
+    const [booking] = Object.values(open).filter(part => part.ledgerId?.startsWith("decision:"));
+    assert.equal(booking.jevEpoch, claim.epoch);
+    assert.equal(booking.usd, hold);
+  } finally { f.gw.release(); }
+  await sent;
+  await ledger.flush(5000);
+  assert.equal(await f.customer(), 10_000);
+  const second = await tokens(2);
+  assert.ok(second.reservation, second.refuse);
+  assert.equal((await f.ledger()).open[second.reservation.id].usd, 50_000);
+  await assert.rejects(call("second"), { code: "spend_cap_reached" });
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal((await f.operator()).spent, 10_000);
+  const decisions = await runCap(options).decisions(await sessions.open(DECISION_SESSION));
+  await assert.rejects(decisions.admit({ kind: "decision", id: "pick", inputTokens: 0,
+    requestUsd: 0.005, model: { ...model, outputCeiling: 100, chargedBy: "openrouter" } }), /cap/i);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  const late = await call("after");
+  assert.equal(late.operator_paid, true);
+  assert.equal(late.cost_usd, 0);
+  assert.equal(await f.customer(), 10_000);
+  assert.equal((await f.operator()).spent, 20_000);
+  await first.reservation.settle(0);
+  await second.reservation.settle(0);
+});
