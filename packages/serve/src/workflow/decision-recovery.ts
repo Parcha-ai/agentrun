@@ -26,7 +26,7 @@ export type DecisionRecovery = {
  *  provider cut from it. A replay gives the run all of it again. */
 const kept = (from: Pick<DecisionReceipt, "provider" | "evidence" | "refused" | "confidence_source" | "images" | "state" | "state_truncated" | "state_cut" | "cost_basis" | "operator_paid"> | DecisionRow) => ({
   ...(from.provider !== undefined ? { provider: from.provider } : {}),
-  ...(from.operator_paid === true && { operator_paid: true }),
+  ...(from.operator_paid === true && { operator_paid: true as const }),
   ...(from.images !== undefined ? { images: from.images } : {}),
   ...(from.cost_basis !== undefined ? { cost_basis: from.cost_basis } : {}),
   ...(from.state !== undefined ? { state: from.state, state_truncated: from.state_truncated === true } : {}),
