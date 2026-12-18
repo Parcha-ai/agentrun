@@ -10,7 +10,7 @@ const options = { timeout: 20_000 };
 
 // Separate the interval from store I/O. A tick observes the runner's current lease
 // without racing a real renewal against the end of the test.
-async function fixture(t, { blockClaim = false } = {}) {
+async function fixture(t, { blockClaim = false, commandsOf = async () => new Map() } = {}) {
   const { server, runners: [raw] } = await stores({ time: () => start });
   await queue(server, id);
   const trace = [];
@@ -47,7 +47,7 @@ async function fixture(t, { blockClaim = false } = {}) {
     runAttempts: { ...raw.runAttempts, async lapsed() { note("lapse"); } },
     watchCommands(listener) { wake = listener; return () => note("unwatch"); },
     commands: async () => rows,
-    commandsOf: async () => new Map(),
+    commandsOf,
     async renewMany(claims) {
       note("renew");
       return claims.map((claim) => ({ ...claim, kind: "renewed", until: Date.now() + 4_000 }));
@@ -174,6 +174,47 @@ test("a slow release keeps renewing until the original close bound and invalidat
   ]);
   assert.deepEqual(await attempts(), [[1, null]]);
 });
+
+// The close reads its runs' ends (closingEnds) after the stop's window is fixed (beginStop) and before it waits for the
+// loops: a wall clock stepped while that read is in flight (an NTP step, back or forward) leaves the window where it was
+// fixed, on the monotonic clock the claims' ledger flush reads too (ProcessClose.stopLeftMs). The runner gives up its
+// claims at that one instant, as an unstepped close does: never the step later while a release that ended at it hands
+// back, nor at once while a release is still flushing toward it.
+for (const [stepMs, words] of [[-60_000, "back 60 s"], [0, "not at all"], [8_000, "forward 8 s"]]) {
+  test(`a wall clock stepped ${words} while the close reads its runs' ends gives up the claim at the window's end the flush shares`, options, async (t) => {
+    const asked = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    // Only the close's read is held: the runner reads its runs' commands before the close too.
+    let closing;
+    const { close, tick, deps, trace, end } = await fixture(t, {
+      async commandsOf() {
+        if (closing) { asked.resolve(); await held.promise; }
+        return new Map();
+      },
+    });
+    // The timers' clock, which no wall-clock step moves: the close's monotonic clock follows it.
+    const ticks = Date.now.bind(Date);
+    t.mock.method(performance, "now", () => ticks());
+    closing = close();
+    await tick(1_000);
+    await tick(1_000);
+    await asked.promise;
+    t.mock.method(Date, "now", () => ticks() + stepMs);
+    held.resolve();
+    await turn();
+    assert.equal(deps.stopLeftMs(), 6_000, "the window's end the claims' flush reads did not move with the step");
+    for (let i = 0; i < 5; i++) await tick(1_000);
+    await tick(999);
+    assert.equal(deps.stillHolds(), true, "still held 1 ms before the window's end");
+    assert.equal(trace.some(([, what]) => what === "closed"), false, "the close did not end before the window's end");
+    await tick(1);
+    for (let i = 0; i < 20 && !trace.some(([, what]) => what === "closed"); i++) await turn();
+    assert.ok(trace.some(([, what]) => what === "closed"), "the close ended at the window's end");
+    await closing;
+    assert.equal(deps.stillHolds(), false);
+    end.resolve({ state: "interrupted" });
+  });
+}
 
 test("kill stops timers without a graceful write even if the loop answers later", options, async (t) => {
   const { runner, server, trace, attempts, tick, end, writes, deps } = await fixture(t);

@@ -2617,13 +2617,19 @@ export function startRunner(options: RunnerOptions): Runner {
       };
       const servedTimer = setTimeout(() => tell(Date.now() + leaseMs - stopMarginMs), RUNNER_RENEWALS_SERVED_MS);
       clearTimeout(pollTimer);
-      // `what`, or the time `at` (ms since the epoch), whichever comes first; at once when there is nothing to wait for.
-      const until = async (at: number, what: Promise<unknown> | undefined): Promise<void> => {
+      // `what`, or `ms` from now, whichever comes first; at once when there is nothing to wait for.
+      const within = async (ms: number, what: Promise<unknown> | undefined): Promise<void> => {
         if (!what) return;
         let timer: NodeJS.Timeout | undefined;
-        await Promise.race([what, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, at - Date.now()))))]);
+        await Promise.race([what, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, ms))))]);
         clearTimeout(timer);
       };
+      // `what`, or the time `at` (ms since the epoch), whichever comes first.
+      const until = (at: number, what: Promise<unknown> | undefined): Promise<void> => within(at - Date.now(), what);
+      // `what`, or the end of the stop's window, whichever comes first: what is left of it on the monotonic clock it was
+      // fixed on at beginStop (ProcessClose.stopLeftMs), the one each claim's ledger flush reads too, so the two end at the
+      // same instant however the wall clock steps after the stop begins (a read below may stall across a step).
+      const stopWithin = (what: Promise<unknown> | undefined): Promise<void> => within(shutdown.stopLeftMs() ?? 0, what);
       // A claim the poll has in flight lands while the runner closes: one it makes now is given back at once (claimMore,
       // closed), and close waits for it before it resolves, so nothing is claimed by this runner after it (a raise sent
       // then wakes no claim here). A claim recovery under way (re-reads after an Unanswered commit) is bound by the close's
@@ -2682,7 +2688,7 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of runs.values()) void held.done?.then(() => over.add(held));
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
-      await until(stopBy, Promise.all([...live.map((held) => held.done), ...endings, until(claimBy, claiming)]));
+      await stopWithin(Promise.all([...live.map((held) => held.done), ...endings, until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.
@@ -2701,7 +2707,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them
       // no later than the end of its window (stopBy).
       repairs.stop();
-      await until(stopBy, repairs.idle());
+      await stopWithin(repairs.idle());
       // The live view's last tick, once every loop has ended or been given up: a draining run kept its live view to the
       // end of its loop.
       await ticker?.close();
