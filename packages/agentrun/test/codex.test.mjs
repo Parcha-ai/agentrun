@@ -397,7 +397,8 @@ test("an agent's id from its repo's name: kept to the letters an id takes, and p
   const { agentIdOf } = await import("../lib/pane.mjs");
   assert.equal(agentIdOf("acme/widget", new Set()), "widget");
   assert.equal(agentIdOf("acme/widget", new Set(["widget", "widget-2"])), "widget-3");
-  assert.equal(agentIdOf("acme/Widget.js", new Set()), "Widget-js");
+  assert.equal(agentIdOf("acme/Widget.js", new Set()), "Widget.js", "a dot is an agent id's letter, as the server's");
+  assert.equal(agentIdOf("acme/a b+c", new Set()), "a-b-c");
   assert.equal(agentIdOf("acme/_.hidden", new Set()), "hidden");
   assert.equal(agentIdOf("acme/...", new Set()), "repo");
   assert.match(agentIdOf(`acme/${"x".repeat(100)}`, new Set()), /^x{1,100}$/);
@@ -428,19 +429,19 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const { seen, base } = await projectServer(t, {
     agents: [
       { agent_id: "codex", definition: { id: "codex", model: "openai/gpt-6.1-sol", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] } } },
-      { agent_id: "Widget-js", definition: { id: "Widget-js", repo: "acme/other" } },
+      { agent_id: "Widget.js", definition: { id: "Widget.js", repo: "acme/other" } },
     ],
     // An archived agent holds the next id: not listed, refused at its creation.
-    taken: ["Widget-js-2"],
+    taken: ["Widget.js-2"],
   });
   const { codex, env } = codexIn(dir, base0);
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents", "POST /v2/agents/Widget-js-3/runs"], "an id taken meanwhile: the list read again (another may have made the repo's agent), the next id tried");
-  const definition = { id: "Widget-js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
-  assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget-js-2" } }, { definition }], "the default codex agent's computer and model, which a pane needs");
-  assert.match(out.err, /agentrun codex: made agent Widget-js-3 for acme\/Widget\.js\n/);
-  assert.deepEqual(seen.runs, [{ agent: "Widget-js-3", body: { input: { content: "Codex · acme/Widget.js" }, pane: "codex" } }]);
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents", "POST /v2/agents/Widget.js-3/runs"], "an id taken meanwhile: the list read again (another may have made the repo's agent), the next id tried");
+  const definition = { id: "Widget.js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
+  assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget.js-2" } }, { definition }], "the default codex agent's computer and model, which a pane needs");
+  assert.match(out.err, /agentrun codex: made agent Widget\.js-3 for acme\/Widget\.js\n/);
+  assert.deepEqual(seen.runs, [{ agent: "Widget.js-3", body: { input: { content: "Codex · acme/Widget.js" }, pane: "codex" } }]);
 
   // With no default codex agent to take them from: an E2B sandbox, and the server's model.
   const { dir: dir2, env: env2 } = scratch("codex-make-bare");
@@ -949,6 +950,26 @@ test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names
   assert.deepEqual(first.seen.requests.slice(before), ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
   assert.deepEqual(first.seen.agents, []);
   assert.deepEqual(first.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"], ["widget", "feat-x"]]);
+});
+
+test("agentrun codex: an agent's id is the server's (widget.prod, from --agent or the checkout); .widget, widget/x, 129 letters and a dotted run id are refused before any request", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-dotted");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const agents = [{ agent_id: "widget.prod", definition: { id: "widget.prod", repo: "acme/widget" } }];
+  const { codex, env } = codexIn(dir, base0);
+  for (const [argv, at] of [[["--agent", "widget.prod"], dir], [[], cwd]]) {
+    const server = await projectServer(t, { agents });
+    const out = await cli(env, ["codex", ...argv, "--base-url", server.base, "--codex", codex], { cwd: at });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(server.seen.runs.map((run) => run.agent), ["widget.prod"]);
+  }
+  const quiet = await projectServer(t, { agents });
+  for (const [flag, bad] of [["--agent", ".widget"], ["--agent", "widget/x"], ["--agent", "w".repeat(129)], ["--run", "run.7"]]) {
+    const refused = await cli(env, ["codex", flag, bad, "--base-url", quiet.base, "--codex", codex], { cwd: dir });
+    assert.equal(refused.code, 2, refused.err);
+    assert.ok(refused.err.includes(`${flag} ${bad}: not an id.`), refused.err);
+  }
+  assert.deepEqual(quiet.seen.requests, [], "refused before any request");
 });
 
 test("agentrun codex: the --effort given is in the exit line, and run again it is sent; none given (Codex's own config's effort included), none in the line", { timeout: 60_000 }, async (t) => {

@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { agyPane } from "../lib/agy.mjs";
 import { claudePane } from "../lib/claude.mjs";
 import { CLAUDE } from "../lib/claude.mjs";
 import { againCommand, PANE_NAME } from "../lib/pane.mjs";
@@ -191,6 +192,53 @@ test("the exit line of every pane command (pi, claude, agy, codex) carries the -
   }
 });
 
+test("an agent's id is the server's (a dot taken, as widget.prod): --agent on pi, claude and agy, the checkout's agent, panes ls and rm; a run's id keeps its own letters", { timeout: 120_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("panes-dotted");
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
+  delete env.AGENTRUN_PI_AGENT;
+  delete env.AGENTRUN_CLAUDE_AGENT;
+  delete env.AGENTRUN_AGY_AGENT;
+  const DOTTED = { agent_id: "widget.prod", definition: { id: "widget.prod", repo: "acme/widget" } };
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+  const off = "http://127.0.0.1:9/v2";
+  for (const [word, choose] of [["pi", piPane], ["claude", claudePane], ["agy", agyPane]]) {
+    // The command's own check: past it (to the terminal it needs) with widget.prod; refused before any request otherwise.
+    const taken = await cli(env, [word, "--agent", "widget.prod", "--base-url", off]);
+    assert.equal(taken.code, 2, taken.err);
+    assert.doesNotMatch(taken.err, /not an id/, `${word}: ${taken.err}`);
+    assert.match(taken.err, /terminal/);
+    for (const [flag, bad] of [["--agent", ".widget"], ["--agent", "widget/x"], ["--agent", "w".repeat(129)], ["--run", "run.7"]]) {
+      const refused = await cli(env, [word, flag, bad, "--base-url", off]);
+      assert.equal(refused.code, 2, refused.err);
+      assert.ok(refused.err.includes(`${flag} ${bad}: not an id.`), `${word} ${flag} ${bad}: ${refused.err}`);
+    }
+    // Its start, on --agent widget.prod, and on the checkout's agent widget.prod.
+    for (const [argv, gitDir] of [[["--agent", "widget.prod"], undefined], [[], git]]) {
+      const server = await projectServer(t, TOKEN, { agents: [DOTTED] });
+      const out = await paneOf(choose, TOKEN, server.base, argv, env, gitDir);
+      assert.equal(out.code, 0, out.said);
+      assert.deepEqual(server.seen.runs.map((run) => run.agent), ["widget.prod"]);
+      assert.equal(out.pane.agent, "widget.prod");
+    }
+  }
+
+  // panes ls and rm: --agent widget.prod, and the checkout's agent widget.prod.
+  const listed = await panesServer(t, { id: "widget.prod", agents: [DOTTED], panes: ON, removals: { "feat-x": [200, { name: "feat-x" }] } });
+  for (const [argv, cwd] of [[["--agent", "widget.prod"], undefined], [[], join(dir, "repo")]]) {
+    const ls = await cli(env, ["panes", "ls", ...argv, "--base-url", listed.base], cwd ? { cwd } : {});
+    assert.equal(ls.code, 0, ls.err);
+    const rm = await cli(env, ["panes", "rm", "feat-x", ...argv, "--base-url", listed.base], cwd ? { cwd } : {});
+    assert.equal(rm.code, 0, rm.err);
+    assert.match(rm.out, /of agent widget\.prod\.\n$/);
+  }
+  assert.ok(listed.seen.includes("GET /v2/agents/widget.prod/panes") && listed.seen.includes("DELETE /v2/agents/widget.prod/panes/feat-x"), listed.seen.join(", "));
+  for (const bad of [".widget", "widget/x", "w".repeat(129)]) {
+    const refused = await cli(env, ["panes", "ls", "--agent", bad, "--base-url", off]);
+    assert.equal(refused.code, 2, refused.err);
+    assert.ok(refused.err.includes(`--agent ${bad}: not an id.`), refused.err);
+  }
+});
+
 test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
   const { env } = scratch("panes-flags");
   for (const [argv, said] of [
@@ -208,7 +256,8 @@ test("--pane is checked before any request: a name the server would refuse, or b
  *  [status, body] a refusal of the read) and the removal of one: `removals[name]` its [status, body]; `route` "missing"
  *  answers every removal as serve's router does when it has no such route (404 `no route`), "method" with 405. `seen`
  *  every request. */
-async function panesServer(t, { panes, listing, removals = {}, route, agents = [WIDGET], agentsRefusal } = {}) {
+async function panesServer(t, { panes, listing, removals = {}, route, agents = [WIDGET], agentsRefusal, id = "widget" } = {}) {
+  const at = `/v2/agents/${encodeURIComponent(id)}/panes`;
   const seen = [];
   const server = createServer(async (req, res) => {
     for await (const chunk of req) void chunk;
@@ -216,9 +265,9 @@ async function panesServer(t, { panes, listing, removals = {}, route, agents = [
     seen.push(`${req.method} ${req.url}`);
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return agentsRefusal ? json(...agentsRefusal) : json(200, { agents, next_cursor: null });
-    if (req.method === "GET" && req.url === "/v2/agents/widget/panes" && listing) return json(...listing);
-    if (req.method === "GET" && req.url === "/v2/agents/widget/panes" && panes) return json(200, panes);
-    const gone = /^\/v2\/agents\/widget\/panes\/([^/]+)$/.exec(req.url);
+    if (req.method === "GET" && req.url === at && listing) return json(...listing);
+    if (req.method === "GET" && req.url === at && panes) return json(200, panes);
+    const gone = req.url.startsWith(`${at}/`) && !req.url.slice(at.length + 1).includes("/") ? [req.url, req.url.slice(at.length + 1)] : null;
     if (req.method === "DELETE" && gone) {
       if (route === "missing") return json(404, { error: { code: "not_found", message: `no route ${req.url.slice(3)}` } });
       if (route === "method") return json(405, { error: { code: "method_not_allowed", message: `DELETE is not a method of ${req.url.slice(3)}` } });

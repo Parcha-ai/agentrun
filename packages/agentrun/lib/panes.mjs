@@ -6,7 +6,7 @@
 // as for the pane commands; neither command makes one.
 import { printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
-import { boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED, targetFlags } from "./pane.mjs";
+import { AGENT_ID, boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED, targetFlags } from "./pane.mjs";
 
 /** The exit for a server that has no such route (cli.mjs: 5, the command not offered there). */
 const UNSUPPORTED = 5;
@@ -20,7 +20,7 @@ const plain = (value) => printable(value ?? "");
 /** The agent a panes command is about, said by `say`: --agent, else the one bound to this checkout's GitHub repo. */
 async function paneAgent({ values, env, io, cli, target, say }) {
   if (values.agent !== undefined) {
-    if (!ID.test(values.agent)) throw cli.fail(REFUSED, `--agent ${values.agent}: not an id.`);
+    if (!AGENT_ID.test(values.agent)) throw cli.fail(REFUSED, `--agent ${values.agent}: not an id.`);
     return values.agent;
   }
   const repo = githubRepo(originOf(env));
@@ -28,7 +28,7 @@ async function paneAgent({ values, env, io, cli, target, say }) {
   const agent = await boundAgent({ cli, target, io, repo });
   if (!agent) throw cli.fail(1, `${say}: no agent here is bound to ${repo}, so it has no panes (\`agentrun codex\` in this checkout makes one). --agent AGENT_ID names another.`);
   // The server's id, which every line after names: one of an id's plain characters, else refused, said printable.
-  if (!ID.test(agent)) throw cli.fail(1, `${say}: the agent bound to ${repo} has an id this CLI can't use: ${plain(agent)}. --agent AGENT_ID names another.`);
+  if (!AGENT_ID.test(agent)) throw cli.fail(1, `${say}: the agent bound to ${repo} has an id this CLI can't use: ${plain(agent)}. --agent AGENT_ID names another.`);
   return agent;
 }
 

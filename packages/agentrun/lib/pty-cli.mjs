@@ -17,7 +17,7 @@
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
-import { againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The first attach's ask (pty-host.ts's hello): with `resume ID` that conversation; with `resume` alone the CLI's
@@ -49,7 +49,7 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[spec.agentEnv] || spec.defaultAgent;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback, pane: values.pane }) : fallback);
-  if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
+  if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
   const body = { input: { content: values.task ?? paneTitle(spec.label, env) }, pane: spec.pane, ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, say, agent, body });
   const named = values.pane !== undefined ? `, pane ${values.pane}` : "";
@@ -90,7 +90,7 @@ export function ptyCommand(spec) {
       const alone = newRefused(say, values, args);
       if (alone) throw cli.fail(REFUSED, alone);
       if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, `${say} takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.`);
-      for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+      for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
       const named = paneFlagRefusal(say, values);
       if (named) throw cli.fail(REFUSED, named);
       const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);

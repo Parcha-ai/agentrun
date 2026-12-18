@@ -14,6 +14,9 @@ import { consoleOf } from "./target.mjs";
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** An agent's id as the server takes one: a copy of packages/serve/src/validate.ts's ID (a letter or digit, then up to
+ *  127 letters, digits, dots, underscores and dashes). Run ids keep ID. */
+export const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** How long the run's session may take to come up: the run's claim, or its wake from parked. */
 export const READY_MS = 10 * 60_000;
 /** How often the session's handshake is tried while it comes up, and how often the run itself is read meanwhile (its
@@ -66,10 +69,10 @@ export function githubRepo(remote) {
   return `${named[1]}/${named[2]}`;
 }
 
-/** The id an agent made for `repo` takes: the repo's name in the letters an id takes both here (--agent) and on the
- *  server (a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
+/** The id an agent made for `repo` takes: the repo's name in the letters an agent's id takes both here (--agent) and on
+ *  the server (AGENT_ID: a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
 export function agentIdOf(repo, taken) {
-  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
+  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
   for (let n = 1; ; n++) {
     const id = n === 1 ? stem : `${stem}-${n}`;
     if (!taken.has(id)) return id;
@@ -164,7 +167,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
     if (!checked) {
-      const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && ID.test(agent.agent_id))?.agent_id;
+      const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && AGENT_ID.test(agent.agent_id))?.agent_id;
       const refused = await namedPaneCheck({ cli, target, io, say, agent: listed ?? id, name: pane });
       // The server's own 404 for the new id (no such agent yet): nothing read. Any other refusal is said as it is.
       if (refused && !listed && refused.status === 404 && refused.code === "not_found") throw cli.fail(1, `${say}: --pane ${pane}: named panes need an existing agent: run once without --pane, or pass --agent.`);

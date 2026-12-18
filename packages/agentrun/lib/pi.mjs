@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
@@ -36,7 +36,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_PI_AGENT || DEFAULT_AGENT;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback, pane: values.pane }) : fallback);
-  if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
+  if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
   const body = { input: { content: values.task ?? paneTitle("pi", env) }, pane: "pi", ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
@@ -70,7 +70,7 @@ export const PI = {
   async run({ values, args, env, io, cli }) {
     if (args.length > 1 || (args.length === 1 && args[0] !== "resume")) throw cli.fail(REFUSED, `agentrun pi takes no argument but resume, given ${args.join(" ")}.`);
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun pi takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
-    for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
     const named = paneFlagRefusal("agentrun pi", values);
     if (named) throw cli.fail(REFUSED, named);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
