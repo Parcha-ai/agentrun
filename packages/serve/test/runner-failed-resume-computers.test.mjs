@@ -19,6 +19,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { Connection } = await import("../dist/store/sqlite/connection.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -32,8 +33,9 @@ const { deleteKept, endKept, KEEP_MS, keepKept, keptKeyOf, keptTaken, readKept, 
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
-/** A lease short enough that a killed runner's claim runs out within the test. */
-const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 20 };
+/** A lease long enough that a live runner keeps its claim however slowly its renews land on a loaded machine. A killed
+ *  runner's claim is made to run out at once (`lapse`), not waited for. */
+const TIMING = { leaseMs: 60_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
@@ -179,7 +181,20 @@ async function opened(t) {
     await asked;
     assert.deepEqual(docker.left(), ["c1@1"], "runner a's claim made its sandbox");
     first.kill();
+    await lapse("runner-a");
     return first;
+  };
+  /** A killed runner's claim runs out now, as the store reads a lease that ran out: its claimed_until in the past, written
+   *  on the store's file through a connection of its own, only while `name` still holds the run. */
+  const lapse = async (name) => {
+    const { epoch } = await server.runs.get(RUN);
+    const db = await Connection.open(join(dir, "store.sqlite"));
+    try {
+      const changed = await db.runCounted("UPDATE runs SET claimed_until = 0 WHERE id = ? AND epoch = ? AND runner = ?", RUN, epoch, name);
+      assert.equal(changed, 1, `${name} held the run at epoch ${epoch}`);
+    } finally {
+      await db.close();
+    }
   };
   /** Until the runner says the run ended: its status, and the run's sandboxes then. */
   const theEnd = () => until(() => ended[0], "the runner says the run ended");
@@ -187,7 +202,7 @@ async function opened(t) {
   const serverId = await serverIdOf(server);
   const { startedAt } = await server.runs.get(RUN);
   const labelsOf = (epoch) => ({ "agentrun.run": RUN, "agentrun.epoch": String(epoch), "agentrun.run.server": serverId, "agentrun.run.start": String(startedAt) });
-  return { server, startedAt, docker, start, lose, theEnd, logged, labelsOf };
+  return { server, startedAt, docker, start, lose, lapse, theEnd, logged, labelsOf };
 }
 
 test("a resumed claim whose image fails (its computer never started): the lost runner's sandbox is let go by the time the run is over", { timeout: 120_000 }, async (t) => {
@@ -246,6 +261,7 @@ test("the resumed claim lost again while it waits on its image, and a third clai
   const second = await run.start("runner-b", { prepare: "wait" });
   await run.docker.waits;
   second.kill();
+  await run.lapse("runner-b");
   // Its bash at whichever of the model's turns the third claim resumes at.
   await run.start("runner-c", { prepare: "fail", fetch: scriptedOrigin([BASH, BASH, BASH, { say: "done" }]) });
   const end = await run.theEnd();

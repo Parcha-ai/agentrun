@@ -479,7 +479,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+      kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider?: string;
       image?: string | {
         from: string;
@@ -572,6 +572,9 @@ export interface components {
         permission?: "allow" | "deny";
       };
       phone?: {
+        permission?: "allow" | "deny";
+      };
+      embedded?: {
         permission?: "allow" | "deny";
       };
       jev?: {
@@ -771,7 +774,7 @@ export interface components {
       ask: boolean;
     };
     computers?: {
-      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
     };
     claude_login?: boolean;
     tool_keys?: {
@@ -1224,7 +1227,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -1722,7 +1725,7 @@ export interface components {
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -6217,7 +6220,7 @@ export interface operations {
         id: string;
         name: string;
         kind: string;
-        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
         unserved: string | null;
         runs_refused: string | null;
         os: string;
@@ -6247,7 +6250,7 @@ export interface operations {
         seen_at: string | null;
       }[];
       kinds: {
-        kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+        kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
         offered: boolean;
         groups: string[];
         tools: string[];
@@ -7809,6 +7812,9 @@ export interface operations {
         permission?: "allow" | "deny";
       };
       phone?: {
+        permission?: "allow" | "deny";
+      };
+      embedded?: {
         permission?: "allow" | "deny";
       };
       jev?: {
