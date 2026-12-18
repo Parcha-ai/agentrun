@@ -758,6 +758,41 @@ test("a missing operator answer shares one epoch with a priced retry and a separ
   assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
 });
 
+test("a compile round between a settled request and a lost one covered by its reservation: both proofs keep the round's number as a $0 slot, and only the admission's bridges the lost answer", async t => {
+  const { store, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "root", conversation }, 1),
+    await entry("runner.request", { turn: 1, model: "demo", heldUsd: 1 }),
+    await entry("runner.turn", { turn: 1, usd: 1, bookedUsd: 1, rule: "answered" }),
+    // The compile round (the end-of-run turn): its request takes number 2, its spend is never in usage.
+    await entry("agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }, 1),
+    await entry("runner.request", { turn: 2, model: "demo", heldUsd: 2 }),
+    await entry("runner.turn", { turn: 2, usd: 2, bookedUsd: 2, rule: "answered" }),
+    await entry("agentrun.end", { status: "completed" }, 1),
+    // A lost answer, its reservation kept on the runner's ledger.
+    await entry("runner.request", { turn: 3, model: "demo", ledgerId: "lost", heldUsd: 0.000025 }),
+    await entry("runner.turn", { turn: 3, usd: null }),
+  ], BACKGROUND_CONTEXT);
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), { charges: { lost: { turnId, micros: 25 } } });
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  // The ordinary proof stops at the lost answer: request 1 and the round's $0 slot.
+  assert.deepEqual({ ...sample.journalThrough }, { root: { through: 2, rated: 1e6, free: [2] } });
+  // The admission's proof bridges the lost answer at its reservation, the round's slot still $0 and named free.
+  assert.equal(sample.admissionJournal?.reserved, 25);
+  assert.deepEqual({ ...sample.admissionJournal.journalThrough }, { root: { through: 3, rated: 1e6 + 25, free: [2] } });
+});
+
 for (const [amount, cut] of [[0, false], [25, false], [25, true]]) test("priced stream or cut beside a lost request, hold " + amount + ", cut " + cut, async t => {
   const { store, turnId } = await started(t);
   const { usageJournalSample } = await import("../dist/run-usage.js");

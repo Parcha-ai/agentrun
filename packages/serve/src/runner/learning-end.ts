@@ -56,6 +56,7 @@ import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
 import { rateOfLimits } from "../run-limits.js";
+import { turnRate, turnRatesOf } from "../turn-rates.js";
 import { shadowRunId } from "../learn/audit.js";
 import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
@@ -398,6 +399,10 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const read = runner ? () => runner.turnBudget() : reads?.turnBudget;
     if (!read) return 0;
     const turn = await read();
+    // The counter's own figures: one that isn't a figure (a spend left unknown while a reservation answers for it) leaves
+    // no room, never counts as nothing.
+    const figure = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+    if (!figure(turn.guardUsd) || !figure(turn.spentUsd) || !figure(turn.heldUsd)) return 0;
     // What it holds open, read before its journal: a step booked between the two reads is in the journal read, and the
     // holds read names only the bookings it counted, so the room takes only those off the journal read. Each step is
     // counted at least once, twice at worst, never in neither. With no reader of it, no room (never counted as nothing
@@ -459,7 +464,12 @@ async function earlierRoundsOf(store: Store, runId: string, turnId: string, rang
  *  auditRoomOf over `entries` already read); with none, under its turn's guard, what the guard leaves (guardRoomOf, less
  *  the claim's `reads`); undefined for a run bound by neither (its learning work carries no cap). */
 export async function learningRoomOf(store: Store, runId: string, launch: RunLaunch, entries?: readonly EntryLike[], reads?: RoomReads): Promise<number | undefined> {
-  const rateOf = rateOfLimits(launch.limits);
+  // A protected turn's figures are the host's at its launch's turn rates, as its admissions rate them (turn-limits.ts
+  // turnAdmission), never its limits' rates; one naming no provider at the highest of them, so what is left is given in
+  // the child's dollars at the highest rate. Rates that can't be read leave no room, as its admissions stop.
+  const protectedTurn = launch.features?.turn_budget_v1 === true;
+  if (protectedTurn && !turnRatesOf(launch.turnRates)) return 0;
+  const rateOf = protectedTurn ? turnRate(launch.turnRates, runId, true) : rateOfLimits(launch.limits);
   if (launch.maxCostUsd !== undefined) {
     return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
   }

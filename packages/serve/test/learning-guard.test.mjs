@@ -63,7 +63,8 @@ function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [], submis
   return { store, read };
 }
 
-const guarded = { features: { turn_budget_v1: true } };
+/** A protected launch: its turn held to the guard at the host's turn rates (one, for every provider). */
+const guarded = { features: { turn_budget_v1: true }, turnRates: { "*": 1 } };
 /** The room reads of the claim (epoch 3) that ends run `run-1` on `store`: its own fenced turn budget, and nothing held
  *  open beside it. */
 const claimReads = (store, epoch = 3) => ({ turnBudget: () => store.runs.turnBudget({ runId: "run-1", epoch }), openHoldsUsd: async () => 0 });
@@ -71,14 +72,14 @@ const claimReads = (store, epoch = 3) => ({ turnBudget: () => store.runs.turnBud
 const roomOn = (store, entries) => guardRoomOf(store, "run-1", undefined, entries, claimReads(store));
 
 test("a protected run that learns with no cap starts with none stored: no max_cost_usd in its launch or its body", async () => {
-  const { launch } = await prepare({ host_scope: SCOPE });
+  const { launch } = await prepare({ host_scope: SCOPE, turn_rates: { "*": 1 } });
   assert.equal(launch.maxCostUsd, undefined);
   assert.equal(launch.features?.turn_budget_v1, true);
   assert.equal("max_cost_usd" in launchBody(launch), false);
 });
 
 test("a protected run's explicit cap is kept, and learning's ceiling past it is the cap's, never the guard's", async () => {
-  const { launch } = await prepare({ host_scope: SCOPE, max_cost_usd: 5 });
+  const { launch } = await prepare({ host_scope: SCOPE, max_cost_usd: 5, turn_rates: { "*": 1 } });
   assert.equal(launch.maxCostUsd, 5);
   const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 999 } });
   assert.equal(await learningRoomOf(store, "run-1", launch, [], claimReads(store)), learningCeilingOf(5));
@@ -114,8 +115,12 @@ test("the guard's room is the guard less what the turn spent and holds and what 
   assert.equal(await roomOn(store), 1000 - 200 - 50 - 40 - 60);
   assert.deepEqual(read.at(-1), { runId: "run-1", epoch: 3 });
   assert.equal(await learningRoomOf(store, "run-1", guarded, undefined, claimReads(store)), 650);
-  // On a run with rates, the guard counts the host's dollars and the room is given in the child's at the highest rate.
-  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, limits: { rates: { first: 2, second: 1.5 } } }, undefined, claimReads(store)), (1000 - 200 - 50 - 100 * 2) / 2);
+  // At the host's turn rates, the guard counts the host's dollars and the room is given in the child's at the highest rate:
+  // the turn's rates, never its limits' (a protected turn is rated as its admissions rate it).
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { first: 2, second: 1.5 } }, undefined, claimReads(store)), (1000 - 200 - 50 - 100 * 2) / 2);
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { "*": 1.5, first: 2 }, limits: { rates: { first: 1 } } }, undefined, claimReads(store)), (1000 - 200 - 50 - 100 * 2) / 2);
+  // A protected launch whose turn rates can't be read: no room, as its admissions stop.
+  for (const turnRates of [undefined, {}, { "*": 0 }, { first: -1 }]) assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates, limits: { rates: { first: 1 } } }, undefined, claimReads(store)), 0, JSON.stringify(turnRates));
   const spent = storeOf({ turn: { ...BUDGET, spentUsd: 990, heldUsd: 20 } });
   assert.equal(await roomOn(spent.store), 0);
 });
@@ -169,7 +174,7 @@ async function cutProofOf(t, journal) {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { store } = await storeOn(t);
   await agentWithRevision(store);
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "Two turns", place: { mode: "runner" }, max_cost_usd: 1000, host_scope: SCOPE, features: { live_usage_v1: true, turn_budget_v1: true } } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "Two turns", place: { mode: "runner" }, max_cost_usd: 1000, host_scope: SCOPE, features: { live_usage_v1: true, turn_budget_v1: true }, turn_rates: { "*": 1 } } });
   const writer = store.journal(await store.claim("run-1", "runner", { leaseMs: 60_000 }));
   const session = await writer.mintId();
   const entry = async ({ kind, data }) => ({ type: "entry", value: { id: await writer.mintId(), conversationId: kind === RUNNER_RECORDS.request || kind === RUNNER_RECORDS.turn ? session : 1, kind, data } });
@@ -180,6 +185,36 @@ async function cutProofOf(t, journal) {
   ], BACKGROUND_CONTEXT);
   return (await usageJournalSample(store, "run-1", T0)).journalThrough;
 }
+
+test("a turn counter whose spend, holds or guard is not a figure leaves no room: a spend left unknown while a reservation answers for it never counts as nothing", async () => {
+  assert.equal(await roomOn(storeOf({ turn: { ...BUDGET, spentUsd: 200 } }).store), 800);
+  for (const [field, value] of [["spentUsd", null], ["spentUsd", undefined], ["spentUsd", Number.NaN], ["spentUsd", -1], ["spentUsd", "200"], ["heldUsd", null], ["heldUsd", Number.POSITIVE_INFINITY], ["guardUsd", null]]) {
+    assert.equal(await roomOn(storeOf({ turn: { ...BUDGET, spentUsd: 200, [field]: value } }).store), 0, `${field}: ${String(value)}`);
+  }
+});
+
+test("a reservation the turn's cut holds and the runner's ledger holds too is taken off twice, never added back; an answer it covers, still unpriced in the journal, leaves no room", async () => {
+  // The cut's admission view holds a $100 reservation in heldUsd beside $200 spent; the runner's ledger holds the same $100.
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200, heldUsd: 100 } });
+  const reads = { ...claimReads(store), openHoldsUsd: async () => 100 };
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, reads), 1000 - 200 - 100 - 100);
+  assert.equal(await learningRoomOf(store, "run-1", guarded, undefined, reads), 1000 - 200 - 100 - 100);
+  // Its answer came back with no price: the journal's booking is unknown, so no room at all while it is.
+  const lost = storeOf({ turn: { ...BUDGET, spentUsd: 200, heldUsd: 100 }, journal: [...booking(1, 50), ...booking(2, null)] });
+  assert.equal(await guardRoomOf(lost.store, "run-1", undefined, undefined, { ...claimReads(lost.store), openHoldsUsd: async () => 100 }), 0);
+});
+
+test("a protected turn's journal past its cut's proof counts at the turn's rates, as its admissions do, never at its limits': a $100 tail at 2x is $200 of the guard", async () => {
+  // The cut proves request 1 ($200 of the provider's, $400 at the turn's 2x) and counts it as spent; request 2 ($100) is
+  // past the proof.
+  const { store } = storeOf({
+    turn: { ...BUDGET, spentUsd: 400, journalThrough: { model: { through: 1, rated: 400_000_000 } } },
+    journal: [...booking(1, 200), ...booking(2, 100)],
+  });
+  // The guard less $400 and the $200 tail is $400, given in the child's dollars at 2x: $200. At the limits' 1x it would be
+  // $500 left, the tail counted at $100.
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { "*": 2 }, limits: { rates: { "cap-model": 1 } } }, undefined, claimReads(store)), (1000 - 400 - 200) / 2);
+});
 
 test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async (t) => {
   const { journal, submissions, turn: counted, attempts } = twoTurns();
