@@ -53,6 +53,8 @@ After `pnpm install --frozen-lockfile` and `pnpm run build`:
 | Example | Run | What to change |
 | --- | --- | --- |
 | [Support answers](support-quickstart.md) | `pnpm run demo:support` | Connect your search tool and agent; check an answer before returning it. |
+| [Virtual Board](../examples/board/README.md) | `node --test examples/board/virtual.test.mjs` | Check movement and mail cues on a simulated board. [Connect a device to a job](physical-devices.md). |
+| [Physical thermometer](../examples/thermometer/README.md) | `node --test examples/thermometer-bridge.test.mjs` | Send live USB, Bluetooth or Wi-Fi readings to a temperature trigger. |
 | [Typed research](authoring.md) | `pnpm run demo` | Reuse one research component across questions and stop when evidence is missing. |
 | [Fill a web form with Browser Use](tutorials/monid-browser-use.md) | Start a run in the AgentRun console | Grant Browser Use through Monid and fill in and submit a public test form. |
 | [Rank a list](../examples/rank-candidates.mjs) | `pnpm run demo:rank` | Score candidates against your brief, drop duplicates, cap each bucket, keep the top k; call it from another workflow. |

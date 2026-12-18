@@ -89,10 +89,9 @@ import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 import { bashPolicyOf } from "../bash-read-only.js";
+import { PANE_SESSION } from "./pane-session.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
-/** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
-const PANE_SESSION = "pane";
 const MARK = "agentrun.pane";
 export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 

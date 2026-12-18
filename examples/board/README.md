@@ -79,6 +79,7 @@ node --test packages/serve/test/board-workspace.test.mjs
 
 The first recovers from a guest trap. The second posts a signed synthetic mail notification and a native clap, checking that mail redelivery and a reused clap ID create no second job. The third pairs a reserved board on an API-only server and checks the clap handoff. It also runs workspace jobs with and without a separate runner.
 
+For a workspace subscription, see [Use a physical device in a job](../../docs/physical-devices.md).
 On an API-only server the workspace backend needs a launch hook. With a single grant, the agent receiving
 a clap must have the board assigned. With device profiles, a clap can start a report without assigning
 any computer. The report alone gives the agent no control over the board.
