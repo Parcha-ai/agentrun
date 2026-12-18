@@ -63172,7 +63172,7 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: only the pinned version on the operator account, otherwise TypeSafe's names (`jev-latest`, the pinned version, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. Unless `closed` is true, a node may name any model the provider takes."
+                          "description": "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: on the operator account, only the pinned version and `jev-1.14.0`, otherwise TypeSafe's names (`jev-latest`, the pinned version, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. Unless `closed` is true, a node may name any model the provider takes."
                         },
                         "closed": {
                           "type": "boolean",
