@@ -149,7 +149,7 @@ export function excerptShown(text: string, shown: { readonly text: (text: string
 
 /** The base64 of `secret` as it can sit inside a longer blob: the characters that depend on the secret's bytes alone,
  *  at each of the three alignments, in both alphabets. */
-function base64Needles(secret: Buffer): string[] {
+export function base64Needles(secret: Buffer): string[] {
   const out = new Set<string>();
   for (let offset = 0; offset < 3; offset++) {
     const encoded = Buffer.concat([Buffer.alloc(offset), secret]).toString("base64");

@@ -69,6 +69,71 @@ test("a command's output as bytes: a value's UTF-8 bytes put as *s, other bytes 
   assert.equal(byteMask(() => [value])(binary), binary, "the same buffer, when nothing is cut");
 });
 
+test("a held value printed raw, JSON-escaped, base64, base64url, upper or lower hex, or inside a longer base64 blob is masked on every view, whole or split across chunks", () => {
+  // Bytes that make base64 use + and / and base64url use - and _, so the two alphabets differ.
+  const value = "??>??/" + made() + '"\\';
+  const raw = Buffer.from(value);
+  const forms = {
+    raw: value,
+    json: JSON.stringify(value).slice(1, -1),
+    base64: raw.toString("base64"),
+    base64url: raw.toString("base64url"),
+    hexLower: raw.toString("hex"),
+    hexUpper: raw.toString("hex").toUpperCase(),
+  };
+  assert.notEqual(forms.base64, forms.base64url);
+  for (const [name, form] of Object.entries(forms)) {
+    const line = `out ${form} end`;
+    const shown = `out ${stars(form)} end`;
+    // A command's bytes (the bridge, the Codex relay and front), whole and split in two and three chunks.
+    assert.equal(byteMask(() => [value])(Buffer.from(line)).toString(), shown, `${name}: bytes`);
+    // Each split leaves at least MIN_SECRET (8) characters of the form before it: a shorter head is shown before the
+    // rest arrives, as this module's header says.
+    for (const cuts of [[13], [13, 25]]) {
+      const bytes = byteMask(() => [value]);
+      const parts = [];
+      let from = 0;
+      for (const at of [...cuts, line.length]) (parts.push(line.slice(from, at)), (from = at));
+      assert.equal(Buffer.concat(parts.map((part) => bytes(Buffer.from(part)))).toString(), shown, `${name}: bytes split at ${cuts}`);
+    }
+    // A terminal screen, split in two.
+    const screen = streamMask(() => [value]);
+    assert.equal(screen(line.slice(0, 14)) + screen(line.slice(14)), shown, `${name}: screen`);
+    // pi's RPC lines: a tool's result, a streamed delta split in two, and an editor's prefill and its answer.
+    const result = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: line }] } });
+    assert.equal(JSON.parse(lineMask(() => [value])(result)).result.content[0].text, shown, `${name}: pi result`);
+    const pi = lineMask(() => [value]);
+    const delta = (text) => JSON.parse(pi(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text } }))).assistantMessageEvent.delta;
+    assert.equal(delta(line.slice(0, 14)) + delta(line.slice(14)), shown, `${name}: pi deltas`);
+    const editor = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill: line });
+    const prefill = JSON.parse(lineMask(() => [value])(editor)).prefill;
+    assert.equal(prefill, shown, `${name}: editor prefill`);
+    assert.equal(dialogAnswer(editor, { value: prefill }, [value]).value, line, `${name}: editor answer keeps the file's bytes`);
+  }
+  // Inside a longer base64 blob (a file of which the value is a part), at each of the three byte alignments.
+  for (const lead of ["", "a", "ab"]) {
+    const blob = Buffer.from(`${lead}${value}tail`).toString("base64");
+    assert.match(byteMask(() => [value])(Buffer.from(blob)).toString(), /\*{20,}/, `aligned after ${lead.length} bytes`);
+  }
+});
+
+test("live masks recognize distinct base64 alphabets, padding and mixed-case hex across chunks", () => {
+  const value = "??>??/" + made() + "!";
+  const raw = Buffer.from(value);
+  const b64 = raw.toString("base64");
+  const url = raw.toString("base64url");
+  assert.match(b64, /[+/].*=$/);
+  assert.match(url, /[-_]/);
+  const mixed = raw.toString("hex").replace(/[a-c]/g, (ch) => ch.toUpperCase());
+  for (const form of [b64, url, mixed]) {
+    const bytes = byteMask(() => [value]);
+    const cut = [form.slice(0, 13), form.slice(13)].map((part) => bytes(Buffer.from(part)));
+    assert.equal(Buffer.concat(cut).toString(), stars(form));
+    assert.equal(streamMask(() => [value])(form), stars(form));
+    assert.equal(JSON.parse(lineMask(() => [value])(JSON.stringify({ text: form }))).text, stars(form));
+  }
+});
+
 test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {
   const value = `${made()}"\\q`;
   const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out ${value}\n` }] } });
@@ -76,6 +141,18 @@ test("pi's RPC lines: a value as is and inside a JSON string, each masked", () =
   assert.equal(shown.includes(JSON.stringify(value).slice(1, -1)), false);
   assert.doesNotThrow(() => JSON.parse(shown), "still a JSON line");
   assert.equal(lineMask(() => [])(line), line);
+});
+
+test("pi masks the JSON-escaped spelling of a held value inside a decoded RPC string", () => {
+  const value = made() + '"\\\nend';
+  const escaped = JSON.stringify(value).slice(1, -1);
+  const mask = lineMask(() => [value]);
+  const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: "out " + escaped + "\n" }] } });
+  assert.equal(JSON.parse(mask(line)).result.content[0].text, "out " + stars(escaped) + "\n");
+  const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill: escaped });
+  const shown = JSON.parse(mask(request)).prefill;
+  assert.equal(shown, stars(escaped));
+  assert.equal(dialogAnswer(request, { value: shown }, [value]).value, escaped);
 });
 
 test("a value of many lines (a private key) is found as it is printed or read back, across chunks, its line breaks kept", () => {
@@ -152,6 +229,23 @@ test("a person's answer to a dialog that went out masked goes back with what the
   const typed = { type: "extension_ui_response", id: "d4", value: stars(value) };
   assert.equal(dialogAnswer(input, typed, [value]), typed);
   assert.equal(dialogAnswer("not json", typed, [value]), typed);
+});
+
+test("pi's editor restores the exact encoded prefill and never substitutes a raw value of the same length", () => {
+  const value = "??>??/" + made();
+  const bytes = Buffer.from(value);
+  for (const form of [bytes.toString("base64"), bytes.toString("base64url"), bytes.toString("hex").toUpperCase()]) {
+    const prefill = `key=${form}`;
+    const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill });
+    const shown = JSON.parse(lineMask(() => [value])(request)).prefill;
+    assert.equal(shown, `key=${stars(form)}`);
+    assert.equal(dialogAnswer(request, { value: shown + " edited" }, [value]).value, prefill + " edited");
+    const other = "x".repeat(form.length);
+    const both = JSON.stringify({ method: "editor", prefill: `${prefill} other=${other}` });
+    const answer = { value: JSON.parse(lineMask(() => [value, other])(both)).prefill };
+    assert.equal(dialogAnswer(both, answer, [value, other]), answer);
+    assert.equal(dialogAnswer(both.replace(other, stars(form)), answer, [value]), answer);
+  }
 });
 
 test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {
