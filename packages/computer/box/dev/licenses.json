@@ -76,9 +76,9 @@
       "where": "/usr/include, /usr/lib"
     },
     {
-      "name": "jq, zip, unzip, openssh-client, procps, lsof, less",
+      "name": "jq, zip, unzip, openssh-client, procps, lsof, less, gpgv",
       "version": "Debian 13",
-      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause",
+      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later",
       "source": "Debian 13 main",
       "where": "/usr/bin"
     },
@@ -86,7 +86,7 @@
       "name": "1Password CLI (op)",
       "version": "2.43.0 (downloaded on first use, not in the image)",
       "license": "proprietary (1Password's terms)",
-      "source": "https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256)",
+      "source": "https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256 and 1Password's signature)",
       "where": "$HOME/.local/share/agentrun-op",
       "review": "not redistributed: the image carries only the shim, since 1Password's terms give no right to redistribute the binary"
     }
