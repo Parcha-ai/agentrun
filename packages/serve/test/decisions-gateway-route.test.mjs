@@ -318,10 +318,10 @@ test("9. a run handed its first model key after its web tools were made has its 
 const OPERATOR = "operator-test-credential";
 const hosted = (gw, route = "operator_gateway") => ({
   AGENTRUN_JEV_ROUTE: route, AGENTRUN_JEV_OPERATOR_KEY: OPERATOR, AGENT_MODEL_BASE_URL: gw.url + "/v1", AGENT_MODEL: MODEL,
-  TYPESAFE_BASE_URL: "https://direct.example", AGENT_MODEL_API_KEY: SERVER_KEY,
+  TYPESAFE_BASE_URL: gw.url, AGENT_MODEL_API_KEY: SERVER_KEY,
 });
 
-for (const [name, base, direct = "https://direct.example", forwards = false] of [
+for (const [name, base, forwards = false, direct] of [
   ["trailing dot", "https://api.typesafe.ai."],
   ["double trailing dot", "https://api.typesafe.ai.."],
   ["uppercase", "https://API.TYPESAFE.AI"],
@@ -329,16 +329,13 @@ for (const [name, base, direct = "https://direct.example", forwards = false] of 
   ["userinfo", "https://user@api.typesafe.ai"],
   ["vendor subdomain", "https://any.sub.typesafe.ai"],
   ["vendor apex", "https://typesafe.ai"],
-  ["configured API", "https://direct.example:8443", "https://DIRECT.example./api"],
-  ["dotted gateway matching configured API", "https://direct.example."],
   ["invalid gateway", "bad URL"],
   ["empty base", ""],
   ["empty gateway host", "https://..."],
-  ["invalid API", "https://gateway.example", "bad URL"],
-  ["empty API host", "https://gateway.example", "https://..."],
-  ["gateway", "https://gateway.example", undefined, true],
-  ["lookalike", "https://xtypesafe.ai", undefined, true],
-  ["IP gateway", undefined, undefined, true],
+  ["gateway", "https://gateway.example", true],
+  ["shared API and gateway host", "https://shared.example", true, "https://shared.example/api"],
+  ["lookalike", "https://xtypesafe.ai", true],
+  ["IP gateway", undefined, true],
 ]) test(`hosted Jev gateway host: ${name}`, async t => {
   const { hostedJev } = await import("../dist/jev-operator.js");
   const gw = await gatewayFor(t, { keys: [OPERATOR] });
@@ -496,7 +493,7 @@ test("hosted Jev: operator calls ignore a run key and ambient bases, never follo
   const { JEV_MODEL } = await import("@parcha/agentrun-web");
   for (const options of [{ redirectTo: target.url }, { exhausted: [OPERATOR] }, { keys: [RUN_KEY] }, {}]) {
     const gw = await gatewayFor(t, options);
-    const env = withJevRunKey({ ...hosted(gw), OPENROUTER_API_KEY: OPENROUTER_KEY, AGENTRUN_SERVE_FAUX_OPENROUTER: LOOPBACK_ONLY,
+    const env = withJevRunKey({ ...hosted(gw), TYPESAFE_BASE_URL: target.url, OPENROUTER_API_KEY: OPENROUTER_KEY, AGENTRUN_SERVE_FAUX_OPENROUTER: LOOPBACK_ONLY,
       [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, () => RUN_KEY);
     const { providers } = await decisionProvidersIn(env);
     const request = { label: "x", kind: "judge", state: {}, questions: QUESTION };
