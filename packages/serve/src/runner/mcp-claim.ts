@@ -173,6 +173,7 @@ export interface McpClaimOptions {
 }
 
 export interface McpClaimStep {
+  generation?(server: string): number | null | undefined;
   /** The run's pin; undefined when it grants no MCP tool. */
   readonly pin: McpPin | undefined;
   /** Each pinned server's URL now, with its headers or why they can't be used: the run's gateway's `credentials`, which
@@ -649,7 +650,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     await check(server);
     if (!released) await github.check(server);
   };
-  return { pin, credentials, fresh, release, beforeCall };
+  return { pin, credentials, fresh, release, beforeCall, generation: server => released ? undefined : stamps.get(server)?.changedAt };
 }
 
 /** The run's pin combines its revision's saved tools and a pane's additions, held to the run's grants and checked

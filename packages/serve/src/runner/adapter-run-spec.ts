@@ -541,7 +541,7 @@ export type RunPermissions = {
   readonly quota: (tool: string, args: unknown) => string | undefined;
 };
 
-export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
+export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly allowsFalRead: (name: string, args: Record<string, unknown>) => Promise<boolean>; readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
   // Two reads of the server's settings that need nothing of each other: asked at once.
   const [first, approvers] = await Promise.all([storeSettings(store), readApprovers(store.settings)]);
   let current = first;
@@ -778,7 +778,22 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   // What the session reads for a tool no call of which reaches the gate (SessionIO.permission): a deny for one a tool
   // quota covers, since no such call can be counted or put to a person; else its setting now (permission).
   const sessionPermission = async (tool: string): Promise<Permission> => (coveringOf(tool).length ? "deny" : permission(tool));
-  return Object.assign(decide, { askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused() });
+  // Automatic reads cannot inherit a wildcard, a read lift or a human
+  // approval. Give both checks one immutable view, even across concurrent calls.
+  const allowsFalRead = async (name: string, args: Record<string, unknown>) => {
+    if (!revision.body.tools?.includes(name) || coveringOf(name, args).length) return false;
+    const snapshot = await storeSettings(store);
+    const explicit = snapshot.settings[name];
+    if (snapshot.unreadable || snapshot.problems.length || !Object.hasOwn(snapshot.settings, name) ||
+        explicit?.permission !== "allow" || explicit.fallback || explicit.brokenPin) return false;
+    const agent = (revision.body.toolSettings ?? {}) as Record<string, { permission?: string; fallback?: boolean }>;
+    const setting = permissionKeys(name).map(k => agent[k]).find(value => value?.permission !== undefined);
+    if (setting && (setting.fallback || setting.permission !== "allow")) return false;
+    const check = runGate({ ...where, ...(shell === undefined ? {} : { computer: shell === "computer" }) },
+      claim.runId, revision, () => snapshot, approvers);
+    return await check.decide(name, args, { keepAsk: true }) === "allow";
+  };
+  return Object.assign(decide, { allowsFalRead, askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused() });
 }
 
 /** The server's tool settings from the store now; a read that throws is unread (no value of it said). A workflow's call
@@ -943,7 +958,18 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // through the session this spec returns, after `tools` is made.
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => cut.hold(values);
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
+  // Only the ordinary in-process gateway can pair the session ticket
+  // with the actual dispatch. No capability crosses the run channel.
+  const tickets: RunCapConfig["pendingTickets"] = launch.features?.turn_budget_v1 &&
+    !launch.features.tool_admission_v1 && deps.sealKey && !runnerSeam() ? new Map() : undefined;
+  const literal = (revisionRow.body as RevisionBody | null)?.tools;
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({
+    ...(tickets && deps.sealKey && { falEvidence: {
+      store: deps.store, claim, tickets, sealKey: deps.sealKey, turnRates: launch.turnRates,
+      allow: async (name: string, args: Record<string, unknown>) =>
+        Array.isArray(literal) && literal.includes(name) && gate.allowsFalRead(name, args),
+    } }),
+    claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   mark("child.mcp", at);
@@ -1152,6 +1178,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // priced as that route books it: one id the run's model and a tier share is priced apart, never at the other's price.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    ...(tickets && { pendingTickets: tickets }),
     ...hostDecisionCharger(deps.env),
     drainReports: drainReportsFor(launch.features),
     capUsd: () => launch.maxCostUsd,

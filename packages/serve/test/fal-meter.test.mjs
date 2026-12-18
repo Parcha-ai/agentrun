@@ -3887,6 +3887,7 @@ for (const [why, options] of [
   ["wildcard operator", { settings: { "mcp:images/*": allowed } }],
   ["read promotion", { settings: { "mcp:images/*": { permission: "ask", allow_reads: true } } }],
   ["unattended promotion", { agent: { permission: "ask" } }],
+  ["mismatched argument pin", { settings: { [companion]: { permission: "allow", pin: { request_id: receiptId(2) } } } }],
   ["agent denial", { agent: { permission: "deny" } }],
   ["no operator setting", { settings: {} }],
   ["saved zero", { prices: { get_submission: 0 } }],
@@ -3902,7 +3903,7 @@ for (const [why, options] of [
   assert.equal(f.child.heldUsd(), 3);
 });
 
-for (const change of ["wildcard", "read lift", "credential", "cancel", "claim", "unreadable"]) {
+for (const change of ["wildcard", "read lift", "credential", "pin", "cancel", "claim", "unreadable"]) {
   test("a fal companion rechecks after waiting for the host on " + change, async t => {
     const f = await receiptFixture(t);
     await f.submit();
@@ -3914,6 +3915,7 @@ for (const change of ["wildcard", "read lift", "credential", "cancel", "claim", 
         case "wildcard": return f.permission({ "mcp:images/*": allowed });
         case "read lift": return f.permission({ [companion]: { permission: "ask" }, "mcp:images/*": { allow_reads: true } });
         case "credential": return f.replace();
+        case "pin": f.mcp.gateway.servers[0].tools.pop(); return;
         case "cancel": return stop.abort();
         case "claim": f.clock.now += 251; return f.store.claim(runId, "other", { leaseMs: 60000 });
         case "unreadable": return f.permission("unreadable");
@@ -3970,4 +3972,215 @@ test("ordinary fal submissions without turn protection do not write a binding", 
   assert.equal(await f.manifest(), undefined);
   assert.deepEqual(f.polls, []);
   assert.equal(f.mcp.received("submit_job"), 1);
+});
+
+import { unseal } from "../dist/sealing.js";
+import { submitted } from "../dist/runner/fal-submissions.js";
+
+async function bindings(f) {
+  const bytes = Buffer.from(await f.manifest(), "base64");
+  return JSON.parse(unseal(f.evidence.sealKey, bytes, JSON.stringify(["fal-submissions", 1, runId])).toString()).jobs;
+}
+
+test("a fal binding follows a compacted member back to its paid request", async t => {
+  const f = await receiptFixture(t, { cap: 0.01, submit: ({ requests }) => asText({
+    results: requests.map((request, i) => ({
+      index: request.index ?? i, request_id: jobId, endpoint_id: request.endpoint_id, status: "submitted",
+    })),
+  }) });
+  await f.submit([{ ...smallJob, index: 9 }, unknownJob, unknownJob]);
+  assert.equal(f.mcp.asked.jobs[0].args.requests.length, 1);
+  const jobs = await bindings(f);
+  assert.equal(jobs.length, 1);
+  const [bound] = jobs;
+  const start = (await f.writer.read()).find(e => e.kind === "runner.request" && e.data.pending).data;
+  assert.equal(bound.ledgerId, start.ledgerId);
+  assert.equal(bound.turn, start.turn);
+  assert.equal(bound.index, 1);
+  assert.equal(bound.ordinal, 0);
+  assert.equal(bound.heldUsd, 0.01);
+  assert.equal(bound.micros, 10000);
+  assert.equal(bound.rate, 1);
+  assert.equal(bound.epoch, f.claim.epoch);
+  assert.equal(bound.turnId, (await f.snapshot(false)).row.turn.id);
+  assert.equal(bound.receipt.key, (await f.pending())[0]);
+  assert.equal(bound.estimate, true);
+  assert.equal(bound.atHoldUsd, null);
+  assert.equal(bound.requestId, jobId);
+  assert.deepEqual(await f.read(), finished);
+});
+
+test("a fal binding matches reordered wire members and rejects contradictory submissions as a unit", () => {
+  const match = results => submitted(asText({ results }), "images", "pin", "submit_jobs",
+    { requests: [unknownJob, { ...smallJob, index: 8 }] }, [4, 8]);
+  const a = { status: "submitted", endpoint_id: whisper, request_id: receiptId(1), index: 0 };
+  const b = { status: "submitted", endpoint_id: smallJob.endpoint_id, request_id: receiptId(2), index: 8 };
+  const jobs = match([b, a]);
+  assert.deepEqual([jobs.get(a.request_id).index, jobs.get(b.request_id).ordinal], [4, 1]);
+  for (const rows of [[a], [a, a], [a, { ...b, request_id: a.request_id }], [a, { ...b, endpoint_id: whisper }],
+    [a, { ...b, submission_replayed: true }], [a, { ...b, index: 7 }]]) assert.equal(match(rows), undefined);
+});
+
+for (const fault of ["missing ticket", "wrong turn", "wrong amount", "wrong reservation", "wrong rate", "no remember", "wrong endpoint", "replayed"]) {
+  test("no fal binding without both sides of the receipt join on " + fault, async t => {
+    const f = await receiptFixture(t, { submit: () => asText({
+      request_id: jobId, endpoint_id: fault === "wrong endpoint" ? "elsewhere" : whisper,
+      status: "submitted", submission_replayed: fault === "replayed",
+    }) });
+    const remember = f.child.rememberCharge;
+    f.child.rememberCharge = async (id, link) => {
+      if (fault === "no remember") throw Error("write refused");
+      await remember(id, link);
+      const ticket = f.tickets.get(id);
+      if (fault === "missing ticket") f.tickets.delete(id);
+      if (fault === "wrong turn") ticket.turn++;
+      if (fault === "wrong amount") ticket.heldUsd++;
+      if (fault === "wrong reservation") ticket.ledgerId = "different";
+      if (fault === "wrong rate") f.evidence.turnRates = { "*": 2 };
+    };
+    await f.submit();
+    assert.equal(await f.manifest(), undefined);
+    assert.equal(await f.read(), undefined);
+    assert.equal(f.mcp.received("submit_job"), 1);
+    assert.deepEqual(f.polls, []);
+  });
+}
+
+for (const fault of ["journal moved", "lease lost", "reply lost"]) {
+  test("the fal binding insert is fenced after the pending sync on " + fault, async t => {
+    const f = await receiptFixture(t);
+    const put = f.store.settings.putIfAbsent.bind(f.store.settings);
+    let writes = 0;
+    f.store.settings.putIfAbsent = async (key, ...args) => {
+      if (key !== evidenceKey) return put(key, ...args);
+      writes++;
+      if (fault === "journal moved") {
+        await f.writer.append([{ kind: "other", data: {} }]);
+        await f.writer.sync();
+      }
+      if (fault === "lease lost") f.clock.now += 251;
+      await put(key, ...args);
+      throw Error("no reply");
+    };
+    await f.submit();
+    assert.equal(writes, 1);
+    assert.equal((await f.pending()).length, 1);
+    assert.equal(!!await f.manifest(), fault === "reply lost");
+    assert.deepEqual(f.polls, []);
+    assert.equal(f.child.heldUsd(), 3);
+    if (fault === "reply lost") assert.deepEqual(await f.read(), finished);
+    else {
+      f.clock.now += 251;
+      const successor = await f.store.claim(runId, "next", { leaseMs: 60000 });
+      const next = await f.open(successor);
+      assert.equal((await next.snapshot(false)).child, 3);
+      assert.equal((await next.writer.read()).filter(e => e.kind === "runner.charge").length, 0);
+      assert.equal(await f.read(), undefined);
+      assert.deepEqual(f.polls, []);
+    }
+  });
+}
+
+test("a fal binding cannot be copied, forged, or used in place of a live parent", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  const blob = await f.manifest();
+  const [key] = await f.pending();
+  assert.ok(blob);
+  assert.equal(await f.mcp.gateway.readFal(key + "1", "get_submission", new AbortController().signal), undefined);
+  await f.store.settings.put(evidenceKey, "bad" + blob);
+  assert.equal(await f.read(), undefined);
+  await f.store.settings.put(evidenceKey, blob);
+  const { row } = await f.snapshot(false);
+  await f.store.settings.put(runnerLedgerKey(runId), { ...row, open: {} });
+  assert.equal(await f.read(), undefined);
+  assert.deepEqual(f.polls, []);
+});
+
+for (const action of ["purge", "remove"]) test("run " + action + " erases its sealed fal binding", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  assert.ok(await f.manifest());
+  await f.mcp.settleOpen();
+  await f.snapshot(false);
+  await f.store.runs.update(f.claim, { state: "ended" });
+  if (action === "purge") {
+    const turnId = (await f.store.runs.launch(runId)).body.turn_id;
+    const claimEpoch = (await f.store.runs.get(runId)).epoch;
+    for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+      await f.store.usageSnapshots.recordSource({ runId, turnId, claimEpoch, source, revision: i + 6,
+        observedThrough: new Date(f.clock.now).toISOString(), complete: true, lines: [], unmatched: [] });
+    }
+    await f.store.runs.purge(runId, { meters: null, spend: { usd: null } });
+  }
+  else await f.store.runs.remove(runId);
+  assert.equal(await f.manifest(), undefined);
+});
+
+for (const amount of [0.02, 6]) test("a refused kernel batch at $" + amount + " leaves no fal binding or hold", async t => {
+  const f = await receiptFixture(t, { cap: amount });
+  const answer = await f.mcp.call("submit_jobs", { requests: [{ ...smallJob, index: 9 }, unknownJob, unknownJob] });
+  assert.match(textOf(answer), /cost of a fal job is still unknown/);
+  assert.equal(f.mcp.received("submit_jobs"), 0);
+  assert.equal(await f.manifest(), undefined);
+  assert.deepEqual(await f.pending(), []);
+  const { row, child } = await f.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  assert.equal(child, 0);
+  assert.equal(f.child.heldUsd(), 0);
+});
+
+test("a fal companion refuses a changed outbound id even when the operator permits that tool", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  const original = f.evidence.allow;
+  f.evidence.allow = async (name, args) => {
+    const ok = await original(name, args);
+    args.request_id = receiptId(2);
+    return ok;
+  };
+  assert.equal(await f.read(), undefined);
+  assert.deepEqual(f.polls, []);
+  assert.equal(f.child.heldUsd(), 3);
+});
+
+test("approval dispatch has no private fal companion and cannot use a saved receipt", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  const bridge = await setup(t, { server: "images", runId, gatewayOptions: {
+    falEvidence: f.evidence, mcpTools: async () => null,
+  } });
+  assert.equal(bridge.gateway.readFal, undefined);
+  assert.equal(bridge.received("get_submission"), 0);
+});
+
+test("a restarted gateway cannot read a fal receipt under a different sealed claim", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  const [key] = await f.pending();
+  const other = await setup(t, { server: "images", runId, gatewayOptions: {
+    falEvidence: { ...f.evidence, sealKey: randomBytes(32) },
+  } });
+  assert.equal(await other.gateway.readFal(key, "get_submission", new AbortController().signal), undefined);
+  assert.equal(other.received("get_submission"), 0);
+  assert.equal(f.child.heldUsd(), 3);
+});
+
+for (const reuse of [false, true]) test("a later fal binding " + (reuse ? "refuses a reused request id" : "preserves the first sealed member"), async t => {
+  let id = jobId;
+  const f = await receiptFixture(t, { cap: 12, submit: () => submittedReply(id, whisper) });
+  await f.submit();
+  const [first] = await bindings(f);
+  await f.mcp.call("get_submission", { request_id: id });
+  assert.equal((await f.snapshot(false)).child, 4);
+  if (!reuse) id = receiptId(71);
+  await f.submit();
+  const jobs = await bindings(f);
+  assert.deepEqual(jobs[0], first);
+  assert.equal(jobs.length, reuse ? 1 : 2);
+  assert.equal(await f.read(0), undefined);
+  f.answer(asText({ ...finished, request_id: id }));
+  assert.deepEqual(await f.read(1), reuse ? undefined : { ...finished, request_id: id });
+  assert.equal(f.polls.length, reuse ? 1 : 2);
 });
