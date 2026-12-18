@@ -95,7 +95,7 @@ function ledgers(cap, turn, initial) {
     putIfAbsent: async (_, value) => { row ??= value; writes.push(row); return row; },
     replaceIf: async (_, old, value) => { if (row !== old) return false; row = value; writes.push(row); return true; },
   };
-  const open = () => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch: 1 }, cap, undefined, () => 1, async () => turn());
+  const open = (epoch = 1) => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, cap, undefined, () => 1, async () => turn());
   return { open, read: () => row, writes };
 }
 const zero = { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
@@ -379,6 +379,26 @@ for (const [servedBy, absorbed] of [["openai", true], ["azure", false], [undefin
   assert.equal(read().absorbed ?? 0, absorbed ? 4_000_000 : 0);
   const next = await ledger.reserveTurn(routedAsk);
   assert.equal("id" in next, absorbed, `a second routed $4 request beside $4 settled: ${JSON.stringify(next)}`);
+});
+
+// A claim lost after a routed request answered, before its settle was written: the next claim inherits its hold as a
+// charge, still billable, and the answer recovered there settles it. Absorbed only if the deployment that served it is the
+// provider it was asked of: its whole charge then leaves the cap, on the run and on its turn.
+for (const [servedBy, absorbed] of [["openai", true], ["azure", false], [undefined, false]]) test(`a routed request of an absorbed provider recovered by the next claim, served by ${servedBy ?? "an unnamed deployment"}: its charge is ${absorbed ? "the guard's alone" : "the cap's"}`, async () => {
+  const turn = reading();
+  const { open, read } = ledgers(5, () => turn);
+  const first = await open(1).reserveTurn(routedAsk);
+  assert.ok("id" in first, `a routed $4 request fits the $5 cap: ${JSON.stringify(first)}`);
+  const next = open(2);
+  await next.settleTurn(first.id, 3, servedBy, true);
+  const row = read();
+  assert.deepEqual(row.open, {}, "the next claim inherited the hold");
+  assert.equal(row.settled, 3_000_000, "its hold, re-rated at what it answered");
+  assert.equal(row.absorbed ?? 0, absorbed ? 3_000_000 : 0, "the run's absorbed part");
+  assert.equal(row.turn.absorbed ?? 0, absorbed ? 3_000_000 : 0, "the turn's absorbed part");
+  assert.deepEqual(row.charges[first.id], { turnId: "one", micros: 3_000_000, ...(absorbed && { absorbed: true }) });
+  const step = await next.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
+  assert.equal("id" in step, absorbed, `a $2.50 billable step beside the recovered $3: ${JSON.stringify(step)}`);
 });
 
 test("a pending model request's hold is the cap's whatever provider it names; a pending paid call's of an absorbed provider is the guard's alone", () => {
