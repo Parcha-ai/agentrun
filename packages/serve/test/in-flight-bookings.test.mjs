@@ -141,7 +141,7 @@ async function working(t) {
         assert.ok(row.summary.includes(usd.toFixed(4)), row.summary);
       }
     },
-    async check(usd, known = usd) {
+    async check(usd, known = usd, state = "running") {
       const [listed] = await list();
       const read = await readRun(store, id, context);
       const { cost } = await viewOverStore(store, id, { origin: "", serverSecrets: () => [] });
@@ -156,7 +156,7 @@ async function working(t) {
         assert.equal(report.lines.find(line => line.meter === "tokens")?.unpriced_runs, 1);
       }
       const row = await store.runs.get(id);
-      assert.deepEqual([row.state, row.costUsd], ["running", null]);
+      assert.deepEqual([row.state, row.costUsd], [state, null]);
       return Object.fromEntries(report.lines.map(line => [line.meter, line.usd]));
     },
   };
@@ -248,8 +248,18 @@ test("a live timeline counts a booking before its answer without changing a budg
   await run.check(0.375);
   await run.checkTimeline(0.375);
   await run.park();
-  await run.check(0.25);
+  await run.check(0.25, 0.25, "parked");
   await run.checkTimeline(0.25);
+});
+
+test("a cut with every request booked keeps the exact total", async t => {
+  const run = await working(t);
+  const abort = await run.startTurn();
+  await run.request(1);
+  await run.book(1, 0.25);
+  await run.answer(1, 0.25);
+  await abort();
+  await run.check(0.25);
 });
 
 const pendingKinds = ["root", "side", "host", "lookup", "compute_time", "decision"];
@@ -265,6 +275,7 @@ for (const kind of pendingKinds) for (const answered of [false, true]) {
       : kind === "decision" ? await run.side({ model: kind }, DECISION_SESSION)
       : kind === "side" || kind === "host" ? await run.side(kind === "side" ? { side: true } : { host: "web_search" })
       : await run.side({ model: "paid:" + kind, tool: kind, paid: true }, TOOL_SESSION);
+    await run.check(0.25); // No spend from the open hold before the cut.
     await run.stop();
     await abort();
     const [open, landing, closed] = await run.stopReads(book);

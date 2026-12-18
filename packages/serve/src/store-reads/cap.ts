@@ -11,7 +11,7 @@ import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliMod
 import { journalSubmissions, type JournalRecords } from "../runner/journal-reader.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
-import { isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, turnCutOf, withPaidCosts } from "./journal.js";
+import { inFlightEntries, isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, turnCutOf, withPaidCosts } from "./journal.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -73,9 +73,8 @@ async function liveCut(store: Store, runId: string, context: Context, entries: r
  *  exists, read each conversation and turn once from the journal, even after
  *  the answer arrives. Keep the answer reader for records without bookings. */
 export function inFlightBooking(entries: readonly EntryLike[], cut: boolean): RunCost | undefined {
-  if (costIsBooked(entries, isCliRecord(entries))) return undefined;
-  const settled = withoutOpenRequests(entries, cut);
-  return bookedSpend(settled, "model").requests ? runCostOf(settled) : undefined;
+  const live = inFlightEntries(entries, cut);
+  return live ? runCostOf(live) : undefined;
 }
 
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one

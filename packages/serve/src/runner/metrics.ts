@@ -61,16 +61,12 @@ export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<s
  *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
 export const END_CUT_FIELD = "endCut";
 
-/** A live spend read counts bookings, not pending holds. Keep the matching
- *  request for each booking, and after a cut keep unanswered model requests
- *  as unpriced until their bookings arrive. */
+/** Pending holds are not spend. Once cut, any unanswered request may
+ *  still book a charge and must keep the total unknown until it does. */
 export function withoutOpenRequests(entries: readonly EntryLike[], cut: boolean): readonly EntryLike[] {
+  if (cut) return entries;
   const booked = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn).map(turnOf));
-  const sessions = cut ? sessionConversations(entries) : undefined;
-  const paid = sessions?.get(TOOL_SESSION);
-  const decisions = sessions?.get(DECISION_SESSION);
-  return entries.filter((e) => e.kind !== RUNNER_RECORDS.request || booked.has(turnOf(e)) ||
-    (cut && Number(e.conversationId) !== paid && Number(e.conversationId) !== decisions));
+  return entries.filter((e) => e.kind !== RUNNER_RECORDS.request || booked.has(turnOf(e)));
 }
 
 /** Keep the first booking of each paid turn when projecting the tools meter, as bookedSpend does. */

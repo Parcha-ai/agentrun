@@ -20,7 +20,7 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -233,6 +233,14 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
   });
 }
 
+/** The same live bookings feed the cost block and the timeline. Fall back to
+ *  answers before the first model booking unless a cut left a request out. */
+export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
+  if (costIsBooked(entries, isCliRecord(entries))) return undefined;
+  const settled = withoutOpenRequests(entries, cut);
+  return bookedSpend(settled, "model").requests || (cut && openRequestsOf(entries)) ? settled : undefined;
+}
+
 /** A run's timeline rows, the renderer (timelineOf) unchanged, over the one store's entries, with a CLI harness's record
  *  rendered as its pi-shaped entries (piShaped) and its paid tool charges read back from the paid-tools session
  *  (withPaidCosts). A run whose record carries no per-request cost (a CLI harness's, a workflow's: metrics.ts
@@ -314,9 +322,11 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
-  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
+  const live = !booked && run?.state === "running" && !run.importedFrom && !reflect
+    ? inFlightEntries(entries, read.turnCut === true) : undefined;
+  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options) : withFreeUsage(rendered, entries, options);
+  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
 }
