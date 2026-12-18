@@ -312,9 +312,10 @@ export function runCap(options: RunCapOptions): RunCap {
   } : judge, {
     ...(keyRate && { keyPricing: {
       turn: turnRate,
+      ...(options.servedBy && { servedBy: options.servedBy }),
       key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
     } }),
-    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf || keyRate) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.

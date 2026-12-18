@@ -117,6 +117,31 @@ for (const exclusion of ["absorbed", "off-key"]) for (const rated of [true, fals
   });
 }
 
+// Charging answered turns to the serving host on a key without rates or allowances is a separate change.
+for (const lost of [false, true]) for (const excluded of ["anthropic", "azure"]) {
+  test(`no-card attribution with ${excluded} off-key and a ${lost ? "lost" : "successful"} routed answer`, async () => {
+    const sessions = memorySessionStore();
+    const writer = await sessions.open("prior");
+    await writer.append([
+      { kind: RUNNER_RECORDS.request, data: { turn: 1, model: "routed", heldUsd: 1, charged_by: "anthropic" } },
+      { kind: RUNNER_RECORDS.turn, data: {
+        turn: 1, usd: lost ? null : 1, bookedUsd: 1, servedHost: "deployment.example", rule: lost ? "lost:gateway_timeout" : "answered",
+      } },
+    ]);
+    let observed;
+    const run = capOf(sessions, 10, {
+      modelKeyUsd: () => 1.5, offModelKey: by => by === excluded,
+      servedBy: host => host === "deployment.example" ? "azure" : undefined,
+      judged(request) { observed = request; },
+    });
+    const onKey = (lost ? "azure" : "anthropic") !== excluded;
+    assert.equal(refused(await ask(run, 1, 1)), onKey);
+    assert.equal(observed.keySpentUsd, onKey ? 1 : 0);
+    assert.equal(observed.spentUsd, 1);
+    assert.deepEqual(observed.spentByUsd, { anthropic: 1 });
+  });
+}
+
 test("without rates, the same $10 cap admits $10 of model cost, as ever", async () => {
   const ten = await verdictOf(10, {}, 10);
   assert.ok(!refused(ten), JSON.stringify(ten));

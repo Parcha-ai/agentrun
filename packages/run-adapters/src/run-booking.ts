@@ -71,7 +71,7 @@ export interface RunSessions {
 
 export interface RunBookingOptions {
   /** Read provider records once when the key and the run can count a request at different rates. */
-  keyPricing?: { turn: RateOf; key: RateOf };
+  keyPricing?: { turn: RateOf; key: RateOf; servedBy?(host: string): string | undefined };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
@@ -141,7 +141,7 @@ const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? s
 /** A lost model answer proves no serving rate unless the gateway named a known deployment.
  *  Keep the primary for attribution. Only the model key's check needs the highest rate. */
 function lostRoutes(records: readonly SessionRecord[], turns: readonly number[], servedBy: NonNullable<RunBookingOptions["servedBy"]>) {
-  const lost = new Set<number>();
+  const lost = new Map<number, string | undefined>();
   const models = new Set<number>();
   let index = 0;
   for (const record of records) {
@@ -153,7 +153,7 @@ function lostRoutes(records: readonly SessionRecord[], turns: readonly number[],
       const { turn, rule, servedHost } = (record.data ?? {}) as { turn?: unknown; rule?: unknown; servedHost?: unknown };
       if (typeof turn !== "number" || !models.delete(turn)) continue;
       if (typeof rule !== "string" || !(rule === "lost" || rule.startsWith("lost:"))) continue;
-      if (typeof servedHost !== "string" || !servedBy(servedHost)) lost.add(turn);
+      lost.set(turn, typeof servedHost === "string" ? servedBy(servedHost) : undefined);
     }
   }
   return lost;
@@ -208,11 +208,11 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         let own: number | null = 0;
         const chargers = charging || prices ? chargersOf(records, options.servedBy) : undefined;
         if (prices) {
-          const lost = options.servedBy && lostRoutes(raw, spend.turns, options.servedBy);
+          const lost = prices.servedBy && lostRoutes(raw, spend.turns, prices.servedBy);
           for (const { turn, usd } of sessionSpendOf(raw).figures) {
             if (usd === null || (!spend.answered.has(turn) && admitted.has(idOf(key, turn)))) continue;
             // An excluded primary does not prove the deployment that served a lost request was excluded.
-            keySpentUsd += usd * prices.key(lost?.has(turn) ? undefined : chargers?.get(turn));
+            keySpentUsd += usd * prices.key(lost?.has(turn) ? lost.get(turn) : chargers?.get(turn));
           }
         }
         const proven = journal && bookingNumbersValid(spend.turns);
