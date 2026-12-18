@@ -1223,3 +1223,30 @@ test("an operator-paid decision without a charged_by field keeps its payer on th
   assert.equal(read.absorbed_usd, 0.01);
   assert.equal(billableOfRead(usage.total.usd, null, read.absorbed_usd).billable_usd, 0);
 });
+
+test("an absorbed ranking keeps the running bill unknown until its booking settles", async t => {
+  const { judgeRequest } = await import("@parcha/agentrun-web/server");
+  const { runViewOverStore } = await import("../dist/store-view.js");
+  const f = await fixture(t, { absorbed: true, live: true, turnRoom: 1_000_000_000, tools: ["web_search"], gateway: { cost: 0.0002 } });
+  const claim = await f.firstClaim();
+  await f.store.runs.update(claim, { state: "running" });
+  const turn = decisionTurn(f, claim);
+  const rank = await turn.held.child.ranking();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  await paid.admit(toolStep("other", 0.0003));
+  await paid.settle("other", 0.0003);
+  await paid.admit({ ...toolStep("rank", 0.0002), chargedBy: "typesafe", tag: rank.tag });
+  await rank.decide(judgeRequest("https://example.test", "find it", ["one"]), { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
+  await turn.ledger.flush(5000);
+  const read = async () => {
+    const { view, absorbedAtWork, checked } = await runViewOverStore(f.store, "run", { origin: "https://run.test", serverSecrets: () => [] });
+    assert.equal((await f.store.runs.get("run")).state, "running");
+    const { all, absorbed_usd, known_lines } = await runCostOverStore(f.store, "run", view.cost.usd, absorbedAtWork, false, checked);
+    const { billable_usd } = billableOfRead(all.usd, all.usd, absorbed_usd, known_lines);
+    return { usd: all.usd, absorbedAtWork, absorbed_usd, billable_usd };
+  };
+  assert.deepEqual(await read(), { usd: 0.0003, absorbedAtWork: null, absorbed_usd: null, billable_usd: null });
+  await paid.settle("rank", 0.0002);
+  assert.deepEqual(await read(), { usd: 0.0005, absorbedAtWork: 0.0002, absorbed_usd: 0.0002, billable_usd: 0.0003 });
+});
