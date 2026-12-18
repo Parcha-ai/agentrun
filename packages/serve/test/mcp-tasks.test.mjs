@@ -112,12 +112,25 @@ test("runs_start answers a task only to a caller that declares the extension; ta
   assert.equal(done.lastUpdatedAt, read.structuredContent.updated_at);
 });
 
-test("a run's question: input_required with a form for its answer to a caller that can show one, answered with tasks/update; a caller that can't show a form sees it working, with the question in its statusMessage", async (t) => {
-  const server = await serve(t);
+async function parkedQuestion(t, options = {}) {
+  const parked = Promise.withResolvers();
+  const server = await serve(t, {
+    ...options,
+    onEvent(event) {
+      if (event.type === "released" && event.end === "parked") parked.resolve(event.runId);
+    },
+  });
   await agent(server, "asker", ["ask_person"]);
   const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
   const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
   const waiting = await mcp.until(taskId, ["input_required"]);
+  // The question is visible before releasing the parked claim changes its version.
+  assert.equal(taskId, `run:${await parked.promise}`);
+  return { server, mcp, taskId, waiting };
+}
+
+test("a run's question: input_required with a form for its answer to a caller that can show one, answered with tasks/update; a caller that can't show a form sees it working, with the question in its statusMessage", { timeout: 120_000 }, async (t) => {
+  const { server, mcp, taskId, waiting } = await parkedQuestion(t);
   const [key, ...more] = Object.keys(waiting.inputRequests);
   assert.deepEqual(more, []);
   assert.match(key, /^question:/);
@@ -143,23 +156,34 @@ test("a run's question: input_required with a form for its answer to a caller th
 });
 
 test("an answer reaches only its question: two tasks/update at once send one answer, and report the closed question to the other caller", { timeout: 120_000 }, async (t) => {
-  // Each answer is held at its door (beforeSubmit) until `release`, so the second update reads the question still
-  // outstanding and sends its answer behind the first.
+  const submitting = Promise.withResolvers();
+  const queued = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const submits = [];
-  let release;
-  const held = new Promise((resolve) => (release = resolve));
-  const server = await serve(t, { beforeSubmit: async (_runId, content) => (submits.push(content), held) });
-  await agent(server, "asker", ["ask_person"]);
-  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
-  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
-  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  const { mcp, taskId, waiting } = await parkedQuestion(t, {
+    beforeSubmit(_runId, content) {
+      submits.push(content);
+      submitting.resolve(content);
+      return release.promise;
+    },
+    deleteTurnQueued(agentId, depth) {
+      if (agentId === "asker" && submits.length === 1) queued.resolve(depth);
+    },
+  });
+  const [key] = Object.keys(waiting.inputRequests);
   const update = (answer) => mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
   const first = update("eu");
-  for (const end = Date.now() + 10_000; !submits.length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the first answer reached its door");
-  const second = update("us");
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  release();
+  // Hold the first answer inside the write turn until the other is queued behind it.
+  let second;
+  try {
+    assert.equal(await Promise.race([submitting.promise, first]), "eu");
+    second = update("us");
+    assert.equal(await Promise.race([queued.promise, second]), 1);
+  } finally {
+    release.resolve();
+  }
   const [winner, loser] = await Promise.all([first, second]);
+  assert.equal(winner.body.error, undefined, winner.text);
   holds("UpdateTaskResult", winner.body.result);
   assert.equal(loser.body.error.data.status, 412);
   assert.deepEqual(submits, ["eu"], "one answer sent, never the other as a steer or a follow-up");
@@ -171,11 +195,8 @@ test("an answer reaches only its question: two tasks/update at once send one ans
 });
 
 test("an answer the message route refuses is the caller's error, the question still outstanding: blank, or over the route's length", { timeout: 120_000 }, async (t) => {
-  const server = await serve(t);
-  await agent(server, "asker", ["ask_person"]);
-  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
-  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
-  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  const { mcp, taskId, waiting } = await parkedQuestion(t);
+  const [key] = Object.keys(waiting.inputRequests);
   for (const [answer, reason] of [[" \n\t", "wrong_type"], ["x".repeat(20_001), "too_long"]]) {
     const res = await mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
     assert.equal(res.status, 200, res.text);

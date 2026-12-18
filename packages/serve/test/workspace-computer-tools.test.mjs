@@ -284,6 +284,27 @@ test("under a bash policy a script's shell carries the policy's git lock-down as
 // tools bound for a codemode script's nested calls alone. computer_op is bound for scripts alone under both. The same on
 // every harness: the host's codemode calls whichever of them the run binds.
 const listedOf = (run) => run.hostTools(run.kindTools).filter((tool) => !tool.deferred).map((tool) => tool.name);
+
+test("the workspace supplies grep with read while an embedded device offers only a deferred program call", async () => {
+  const hello = {
+    protocol: "0.3", version: "0.3.0", kind: "embedded", os: "esp-idf", arch: "xtensa", groups: ["wasm"],
+    device: { maker: "M5Stack", model: "StackChan K151" },
+    features: { "wasm.named": true, "wasm.frame_mono": true },
+  };
+  const client = { call: async () => assert.fail("binding tools must not send work to the board") };
+  const run = await runTools(localWorkspace(scratch()), { kind: "embedded", computer: { client }, hello }, { mode: 2, context: ctx });
+  try {
+    assert.deepEqual(run.kindTools, ["computer_wasm_run"]);
+    assert.deepEqual(listedOf(run), []);
+    const tools = run.hostTools(["read", ...run.kindTools]);
+    assert.deepEqual(tools.filter((tool) => !tool.deferred).map((tool) => tool.name), ["read", "grep"]);
+    const program = tools.find((tool) => tool.name === "computer_wasm_run");
+    assert.deepEqual(Object.keys(program.inputSchema.properties).sort(), ["frame", "module", "tool", "wat"]);
+  } finally {
+    await run.end();
+  }
+});
+
 test("surface tools: a desktop's and a phone's run lists computer_observe, computer_act, computer_screenshot and the hand-over; computer_op is bound for scripts alone; no computer_script", async () => {
   for (const [kind, groups] of [["desktop", DESKTOP_GROUPS], ["phone", PHONE_GROUPS]]) {
     const run = await runTools(localWorkspace(scratch()), { kind, computer: fakeScreen(scratch()), hello: helloOf(kind, groups), surface: "tools" }, { mode: 1, context: ctx });

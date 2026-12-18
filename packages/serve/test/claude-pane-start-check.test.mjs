@@ -2,9 +2,9 @@
 // shareShortOf), as an agy pane's is, instead of starting a pane whose first prompt the cap refuses.
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { claudeAgentExecutable, verifyClaudeAgentCli } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -28,11 +28,24 @@ const MODEL = "claude-sonnet-5-5";
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === "1";
 const cli = claudeAgentExecutable();
 const checked = cli ? verifyClaudeAgentCli(cli) : undefined;
-const problem = !cli ? "no pinned Claude Code CLI on this machine" : checked instanceof Error ? checked.message : undefined;
+// Claude Code treats a working directory with a `.git` above it as a repository and adds that repository's status to its
+// first prompt, so the pane's first prompt then measures more than the start check counts (CLAUDE_PANE_BASE_INPUT_BYTES,
+// measured outside a repository). The pane's scratch is made under a temporary directory with no `.git` above it.
+const gitAbove = (dir) => {
+  for (let at = resolve(dir); ; at = dirname(at)) {
+    if (existsSync(join(at, ".git"))) return join(at, ".git");
+    if (dirname(at) === at) return undefined;
+  }
+};
+const scratchRoots = [...new Set([process.env.TMPDIR, tmpdir()].filter(Boolean))];
+const scratchRoot = scratchRoots.find((dir) => !gitAbove(dir));
+const outsideGit = scratchRoot ? undefined : `every temporary directory is inside a git repository (${scratchRoots.map(gitAbove).join(", ")})`;
+const problem = !cli ? "no pinned Claude Code CLI on this machine" : checked instanceof Error ? checked.message : outsideGit;
 const skip = problem && !required ? problem : false;
 
 const scratch = (t, name) => {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
+  assert.ok(scratchRoot, `the pane's first prompt is measured outside a git repository: ${outsideGit}`);
+  const dir = mkdtempSync(join(scratchRoot, `${name}-`));
   // The pane's Claude Code may still be writing under it as the test ends: rm retries ENOTEMPTY, as run-child-e2e's does.
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;

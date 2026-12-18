@@ -263,6 +263,7 @@ __all__ = [
     "DefinitionInputPlace2",
     "DefinitionInputSdk",
     "DefinitionInputSdk2",
+    "DefinitionInputSubagents",
     "DefinitionInputToolSettings",
     "DefinitionInputToolSettingsAskPerson",
     "DefinitionInputToolSettingsBash",
@@ -275,6 +276,7 @@ __all__ = [
     "DefinitionInputToolSettingsEmailRead",
     "DefinitionInputToolSettingsEmailSearch",
     "DefinitionInputToolSettingsEmailSend",
+    "DefinitionInputToolSettingsEmbedded",
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
@@ -299,6 +301,7 @@ __all__ = [
     "DefinitionPlace2",
     "DefinitionSdk",
     "DefinitionSdk2",
+    "DefinitionSubagents",
     "DefinitionToolSettings",
     "DefinitionToolSettingsAskPerson",
     "DefinitionToolSettingsBash",
@@ -311,6 +314,7 @@ __all__ = [
     "DefinitionToolSettingsEmailRead",
     "DefinitionToolSettingsEmailSearch",
     "DefinitionToolSettingsEmailSend",
+    "DefinitionToolSettingsEmbedded",
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
@@ -391,6 +395,8 @@ __all__ = [
     "FeaturesRuns",
     "FeaturesSdkRuns",
     "FeaturesSlack",
+    "FeaturesSubagents",
+    "FeaturesSubagentsDefault",
     "FeaturesTimeline",
     "FeaturesToolKeys",
     "FeaturesTriggers",
@@ -1149,6 +1155,7 @@ __all__ = [
     "PutToolSettingsBodyEmailRead",
     "PutToolSettingsBodyEmailSearch",
     "PutToolSettingsBodyEmailSend",
+    "PutToolSettingsBodyEmbedded",
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
@@ -1272,6 +1279,7 @@ __all__ = [
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
     "RunCreateInlineMediaProgram",
+    "RunCreateInlineSubagents",
     "RunCreateInlineToolQuotasItem",
     "RunCreateInlineToolSettingsValue",
     "RunCreateLearning",
@@ -1281,6 +1289,7 @@ __all__ = [
     "RunCreateMcpAuthValue",
     "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
+    "RunCreateSubagents",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
     "RunCreateTriggerFiring",
@@ -1884,6 +1893,7 @@ class Definition(_DefinitionRequired, total=False):
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionLearning
     checkout: Literal["pull_request", "repository", "none"]
+    subagents: DefinitionSubagents
     max_requests: int
 
 
@@ -1968,7 +1978,7 @@ class DefinitionPlace2(TypedDict):
 
 
 class _DefinitionComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
 
 
 class DefinitionComputer(_DefinitionComputerRequired, total=False):
@@ -2020,6 +2030,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     llm: DefinitionToolSettingsLlm
     desktop: DefinitionToolSettingsDesktop
     phone: DefinitionToolSettingsPhone
+    embedded: DefinitionToolSettingsEmbedded
     jev: DefinitionToolSettingsJev
     parallel: DefinitionToolSettingsParallel
     openrouter: DefinitionToolSettingsOpenrouter
@@ -2120,6 +2131,10 @@ class DefinitionToolSettingsPhone(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 
+class DefinitionToolSettingsEmbedded(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
 class DefinitionToolSettingsJev(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
@@ -2148,6 +2163,12 @@ class DefinitionLearning(TypedDict, total=False):
     repick: bool
     repick_max_chars: int
     answer_step_down: bool
+
+
+class DefinitionSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class Source(TypedDict):
@@ -2424,6 +2445,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionInputLearning
     checkout: Literal["pull_request", "repository", "none"]
+    subagents: DefinitionInputSubagents
     max_requests: int
 
 
@@ -2505,7 +2527,7 @@ class DefinitionInputPlace2(TypedDict):
 
 
 class _DefinitionInputComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
 
 
 class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
@@ -2557,6 +2579,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     llm: DefinitionInputToolSettingsLlm
     desktop: DefinitionInputToolSettingsDesktop
     phone: DefinitionInputToolSettingsPhone
+    embedded: DefinitionInputToolSettingsEmbedded
     jev: DefinitionInputToolSettingsJev
     parallel: DefinitionInputToolSettingsParallel
     openrouter: DefinitionInputToolSettingsOpenrouter
@@ -2657,6 +2680,10 @@ class DefinitionInputToolSettingsPhone(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 
+class DefinitionInputToolSettingsEmbedded(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
 class DefinitionInputToolSettingsJev(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
@@ -2685,6 +2712,12 @@ class DefinitionInputLearning(TypedDict, total=False):
     repick: bool
     repick_max_chars: int
     answer_step_down: bool
+
+
+class DefinitionInputSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -4016,7 +4049,7 @@ class CostPlan(TypedDict):
 
 
 class _RunSummaryComputerRequired(TypedDict):
-    kind: Literal["sandbox", "desktop", "phone", "browser"]
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
     provider: str
     state: Literal["starting", "ready", "taken_over", "released", "ended", "failed"]
 
@@ -7570,7 +7603,7 @@ class ListComputersResponsePairedItem(TypedDict):
     id: str
     name: str
     kind: str
-    serves: list[Literal["none", "sandbox", "desktop", "phone", "browser"]]
+    serves: list[Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]]
     unserved: str | None
     runs_refused: str | None
     os: str
@@ -7607,7 +7640,7 @@ class ListComputersResponsePairedItemFeaturesValue(TypedDict):
 
 
 class _ListComputersResponseKindsItemRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
     offered: bool
     groups: list[str]
     tools: list[str]
@@ -8073,7 +8106,7 @@ class RunPlace2(TypedDict):
 
 
 class _RunComputerRequired(TypedDict):
-    kind: Literal["sandbox", "desktop", "phone", "browser"]
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
     provider: str
     state: Literal["starting", "ready", "taken_over", "released", "ended", "failed"]
 
@@ -10125,6 +10158,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
+    subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10179,6 +10213,12 @@ class RunCreateInlineLimits(_RunCreateInlineLimitsRequired, total=False):
 class RunCreateInlineLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class RunCreateInlineSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -10800,6 +10840,7 @@ class RunCreate(_RunCreateRequired, total=False):
     media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
+    subagents: RunCreateSubagents
     github: Literal["operator"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10849,6 +10890,12 @@ class RunCreateLimits(_RunCreateLimitsRequired, total=False):
 class RunCreateLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class RunCreateSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -11535,6 +11582,7 @@ class Features(_FeaturesRequired, total=False):
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
+    subagents: FeaturesSubagents
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -11627,6 +11675,20 @@ class FeaturesArchive(TypedDict):
     routes: list[str]
 
 
+class FeaturesSubagents(TypedDict):
+    default: FeaturesSubagentsDefault
+    max_depth: int
+    max_threads: int
+    panes: list[str]
+    harnesses: list[str]
+
+
+class FeaturesSubagentsDefault(TypedDict):
+    enabled: bool
+    max_depth: int
+    max_threads: int
+
+
 class FeaturesBrowserLive(TypedDict):
     read_only: bool
     take_over: bool
@@ -11634,7 +11696,7 @@ class FeaturesBrowserLive(TypedDict):
 
 
 class FeaturesComputers(TypedDict):
-    kinds: list[Literal["none", "sandbox", "desktop", "phone", "browser"]]
+    kinds: list[Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]]
 
 
 class FeaturesToolKeys(TypedDict):
@@ -11679,6 +11741,7 @@ class FeaturesWorkspaces(TypedDict):
     enforced: bool
     required_for_tokens: bool
     echoed: bool
+    accounts: bool
     routes: list[str]
 
 
@@ -13099,6 +13162,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     llm: PutToolSettingsBodyLlm
     desktop: PutToolSettingsBodyDesktop
     phone: PutToolSettingsBodyPhone
+    embedded: PutToolSettingsBodyEmbedded
     jev: PutToolSettingsBodyJev
     parallel: PutToolSettingsBodyParallel
     openrouter: PutToolSettingsBodyOpenrouter
@@ -13188,6 +13252,10 @@ class PutToolSettingsBodyDesktop(TypedDict, total=False):
 
 
 class PutToolSettingsBodyPhone(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
+class PutToolSettingsBodyEmbedded(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 

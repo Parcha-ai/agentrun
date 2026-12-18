@@ -531,13 +531,14 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
 /** The kind of the claim's computer `setting` when every tool it serves the run is set to deny (tool-gate.ts
  *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
  *  the run's gate reads them. `shell`: where
- *  the run's shell would be with it. A store with no settings, or settings that do not read, deny nothing. */
+ *  the run's shell would be with it. An embedded device requires a readable grant before acquisition. */
 async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
-  if (setting.kind === "none" || !store.settings || !launch.revisionId) return undefined;
+  const unavailable = setting.kind === "embedded" ? setting.kind : undefined;
+  if (setting.kind === "none" || !store.settings || !launch.revisionId) return unavailable;
   const revision = await store.agents.revision(launch.revisionId);
-  if (!revision || revision.kind !== "agentic") return undefined;
+  if (!revision || revision.kind !== "agentic") return unavailable;
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
-  if (!server || server.unreadable) return undefined;
+  if (!server || server.unreadable) return unavailable;
   const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
   return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
 }

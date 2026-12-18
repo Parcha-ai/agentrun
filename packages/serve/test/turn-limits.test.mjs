@@ -171,7 +171,7 @@ test("a runner adds new settlements to the cut across claims until the journal p
   }
 });
 
-function ledgerFixture(initial, cap, rateOf) {
+function ledgerFixture(initial, cap, rateOf, limits, commands = [], toolAdmissions) {
   let row = initial;
   const settings = {
     get: async () => row,
@@ -179,8 +179,8 @@ function ledgerFixture(initial, cap, rateOf) {
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
   const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
-  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
-    cap, undefined, rateOf, readTurn);
+  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, toolAdmissions, commands: async () => commands }, { runId: "r", epoch },
+    cap, undefined, rateOf, readTurn, limits);
   return { turn, claim, read: () => row };
 }
 
@@ -474,4 +474,123 @@ test("a guard drops earlier charges even when the new journal has no matching bo
   turn.baselineSequence = 5;
   await claim(2).over().admit(job("fresh", 1000));
   assert.equal(read().charges?.old, undefined);
+});
+
+const jevStep = (id, usd) => ({ ...job(id, usd), chargedBy: "typesafe", tag: "operator_jev" });
+
+test("operator Jev keeps its admitted booking id through two reclaims and an unproved decision receives no overlap credit", async () => {
+  const { claim, turn, read } = ledgerFixture(undefined, undefined);
+  turn.guardUsd = 1;
+  const first = claim(1);
+  const paid = first.over();
+  await paid.admit(jevStep("decision", 0.1));
+  const id = read().open.decision.ledgerId;
+  assert.ok(id);
+  assert.equal(read().open.decision.by, "typesafe");
+  const next = claim(2);
+  assert.equal(await next.spentUsd(), 0.1);
+  assert.deepEqual(read().charges, { [id]: { turnId: "now", micros: 100000 } });
+  assert.equal(read().by.typesafe, 100000);
+
+  let tool;
+  const booking = next.over({ admit: async step => { tool = step.ledgerId; }, settle: async () => {} });
+  await booking.admit({ ...job("tool", 0.2), chargedBy: "parallel" });
+  await booking.settle("tool", 0.2);
+  await next.spentUsd();
+  // Two measured lines, 300000 micros total. Only the tool carries a matching journal id.
+  Object.assign(turn, { spentUsd: 0.3, ledgerCharges: { [tool]: { turnId: "now", micros: 200000 } },
+    ledgerProof: { count: 1, hash: "tool-only" } });
+  const third = claim(3);
+  const reclaimed = third.over();
+  await assert.rejects(reclaimed.admit(jevStep("over", 0.600001)), error => {
+    assert.equal(error.figures.spentUsd, 0.4);
+    assert.equal(error.figures.heldUsd, 0);
+    return true;
+  });
+  await reclaimed.admit(jevStep("fits", 0.6));
+  assert.equal(read().folded.turn, 200000);
+  assert.deepEqual(read().charges, { [id]: { turnId: "now", micros: 100000 } });
+  assert.equal(read().by.typesafe, 100000);
+  assert.equal(read().turn.settled, 300000);
+  assert.equal(read().settled, 300000);
+});
+
+for (const reclaim of [false, true]) test(`MCP replay credits the rated provider once before operator Jev admission (reclaim=${reclaim})`, async () => {
+  const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] };
+  const meters = new Map();
+  const { claim, read } = ledgerFixture(undefined, 1, p => p === "parallel" ? 2 : 1, limits, [],
+    { bookingMeters: async (_runId, ids, scope) => {
+      assert.equal(scope, "all");
+      return new Map([...meters].filter(([id]) => ids.includes(id)));
+    } });
+  const first = claim(1);
+  await first.over().admit(jevStep("prior", 0.1));
+  await first.over().settle("prior", 0.1);
+  const paid = first.over({ admit: async () => {} }, new Map([["extra", 100000], ["sponsored", 40000]]));
+  for (const id of ["extra", "sponsored"]) await paid.admit({ ...job(id, 0.05), chargedBy: "parallel" });
+  const { extra, sponsored } = read().open;
+  meters.set("extra", { quote: 50000, actual: 80000 });
+  meters.set("sponsored", { quote: 50000, actual: 40000 });
+  const next = reclaim ? claim(2) : first;
+  await assert.rejects(next.over().admit(jevStep("reserved", 0.500001)), { name: "CapRefusal" });
+  assert.deepEqual(read().by, { typesafe: 100000, parallel: 200000 });
+  assert.equal(read().charges[extra.ledgerId].micros, 160000);
+  assert.equal(read().charges[sponsored.ledgerId].micros, 40000);
+  assert.equal(read().turn.settled, 300000);
+  await next.over().admit(jevStep("fits", 0.5));
+  await next.over().settle("fits", 0.5);
+  assert.equal(await next.spentUsd(), 0.8);
+  assert.equal(await claim(3).spentUsd(), 0.8);
+  assert.deepEqual(read().by, { typesafe: 600000, parallel: 200000 });
+});
+
+test("a fold preserves provider spend and protects exactly the undrawn allowance from operator Jev", async () => {
+  const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.2 }] };
+  const commands = [];
+  const { claim, read, turn } = ledgerFixture(undefined, 0.8, undefined, limits, commands);
+  const first = claim(1);
+  let tool;
+  const paid = first.over({ admit: async step => { tool = step.ledgerId; }, settle: async () => {} });
+  await paid.admit({ ...job("tool", 0.2), chargedBy: "parallel" });
+  await paid.settle("tool", 0.2);
+  const own = first.over();
+  await own.admit(jevStep("decision", 0.1));
+  await own.settle("decision", 0.1);
+  await first.spentUsd();
+  Object.assign(turn, { spentUsd: 0.2, ledgerCharges: { [tool]: { turnId: "now", micros: 200000 } },
+    ledgerProof: { count: 1, hash: "tool" } });
+  // The entire raise is reserved for Parallel. Jev still has exactly 0.5 left.
+  commands.push({ kind: "raise", takenAt: 1, refused: null, body: { capUsd: 1,
+    limits: { time_usd: 0, other_usd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] } } });
+  const next = claim(2);
+  const after = next.over();
+  await after.admit(jevStep("fits", 0.5));
+  assert.equal(read().folded.run, 200000);
+  assert.deepEqual(read().by, { typesafe: 100000, parallel: 200000 });
+  await after.settle("fits", 0.5);
+  await next.spentUsd();
+  assert.equal(read().by.typesafe, 600000);
+  await assert.rejects(after.admit(jevStep("reserved", 0.000001)), { name: "CapRefusal" });
+  await after.admit({ ...job("owner", 0.2), chargedBy: "parallel" });
+});
+
+test("a protected receipt correction changes its provider and turn once and a replay adds neither", async () => {
+  const { claim, read } = ledgerFixture(undefined, 1, undefined, { timeUsd: 0, otherUsd: 1, allowances: [] });
+  const ledger = claim(1);
+  const paid = ledger.over({ admit: async r => ({ booked: r.id === "replay" }), settle: async () => {},
+    amend: (key, price) => price(undefined, key) });
+  const step = { ...job("paid", 0.4), chargedBy: "parallel" };
+  await paid.admit(step);
+  await paid.settle("paid", 0.4, { awaitingCharge: { key: "price", ceilingUsd: 0.4 } });
+  await ledger.spentUsd();
+  const pending = read().awaiting.price;
+  assert.equal(pending.by, "parallel");
+  assert.equal(pending.turnId, "now");
+  assert.ok(pending.ledgerId);
+  await paid.amend("price", async () => 0.15);
+  await paid.admit({ ...step, id: "replay", ref: "recorded" });
+  assert.equal(await ledger.spentUsd(), 0.15);
+  assert.equal(read().turn.settled, 150000);
+  assert.equal(read().by.parallel, 150000);
+  assert.deepEqual(read().charges, { [pending.ledgerId]: { turnId: "now", micros: 150000 } });
 });

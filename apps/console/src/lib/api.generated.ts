@@ -479,7 +479,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+      kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider?: string;
       image?: string | {
         from: string;
@@ -574,6 +574,9 @@ export interface components {
       phone?: {
         permission?: "allow" | "deny";
       };
+      embedded?: {
+        permission?: "allow" | "deny";
+      };
       jev?: {
         permission?: "allow" | "deny";
       };
@@ -639,6 +642,11 @@ export interface components {
       answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     max_requests?: number;
   };
   Effort: "low" | "medium" | "high";
@@ -747,6 +755,17 @@ export interface components {
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
+    subagents?: {
+      default: {
+        enabled: boolean;
+        max_depth: number;
+        max_threads: number;
+      };
+      max_depth: number;
+      max_threads: number;
+      panes: string[];
+      harnesses: string[];
+    };
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -755,7 +774,7 @@ export interface components {
       ask: boolean;
     };
     computers?: {
-      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
     };
     claude_login?: boolean;
     tool_keys?: {
@@ -791,6 +810,7 @@ export interface components {
       enforced: boolean;
       required_for_tokens: boolean;
       echoed: boolean;
+      accounts: boolean;
       routes: string[];
     };
     fetch_budget?: {
@@ -1207,7 +1227,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -1456,6 +1476,11 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     github?: "operator";
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -1545,6 +1570,11 @@ export interface components {
         usd: number;
       }[];
       rates?: Record<string, number>;
+    };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
     };
     github?: "operator";
     cap_pricing?: "expected";
@@ -1695,7 +1725,7 @@ export interface components {
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -6190,7 +6220,7 @@ export interface operations {
         id: string;
         name: string;
         kind: string;
-        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
         unserved: string | null;
         runs_refused: string | null;
         os: string;
@@ -6220,7 +6250,7 @@ export interface operations {
         seen_at: string | null;
       }[];
       kinds: {
-        kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+        kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
         offered: boolean;
         groups: string[];
         tools: string[];
@@ -7782,6 +7812,9 @@ export interface operations {
         permission?: "allow" | "deny";
       };
       phone?: {
+        permission?: "allow" | "deny";
+      };
+      embedded?: {
         permission?: "allow" | "deny";
       };
       jev?: {

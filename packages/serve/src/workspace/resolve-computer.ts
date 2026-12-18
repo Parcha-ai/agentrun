@@ -688,7 +688,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 
   const ports: readonly Port[] = kind === "sandbox" ? FOLDER_PORTS
     : kind === "desktop" ? [...(mounts ? FOLDER_PORTS : []), "screen", "input"]
-    : kind === "phone" ? ["phone"] : ["browser"];
+    : kind === "phone" ? ["phone"] : kind === "browser" ? ["browser"] : [];
 
   return {
     kind,
@@ -919,6 +919,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   if (!launched.client) return "it gave no computer protocol client";
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
   const client = recordedClient(sync ? syncingClient(launched.client, sync) : launched.client);
+  if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });

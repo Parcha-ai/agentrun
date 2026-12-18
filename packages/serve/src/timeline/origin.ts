@@ -92,6 +92,11 @@ export function originMatcher(): (entry: EntryLike) => MessageOrigin | undefined
  *  kind alone. */
 export const isMessageRow = (row: { id?: string; kind: string; origin?: string }): boolean =>
   (row.kind === "user_message" && !isFeedbackRow(row)) || ((row.origin === "server" || row.origin === "trigger") && !row.id?.endsWith(BESIDE_SUFFIX) && !row.id?.endsWith(NOTE_SUFFIX));
+/** The run's answer row of `rows`: the newest final answer no spawning call names (parent_tool_use_id) that `keep` keeps.
+ *  A subagent's answer, however late it came, is never the run's: one only a subagent answered has none, undefined. */
+export function rootAnswerRow<T extends { readonly kind: string; readonly parent_tool_use_id?: string | null }>(rows: readonly T[], keep: (row: T) => boolean = () => true): T | undefined {
+  return rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id && keep(row));
+}
 /** The id suffix of a grade's words' row (runner/feedback-round.ts: a FEEDBACK entry, shown as the reviewer's message,
  *  store-reads/journal.ts runTimeline): shown as a person's message is, and never a message any turn of the job's took. */
 export const FEEDBACK_SUFFIX = ":feedback";

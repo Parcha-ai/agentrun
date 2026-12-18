@@ -189,7 +189,7 @@ export type DefinitionInput = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider?: string;
     image?: string | {
       from: string;
@@ -284,6 +284,9 @@ export type DefinitionInput = {
     phone?: {
       permission?: "allow" | "deny";
     };
+    embedded?: {
+      permission?: "allow" | "deny";
+    };
     jev?: {
       permission?: "allow" | "deny";
     };
@@ -314,6 +317,11 @@ export type DefinitionInput = {
     answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   max_requests?: number;
 };
 
@@ -404,7 +412,7 @@ export type RunSummary = {
   ended_at: Timestamp | null;
   cost: Cost;
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -937,7 +945,7 @@ export type Run = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -1224,6 +1232,11 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -1341,6 +1354,11 @@ export type RunCreate = {
       usd: number;
     }>;
     rates?: Record<string, number>;
+  };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
   };
   github?: "operator";
   cap_pricing?: "expected";
@@ -1817,6 +1835,17 @@ export type Features = {
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
+  subagents?: {
+    default: {
+      enabled: boolean;
+      max_depth: number;
+      max_threads: number;
+    };
+    max_depth: number;
+    max_threads: number;
+    panes: Array<string>;
+    harnesses: Array<string>;
+  };
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1825,7 +1854,7 @@ export type Features = {
     ask: boolean;
   };
   computers?: {
-    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
   };
   claude_login?: boolean;
   tool_keys?: {
@@ -1861,6 +1890,7 @@ export type Features = {
     enforced: boolean;
     required_for_tokens: boolean;
     echoed: boolean;
+    accounts: boolean;
     routes: Array<string>;
   };
   fetch_budget?: {
@@ -5255,7 +5285,7 @@ export type ListComputersResponse = {
     id: string;
     name: string;
     kind: string;
-    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
     unserved: string | null;
     runs_refused: string | null;
     os: string;
@@ -5285,7 +5315,7 @@ export type ListComputersResponse = {
     seen_at: string | null;
   }>;
   kinds: Array<{
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     offered: boolean;
     groups: Array<string>;
     tools: Array<string>;
@@ -8246,6 +8276,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   phone?: {
+    permission?: "allow" | "deny";
+  };
+  embedded?: {
     permission?: "allow" | "deny";
   };
   jev?: {

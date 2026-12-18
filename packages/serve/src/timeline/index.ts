@@ -3,7 +3,7 @@ export { callFailed, endsTurn, foldLabel, inputPreview, labelOf, nameOf, registe
 export { renderText } from "./render-text.js";
 export { appWords, callWords, chordWords, stepWords, type ComputerCallRow, type ComputerStepRow } from "./computer.js";
 export { costLabel, endedUsage, PAGE_CHANGED_ROW, RUN_RESUMED, toolCallWords, TURN_END, usageWords } from "./timeline.js";
-export { FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, isUserEntry, MESSAGE_ORIGIN, messageOrigins, NOTE_SUFFIX, originMatcher, originOf, TRIGGER_LABELS, TRIGGER_SOURCES, type MessageOrigin, type TriggerSource } from "./origin.js";
+export { FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, isUserEntry, MESSAGE_ORIGIN, messageOrigins, NOTE_SUFFIX, originMatcher, originOf, rootAnswerRow, TRIGGER_LABELS, TRIGGER_SOURCES, type MessageOrigin, type TriggerSource } from "./origin.js";
 export { cut, scrubUrl, scrubUrls } from "./util.js";
 export { webCut, webShownOf, webWithin, type WebShown } from "./web-calls.js";
 export { legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX, requestOutcomeOf } from "./legacy-cap-refusal.js";

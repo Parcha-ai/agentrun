@@ -28,6 +28,7 @@ import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
 import { withWebResult, type WebResult } from "../web-result.js";
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
@@ -82,7 +83,7 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
 export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
-  const base = withoutSecrets(deps.env ?? {});
+  const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
   const modelRefused = launch.hold?.refused !== undefined;
@@ -176,7 +177,7 @@ function reachesPlan(env: NodeJS.ProcessEnv, needs: RunNeeds, revision: Revision
  *  from neither. The store's are one read of the rows of every name the environment does not hold (getSealedKeys), never a
  *  read a row: each is a round trip on the way to the run's first model request. */
 async function workingEnv(deps: ClaimSecretsDeps, unread: readonly string[] = []): Promise<NodeJS.ProcessEnv> {
-  const working: NodeJS.ProcessEnv = { ...withoutSecrets(deps.env ?? {}) };
+  const working = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const wanted = CANDIDATES.filter((name) => !unread.includes(name));
   // A name present with no value (`-e NAME`, an empty optional secret) is not a key: the store's saved one stands.
   const fromStore = wanted.filter((name) => !deps.env?.[name]);
