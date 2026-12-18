@@ -20,7 +20,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   ledger: RunnerLedger | "journal", log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
   const reserve = jevAllowance(store, claim, binding ? env : {}, log);
   // In the runner process the journal owns customer charges. The operator reservation still covers every send.
-  const paid = ledger === "journal" || absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
+  const charger = "typesafe";
+  const absorbed = absorbedProviders(env).has(charger);
+  const paid = ledger === "journal" || absorbed ? undefined : ledger.over(undefined);
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
@@ -42,7 +44,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     let sent = false;
     let failure: DecisionProviderError | undefined;
     try {
-      const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
+      const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: charger, tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
       if (admission && typeof admission === "object" && "ledgerId" in admission && typeof admission.ledgerId === "string") ledgerId = admission.ledgerId;
       admitted = true;
       signal.throwIfAborted();
@@ -90,6 +92,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       used = true;
       if (!raw || !await authorized(rankTag ? tool : "decision") || !OPERATOR_JEV_MODELS.includes(model)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
+      }
+      if (!rankTag && ledger === "journal" && binding?.route === "operator_gateway" && absorbed) {
+        throw refusal("Not sent: this decision runs in process, and the operator route can't record its payer there.");
       }
       const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model });
       if (rankTag) {

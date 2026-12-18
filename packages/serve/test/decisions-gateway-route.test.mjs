@@ -781,7 +781,7 @@ for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judg
 
 for (const [placement, absorbed, sends, bill, infra] of [
   ["documents", "typesafe", 0, 0, 0],
-  ["documents", "parallel, typesafe", 0, 0, 0],
+  ["documents", "parallel,typesafe", 0, 0, 0],
   ["documents", "parallel", 1, 0.01, 0],
   ["documents", "", 1, 0.01, 0],
   ["child", "typesafe", 1, 0, 0.01],
@@ -793,7 +793,8 @@ for (const [placement, absorbed, sends, bill, infra] of [
   assert.equal(gw.requests.length, sends);
   assert.equal(rows["run-1"].state, sends ? "ended" : "failed");
   if (!sends) {
-    assert.match(JSON.stringify(journal), /this decision runs in process, and the operator route can't record its payer there/);
+    assert.ok(rows["run-1"].summary.endsWith("Not sent: this decision runs in process, and the operator route can't record its payer there."));
+    assert.deepEqual(journal.entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
     assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
   }
   const { runUsageOverStore } = await import("../dist/run-usage.js");
@@ -803,7 +804,8 @@ for (const [placement, absorbed, sends, bill, infra] of [
     learning: "off", learningShown: async () => ({ name: x => x }) });
   const { cost } = await runRead("run-1", "");
   const usage = await runUsageOverStore(store, "run-1");
-  assert.deepEqual(usage.lines.map(line => [line.usd, line.billable]), sends ? [[0.01, bill > 0]] : []);
+  if (sends) assert.deepEqual(usage.lines.map(line => [line.usd, line.billable]), [[0.01, bill > 0]]);
+  else assert.deepEqual(usage.lines.map(line => [line.usd, line.requests, line.unmetered_requests]), [[0, 1, 1]]);
   assert.equal((await paidPartsOverStore(store, "run-1")).absorbed_usd, infra);
   assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill + infra, bill, bill]);
 });
