@@ -16,6 +16,21 @@ const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
 const linux = process.platform === 'linux' && existsSync('/proc/self/stat');
 const pdeathsig = linux && parentWatchHere() === 'pdeathsig';
+/** The watch a machine whose check shell is `shell` must pick, read apart from parentWatchFor and shellIsInert, by the
+ *  outcome that matters: the kernel's signal where setpriv has --pdeathsig and `shell` does not run a PS4 command
+ *  substitution under SHELLOPTS=xtrace (dash does not; a bash as sh does), the shim on every other machine. */
+function expectedWatch(shell) {
+  if (!(linux && existsSync(SETPRIV) && existsSync(shell))) return 'shim';
+  if (!execFileSync(SETPRIV, ['--help'], { encoding: 'utf8' }).includes('--pdeathsig')) return 'shim';
+  const dir = mkdtempSync(join(tmpdir(), 'parent-check-ps4-'));
+  try {
+    const pwned = join(dir, 'pwned');
+    spawnSync(shell, ['-c', ':'], { env: { PATH: '/usr/bin:/bin', SHELLOPTS: 'xtrace', PS4: `$(touch ${pwned})+ ` }, stdio: 'ignore', timeout: 5_000 });
+    return existsSync(pwned) ? 'shim' : 'pdeathsig';
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 /** A child that outlives the end of its stdin, as the pinned CLI does. */
 const STUBBORN = ['-e', 'process.stdin.resume(); process.stdin.on("end", () => {}); setInterval(() => {}, 1000);'];
 
@@ -81,9 +96,9 @@ test('the watch goes in front of the child: setpriv sets the parent-death signal
   assert.deepEqual(parentWatched(child, 'shim', { termGraceMs: 2_000 }), { command: process.execPath, args: [PARENT_WATCH_SHIM, String(process.pid), '--term-grace', '2000', '--', '/pinned/cli', '--x', 'y'] });
   assert.deepEqual(parentWatched(child, 'pdeathsig', { termGraceMs: 2_000 }), parentWatched(child, 'pdeathsig'));
   assert.ok(existsSync(PARENT_WATCH_SHIM), 'the shim ships beside it');
-  // What this machine's setpriv can do, read here apart from parentWatchHere: an older one lacks --pdeathsig.
-  const canPdeathsig = linux && existsSync(SETPRIV) && existsSync(PARENT_CHECK_SHELL) && execFileSync(SETPRIV, ['--help'], { encoding: 'utf8' }).includes('--pdeathsig');
-  assert.equal(parentWatchHere(), canPdeathsig ? 'pdeathsig' : 'shim', 'a setpriv with --pdeathsig and a shell use the kernel; any other machine, the shim');
+  // What this machine must pick, read apart from parentWatchHere (expectedWatch): an older setpriv lacks --pdeathsig, and
+  // a check shell that runs PS4 under SHELLOPTS (a bash as /bin/sh) takes the shim, which is correct there, not a failure.
+  assert.equal(parentWatchHere(), expectedWatch(PARENT_CHECK_SHELL), 'a setpriv with --pdeathsig and an inert shell use the kernel; any other machine, the shim');
 });
 
 for (const how of ['pdeathsig', 'shim']) {
@@ -190,6 +205,7 @@ test('the parent-death signal is picked only where the check shell proves inert:
   assert.equal(existsSync(pwned), true, 'a bash as sh ran the PS4 substitution');
   assert.equal(shellIsInert(sh), false, 'so the probe refuses it');
   assert.equal(parentWatchFor(sh), 'shim', 'and a machine whose check shell it is takes the shim');
+  assert.equal(expectedWatch(sh), 'shim', "the machine-level row expects the shim there too, so a bash as /bin/sh passes it");
   if (pdeathsig) assert.equal(parentWatchFor(PARENT_CHECK_SHELL), 'pdeathsig', 'the inert shell keeps the parent-death signal');
 });
 
