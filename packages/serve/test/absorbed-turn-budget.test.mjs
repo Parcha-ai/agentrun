@@ -28,15 +28,15 @@ async function protectedRun(t, capUsd, features = {}) {
   return { store, clock, claim };
 }
 
-/** The run's paid calls, as its runner books them: each a request and its answer in the paid-tools session. */
+/** The run's paid calls, as its runner books them: each a request and its answer in the paid-tools session (`ledgerId`: its booking's). */
 async function paidCalls(store, claim, calls) {
   const log = store.journal(claim);
   const paid = await log.mintId();
   const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await log.mintId(), conversationId, kind, data } });
   const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: paid } },
     await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: paid })];
-  for (const [n, { by, usd }] of calls.entries()) {
-    writes.push(await entry(paid, "runner.request", { turn: n + 1, heldUsd: usd, model: "paid:Test search", paid: true, charged_by: by, tool: "web_search", call: `c${n + 1}` }));
+  for (const [n, { by, usd, ledgerId }] of calls.entries()) {
+    writes.push(await entry(paid, "runner.request", { turn: n + 1, heldUsd: usd, model: "paid:Test search", paid: true, charged_by: by, tool: "web_search", call: `c${n + 1}`, ...(ledgerId && { ledgerId }) }));
     writes.push(await entry(paid, "runner.turn", { turn: n + 1, usd, bookedUsd: usd }));
   }
   await commitWrites(log, writes, BACKGROUND_CONTEXT);
@@ -195,7 +195,7 @@ test("the ledger's absorbed part is written with settled, never apart, and survi
   assert.equal(read().turn.absorbed, 300_000_000);
   // The server's sample bills both bookings (the absorbed one on a line it marked) and proves the ledger's prefix.
   turn = { ...reading({ spentUsd: 303 }, { spentUsd: 3 }), ledgerProof: { count: 2, hash: "both" }, ledgerCharges: {
-    [absorbed.id]: { turnId: "one", micros: 300_000_000, hostAbsorbed: true }, [billable.id]: { turnId: "one", micros: 3_000_000 } } };
+    [absorbed.id]: { turnId: "one", micros: 300_000_000, provider: "openai", hostAbsorbed: true }, [billable.id]: { turnId: "one", micros: 3_000_000, provider: "parallel" } } };
   const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
   assert.ok("refuse" in over, `$2.50 passes the $5 cap beside the billable $3: ${JSON.stringify(over)}`);
   assert.equal(over.figures.spentUsd, 3, "the cap counts the billable $3 once, never the absorbed $300");
@@ -204,7 +204,7 @@ test("the ledger's absorbed part is written with settled, never apart, and survi
   await ledger.flush(5000);
   const folded = read();
   assert.equal(folded.folded?.run, 303_000_000, `the fold credits both bookings: ${JSON.stringify(folded.folded)}`);
-  assert.equal(folded.folded?.billableRun, 3_000_000, "and keeps the cap's part apart");
+  assert.deepEqual(folded.folded?.billableBy, { parallel: [3_000_000, 3_000_000] }, "and keeps the ledger's billable bookings apart, by provider");
   assert.equal(folded.settled, 303_000_000, "the fold leaves settled whole");
   assert.equal(folded.absorbed, 300_000_000, "and its absorbed part");
   splitKept(writes);
@@ -271,4 +271,59 @@ test("a server whose absorbed set empties between samples: the cap counts every 
   assert.ok("refuse" in over, `$2.50 beside $403 passes the $405 cap: ${JSON.stringify(over)}`);
   const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 1.5 });
   assert.ok("id" in fits, `$1.50 beside $403, counted once, fits the $405 cap: ${JSON.stringify(fits)}`);
+});
+
+// The proof the runner folds is the bookings' alone: which of them the server absorbs is its set's reading, never a fact
+// of a booking. A change of the set keeps the proof; a changed or new booking does not.
+test("the bookings' proof: a change of the server's set keeps it, a changed or new booking changes it", async () => {
+  const { journalBookings } = await import("../dist/runner/runner-ledger.js");
+  const reading = (row) => ({ settings: { get: async () => row } });
+  const bookings = (absorbed, searchMicros = 3_000_000) => [
+    { entry: 1, id: "answer", turnId: "one", provider: "openai", providerMicros: 400_000_000, ...(absorbed && { hostAbsorbed: true }) },
+    { entry: 2, id: "search", turnId: "one", provider: "parallel", providerMicros: searchMicros }];
+  const { ledgerProof: first } = await journalBookings(reading(undefined), "r", bookings(true));
+  const row = { epoch: 1, settled: 403_000_000, open: {}, folded: { count: first.count, hash: first.hash, run: 403_000_000, turn: 403_000_000, turnId: "one" } };
+  const emptied = await journalBookings(reading(row), "r", bookings(false));
+  assert.equal(emptied.ledgerProof.hash, first.hash, "the set's change keeps the bookings' proof");
+  assert.equal(emptied.ledgerCharges, undefined, "every booking is in the fold: none to credit again");
+  const repriced = await journalBookings(reading(row), "r", bookings(true, 2_000_000));
+  assert.notEqual(repriced.ledgerProof.hash, first.hash, "a changed booking changes the proof");
+  assert.equal(repriced.ledgerProof.after, undefined, "and is no extension of the fold");
+  const added = await journalBookings(reading(row), "r", [...bookings(false), { entry: 3, id: "more", turnId: "one", provider: "parallel", providerMicros: 1_000_000 }]);
+  assert.notEqual(added.ledgerProof.hash, first.hash, "a new priced booking changes the proof");
+  assert.equal(added.ledgerProof.after, first.hash, "and extends the fold, across the set's change");
+  assert.deepEqual(added.ledgerCharges.map((charge) => charge.id), ["more"]);
+});
+
+// The runner folded the server's proof under a set that absorbs openai; the server's set then empties. The proof stays,
+// and the cap's credit for the folded bookings is what each read's set leaves billable: never the earlier set's credit.
+// Booked absorbed by the runner, openai's $400 answer is the cap's only once the server bills it; booked billable (the
+// runner does not absorb it), the cap counts it once under either set: never twice ($803) and never not at all.
+for (const runnerAbsorbs of [true, false]) test(`a fold the server's set changes under keeps its proof, and the cap counts each booking once under each set (runner ${runnerAbsorbs ? "absorbs" : "bills"} openai)`, async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock, claim } = await protectedRun(t, 405);
+  const { turnId } = await store.usageSnapshots.head(id);
+  await paidCalls(store, claim, [{ by: "openai", usd: 400, ledgerId: "answer" }, { by: "parallel", usd: 3, ledgerId: "search" }]);
+  const part = (micros) => ({ settled: micros, ...(runnerAbsorbs && { absorbed: 400_000_000 }) });
+  await store.settings.putIfAbsent(runnerLedgerKey(id), { epoch: claim.epoch, ...part(403_000_000), turn: { id: turnId, ...part(403_000_000) }, open: {},
+    charges: { answer: { turnId, micros: 400_000_000, ...(runnerAbsorbs && { absorbed: true }) }, search: { turnId, micros: 3_000_000 } } }, undefined, claim);
+  const ledger = runnerLedger(store, claim, 405, undefined, () => 1, () => store.runs.turnBudget(claim));
+  // The cap counts `usd`: half a dollar more than its room is refused, half a dollar less is admitted (and given back).
+  const counted = async (usd, phase) => {
+    const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 405 - usd + 0.5 });
+    assert.ok("refuse" in over, `${phase}: the cap counts less than $${usd}: ${JSON.stringify(over)}`);
+    const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 405 - usd - 0.5 });
+    assert.ok("id" in fits, `${phase}: the cap counts more than $${usd}: ${JSON.stringify(fits)}`);
+    await ledger.settleTurn(fits.id, 0, "parallel");
+  };
+  await sampled(store, clock, new Set(["openai"]));
+  const first = await store.runs.turnBudget(claim);
+  await counted(runnerAbsorbs ? 3 : 403, "under the set that absorbs openai");
+  assert.equal((await store.settings.get(runnerLedgerKey(id))).folded?.hash, first.ledgerProof.hash, "the runner folded the proof");
+  await sampled(store, clock, new Set());
+  const second = await store.runs.turnBudget(claim);
+  assert.deepEqual(second.absorbed, []);
+  assert.equal(second.billable.spentUsd, 403);
+  await counted(403, "once the set empties");
+  assert.equal(second.ledgerProof.hash, first.ledgerProof.hash, "the set's change keeps the bookings' proof");
 });

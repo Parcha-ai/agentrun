@@ -78,9 +78,11 @@ type Open = { readonly absorbed?: true; readonly unpriced?: true; readonly meter
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
 /** A charge of a step the host absorbs (`absorbed`) counts on the turn's guard, never the run's cap. */
 type Charges = Record<string, { turnId: string; micros: number; absorbed?: true; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
-/** `billableRun` and `billableTurn`: the part of `run` and `turn` the cap may credit (absent: all of it, as a row
- *  written before absorbed steps were reserved here had none). */
-type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; billableRun?: number; billableTurn?: number; turnId: string };
+/** `billableBy`: the part of `run` and `turn` this ledger booked billable (no absorbed step's), as [run, turn] by the
+ *  provider the server's booking names ("" for none). It holds no reading of the server's set: the cap's credit is what
+ *  the set of each read leaves billable (billableCredit). Absent: all of `run` and `turn`, as a row written before
+ *  absorbed steps were reserved here had none. */
+type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; billableBy?: Record<string, [number, number]>; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
   return { ...previous, [through]: (previous?.[through] ?? 0) + micros };
@@ -126,12 +128,15 @@ export async function journalBookings(store: Pick<Store, "settings">, runId: str
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const folded = row?.folded;
   const ordered = entries.toSorted((a, b) => a.entry - b.entry);
-  const hash = proofHash(ordered);
+  // The proof is the bookings' alone. Which of them this server absorbs is its reading (its set, applied to each booking's
+  // provider), never a booking fact, so a change of the set keeps the proof and the folded credit it names.
+  const proofOf = (list: readonly LedgerCharge[]) => proofHash(list.map(({ hostAbsorbed: _, ...booking }) => booking));
+  const hash = proofOf(ordered);
   const hostCount = ordered.findLastIndex(charge => charge.entry < 0) + 1;
   const hosts = folded?.hostCount ?? 0;
   const journal = (folded?.count ?? 0) - hosts;
   const prefix = folded && hosts <= hostCount && journal <= ordered.length - hostCount &&
-    (folded.count === ordered.length ? hash : proofHash([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
+    (folded.count === ordered.length ? hash : proofOf([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
   const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(hostCount && { hostCount }), ...(prefix && { after: folded.hash }) };
   const ledgerCharges = prefix ? [...ordered.slice(hosts, hostCount), ...ordered.slice(hostCount + journal)] : ordered;
   return { ledgerProof, ...(ledgerCharges.length && { ledgerCharges }) };
@@ -149,16 +154,18 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
     at = { ...at, charges: Object.fromEntries(Object.entries(at.charges).filter(([, charge]) =>
       charge.turnId === turnId || (charge.amendRate !== undefined && !charge.corrected))) };
   }
+  const same = prior?.turnId === turnId;
+  // What this ledger booked billable, by the provider the server's booking names: a row before the split is all billable.
+  const billableOf = (folded: Folded) => Object.entries(folded.billableBy ?? { "": [folded.run, folded.turn] })
+    .map(([by, [run, turn]]): [string, [number, number]] => [by, [run, same ? turn : 0]]);
   if (prior && proof?.hash === prior.hash) {
-    const same = prior.turnId === turnId;
-    return { row: at, credit: { run: prior.run, turn: same ? prior.turn : 0, billableRun: prior.billableRun ?? prior.run, billableTurn: same ? prior.billableTurn ?? prior.turn : 0 } };
+    return { row: at, credit: { run: prior.run, turn: same ? prior.turn : 0, ...billableCredit(billableOf(prior), budget.absorbed) } };
   }
   const extendsPrior = prior && proof?.after === prior.hash;
   let run = extendsPrior ? prior.run : 0;
-  let turn = extendsPrior && prior.turnId === turnId ? prior.turn : 0;
-  // The cap's credit: only a charge neither this ledger nor the server's sample absorbed is in its billable figures.
-  let billableRun = extendsPrior ? prior.billableRun ?? prior.run : 0;
-  let billableTurn = extendsPrior && prior.turnId === turnId ? prior.billableTurn ?? prior.turn : 0;
+  let turn = extendsPrior && same ? prior.turn : 0;
+  // The cap's part: this ledger's billable bookings by provider. Which of them the cap credits is the set's of each read.
+  const billableBy = new Map(extendsPrior ? billableOf(prior) : []);
   const charges = { ...at.charges };
   let pendingReceipt = false;
   for (const [id, charge] of Object.entries(charges)) {
@@ -169,22 +176,37 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
     const credit = Math.min(charge.micros, billed.micros);
     run += credit;
     if (charge.turnId === turnId) turn += credit;
-    if (!charge.absorbed && !billed.hostAbsorbed) {
-      billableRun += credit;
-      if (charge.turnId === turnId) billableTurn += credit;
+    if (!charge.absorbed) {
+      const by = billed.provider ?? "";
+      const [billableRun, billableTurn] = billableBy.get(by) ?? [0, 0];
+      billableBy.set(by, [billableRun + credit, billableTurn + (charge.turnId === turnId ? credit : 0)]);
     }
     delete charges[id];
   }
-  const credit = { run, turn, billableRun, billableTurn };
+  const credit = { run, turn, ...billableCredit([...billableBy], budget.absorbed) };
   // A concurrent sample may still carry the previous prefix. Keep the
   // checkpoint until the sampler catches up. Amendable steps must stay keyed.
   if (pendingReceipt || !proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
       Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, credit };
   // Folding credits overlap for admission only. The settled total and provider totals both stay cumulative, and so does
-  // their absorbed part: the fold keeps the cap's share of the credit beside it.
-  const folded = { count: proof.count, ...(proof.hostCount && { hostCount: proof.hostCount }), hash: proof.hash, run, turn,
-    ...(billableRun !== run && { billableRun }), ...(billableTurn !== turn && { billableTurn }), turnId };
+  // their absorbed part: the fold keeps this ledger's billable bookings by provider beside it, never a credit read
+  // under the set of the sample it folded.
+  const folded: Folded = { count: proof.count, ...(proof.hostCount && { hostCount: proof.hostCount }), hash: proof.hash, run, turn,
+    billableBy: Object.fromEntries(billableBy), turnId };
   return { row: { ...at, charges, folded }, credit };
+}
+
+/** The cap's credit for this ledger's billable bookings ([run, turn] by provider): those of a provider the server's current
+ *  set leaves billable, as its sample marks a booking (run-usage.ts usageLinesOf: a named provider in its set). */
+function billableCredit(billableBy: readonly [string, [number, number]][], absorbed: readonly string[] | undefined) {
+  const set = new Set(absorbed ?? []);
+  let billableRun = 0, billableTurn = 0;
+  for (const [by, [run, turn]] of billableBy) {
+    if (by && set.has(by)) continue;
+    billableRun += run;
+    billableTurn += turn;
+  }
+  return { billableRun, billableTurn };
 }
 
 /** One read of the provider figures committed before delivery. Redirects and
