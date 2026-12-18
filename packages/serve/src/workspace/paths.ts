@@ -78,6 +78,19 @@ export const agentHomeFolder = (dataDir: string, agentId: string): string => joi
  *  (its repository's checkout) outlives each run. */
 export const agentWorkspaceKey = (agentId: string): string => `agents/${agentDirName(agentId)}/workspace`;
 
+/** EXPERIMENTAL (pane-names.ts paneFoldersOn): the folder of agent `agentId`'s named panes as a key from a disk's root,
+ *  `wt/<agent>`, one folder in it for each name other than main (paneFolderKey). */
+export const paneFoldersKey = (agentId: string): string => `wt/${agentDirName(agentId)}`;
+
+/** EXPERIMENTAL: the folder pane `name` of agent `agentId` mounts, as a key from a disk's root: `wt/<agent>/<name>`, and
+ *  for `main` (or no name) the agent's workspace (agentWorkspaceKey), so the checkout every pane worked in before panes had
+ *  folders of their own stays main's. A name is one path segment (pane-names.ts PANE_NAME), checked here again. */
+export function paneFolderKey(agentId: string, name?: string): string {
+  if (name === undefined || name === "main") return agentWorkspaceKey(agentId);
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) throw new Error(`${JSON.stringify(name)} is not a pane name (1 to 32 lowercase letters, digits and dashes)`);
+  return `${paneFoldersKey(agentId)}/${name}`;
+}
+
 /** Agent `agentId`'s workspace on this machine: `<data>/disk/agents/<agent>/workspace`. */
 export const agentWorkspaceFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, agentWorkspaceKey(agentId));
 

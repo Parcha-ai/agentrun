@@ -15,7 +15,7 @@ export type Audience = (typeof AUDIENCES)[number];
 const CUSTOMER = [
   "applyTemplate", "archiveAgent", "archiveRun", "bindSourceTool", "callMcp", "callRunComputer", "cancelRun",
   "connectNative", "createAgent", "createFile", "createInlineRun", "createQuote", "createRun",
-  "createRunComputerViewer", "createSuggestedAgent", "createTrigger", "deleteAgent", "deleteAgentArchil",
+  "createRunComputerViewer", "createSuggestedAgent", "createTrigger", "deleteAgent", "deleteAgentArchil", "deleteAgentPane",
   "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger", "deleteWorkspaceDiskFile",
   "discardSuggestion", "disconnectNative", "discoverNative", "ensureWorkspaceDisk", "fireTrigger", "forgetSignIn", "getAgent",
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",

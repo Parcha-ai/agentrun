@@ -26,7 +26,7 @@ import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evid
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneJoinOnly, PaneLimit, PaneLive, PaneRemoving, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -1930,8 +1930,11 @@ class SqliteStore implements Store, LeaseStore {
             await d.lockKey(tx, `pane:${agentId}`);
             let live = await panesOf(tx, agentId);
             paneName = asked ?? (live.find((one) => !one.stopping) ?? live[0])?.name ?? PANE_MAIN;
+            // A name whose folder is being removed (forgetPane's mark, a row with no run): no pane mounts it until it is.
+            if (await tx.get("SELECT 1 AS one FROM agent_named_panes WHERE agent_id = ? AND name = ? AND run_id = ''", agentId, paneName)) throw new PaneRemoving(agentId, paneName);
             const same = live.find((one) => one.name === paneName);
             if (same && !same.stopping) throw new PaneLive(agentId, same.runId);
+            if (pane !== true && pane.joinOnly) throw new PaneJoinOnly(agentId, paneName);
             if (same) {
               if (same.state !== "queued") throw new PaneStopping(agentId, same.runId);
               await d.lockRow(tx, "runs", "id", same.runId, "update");
@@ -2032,6 +2035,27 @@ class SqliteStore implements Store, LeaseStore {
       launch: (runId) => readLaunch(db, runId),
       livePane: async (agentId) => (await panesOf(db, agentId)).find((one) => !one.stopping)?.runId,
       livePanes: async (agentId) => (await panesOf(db, agentId)).map(({ legacy: _, ...one }) => one),
+      paneNameOf: async (runId) => (await db.get<{ name: string }>("SELECT name FROM agent_named_panes WHERE run_id = ?", runId))?.name,
+      keptPanes: async (agentId) => {
+        type Row = { name: string; run_id: string; state: string; stopping: unknown; ended_at: number | string | null };
+        const rows = await db.all<Row>(`SELECT p.name, p.run_id, r.state, ${PANE_STOPPING} AS stopping, r.ended_at FROM agent_named_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? ORDER BY p.name`, agentId);
+        return rows.map((row) => ({ name: row.name, runId: row.run_id, state: row.state, stopping: Boolean(row.stopping), endedAt: row.ended_at === null ? null : Number(row.ended_at) }));
+      },
+      // Under the agent's pane lock, as create's take of a name is: a start of the name either made its pane before this
+      // read (kept, `live`) or is refused after the mark (PaneRemoving) until releasePane. The mark is the name's row with
+      // no run (''), which every read that joins runs passes by.
+      forgetPane: (agentId, name, expect) => db.transaction(async (tx) => {
+        await d.lockKey(tx, `pane:${agentId}`);
+        const row = await tx.get<{ run_id: string; state: string | null }>("SELECT p.run_id, r.state FROM agent_named_panes p LEFT JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND p.name = ?", agentId, name);
+        if (row && row.state !== null && !isFinalRunState(row.state)) return "live" as const;
+        if (expect !== undefined && (row?.run_id ?? null) !== expect) return "live" as const;
+        await tx.run("DELETE FROM agent_named_panes WHERE agent_id = ? AND name = ?", agentId, name);
+        await tx.run("INSERT INTO agent_named_panes (agent_id, name, run_id) VALUES (?, ?, '')", agentId, name);
+        return "taken" as const;
+      }),
+      releasePane: async (agentId, name) => void (await db.transaction((tx) => tx.run("DELETE FROM agent_named_panes WHERE agent_id = ? AND name = ? AND run_id = ''", agentId, name))),
+      restorePane: async (agentId, name, runId) => void (await db.transaction((tx) => tx.run("UPDATE agent_named_panes SET run_id = ? WHERE agent_id = ? AND name = ? AND run_id = ''", runId, agentId, name))),
+      removingPanes: async (agentId) => (await db.all<{ name: string }>("SELECT name FROM agent_named_panes WHERE agent_id = ? AND run_id = '' ORDER BY name", agentId)).map((row) => row.name),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds, liveUsage) => {

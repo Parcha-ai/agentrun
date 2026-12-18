@@ -80,8 +80,8 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 269);
-  assert.equal(digest(JSON.stringify(routes)), "c6371a020b258a486b57fca7929206ba5a667fde05acfd8f3535a83671b357cc");
+  assert.equal(routes.length, 270);
+  assert.equal(digest(JSON.stringify(routes)), "6aec3164138e07748c1b179cbf3f59f94575b1cc7b3a923a0755abe6723eba7e");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {

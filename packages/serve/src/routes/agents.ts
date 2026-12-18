@@ -18,7 +18,7 @@ import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
 import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 import { paneMaxOf } from "../pane-names.js";
-import { agentWorkspaceKey } from "../workspace/paths.js";
+import { agentWorkspaceKey, paneFolderKey } from "../workspace/paths.js";
 
 interface AgentReadDeps {
   readonly store: AgentsStore & {
@@ -129,15 +129,15 @@ export function agentReadRoutes({
     const env = getEnv();
     const max = paneMaxOf(env);
     const panes = await Promise.all((await store.runs.livePanes(id)).map(async (one) => {
-      const cli = ((await store.runs.launch(one.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+      const body = (await store.runs.launch(one.runId).catch(() => undefined))?.body as { pane?: unknown; pane_folders?: unknown } | undefined;
       return {
         name: one.name,
         run_id: one.runId,
-        cli: typeof cli === "string" ? cli : null,
+        cli: typeof body?.pane === "string" ? body.pane : null,
         state: one.state,
         stopping: one.stopping,
-        // Every pane of the agent mounts the agent's one workspace folder until panes get their own (NAMED_PANE_FOLDERS).
-        folder: agentWorkspaceKey(id),
+        // Its name's folder where its start gave each name one (pane-names.ts paneFoldersOn), else the agent's one folder.
+        folder: body?.pane_folders === true ? paneFolderKey(id, one.name) : agentWorkspaceKey(id),
       };
     }));
     return send(res, 200, { panes, max_panes: Number.isFinite(max) ? max : null });
