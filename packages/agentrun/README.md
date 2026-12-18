@@ -213,8 +213,9 @@ as one list.
 `agentrun codex`, `pi`, `claude` and `agy` (EXPERIMENTAL) put your own terminal on a pane, a run of the agent bound to
 the checkout's GitHub repo that is a live session of that CLI. Each joins the agent's newest live pane, or starts one.
 `--pane NAME` starts or joins the agent's pane of that name instead (1 to 32 lowercase letters, digits and dashes), and
-the line printed when you leave attaches again by that name. On a server that runs named panes, each name is a pane of
-its own beside the others. On a server that holds an agent to one live pane, the CLI refuses every name but `main`.
+the line printed when you leave attaches again by that name and the agent's id, so it reaches the same pane from any
+folder. On a server that runs named panes, each name is a pane of its own beside the others. On a server that holds an
+agent to one live pane, the CLI refuses every name but `main` and leaves no agent bound to the checkout.
 `agentrun panes ls` lists the agent's panes (name, run, CLI, state, folder), and `agentrun panes rm NAME` removes an
 ended pane and its folder. The server refuses that while the pane is live, for `main`, and for a name it doesn't have.
 Both commands take `--agent AGENT_ID` to name another agent.

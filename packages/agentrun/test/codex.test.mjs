@@ -928,6 +928,29 @@ test("agentrun codex: --max-cost-usd on a run already started (--run, or the liv
   assert.match(joined.err, /agentrun codex: joining run run-7, the agent's live session, [^\n]*\nagentrun codex: --max-cost-usd 5 is not applied: run run-7 was started with no cap and keeps none\.\n/);
 });
 
+test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names the agent the checkout resolved, so run from another checkout it reaches the same agent and pane", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-named-agent");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const elsewhere = checkout(join(dir, "elsewhere"), "https://github.com/acme/other", base0);
+  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const { codex, env } = codexIn(dir, base0);
+  const first = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  const out = await cli(env, ["codex", "--pane", "feat-x", "--base-url", first.base, "--codex", codex], { cwd });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(first.seen.runs.map((run) => run.agent), ["widget"]);
+  const line = /To attach again: agentrun (codex --agent widget --pane feat-x)\n/.exec(out.err);
+  assert.ok(line, out.err);
+
+  // From a checkout of another repo, which has no agent of its own: the same agent's pane, joined; no agent made or read.
+  const back = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 }, existing: true });
+  const again = await cli(env, [...line[1].split(" "), "--base-url", back.base, "--codex", codex], { cwd: elsewhere });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(back.seen.requests, ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
+  assert.deepEqual(back.seen.agents, []);
+  assert.deepEqual(back.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"]]);
+  assert.match(again.err, /agentrun codex: joining run run-7, the agent's live pane feat-x/);
+});
+
 test("agentrun codex --pane NAME: the start names the pane, joined or made, and the exit line attaches again by it; without --pane, the start and the line are as before", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-named");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
@@ -939,7 +962,7 @@ test("agentrun codex --pane NAME: the start names the pane, joined or made, and 
   assert.deepEqual(named.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
   assert.equal(named.seen.runs[0].body.pane_name, "feat-x");
   assert.match(out.err, /agentrun codex: run run-7, pane feat-x\n/);
-  assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --pane feat-x\n {2}To end it: agentrun runs stop run-7\n/);
+  assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --agent widget --pane feat-x\n {2}To end it: agentrun runs stop run-7\n/);
 
   const joined = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 }, existing: true });
   const again = await cli(env, ["codex", "--pane", "feat-x", "--agent", "widget", "--base-url", joined.base, "--codex", codex], { cwd });
@@ -958,7 +981,7 @@ test("agentrun codex --pane NAME: the start names the pane, joined or made, and 
   const capped = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
   const first = await cli(env, ["codex", "--pane", "feat-x", "--max-cost-usd", "3", "--base-url", capped.base, "--codex", codex], { cwd });
   assert.equal(first.code, 0, first.err);
-  const line = /To attach again: agentrun (codex --pane feat-x --max-cost-usd 3)\n/.exec(first.err);
+  const line = /To attach again: agentrun (codex --agent widget --pane feat-x --max-cost-usd 3)\n/.exec(first.err);
   assert.ok(line, first.err);
   const after = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
   const rerun = await cli(env, [...line[1].split(" "), "--base-url", after.base, "--codex", codex], { cwd });

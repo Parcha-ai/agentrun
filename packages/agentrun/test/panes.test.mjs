@@ -75,6 +75,57 @@ test("--pane on a server with named panes off: a name other than main is refused
   assert.deepEqual(one.seen.runs.map((run) => run.body.pane_name), ["main"]);
 });
 
+test("--pane NAME on a server with named panes off, in a checkout with no agent bound: refused before an agent is made, so none is left bound for the next command", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("panes-off-unbound");
+  delete env.AGENTRUN_CLAUDE_AGENT;
+  delete env.AGENTRUN_PI_AGENT;
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+  const OFF = /: --pane feat-x: named panes are off on this server: it holds an agent to one live pane \(max_panes 1\)\. Start without --pane \(or with --pane main\) for the agent's one pane\.\n/;
+  for (const [choose, say, fallback] of [[claudePane, "agentrun claude", "claude"], [piPane, "agentrun pi", "pi"]]) {
+    // The server's setting read from an agent it has (the CLI's default agent), before any is made.
+    const off = await projectServer(t, TOKEN, { agents: [{ agent_id: fallback, definition: { id: fallback } }], panes: { panes: [], max_panes: 1 } });
+    const refused = await paneOf(choose, TOKEN, off.base, ["--pane", "feat-x"], env, git);
+    assert.equal(refused.code, 1, refused.said);
+    assert.match(refused.said, new RegExp(`${say}${OFF.source}`));
+    assert.deepEqual(off.seen.requests, ["GET /v2/agents?limit=100", `GET /v2/agents/${fallback}/panes`]);
+    assert.deepEqual(off.seen.agents, [], "no agent made");
+    assert.deepEqual(off.seen.runs, [], "nothing started");
+    // Nothing bound: the next command in the checkout finds no agent of the repo's, and makes it then.
+    const next = await paneOf(choose, TOKEN, off.base, [], env, git);
+    assert.equal(next.code, 0, next.said);
+    assert.match(next.said, new RegExp(`${say}: made agent widget for acme/widget\n`));
+  }
+
+  // Any agent listed serves when the default is not there.
+  const other = await projectServer(t, TOKEN, { agents: [{ agent_id: "gadget", definition: { id: "gadget" } }], panes: { panes: [], max_panes: 1 } });
+  assert.equal((await paneOf(piPane, TOKEN, other.base, ["--pane", "feat-x"], env, git)).code, 1);
+  assert.deepEqual(other.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/gadget/panes"]);
+
+  // An older server (no panes route) with no agent at all: its 404 for the new agent's id says so, nothing made.
+  const older = await projectServer(t, TOKEN);
+  const old = await paneOf(piPane, TOKEN, older.base, ["--pane", "feat-x"], env, git);
+  assert.equal(old.code, 1);
+  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\./);
+  assert.deepEqual(older.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes"]);
+  assert.deepEqual(older.seen.agents, []);
+
+  // A server with no agent to read the setting from: the agent is made, checked, and archived on the refusal.
+  const empty = await projectServer(t, TOKEN, { panes: { panes: [], max_panes: 1 } });
+  const bare = await paneOf(piPane, TOKEN, empty.base, ["--pane", "feat-x"], env, git);
+  assert.equal(bare.code, 1);
+  assert.match(bare.said, new RegExp(`agentrun pi${OFF.source}`));
+  assert.deepEqual(empty.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes", "POST /v2/agents", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/archive"]);
+  assert.deepEqual(empty.seen.archived, ["widget"]);
+  assert.deepEqual(empty.seen.runs, []);
+
+  // Named panes on: the agent made after the read, then the pane started.
+  const on = await projectServer(t, TOKEN, { agents: [{ agent_id: "pi", definition: { id: "pi" } }], panes: ON });
+  const made = await paneOf(piPane, TOKEN, on.base, ["--pane", "feat-x"], env, git);
+  assert.equal(made.code, 0, made.said);
+  assert.deepEqual(on.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/pi/panes", "POST /v2/agents", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
+  assert.equal(made.pane.agent, "widget");
+});
+
 test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
   const { env } = scratch("panes-flags");
   for (const [argv, said] of [

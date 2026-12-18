@@ -35,7 +35,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default pi agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_PI_AGENT || DEFAULT_AGENT;
-  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback }) : fallback);
+  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback, pane: values.pane }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
   const body = { input: { content: values.task ?? paneTitle("pi", env) }, pane: "pi", ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
@@ -46,7 +46,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   const named = values.pane !== undefined ? `, pane ${values.pane}` : "";
   io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi${named}\n` : `agentrun pi: run ${runId}${named}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say: "agentrun pi", runId, cap }) : undefined;
-  return { runId, open: resume ?? (existing ? undefined : "new"), ...(capLine ? { capLine } : {}) };
+  return { runId, agent, open: resume ?? (existing ? undefined : "new"), ...(capLine ? { capLine } : {}) };
 }
 
 export const PI = {
@@ -82,7 +82,7 @@ export const PI = {
     const tui = this.loadTui();
     tui.catch(() => undefined);
     const target = cli.targetOf(values, env);
-    const { runId, open, capLine } = await piPane({ values, args, env, io, cli, target });
+    const { runId, agent, open, capLine } = await piPane({ values, args, env, io, cli, target });
     const path = attachPath(target, runId, "pi");
     const up = { cli, target, io, runId, path, name: "pi", label: "pi session" };
     await paneUp(up);
@@ -123,7 +123,7 @@ export const PI = {
       return leaveWith(io, 0);
     }
     if (result.failed) io.stderr.write(`agentrun pi: ${result.failed.message}\n`);
-    io.stderr.write(`agentrun pi: run ${runId}'s session goes on. To attach again: ${againCommand("agentrun pi", values, runId)}\n  To end it: agentrun runs stop ${runId}\n`);
+    io.stderr.write(`agentrun pi: run ${runId}'s session goes on. To attach again: ${againCommand("agentrun pi", values, runId, agent)}\n  To end it: agentrun runs stop ${runId}\n`);
     return leaveWith(io, result.failed ? 1 : 0);
   },
 };

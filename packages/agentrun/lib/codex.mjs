@@ -393,11 +393,13 @@ export const CODEX = {
     let runId = values.run;
     // Attached again (--run) or joined (the agent's pane live): coming back, to the conversation left.
     let joined = runId !== undefined;
+    // The agent the start resolved, which the exit line names so it reaches the same pane from any folder.
+    let agent;
     if (runId === undefined) {
       // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent.
       const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
-      const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
+      agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
       if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
@@ -481,7 +483,7 @@ export const CODEX = {
     const thread = tap.thread();
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
-    const back = againCommand("agentrun codex", values, runId);
+    const back = againCommand("agentrun codex", values, runId, agent);
     const again = thread ? `To reopen this conversation: ${back} resume ${thread}\n  A new one: ${back} --new` : `To attach again: ${back}`;
     io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;

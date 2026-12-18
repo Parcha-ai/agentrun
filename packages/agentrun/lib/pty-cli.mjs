@@ -48,14 +48,14 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the command's default agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[spec.agentEnv] || spec.defaultAgent;
-  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback }) : fallback);
+  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback, pane: values.pane }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
   const body = { input: { content: values.task ?? paneTitle(spec.label, env) }, pane: spec.pane, ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, say, agent, body });
   const named = values.pane !== undefined ? `, pane ${values.pane}` : "";
   io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}${named}\n` : `${say}: run ${runId}${named}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
-  return { runId, hello: ptyHello(values, args, existing), ...(capLine ? { capLine } : {}) };
+  return { runId, agent, hello: ptyHello(values, args, existing), ...(capLine ? { capLine } : {}) };
 }
 
 /** A command for a terminal-UI pane. `spec`: `name` (the command's word), `pane` (the CLI as the server names it),
@@ -98,7 +98,7 @@ export function ptyCommand(spec) {
       if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
       if (!io.stdin?.isTTY || !io.stdout?.isTTY) throw cli.fail(REFUSED, `${say} shows ${label}'s terminal: run it in a terminal.`);
       const target = cli.targetOf(values, env);
-      const { runId, hello, capLine } = await ptyPane(spec, { values, args, env, io, cli, target });
+      const { runId, agent, hello, capLine } = await ptyPane(spec, { values, args, env, io, cli, target });
       const path = attachPath(target, runId, pane);
       const up = { cli, target, io, runId, path, name, label: `${label} session` };
       await paneUp(up);
@@ -131,7 +131,7 @@ export function ptyCommand(spec) {
       }
       if (result.failed) io.stderr.write(`${say}: ${result.failed.message}\n`);
       if (result.exited) io.stderr.write(`${say}: ${label} ended in this terminal; the pane goes on.\n`);
-      io.stderr.write(`${say}: run ${runId}'s session goes on. To attach again: ${againCommand(say, values, runId)}\n  To end it: agentrun runs stop ${runId}\n`);
+      io.stderr.write(`${say}: run ${runId}'s session goes on. To attach again: ${againCommand(say, values, runId, agent)}\n  To end it: agentrun runs stop ${runId}\n`);
       return leaveWith(io, result.failed ? 1 : 0);
     },
   };

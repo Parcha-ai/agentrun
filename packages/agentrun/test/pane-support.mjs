@@ -7,14 +7,15 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { runLocal } from "../lib/cli.mjs";
 
-/** A server on `token` with `agents` (one page), their creation, a pane's start (answered `existing: true` when
- *  `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message, ...more of the error }) the
- *  refusal every other start gets), and, when `run` is given, a run's read: `run.cap` its cap (null for
- *  none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. With `panes`, an
- *  agent's panes read (GET /agents/{id}/panes) answers that body; without it, a bare 404 as a server with no such route.
- *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
+/** A server on `token` with `agents` (one page), their creation and archive (taken off the list), a pane's start
+ *  (answered `existing: true` when `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message,
+ *  ...more of the error }) the refusal every other start gets), and, when `run` is given, a run's read: `run.cap` its cap
+ *  (null for none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. With
+ *  `panes`, a listed agent's panes read (GET /agents/{id}/panes) answers that body, and an agent not listed the server's
+ *  JSON 404; without it, a bare 404 as a server with no such route. `seen.requests` in order; the bodies of `seen.agents`
+ *  and `seen.runs`; the ids of `seen.archived`. */
 export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run, panes } = {}) {
-  const seen = { requests: [], agents: [], runs: [] };
+  const seen = { requests: [], agents: [], runs: [], archived: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -35,7 +36,18 @@ export async function projectServer(t, token, { agents = [], existing = false, m
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id });
     }
-    if (req.method === "GET" && panes && /^\/v2\/agents\/[^/]+\/panes$/.test(req.url)) return json(200, panes);
+    const panesOf = /^\/v2\/agents\/([^/]+)\/panes$/.exec(req.url);
+    if (req.method === "GET" && panes && panesOf) {
+      const id = decodeURIComponent(panesOf[1]);
+      return listed.some((agent) => agent.agent_id === id) ? json(200, panes) : json(404, { error: { code: "not_found", message: `no agent ${id}` } });
+    }
+    const archive = /^\/v2\/agents\/([^/]+)\/archive$/.exec(req.url);
+    if (req.method === "POST" && archive) {
+      const id = decodeURIComponent(archive[1]);
+      seen.archived.push(id);
+      listed.splice(listed.findIndex((agent) => agent.agent_id === id) >>> 0, 1);
+      return json(200, { agent_id: id, archived: true });
+    }
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(req.url);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });

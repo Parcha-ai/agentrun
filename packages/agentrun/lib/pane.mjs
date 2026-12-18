@@ -145,8 +145,14 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
- *  again, which may now hold the repo's agent, before the next is tried. */
-export async function repoAgent({ cli, target, io, repo, name, harness, fallback }) {
+ *  again, which may now hold the repo's agent, before the next is tried. `pane`, the pane the start asks for (--pane):
+ *  a name other than main is checked against the server before an agent is made (namedPaneCheck), so a start the server
+ *  refuses leaves no agent bound to the repo. The panes route reads an agent that is there: the CLI's default agent, else
+ *  any listed. A server with none listed has none to read, and its answer for the new agent's id (a 404 of its own) says
+ *  nothing of its panes: the agent is made and checked, and archived when the check refuses, so it binds nothing. */
+export async function repoAgent({ cli, target, io, repo, name, harness, fallback, pane }) {
+  const say = `agentrun ${name}`;
+  let checked = false;
   for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
     const agents = await agentsOf(cli, target, io);
     const [bound, ...others] = boundTo(agents, repo);
@@ -156,6 +162,10 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
+    if (!checked) {
+      const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && ID.test(agent.agent_id))?.agent_id;
+      checked = await namedPaneCheck({ cli, target, io, say, agent: listed ?? id, name: pane });
+    }
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
     const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
     const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
@@ -166,6 +176,16 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
     io.stderr.write(`agentrun ${name}: made agent ${id} for ${repo}\n`);
+    if (!checked) {
+      try {
+        await namedPaneCheck({ cli, target, io, say, agent: id, name: pane });
+      } catch (error) {
+        // Refused: the agent just made is archived, so no later command in this checkout picks it.
+        const archived = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(id)}/archive`).catch(() => ({ refused: {} }));
+        if (archived.refused) io.stderr.write(`agentrun ${name}: agent ${id} was made for ${repo} and could not be archived; agentrun agents archive ${shellWord(id)} archives it.\n`);
+        throw error;
+      }
+    }
     return id;
   }
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
@@ -192,13 +212,17 @@ export const paneFlagRefusal = (say, values) =>
 /** What a start's body adds for --pane: the pane's name, which the server joins or makes. */
 export const paneNamed = (values) => (values.pane !== undefined ? { pane_name: values.pane } : {});
 
+/** `word` as a shell reads it back: as it is when it holds nothing a shell acts on, else in single quotes. */
+const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
 /** The command a pane command's exit line gives to attach again: by the pane's name when it was given one (--pane, with
- *  the --agent and --max-cost-usd given, so a pane started again by it once this one ended has the same cap), else by
- *  its run (whose cap is its own). */
-export const againCommand = (say, values, runId) => {
+ *  `agent`, the agent the start resolved (--agent, the checkout's, or the default), so the command reaches the same pane
+ *  from any folder, and the --max-cost-usd given, so a pane started again by it once this one ended has the same cap),
+ *  else by its run (whose cap is its own). */
+export const againCommand = (say, values, runId, agent = values.agent) => {
   if (values.pane === undefined) return `${say} --run ${runId}`;
   const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
-  return `${say}${values.agent !== undefined ? ` --agent ${values.agent}` : ""} --pane ${values.pane}${cap}`;
+  return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}`;
 };
 
 /** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
@@ -218,12 +242,14 @@ export async function panesOf({ cli, target, io, agent }) {
 
 /** Before a start of the pane named `name` of `agent`: a name other than main is refused when the server has named panes
  *  off, said by `say`. Off: it lists no panes (an older server), or holds an agent to one live pane (`max_panes` 1), where
- *  every pane mounts the agent's one folder. Any other refusal of the read is left to the start, which says its own. */
+ *  every pane mounts the agent's one folder. Any other refusal of the read is left to the start, which says its own.
+ *  True when that is settled (no name to check, or the read allows it); false when the read was refused otherwise. */
 async function namedPaneCheck({ cli, target, io, say, agent, name }) {
-  if (name === undefined || name === PANE_MAIN) return;
+  if (name === undefined || name === PANE_MAIN) return true;
   const read = await panesOf({ cli, target, io, agent });
   const off = read.unsupported ? "this server lists no panes, so it has no named panes" : read.max === 1 ? "named panes are off on this server: it holds an agent to one live pane (max_panes 1)" : undefined;
   if (off) throw cli.fail(1, `${say}: --pane ${name}: ${off}. Start without --pane (or with --pane main) for the agent's one pane.`);
+  return !read.refused;
 }
 
 /** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
