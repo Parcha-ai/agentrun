@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, includeOperatorDecisions, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { billAtBound, billedEntries, computeCovered, includeOperatorDecisions, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -983,14 +983,15 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const fullGap = checkBound && split ? unpricedPaidCalls(full).size > 0 : rawGap;
   const pricedFull = checkBound && split ? await priced(full, fullGap) : undefined;
   const job = pricedFull ? jobEntriesOf(records, pricedFull) : paid;
-  const booked = checkBound ? book(job, split) : undefined;
+  const covered = !pricedFull || computeCovered(pricedFull, rows);
+  const booked = checkBound ? book(job, split && covered) : undefined;
   const whole = pricedFull ? book(pricedFull) : booked;
   // The host settles a whole claim, including learning. Only the full journal can
   // match that total. Without a booking we cannot assign the excess to either part.
   const before = whole && { usd: whole.total.usd, unpriced: whole.total.unpriced };
   if (whole) includeOperatorDecisions(whole, operator, attempts);
   const unassigned = split && (whole?.total.usd !== before?.usd || whole?.total.unpriced !== before?.unpriced);
-  const bill = !unassigned && booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
+  const bill = covered && !unassigned && booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;

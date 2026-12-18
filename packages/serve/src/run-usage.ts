@@ -733,6 +733,59 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
 /** A compute line's key: its provider, its resource's tag (computeTag) and its attempt. */
 const computeKey = (provider: string, tag: string, at: AttemptTag) => `${provider}\u0000${tag}\u0000${attemptKey(at)}`;
 
+/** A grouped line can include another computer's booking. Before separating
+ * learning, require coverage for each measured resource on its own computer. */
+export function computeCovered(entries: readonly EntryLike[], rows: readonly ComputerIntervalRow[]): boolean {
+  const metered = rows.filter(row => !unmetered(row.provider));
+  if (!metered.length) return true;
+  const single = new Map<string, ComputerIntervalRow | undefined>();
+  for (const row of metered) single.set(row.provider, single.has(row.provider) ? undefined : row);
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  const requests = new Map<number, { provider: string; tag: string; ref: unknown }>();
+  const seen = new Set<number>();
+  const windows = new Map<string, { from: number; to: number }[]>();
+  for (const entry of entries) {
+    if (entry.conversationId !== paid) continue;
+    const data = (entry.data ?? {}) as Record<string, unknown>;
+    const { turn, tag, charged_by, ref } = data;
+    if (typeof turn !== "number") continue;
+    if (entry.kind === RUNNER_RECORDS.request && data.tool === COMPUTE_TOOL && typeof tag === "string" && typeof charged_by === "string")
+      requests.set(turn, { provider: charged_by, tag, ref });
+    if (entry.kind !== RUNNER_RECORDS.turn || seen.has(turn)) continue;
+    seen.add(turn);
+    const request = requests.get(turn);
+    if (!request || data.givenBack || data.unsent) continue;
+    const cost = turnCostOf(data);
+    if (cost.usd === null || cost.atMost) continue;
+    // Only a booking without a ref can belong to the sole legacy interval.
+    const legacy = request.ref === undefined ? single.get(request.provider) : undefined;
+    const stretch = legacy && legacy.endedAt !== null
+      ? { computer: `compute:${legacy.provider}:${legacy.providerId}`, from: legacy.startedAt, to: legacy.endedAt }
+      : typeof request.ref === "string" ? computeStretchOf(request.ref, request.tag) : undefined;
+    if (!stretch || !stretch.computer.startsWith(`compute:${request.provider}:`)) continue;
+    const key = `${stretch.computer}\u0000${request.tag}`;
+    const spans = windows.get(key) ?? [];
+    spans.push(stretch);
+    windows.set(key, spans);
+  }
+  return metered.every(row => {
+    const end = row.endedAt;
+    if (end === null || row.bookedMs < end - row.startedAt) return false;
+    return resourcesOf(row).every(resource => {
+      if (resource.perSecond === null) return false;
+      const spans = windows.get(`compute:${row.provider}:${row.providerId}\u0000${computeTag(resource)}`);
+      if (!spans) return false;
+      let through = row.startedAt;
+      for (const span of spans.sort((a, b) => a.from - b.from)) {
+        if (span.from > through) return false;
+        through = Math.max(through, span.to);
+        if (through >= end) return true;
+      }
+      return false;
+    });
+  });
+}
+
 /** Find a measured attempt for an otherwise unmatched booking. A fresh booking stays with its journal attempt
  *  when that attempt has measured time on the computer, even if the runner's stretch clock lags behind. For a
  *  closed computer, join the booking to an earlier measured attempt only when its stretch overlaps exactly one. */

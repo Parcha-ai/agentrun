@@ -993,7 +993,8 @@ test("a retry bound priced by reports uses the same lookup price for the job and
   assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, 0.25);
 });
 
-for (const learning of [true, false]) test(`a retry bound checks the only missing tool price in the ${learning ? "learning turn" : "job"}`, async t => {
+for (const where of ["learning turn", "job", "job without learning"]) test(`a retry bound checks the only missing tool price in the ${where}`, async t => {
+  const learning = where === "learning turn";
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
   const tool = paid(1, "lookup", "tools", null);
   tool[1].data.awaitingCharge = { key: "lookup" };
@@ -1002,7 +1003,7 @@ for (const learning of [true, false]) test(`a retry bound checks the only missin
     const mismatches = [{ intended: id, observed: id, usd: 0.125 }];
     await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
     return learning ? [] : tool;
-  }, learning ? tool : []);
+  }, learning ? tool : where === "job" ? [] : null);
   assert.equal(parts.tools_usd, learning ? 0 : 0.125);
   assert.deepEqual(parts.exactBill, learning ? { usd: 1.25, billable_usd: 0.25 } : { usd: 1.375, billable_usd: 0.375 });
 });
@@ -1045,21 +1046,45 @@ for (const split of [true, false]) test(`a matching bound assigns a host-only de
   assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
 });
 
-test("a computer booked during learning belongs only to the full retry bound", async t => {
+for (const { name, workerMs, tags = [], learner = "measured", legacy, unknownMemory, free, short, expect } of [
+  { name: "learning only", expect: 0.25 },
+  { name: "covered pair", workerMs: 1_000, tags: ["vcpu", "memory"], expect: 0.375 },
+  { name: "unbooked", workerMs: 0 },
+  { name: "partial", workerMs: 999, tags: ["vcpu", "memory"] },
+  { name: "memory ends early", workerMs: 1_000, tags: ["vcpu", "memory"], short: true },
+  { name: "unknown memory", workerMs: 1_000, tags: ["vcpu"], unknownMemory: true },
+  { name: "unknown quantity with a price", workerMs: 1_000, tags: ["vcpu", "memory"], unknownMemory: true },
+  { name: "missing memory", workerMs: 1_000, tags: ["vcpu"] },
+  { name: "unmetered", workerMs: 0, free: true, expect: 0.25 },
+  { name: "booking only", tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
+  { name: "legacy worker", workerMs: 1_000, tags: ["vcpu", "memory"], legacy: true, learner: "none", expect: 0.375 },
+  { name: "worker only", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "none", expect: 0.375 },
+  { name: "worker plus learner booking", workerMs: 1_000, tags: ["vcpu", "memory"], learner: "booking only", expect: 0.375 },
+  { name: "another computer's memory", workerMs: 1_000, tags: ["vcpu"], learner: "booking only" },
+  { name: "another computer's charges", workerMs: 1_000, learner: "booking only" },
+]) test(`a computer booked during learning cannot cover another computer in the job (${name})`, async t => {
   const { T0 } = await import("./store-helpers.mjs");
-  const learning = ["vcpu", "memory"].flatMap((tag, i) =>
-    paid(i + 1, "compute", "e2b", 0.0625, { tool: "compute", tag, owed: true }));
-  const { parts } = await retryBill(t, 0.125, async (store, claim) => {
-    await store.computerIntervals.opened({ runId: claim.runId, provider: "e2b", providerId: "box", kind: "sandbox",
-      gpuType: null, gpuCount: null, cpus: 2, memoryMb: 1024, diskGb: null, startedAt: T0 });
-    await store.computerIntervals.ended("e2b", "box", T0 + 1_000);
-    await store.computerIntervals.booked("e2b", "box", 1_000);
-    return [];
+  const charge = (turn, box, tag) => paid(turn, "compute", "e2b", 0.0625, {
+    tool: "compute", tag, owed: true,
+    ...(legacy ? {} : { ref: `compute:e2b:${box}:${tag}@${T0}-${T0 + (short && turn === 2 ? 999 : 1_000)}` }),
+  });
+  const learning = learner === "none" ? [] : [...charge(3, "learner", "vcpu"), ...charge(4, "learner", "memory")];
+  const extra = tags.length * 0.0625 + (learner === "none" ? 0 : 0.125);
+  const { parts } = await retryBill(t, extra, async (store, claim) => {
+    const measure = async (providerId, ms, memoryMb, provider = "e2b") => {
+      await store.computerIntervals.opened({ runId: claim.runId, provider, providerId, kind: "sandbox",
+        gpuType: null, gpuCount: null, cpus: 2, memoryMb, diskGb: null, startedAt: T0 });
+      await store.computerIntervals.ended(provider, providerId, T0 + 1_000);
+      if (ms) await store.computerIntervals.booked(provider, providerId, ms);
+    };
+    if (workerMs !== undefined) await measure("worker", workerMs, unknownMemory ? null : 1024, free ? "docker" : "e2b");
+    if (learner === "measured") await measure("learner", 1_000, 1024);
+    return tags.flatMap((tag, i) => charge(i + 1, "worker", tag));
   }, learning);
-  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
+  assert.deepEqual(parts.exactBill, expect === undefined ? undefined : { usd: 1 + expect, billable_usd: expect });
 });
 
-for (const booked of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked})`, async t => {
+for (const booked of [true, false]) for (const split of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked}, split: ${split})`, async t => {
   const { T0 } = await import("./store-helpers.mjs");
   const { parts, usage } = await retryBill(t, booked ? 0.125 : 0, async (store, claim) => {
     await store.computerIntervals.opened({ runId: claim.runId, provider: "e2b", providerId: "box", kind: "sandbox",
@@ -1068,7 +1093,7 @@ for (const booked of [true, false]) test(`a retry bill checks measured computer 
     if (!booked) return [];
     await store.computerIntervals.booked("e2b", "box", 1_000);
     return ["vcpu", "memory"].flatMap((tag, i) => paid(i + 1, "compute", "e2b", 0.0625, { tool: "compute", tag, owed: true }));
-  });
+  }, split ? [] : null);
   assert.deepEqual(usage.lines.filter(l => l.meter === "compute_time").map(l => l.usd), booked ? [0.0625, 0.0625] : [null, null]);
   if (booked) {
     assert.equal(usage.total.usd, 1.375);
