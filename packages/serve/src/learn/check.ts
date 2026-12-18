@@ -712,19 +712,41 @@ function learnedChecked(change: Change, place: LearnedPlace, refused: (text: str
  *  past three times it is refused unread. */
 export const MARKED_CAP = 3 * CAPS.file;
 
+/** `doc` as its compiler wrote it, when its answer's re-pick loop is the host's marker (repick.ts repickMarked): a copy
+ *  with that loop's pass-1 step in place of the marker and its clone. Undefined for any other doc. */
+export function repickUnmarked(doc: unknown): unknown {
+  const copy = structuredClone(doc);
+  const marked = repickMarked(repickSiteOf(copy));
+  if (!marked) return undefined;
+  marked.loop.body = marked.step;
+  return copy;
+}
+
 /** A workflow.json's bytes on one line as its compiler wrote it, when its answer's re-pick loop is the host's marker
- *  (repick.ts repickMarked): the marker and its clone not counted, the loop's pass-1 step in their place. For a draft
- *  the host rewrote, exactly that draft's own bytes on one line. Undefined for any other text. */
+ *  (repickUnmarked). For a draft the host rewrote, exactly that draft's own bytes on one line. Undefined for any other
+ *  text. */
 function unmarkedBytes(text: string): number | undefined {
   try {
-    const doc: unknown = JSON.parse(text);
-    const marked = repickMarked(repickSiteOf(doc));
-    if (!marked) return undefined;
-    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
-    return bytes(doc) - bytes(marked.loop.body) + bytes(marked.step);
+    const own = repickUnmarked(JSON.parse(text));
+    return own === undefined ? undefined : Buffer.byteLength(JSON.stringify(own));
   } catch {
     return undefined;
   }
+}
+
+/** A held workflow.json as a revision prompt shows it (learn/compile.ts compilePrompt): when the host marked its re-pick,
+ *  the draft its compiler wrote, indented when that fits CAPS.file (as a commit writes it), so the model revises its own
+ *  part whole and the host marks the revision again on commit. Any other text as it is. */
+export function revisedText(text: string): string {
+  let own: unknown;
+  try {
+    own = repickUnmarked(JSON.parse(text));
+  } catch {
+    return text;
+  }
+  if (own === undefined) return text;
+  const indented = `${JSON.stringify(own, null, 2)}\n`;
+  return Buffer.byteLength(indented) <= CAPS.file ? indented : `${JSON.stringify(own)}\n`;
 }
 
 /** What must never be stored, in every change's name and text, whatever the checks would refuse it for first: the

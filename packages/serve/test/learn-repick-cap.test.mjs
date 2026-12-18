@@ -16,12 +16,14 @@ import { test } from "node:test";
 import * as dsl from "@parcha/agentrun-dsl";
 import { added, DRAFT_PATH, README_PATH, readme } from "./learn-format-support.mjs";
 
-const { CAPS, checkDraft, MARKED_CAP, repickSiteOf } = await import("../dist/learn/check.js");
+const { CAPS, checkDraft, MARKED_CAP, repickSiteOf, revisedText } = await import("../dist/learn/check.js");
 const { seedOf } = await import("../dist/learning.js");
 const { checkDraftOf } = await import("../dist/runner/learning-end.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
-const { compileReference, compileTurn } = await import("../dist/learn/compile.js");
+const { compilePrompt, compileReference, compileTurn } = await import("../dist/learn/compile.js");
+const { runLearningBody } = await import("../dist/learning-routes.js");
+const { secretsShown } = await import("../dist/learning.js");
 const { runLearningEnd } = await import("../dist/store-reads/learning.js");
 const repick = await import("../dist/learn/repick.js");
 const rewrite = (doc, maxChars = 150_000) => repick.repickRewrite(doc, repickSiteOf(doc), maxChars);
@@ -158,4 +160,27 @@ test("a rewrite the checks still refuse, or one the rewrite does not reach, is s
   assert.deepEqual((await read({ repick: { outcome: "rewritten" } })).compiled.repick, { outcome: "rewritten" });
   assert.equal((await read({ repick: { outcome: "made_up" } })).compiled.repick, undefined);
   assert.equal((await read({})).compiled.repick, undefined);
+  // And GET /runs/{id}/learning answers it: the body the route serves from that read.
+  const served = async (record) => runLearningBody({ id: "run-1", learning: await read(record), seed: null, settled: true }, secretsShown([]), []).compiled;
+  assert.deepEqual((await served({ repick: { outcome: "refused", rules: ["too_large"] } })).repick, { outcome: "refused", rules: ["too_large"] });
+  assert.deepEqual((await served({ repick: { outcome: "unreached" } })).repick, { outcome: "unreached" });
+  assert.equal(Object.hasOwn(await served({}), "repick"), false, "no re-pick asked: no field");
+});
+
+test("a held workflow the host marked is shown to its revision as its compiler wrote it, whole, and the revision is marked again on commit", async (t) => {
+  const draft = draftOf({ rules: NEAR });
+  const marked = `${JSON.stringify(rewrite(draft))}\n`;
+  const own = revisedText(marked);
+  assert.deepEqual(JSON.parse(own), draft, "the host's marker and clone left out");
+  assert.ok(Buffer.byteLength(own) <= CAPS.file, `as a commit writes it: ${Buffer.byteLength(own)}`);
+  const held = { workflow: "check-returns", digest: "0123456789abcdef", reason: "r" };
+  const prompt = compilePrompt({ mode: "revise", workflow: "check-returns", current: marked, held, reference: compileReference(dsl, { tools: ["web_fetch"], judges: false }), traces: [], tools: ["web_fetch"], judges: false });
+  assert.ok(prompt.includes(own.replace(/[^\S\n]+/g, " ")), "the whole draft (its runs of spaces one, as every prompt text), not cut");
+  assert.ok(!prompt.includes(JSON.stringify(rewrite(draft).root)), "not the marked text");
+  // Sent back as shown, it is committed as main holds it.
+  const again = await compiled(t, { repick: true }, JSON.parse(own));
+  assert.deepEqual(again.errors, [], JSON.stringify(again.errors));
+  assert.equal(keptJson(again), marked);
+  // Any other text is shown as it is.
+  for (const text of [`${JSON.stringify(draft)}\n`, "{not json", "{\"v\":2}"]) assert.equal(revisedText(text), text);
 });
