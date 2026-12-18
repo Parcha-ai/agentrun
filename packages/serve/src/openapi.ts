@@ -2,7 +2,7 @@ import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from ".
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
-import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
+import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
@@ -24,6 +24,8 @@ import { audienceOf, BROWSER_ONLY } from "./audience.js";
 import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, TRIGGER_SOURCES } from "./timeline/index.js";
 import { EMAIL_SCOPES, PASSWORD_MAX, SCOPED_TOOLS, SEND_CAP } from "./email/names.js";
 import { PAYLOAD_KEPT_BYTES, type TriggerAdapter } from "./trigger-adapter.js";
+import { TEMPERATURE_EVENT } from "./trigger-device.js";
+import { BOARD_EVENT } from "./trigger-board.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
@@ -1537,6 +1539,27 @@ const PAIRED_COMPUTER = closed({
   created_at: { type: "string", format: "date-time", description: "When it was paired." },
   seen_at: { type: ["string", "null"], format: "date-time", description: "When it last attached; null before its first." },
 });
+const EMBEDDED_PROVIDER = { type: "string", pattern: "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$" };
+const EMBEDDED_BACKEND = "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller.";
+const sensorHello = (os: Json, arch: Json) => closed({
+  protocol: { const: "0.3" }, version: { const: "0.3.0" }, os, arch, kind: { const: "embedded" },
+  groups: { type: "array", minItems: 1, maxItems: 1, items: { const: "events" } },
+  device: closed({ maker: { const: "Lab" }, model: { const: "Thermometer" } }),
+  features: closed({ "events.temperature_f": { const: true } }),
+});
+const EMBEDDED_HELLO = { oneOf: [
+  sensorHello({ const: "esp-idf" }, { const: "xtensa" }),
+  sensorHello({ enum: ["linux", "macos", "windows"] }, { enum: ["x64", "arm64", "arm", "ia32"] }),
+  {
+    type: "object", required: ["protocol", "version", "os", "kind", "arch", "groups", "device", "features"],
+    properties: {
+      protocol: { const: "0.3" }, version: { type: "string", minLength: 1 }, os: { const: "esp-idf" },
+      kind: { const: "embedded" }, arch: { const: "xtensa" }, groups: { type: "array", minItems: 1, maxItems: 1, items: { const: "wasm" } },
+      device: { type: "object", required: ["maker", "model"], properties: { maker: { const: "M5Stack" }, model: { const: "StackChan K151" } } },
+      features: { type: "object", required: ["wasm.named", "wasm.mic_event"], properties: { "wasm.named": { const: true }, "wasm.mic_event": { const: true } } },
+    },
+  },
+] };
 /** POST /computers/pairings' answer. */
 const PAIRING = closed({
   id: { type: "string", description: "Names this pairing, not its code: the computer the code makes carries it as `pairing` in GET /computers' `paired`, so the page that made the code can tell its own code was used, and by which computer." },
@@ -3563,6 +3586,86 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
+  "/embedded-device": {
+    get: {
+      operationId: "getEmbeddedDevice", tags: ["local"], summary: "Read the workspace's assigned embedded device",
+      parameters: [{ name: "provider", in: "query", schema: EMBEDDED_PROVIDER, description: "Required when the workspace has multiple reservations." }],
+      description: EMBEDDED_BACKEND + " Returns 404 unless the workspace has an exact grant for a valid, current embedded pairing. For its own retired reservation, the backend sees details.reason reservation_retired and details.provider on that 404. Only a driver handshake confirmed by this server counts as online.",
+      responses: { "200": json(closed({
+        provider: EMBEDDED_PROVIDER,
+        online: { type: "boolean" },
+      }), "The assigned device and its connection status."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/reservations": {
+    get: {
+      operationId: "listEmbeddedReservations", tags: ["local"], summary: "List the workspace's embedded reservations in grant order",
+      description: EMBEDDED_BACKEND + " Send no query or body. Returns 404 without a reservation in AGENTRUN_EMBEDDED_GRANTS for this workspace. An unpaired id has no pairing. Only an eligible pairing can be online (confirmed handshake here) or offline. Retired means this exact reservation was revoked. Any other existing pairing is unavailable, including after a grant change.",
+      responses: { "200": json(closed({
+        devices: { type: "array", minItems: 1, maxItems: 16, items: closed({
+          provider: EMBEDDED_PROVIDER,
+          profile: { type: "string", enum: ["board.v1", "thermometer.v1"] },
+          status: { type: "string", enum: ["unpaired", "online", "offline", "retired", "unavailable"] },
+        }) },
+      }), "Only this workspace's reservations. Cache-Control is no-store."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/pairings": {
+    post: {
+      operationId: "createEmbeddedPairing", tags: ["local"], summary: "Issue a code for a reserved board",
+      description: EMBEDDED_BACKEND + " The expected provider must match the reservation. Replaces the previous code. A used or revoked reservation returns 409.",
+      requestBody: { required: true, content: { "application/json": { schema: closed({ provider: EMBEDDED_PROVIDER }) } } },
+      responses: { "201": json(closed({
+        code: { type: "string", pattern: PAIRING_CODE_PATTERN.source }, expires_at: { type: "string", format: "date-time" },
+      }), "A single-use pairing code and its expiry."), ...errors(400, 401, 403, 404, 409, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/pair": {
+    post: {
+      operationId: "pairEmbeddedDevice", tags: ["local"], summary: "Exchange a reservation code for a board token",
+      description: "API-only server with a reserved provider. The board sends only its code, name and hello. The code is its sole credential. Unknown, stale and used codes return 404.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({
+        code: { type: "string" }, name: { type: "string", minLength: 1, maxLength: PAIRED_NAME_MAX }, hello: EMBEDDED_HELLO,
+      }) } } },
+      responses: { "201": json(closed({ computer: EMBEDDED_PROVIDER, token: { type: "string" } }), "The assigned provider and its private board token."),
+        ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/events": {
+    post: {
+      operationId: "receiveEmbeddedEvent", tags: ["local"], summary: "Report one event from a reserved device",
+      description: "API-only with a launch hook. Use the device's bearer and a fresh event of its reserved profile. Readings use Unix milliseconds, at most 120 seconds old and 5 seconds ahead. A retry uses the same id. A single legacy grant returns accepted. Profile reservations return only matching firing keys.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: { oneOf: [BOARD_EVENT, TEMPERATURE_EVENT] } } } },
+      responses: { "202": json({ oneOf: [
+        closed({ accepted: { const: true } }),
+        closed({ firings: { type: "array", items: closed({ key: { type: "string", pattern: "^fir_[0-9a-f]{32}$" } }) } }),
+      ] }, "Report accepted."), ...errors(400, 401, 404, 413, 415, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/attach": {
+    get: {
+      operationId: "attachEmbeddedDevice", tags: ["local"], summary: "Connect the assigned board over WebSocket",
+      description: "The granted board upgrades with its own bearer token and the native attach subprotocol. It sends no workspace or caller header.",
+      responses: { "101": { description: "Switching to the board WebSocket." }, ...errors(400, 401, 403, 404, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/{provider}": {
+    delete: {
+      operationId: "deleteEmbeddedDevice", tags: ["local"], summary: "Revoke the workspace's assigned board",
+      description: EMBEDDED_BACKEND + " The provider must match the current pairing. Closes its socket and permanently retires the provider id.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: EMBEDDED_PROVIDER }],
+      responses: { "204": { description: "Revoked." }, ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
   "/computers": {
     get: {
       operationId: "listComputers", tags: ["local"], summary: "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved",
@@ -3812,6 +3915,17 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ...ATTACH_MARK,
     },
   },
+  "/computers/events": {
+    post: {
+      operationId: "receiveBoardEvent", tags: ["local"], summary: "Report a double clap from a paired board",
+      description: "Send Authorization: Bearer with the board's pairing token. Only an embedded StackChan K151 with wasm.mic_event can report. Send only the four event fields (512 bytes maximum), never samples. Each enabled operator trigger for this board receives the measurements as untrusted input. Retry with the same event id to coalesce delivery.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: BOARD_EVENT } } },
+      responses: { "202": json(closed({ firings: { type: "array", items: closed({ key: { type: "string" } }) } }), "Matching firing keys, empty when none matched."),
+        ...errors(400, 401, 413, 415, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
   "/computers/attach": {
     get: {
       operationId: "attachComputer", tags: ["local"], summary: "The attach socket: a paired computer's driver dials it (a WebSocket)",
@@ -3997,7 +4111,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "category", in: "query", required: false, description: "One category of fal's catalog.", schema: { type: "string", enum: [...FAL_MEDIA_CATEGORIES] } },
         { name: "cursor", in: "query", required: false, description: "A later page of fal's catalog: an answer's `next_cursor`.", schema: { type: "string", pattern: "^[A-Za-z0-9_=-]{1,200}$" } },
       ],
-      responses: { "200": json(closedWith({ route: { type: "string", enum: ["gateway", "direct", "none"], description: "How this server reaches fal: the model gateway on the run's model key, its own fal key, or not at all." }, models: { type: "array", items: closedWith({ id: { type: "string", maxLength: FAL_MODEL_MAX_CHARS, description: "The fal model id, as the fal tool and tool_settings.fal.models take it." } }, { price_usd: { type: "number", exclusiveMinimum: 0, maximum: FAL_PRICE_MAX_USD, description: `On the gateway, where the operator names the model (${FAL_PRICES_ENV}): its price of one job, read-only. Absent: the job is priced when it runs.` }, name: { type: "string", description: "Its name in fal's catalog." }, priced_by: { type: "string", enum: ["length", "count"], description: "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A video model whose length no input is known to set is not listed." }, category: { type: "string", enum: [...FAL_MEDIA_CATEGORIES] }, featured: { type: "boolean", enum: [true], description: "One of the featured order, which leads the first page." }, retires_at: { type: "string", format: "date-time", description: "When fal retires it, where fal names a date." }, replacement: { type: "string", description: "The model fal names in its place." } }) } }, { pricing: { type: "string", description: "How each job on this route is priced, in words (absent on `none`)." }, next_cursor: { type: "string", description: "The next page's cursor, while fal's catalog has more." }, note: { type: "string", description: "Why no model, or only the operator's, is offered: operator prices that do not read or a catalog fal did not answer on the gateway, or no route to fal." } }), "The priced fal models an agent can pick."), ...errors(401, 422, 429, 500), "424": { description: "`upstream_failed`: fal's catalog did not answer within 15 s, answered an error, or limited listings without a key (its wait in `retry_after_ms`). Nothing was listed.", content: MCP_FAILED["424"].content } },
+      responses: { "200": json(closedWith({ route: { type: "string", enum: ["gateway", "direct", "none"], description: "How this server reaches fal: the model gateway on the run's model key, its own fal key, or not at all." }, models: { type: "array", items: closedWith({ id: { type: "string", maxLength: FAL_MODEL_MAX_CHARS, description: "The fal model id, as the fal tool and tool_settings.fal.models take it." } }, { price_usd: { type: "number", exclusiveMinimum: 0, maximum: FAL_PRICE_MAX_USD, description: `On the gateway, where the operator names the model (${FAL_PRICES_ENV}): its price of one job, read-only. Absent: the job is priced when it runs.` }, name: { type: "string", description: "Its name in fal's catalog." }, priced_by: { type: "string", enum: ["length", "count"], description: "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A direct listing also offers a video model by length when fal's OpenAPI names its duration for per-second pricing. Each listing reads up to " + FAL_OFFER_LOOKUPS + " uncached schemas. Models awaiting a rule can appear on a later listing." }, category: { type: "string", enum: [...FAL_MEDIA_CATEGORIES] }, featured: { type: "boolean", enum: [true], description: "One of the featured order, which leads the first page." }, retires_at: { type: "string", format: "date-time", description: "When fal retires it, where fal names a date." }, replacement: { type: "string", description: "The model fal names in its place." } }) } }, { pricing: { type: "string", description: "How each job on this route is priced, in words (absent on `none`)." }, next_cursor: { type: "string", description: "The next page's cursor, while fal's catalog has more." }, note: { type: "string", description: "On a direct listing, some video models could not be checked. Repeat the same query and cursor to check that page again. Otherwise, a problem with the catalog, operator prices or route." } }), "The priced fal models an agent can pick."), ...errors(401, 422, 429, 500), "424": { description: "`upstream_failed`: fal's catalog did not answer within 15 s, answered an error, or limited listings without a key (its wait in `retry_after_ms`). Nothing was listed.", content: MCP_FAILED["424"].content } },
       "x-agentrun-serve": "falgateway/2",
     },
   },
@@ -5519,6 +5633,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   RunCreate: {
     host_scope: HOST_SCOPE,
+    turn_rates: {
+      type: "object", minProperties: 1, additionalProperties: { type: "number", exclusiveMinimum: 0 },
+      description: "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+      "x-agentrun-serve": "turnrates/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -5533,6 +5652,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     limits: RUN_LIMITS,
     subagents: SUBAGENTS_SETTING("This run's sub-agents, read at each of its claims."),
     github: { type: "string", enum: ["operator"], description: "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.", "x-agentrun-serve": "githuboperator/1" },
+    egress: { type: "string", enum: ["open"], description: "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).", "x-agentrun-serve": "cappricing/1" },
     ceiling_usd: { type: "number", exclusiveMinimum: 0, description: "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).", "x-agentrun-serve": "ceiling/1" },
     raises: { enum: ["never"], description: "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422).", "x-agentrun-serve": "raises/1" },
@@ -5643,6 +5763,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "runtooldenies/1",
     },
     github: { type: "string", enum: ["operator"], description: "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.", "x-agentrun-serve": "githuboperator/1" },
+    egress: { type: "string", enum: ["open"], description: "On the run read alone, never a list's: `open` when its start opened its computer's egress (RunCreate `egress`); absent when it did not.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     paid_calls_refused: {
@@ -6318,6 +6439,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
     github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
+    egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
     media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
     inline_media_program: { type: "boolean", description: "Whether the backend can start a media program without a saved agent in a workspace.", "x-agentrun-serve": "inlinemedia/1" },

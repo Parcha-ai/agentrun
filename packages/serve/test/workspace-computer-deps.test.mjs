@@ -262,13 +262,13 @@ function fakeSandbox(root, record, declared = {}) {
 
 /** A claim as the runner's spec builders make one (its run, epoch, revision and place), over a store that also has the
  *  run's launch row (runs.launch), as the runner's store does. `boxAllow`: the launch's box_allow. `declared`: more of
- *  the provider's capabilities. `env`: the server's environment. A sandbox it gives is then made as the run's first tool
- *  call makes it, so `record.created` holds the spec it was made with. */
-async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
+ *  the provider's capabilities. `env`: the server's environment. `launched`: more of the launch's body (its `egress`). A
+ *  sandbox it gives is then made as the run's first tool call makes it, so `record.created` holds the spec it was made with. */
+async function placeClaim(place, boxAllow, declared = {}, env = ENV, launched = {}) {
   const root = scratch();
   const sealKey = randomBytes(32);
   const saved = await savedKeysStore(sealKey);
-  const store = { ...saved, runs: { ...saved.runs, workspace: async () => null, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
+  const store = { ...saved, runs: { ...saved.runs, workspace: async () => null, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }), ...launched }, sealed: null, createdAt: 0 }) } };
   const record = { created: [], released: [], loaded: [] };
   const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
   const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey, kinds: KINDS, load });
@@ -312,6 +312,46 @@ test("the claim makes a computer's spec from what its provider declares: one tha
   const listed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] });
   assert.deepEqual([listed.record.created[0].network, listed.record.created[0].lifetimeMs], [{ allow: [...DEFAULT_BOX_ALLOW] }, 24 * 60 * 60_000]);
   await listed.answer.release();
+});
+
+// A run whose launch opened its egress (RunCreate `egress`, a server token's alone) gets an open network where its provider
+// makes one, read from the launch at the claim as its box_allow is; a provider that makes none keeps the list, and one
+// that makes none at all keeps none: open never reaches past what the provider runs. Without it, the list, as ever.
+test("a launch with egress open makes the claim's computer open where its provider makes open over a list, and the list or none where it does not or the server says none", async () => {
+  const open = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress: "open" });
+  assert.equal(open.record.created[0].network, "open", "the launch's egress opens it");
+  await open.answer.release();
+  const listed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "allow"] }, ENV, { egress: "open" });
+  assert.deepEqual(listed.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "a provider with no open network keeps the list");
+  await listed.answer.release();
+  const closed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none"] }, ENV, { egress: "open" });
+  assert.equal(closed.record.created[0].network, "none", "a provider that makes none alone keeps none");
+  await closed.answer.release();
+  const plain = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] });
+  assert.deepEqual(plain.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "without it, the list");
+  await plain.answer.release();
+  // An egress there that this server does not read (a later server's "open-v2", or a damaged field) makes no computer:
+  // never the list in its place, which is not what the run asked, nor a pass as one without egress.
+  for (const egress of ["open-v2", "closed", true, null]) {
+    await assert.rejects(placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.match(error.message, /names an egress this server does not read, so no computer is made for it/);
+      return true;
+    }, JSON.stringify(egress));
+  }
+  // Archil's own descriptor (none, open and a list): open with the field, the server's list without it.
+  const spec = computerSpecOf({});
+  const archil = PROVIDERS.find((one) => one.id === "archil");
+  assert.deepEqual(archil.network, ["none", "open", "allow"]);
+  assert.equal(spec(entryOf("archil"), "sandbox", { boxAllow: [...DEFAULT_BOX_ALLOW], egress: "open", networks: archil.network }).network, "open");
+  assert.deepEqual(spec(entryOf("archil"), "sandbox", { boxAllow: [...DEFAULT_BOX_ALLOW], networks: archil.network }).network, { allow: [...DEFAULT_BOX_ALLOW] });
+  // The operator's none stands: its start check refuses a provider that needs a network, and no host's addresses are read.
+  assert.equal(spec(entryOf("archil"), "sandbox", { boxAllow: "none", egress: "open", networks: archil.network }).network, "none");
+  const none = await placeClaim({ mode: "sandbox", box: "docker" }, "none", { network: ["none", "open", "allow"] }, ENV, { egress: "open" });
+  assert.equal(none.record.created[0].network, "none", "box_allow none keeps no network under egress open");
+  await none.answer.release();
+  const browserbase = PROVIDERS.find((one) => one.id === "browserbase");
+  assert.throws(() => spec(entryOf("browserbase"), "browser", { boxAllow: "none", egress: "open", networks: browserbase.network }), /AGENTRUN_BOX_ALLOW is none/, "an open-only provider is refused under none, as at the start");
 });
 
 // Daytona's and E2B's own providers (the computer package's, built with a fake key; nothing is called): under the server's

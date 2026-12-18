@@ -956,7 +956,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
     drainReports: drainReportsFor(launch.features),
-    ...turnAdmission(launch, deps.store, claim),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
     // (RunLaunch.capPricing); else at their worst case.
@@ -979,6 +978,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
+    ...turnAdmission(launch, deps.store, claim),
   };
   const cap = launch.features?.turn_budget_v1
     ? { ...turnPolicy(launch, revisionRow.body), followUpOf }

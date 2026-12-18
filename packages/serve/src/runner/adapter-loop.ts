@@ -1549,9 +1549,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
         /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
          *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
-        const capHoldOf = (heldUsd: number, provider: string | undefined): number => {
+        const capHoldOf = (heldUsd: number, provider: string | undefined, meter: import("../turn-rates.js").Meter): number => {
           const rateOf = specNow?.runCap?.rateOf;
-          return rateOf ? heldUsd * rateOf(provider) : heldUsd;
+          return rateOf ? heldUsd * rateOf(provider, meter) : heldUsd;
         };
         let decisionsReady: RunDecisions | undefined;
         let decisionsOpen: Promise<RunDecisions> | undefined;
@@ -1582,7 +1582,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           decisions: {
             admit: async (request) => {
               const admission = await (await decisionsOf()).admit(request);
-              if (request.model !== "unreadable" && absorbedBy(request.model.chargedBy)) absorbedOpen.decisions.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.model.chargedBy), stays: false });
+              if (request.model !== "unreadable" && absorbedBy(request.model.chargedBy)) absorbedOpen.decisions.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.model.chargedBy, "tokens"), stays: false });
               return admission;
             },
             settle: async (id, settled) => {
@@ -1604,7 +1604,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               ? reports.collect(() => amend(key, price)) : amend(key, price),
             admit: async (request) => {
               const admission = await (await paidOf()).admit(request);
-              if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
+              if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy, request.tool === "browser" || request.tool === "compute" ? request.tool : "tools"), stays: request.hold === true || request.pending === true });
               return admission;
             },
             settle: async (id, usd, options) => {
@@ -1796,7 +1796,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (options?.webRatedMicros !== undefined && !absorbedBy(held.provider)) {
                 // capSessions already counts the local web charge at its rate.
                 // Keep only the excess for this and subsequent settled checks.
-                webExcess += Math.max(0, options.webRatedMicros - Math.round(capHoldOf(usd, held.provider) * 1e6));
+                webExcess += Math.max(0, options.webRatedMicros - Math.round(capHoldOf(usd, held.provider, "tools") * 1e6));
                 if (webExcess > 0) overran = true;
               }
             }
@@ -2229,6 +2229,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           note: takeNote,
           // On a run with rates, the booking keeps the cap's reading of its spend and holds beside its own (capSpentUsd):
           // the wrap-up's note counts it, as the cap does.
+          ...(spec.runCap?.recoverReservation && { recoverReservation: spec.runCap.recoverReservation }),
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),

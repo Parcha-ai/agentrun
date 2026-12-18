@@ -168,6 +168,7 @@ __all__ = [
     "CreateSuggestedAgentResponseScan",
     "CreateTriggerBody",
     "CreateTriggerBodySource1",
+    "CreateTriggerBodySource10",
     "CreateTriggerBodySource2",
     "CreateTriggerBodySource3",
     "CreateTriggerBodySource4",
@@ -195,6 +196,7 @@ __all__ = [
     "CreateTriggerBodySource8AcceptItemWhereItem1",
     "CreateTriggerBodySource8AcceptItemWhereItem2",
     "CreateTriggerBodySource8AcceptItemWhereItem3",
+    "CreateTriggerBodySource9",
     "CreateTriggerBodyTarget1",
     "CreateTriggerBodyTarget1Limits",
     "CreateTriggerBodyTarget1LimitsAllowancesItem",
@@ -210,6 +212,7 @@ __all__ = [
     "CreateTriggerResponseLastFiring",
     "CreateTriggerResponseLastFiringError",
     "CreateTriggerResponseSource1",
+    "CreateTriggerResponseSource10",
     "CreateTriggerResponseSource2",
     "CreateTriggerResponseSource3",
     "CreateTriggerResponseSource4",
@@ -237,6 +240,7 @@ __all__ = [
     "CreateTriggerResponseSource8AcceptItemWhereItem1",
     "CreateTriggerResponseSource8AcceptItemWhereItem2",
     "CreateTriggerResponseSource8AcceptItemWhereItem3",
+    "CreateTriggerResponseSource9",
     "CreateTriggerResponseTarget1",
     "CreateTriggerResponseTarget1Limits",
     "CreateTriggerResponseTarget1LimitsAllowancesItem",
@@ -704,6 +708,7 @@ __all__ = [
     "GetTriggerResponseLastFiring",
     "GetTriggerResponseLastFiringError",
     "GetTriggerResponseSource1",
+    "GetTriggerResponseSource10",
     "GetTriggerResponseSource2",
     "GetTriggerResponseSource3",
     "GetTriggerResponseSource4",
@@ -731,6 +736,7 @@ __all__ = [
     "GetTriggerResponseSource8AcceptItemWhereItem1",
     "GetTriggerResponseSource8AcceptItemWhereItem2",
     "GetTriggerResponseSource8AcceptItemWhereItem3",
+    "GetTriggerResponseSource9",
     "GetTriggerResponseTarget1",
     "GetTriggerResponseTarget1Limits",
     "GetTriggerResponseTarget1LimitsAllowancesItem",
@@ -1053,6 +1059,7 @@ __all__ = [
     "ListTriggersResponseTriggersItemLastFiring",
     "ListTriggersResponseTriggersItemLastFiringError",
     "ListTriggersResponseTriggersItemSource1",
+    "ListTriggersResponseTriggersItemSource10",
     "ListTriggersResponseTriggersItemSource2",
     "ListTriggersResponseTriggersItemSource3",
     "ListTriggersResponseTriggersItemSource4",
@@ -1080,6 +1087,7 @@ __all__ = [
     "ListTriggersResponseTriggersItemSource8AcceptItemWhereItem1",
     "ListTriggersResponseTriggersItemSource8AcceptItemWhereItem2",
     "ListTriggersResponseTriggersItemSource8AcceptItemWhereItem3",
+    "ListTriggersResponseTriggersItemSource9",
     "ListTriggersResponseTriggersItemTarget1",
     "ListTriggersResponseTriggersItemTarget1Limits",
     "ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem",
@@ -1625,6 +1633,7 @@ __all__ = [
     "UpdateDefinitionResponse",
     "UpdateTriggerBody",
     "UpdateTriggerBodySource1",
+    "UpdateTriggerBodySource10",
     "UpdateTriggerBodySource2",
     "UpdateTriggerBodySource3",
     "UpdateTriggerBodySource4",
@@ -1652,6 +1661,7 @@ __all__ = [
     "UpdateTriggerBodySource8AcceptItemWhereItem1",
     "UpdateTriggerBodySource8AcceptItemWhereItem2",
     "UpdateTriggerBodySource8AcceptItemWhereItem3",
+    "UpdateTriggerBodySource9",
     "UpdateTriggerBodyTarget1",
     "UpdateTriggerBodyTarget1Limits",
     "UpdateTriggerBodyTarget1LimitsAllowancesItem",
@@ -1668,6 +1678,7 @@ __all__ = [
     "UpdateTriggerResponseLastFiring",
     "UpdateTriggerResponseLastFiringError",
     "UpdateTriggerResponseSource1",
+    "UpdateTriggerResponseSource10",
     "UpdateTriggerResponseSource2",
     "UpdateTriggerResponseSource3",
     "UpdateTriggerResponseSource4",
@@ -1695,6 +1706,7 @@ __all__ = [
     "UpdateTriggerResponseSource8AcceptItemWhereItem1",
     "UpdateTriggerResponseSource8AcceptItemWhereItem2",
     "UpdateTriggerResponseSource8AcceptItemWhereItem3",
+    "UpdateTriggerResponseSource9",
     "UpdateTriggerResponseTarget1",
     "UpdateTriggerResponseTarget1Limits",
     "UpdateTriggerResponseTarget1LimitsAllowancesItem",
@@ -7435,7 +7447,7 @@ class GetTriggerConversationResponse(TypedDict):
 
 class _GetTriggerFiringResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -7851,6 +7863,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -8692,7 +8705,7 @@ class ReceiveHookComposioResponseObject11(TypedDict):
 
 class _ReceiveHookComposioResponseObject11FiringsItem1Required(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -8729,7 +8742,7 @@ class ReceiveHookComposioResponseObject2(TypedDict):
 
 class _ReceiveHookComposioResponseObject2FiringsItem1Required(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -10155,11 +10168,13 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     host_scope: RunCreateInlineHostScope
+    turn_rates: dict[str, float]
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -10836,12 +10851,14 @@ class RunCreate(_RunCreateRequired, total=False):
     max_cost_usd: float
     quote_id: str
     host_scope: RunCreateHostScope
+    turn_rates: dict[str, float]
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
     subagents: RunCreateSubagents
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -11069,7 +11086,7 @@ class TimelineUsage(_TimelineUsageRequired, total=False):
 
 class _TimelineRowTriggerRequired(TypedDict):
     id: str
-    source: Literal["schedule", "webhook", "slack", "github", "composio", "email", "feed"]
+    source: Literal["schedule", "webhook", "slack", "github", "composio", "email", "feed", "device"]
     owner: bool
 
 
@@ -11579,6 +11596,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     github_operator: bool
     operator_system: bool
+    egress_open: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -11769,7 +11787,7 @@ class FeaturesSlack(TypedDict):
 
 class _FeaturesTriggersRequired(TypedDict):
     routes: bool
-    sources: list[Literal["schedule", "webhook", "github", "composio", "email", "feed"]]
+    sources: list[Literal["schedule", "webhook", "github", "composio", "email", "feed", "device"]]
     targets: list[Literal["start_run", "message_run"]]
     min_every_s: int
     history_kept: int
@@ -12423,7 +12441,7 @@ class ApplyTemplateResponseObject11(_ApplyTemplateResponseObject11Required, tota
 class ApplyTemplateResponseObject11TriggersItem(TypedDict):
     trigger_id: str
     name: str
-    kind: Literal["schedule", "webhook", "github", "composio", "email", "feed"]
+    kind: Literal["schedule", "webhook", "github", "composio", "email", "feed", "device"]
     enabled: bool
 
 
@@ -12506,7 +12524,7 @@ class ApplyTemplateResponseObject2(_ApplyTemplateResponseObject2Required, total=
 class ApplyTemplateResponseObject2TriggersItem(TypedDict):
     trigger_id: str
     name: str
-    kind: Literal["schedule", "webhook", "github", "composio", "email", "feed"]
+    kind: Literal["schedule", "webhook", "github", "composio", "email", "feed", "device"]
     enabled: bool
 
 
@@ -13302,7 +13320,7 @@ class PutToolSettingsResponseBrowser(_PutToolSettingsResponseBrowserRequired, to
 
 
 class _CreateTriggerBodyRequired(TypedDict):
-    source: CreateTriggerBodySource1 | CreateTriggerBodySource2 | CreateTriggerBodySource3 | CreateTriggerBodySource4 | CreateTriggerBodySource5 | CreateTriggerBodySource6 | CreateTriggerBodySource7 | CreateTriggerBodySource8
+    source: CreateTriggerBodySource1 | CreateTriggerBodySource2 | CreateTriggerBodySource3 | CreateTriggerBodySource4 | CreateTriggerBodySource5 | CreateTriggerBodySource6 | CreateTriggerBodySource7 | CreateTriggerBodySource8 | CreateTriggerBodySource9 | CreateTriggerBodySource10
     target: CreateTriggerBodyTarget1 | CreateTriggerBodyTarget2
 
 
@@ -13501,6 +13519,21 @@ class CreateTriggerBodySource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class CreateTriggerBodySource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class CreateTriggerBodySource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _CreateTriggerBodyTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -13542,7 +13575,7 @@ class _CreateTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: CreateTriggerResponseSource1 | CreateTriggerResponseSource2 | CreateTriggerResponseSource3 | CreateTriggerResponseSource4 | CreateTriggerResponseSource5 | CreateTriggerResponseSource6 | CreateTriggerResponseSource7 | CreateTriggerResponseSource8
+    source: CreateTriggerResponseSource1 | CreateTriggerResponseSource2 | CreateTriggerResponseSource3 | CreateTriggerResponseSource4 | CreateTriggerResponseSource5 | CreateTriggerResponseSource6 | CreateTriggerResponseSource7 | CreateTriggerResponseSource8 | CreateTriggerResponseSource9 | CreateTriggerResponseSource10
     target: CreateTriggerResponseTarget1 | CreateTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -13746,6 +13779,21 @@ class CreateTriggerResponseSource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class CreateTriggerResponseSource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class CreateTriggerResponseSource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _CreateTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -13814,7 +13862,7 @@ class CreateTriggerResponseDisabled5(TypedDict):
 
 class _CreateTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -13855,7 +13903,7 @@ class DeleteTriggerResponseComposio(TypedDict):
 
 class _FireTriggerResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -13884,7 +13932,7 @@ class ListTriggerFiringsResponse(TypedDict):
 
 class _ListTriggerFiringsResponseFiringsItemRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -13911,7 +13959,7 @@ class _GetTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: GetTriggerResponseSource1 | GetTriggerResponseSource2 | GetTriggerResponseSource3 | GetTriggerResponseSource4 | GetTriggerResponseSource5 | GetTriggerResponseSource6 | GetTriggerResponseSource7 | GetTriggerResponseSource8
+    source: GetTriggerResponseSource1 | GetTriggerResponseSource2 | GetTriggerResponseSource3 | GetTriggerResponseSource4 | GetTriggerResponseSource5 | GetTriggerResponseSource6 | GetTriggerResponseSource7 | GetTriggerResponseSource8 | GetTriggerResponseSource9 | GetTriggerResponseSource10
     target: GetTriggerResponseTarget1 | GetTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -14113,6 +14161,21 @@ class GetTriggerResponseSource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class GetTriggerResponseSource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class GetTriggerResponseSource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _GetTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -14181,7 +14244,7 @@ class GetTriggerResponseDisabled5(TypedDict):
 
 class _GetTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14218,7 +14281,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: ListTriggersResponseTriggersItemSource1 | ListTriggersResponseTriggersItemSource2 | ListTriggersResponseTriggersItemSource3 | ListTriggersResponseTriggersItemSource4 | ListTriggersResponseTriggersItemSource5 | ListTriggersResponseTriggersItemSource6 | ListTriggersResponseTriggersItemSource7 | ListTriggersResponseTriggersItemSource8
+    source: ListTriggersResponseTriggersItemSource1 | ListTriggersResponseTriggersItemSource2 | ListTriggersResponseTriggersItemSource3 | ListTriggersResponseTriggersItemSource4 | ListTriggersResponseTriggersItemSource5 | ListTriggersResponseTriggersItemSource6 | ListTriggersResponseTriggersItemSource7 | ListTriggersResponseTriggersItemSource8 | ListTriggersResponseTriggersItemSource9 | ListTriggersResponseTriggersItemSource10
     target: ListTriggersResponseTriggersItemTarget1 | ListTriggersResponseTriggersItemTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -14420,6 +14483,21 @@ class ListTriggersResponseTriggersItemSource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class ListTriggersResponseTriggersItemSource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class ListTriggersResponseTriggersItemSource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _ListTriggersResponseTriggersItemTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -14488,7 +14566,7 @@ class ListTriggersResponseTriggersItemDisabled5(TypedDict):
 
 class _ListTriggersResponseTriggersItemLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14523,7 +14601,7 @@ class ReleaseTriggerFiringBody(TypedDict):
 
 class _ReleaseTriggerFiringResponseRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str
@@ -14565,7 +14643,7 @@ class SetTriggerSecretResponse(TypedDict):
 class UpdateTriggerBody(TypedDict, total=False):
     name: str
     enabled: bool
-    source: UpdateTriggerBodySource1 | UpdateTriggerBodySource2 | UpdateTriggerBodySource3 | UpdateTriggerBodySource4 | UpdateTriggerBodySource5 | UpdateTriggerBodySource6 | UpdateTriggerBodySource7 | UpdateTriggerBodySource8
+    source: UpdateTriggerBodySource1 | UpdateTriggerBodySource2 | UpdateTriggerBodySource3 | UpdateTriggerBodySource4 | UpdateTriggerBodySource5 | UpdateTriggerBodySource6 | UpdateTriggerBodySource7 | UpdateTriggerBodySource8 | UpdateTriggerBodySource9 | UpdateTriggerBodySource10
     target: UpdateTriggerBodyTarget1 | UpdateTriggerBodyTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -14759,6 +14837,21 @@ class UpdateTriggerBodySource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class UpdateTriggerBodySource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class UpdateTriggerBodySource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _UpdateTriggerBodyTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -14800,7 +14893,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
     id: str
     name: str
     enabled: bool
-    source: UpdateTriggerResponseSource1 | UpdateTriggerResponseSource2 | UpdateTriggerResponseSource3 | UpdateTriggerResponseSource4 | UpdateTriggerResponseSource5 | UpdateTriggerResponseSource6 | UpdateTriggerResponseSource7 | UpdateTriggerResponseSource8
+    source: UpdateTriggerResponseSource1 | UpdateTriggerResponseSource2 | UpdateTriggerResponseSource3 | UpdateTriggerResponseSource4 | UpdateTriggerResponseSource5 | UpdateTriggerResponseSource6 | UpdateTriggerResponseSource7 | UpdateTriggerResponseSource8 | UpdateTriggerResponseSource9 | UpdateTriggerResponseSource10
     target: UpdateTriggerResponseTarget1 | UpdateTriggerResponseTarget2
     catchup_window_s: int
     max_active_runs: int | None
@@ -15003,6 +15096,21 @@ class UpdateTriggerResponseSource8AcceptItemWhereItem3(TypedDict):
     prefix: str
 
 
+class UpdateTriggerResponseSource9(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["board.double_clap"]
+
+
+class UpdateTriggerResponseSource10(TypedDict):
+    kind: Literal["device"]
+    computer: str
+    event: Literal["sensor.reading"]
+    metric: Literal["temperature"]
+    unit: Literal["F"]
+    above: float
+
+
 class _UpdateTriggerResponseTarget1Required(TypedDict):
     kind: Literal["start_run"]
     agent_id: str
@@ -15071,7 +15179,7 @@ class UpdateTriggerResponseDisabled5(TypedDict):
 
 class _UpdateTriggerResponseLastFiringRequired(TypedDict):
     key: str
-    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device"]
     nominal_at: str
     status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
     at: str

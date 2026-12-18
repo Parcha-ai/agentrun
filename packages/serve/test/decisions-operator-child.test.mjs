@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startTypesafeGateway } from "./fixtures/faux-typesafe-gateway.mjs";
-import { CapRefused, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { appendDecision } from "../dist/workflow/decisions.js";
+import { CapRefused, DECISION_SESSION, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { turnBudget } from "../dist/turn-budget.js";
 import { openToolSession } from "./tool-admission-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -38,6 +39,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
+        turnRates: { "*": 1 },
         ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
@@ -56,9 +58,15 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
     }
     return claim;
   };
-  const start = async (exercise, prepare) => {
+  const start = async (exercise, prepare, { isolated = turnRoom === undefined } = {}) => {
     const claim = await firstClaim();
     await prepare?.(store, claim);
+    if (!isolated) {
+      const { held, decide, ledger } = decisionTurn({ store, env }, claim, live ? cap : undefined);
+      const outcome = promise => promise.then(() => "ok", error => error);
+      try { return await exercise({ decide, page: text => held.page(text, t.signal), outcome }); }
+      finally { await ledger.flush(5000); await store.release(claim); }
+    }
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -92,6 +100,14 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   return { gw, start, firstClaim, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
+test("an isolated protected turn refuses before sending or booking an operator decision", async t => {
+  const f = await fixture(t, { turnRoom: hold });
+  await assert.rejects(f.start(({ decide }) => decide(), undefined, { isolated: true }), /isolated runner cannot enforce a protected launch/);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.ledger(), undefined);
+  assert.equal(await f.operator(), undefined);
+});
+
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
   const f = await fixture(t, { turnRoom: hold, absorbed });
   const [first, second, guard] = await f.start(async ({ decide, page, outcome }) =>
@@ -105,10 +121,13 @@ for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw o
     assert.equal(row?.charges, undefined);
   } else {
     assert.match(second.message, /cap|budget/i);
-    assert.equal(row.by.typesafe, 5);
-    assert.equal(row.settled, 5);
-    assert.deepEqual(row.turn, { id: "one", settled: 5 });
-    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 5 }]);
+    assert.equal(row.by.typesafe, 6);
+    assert.equal(row.settled, 6);
+    assert.deepEqual(row.turn, { id: "one", settled: 6 });
+    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 6 }]);
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.ledgerCharges.find(c => c.id === Object.keys(row.charges)[0]).providerMicros, 5);
+    assert.deepEqual(sample.lines.filter(line => line.billable && line.charged_by === "typesafe").map(line => line.providerMicros), [5]);
   }
   assert.equal(f.gw.requests.length, absorbed ? 3 : 2);
   assert.equal((await f.operator()).spent, absorbed ? 18 : 12);
@@ -139,6 +158,16 @@ async function sampleDecision(store) {
   const sample = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
   assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
 }
+
+test("a fractional decision keeps its rounded-up admission cost after sampling", async t => {
+  const f = await fixture(t, { live: true, cap: 0.0001, turnRoom: 1_000_000_000 });
+  const turn = decisionTurn(f, await f.firstClaim(), 0.0001);
+  await turn.decide();
+  const ask = () => turn.ledger.over().admit(toolStep("fits after five micros", 0.000095));
+  await assert.rejects(ask(), { name: "CapRefusal" });
+  await sampleDecision(f.store);
+  await assert.rejects(ask(), { name: "CapRefusal" });
+});
 
 for (const cap of [undefined, 0.05]) {
   test(`sampled operator settlements count once against the ${cap ? "run cap across turns" : "turn guard"}`, async t => {
@@ -175,6 +204,54 @@ for (const cap of [undefined, 0.05]) {
       await assert.rejects(next.decide(), { code: "spend_cap_reached" });
     }
     assert.equal(f.gw.requests.length, cap ? 5 : 4);
+  });
+}
+
+for (const other of [false, true]) {
+  test(`a workflow Jev token line credits only its operator booking (unrelated child id=${other})`, async t => {
+    const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+    const claim = await f.firstClaim();
+    const turn = decisionTurn(f, claim);
+    const { sessions, harness, close } = await openToolSession(f.store, "run", claim.epoch);
+    t.after(close);
+    const writer = await sessions.open(DECISION_SESSION);
+    let childId;
+    if (other) {
+      // A separate host tool and a journal-only model call each cost as much as the decision.
+      // Crediting the tool from a child-supplied id would hide one of those charges.
+      const model = await sessions.open("harness");
+      await model.append([
+        { kind: "runner.request", data: { turn: 1, model: "reader", heldUsd: 0.01 } },
+        { kind: "runner.turn", data: { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" } },
+      ]);
+      const child = turn.ledger.over({ admit: async step => { childId = step.ledgerId; }, settle: async () => {} });
+      await child.admit(toolStep("other", 0.01));
+      await child.settle("other", 0.01);
+      assert.ok(childId);
+    }
+    const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined });
+    const decisions = await cap.decisions({
+      ...writer,
+      append: records => writer.append(records.map(record => other && record.kind === "runner.request"
+        ? { ...record, data: { ...record.data, ledgerId: childId } } : record)),
+    });
+    const model = { id: "jev", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+    await decisions.admit({ kind: "decision", id: "ask", model, inputTokens: 10000 });
+    await turn.decide();
+    await appendDecision(harness, { decision_id: "ask", provider: "jev", model: model.id, cost_usd: 0.01,
+      cost_basis: "reported", usage: { input_tokens: 120, output_tokens: 0 } });
+    await decisions.settle("ask", { end: "charged", usd: 0.01 });
+
+    assert.equal(await turn.spent(), other ? 20_000 : 10_000, "host settlements before sampling");
+    await sampleDecision(f.store);
+    const head = await f.store.usageSnapshots.head("run");
+    const cut = await f.store.usageSnapshots.cut("run", head.sequence);
+    assert.deepEqual(cut.lines.filter(line => line.provider === "jev").map(line =>
+      [line.meter, line.charged_by, line.quantity, line.providerMicros]), [["tokens", "typesafe", "120", 10_000]]);
+    assert.equal(turnBudget(cut).turn_budget.turn_spent_micros, other ? 20_000 : 10_000);
+    assert.equal(await turn.spent(), other ? 30_000 : 10_000, "the next admission counts each charge once");
+    const [booking] = (await f.operator()).decisions[claim.epoch].bookings;
+    assert.deepEqual(cut.ledgerCharges.map(c => [c.id, c.turnId, c.providerMicros]), [[booking.id, "one", 10_000]]);
   });
 }
 

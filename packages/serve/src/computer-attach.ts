@@ -37,12 +37,14 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, embeddedHelloProblem, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
 import { WebSocket, WebSocketServer } from "ws";
+import { BODY_FIELDS, hasExactFields } from "./body-fields.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { dialHost, type LiveReach, RELAY_CONNECT_MS, RELAY_TOKEN_HEADER, relayProofHeaders } from "./live-reach.js";
 import { peerKey } from "./owner.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { liveRelays } from "./runner/presence.js";
 import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
+import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
 import { allRoutes, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
 
@@ -50,10 +52,13 @@ import { allRoutes, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute
 export { liveRelays, type RelayRow } from "./runner/presence.js";
 export { RELAY_CONNECT_MS } from "./live-reach.js";
 
-// Routes under /computers, where a provider's keys are a secret write (computers.ts): these three write none of the
-// owner's secrets, so the API token may call them as the console's session does.
+// Pairing and revocation never write an owner's secret. Each route checks its own credential.
+registerNotSecretWrite("createEmbeddedPairing", "The backend issues a single-use code for its reservation. Only its scoped hash is stored.");
 registerNotSecretWrite("createPairing", "A pairing code is shown once and kept as its hash: it is a one-time code, not a secret of the owner's.");
+registerNotSecretWrite("receiveBoardEvent", "The computer reports only a double-clap event using its own pairing credential.");
+registerNotSecretWrite("pairEmbeddedDevice", "The board redeems a scoped code for its own device token.");
 registerNotSecretWrite("pairComputer", "The driver trades a pairing code for its own computer's token; nothing of the owner's is written.");
+registerNotSecretWrite("deleteEmbeddedDevice", "The scoped backend revokes its assigned board's pairing.");
 registerNotSecretWrite("deleteComputer", "Removing a paired computer revokes its token and writes nothing.");
 
 /** The characters of a pairing code: no 0, O, 1 or I, so a person reads it off a screen without a doubt. */
@@ -151,6 +156,9 @@ const limited = (what: string, retryAfterMs: number): ApiError => {
 const KINDS: ReadonlySet<string> = new Set(["linux", "desktop", "android", "ios", "browser", "embedded"]);
 const OSES: ReadonlySet<string> = new Set(["linux", "windows", "macos", "android", "ios", "esp-idf"]);
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Ordinary operator codes hash the normalized code alone. A board code is bound to its reservation. */
+const boardCodeHash = (id: string, code: string) => sha256Hex(id + ":" + code);
 
 /** POST /v2/computers/pair's body checked: its code in its one form, the name, and the driver's hello; or input_invalid
  *  naming each field that is wrong. The protocol version is the caller's next check (pairRefusal), not this one's. */
@@ -345,9 +353,9 @@ export interface AttachRoutesOptions {
   /** Told each event worth a line: a computer paired, attached, refused at its hello, removed; a machine's token minted
    *  or revoked. Never a code or a token, nor a token's hash. */
   readonly log?: (event: string, fields: Record<string, string>) => void;
-  /** An API-only server's (api-only.ts): the socket takes a hosted machine's minted token alone, and a paired computer's
-   *  (the console's) is 401 as one it does not know. */
+  /** API-only accepts minted machines and, if granted, the one embedded driver's paired token. */
   readonly machinesOnly?: boolean;
+  readonly embeddedGrant?: EmbeddedGrants;
   /** No runner in this server's process (ServeOptions.runnerApart): while no runner relays (`relayed`), a pairing code
    *  and the pair answer say no run here can use a paired computer, and what to do so one can (RUNNER_APART_WORDS).
    *  Not runnerApart, the route tick stops at its read while no route row is there and no box is relayed. */
@@ -552,23 +560,47 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     return { id, code, expires_at: new Date(expiresAt).toISOString(), runs_refused: await runsRefused() };
   }
 
+  async function createEmbeddedPairing(grant: EmbeddedGrant): Promise<{ code: string; expires_at: string }> {
+    const id = embeddedPairingId(grant);
+    const code = newPairingCode();
+    const expiresAt = now() + PAIRING_CODE_TTL_MS;
+    if (!await paired.reserveCode(id, boardCodeHash(id, code), expiresAt, grant.computer)) {
+      throw new ApiError("name_taken", "This reservation has already paired. A new enrollment needs a fresh computer id.");
+    }
+    return { code, expires_at: new Date(expiresAt).toISOString() };
+  }
+
   /** POST /v2/computers/pair: the code traded for the computer's id and token, once; `address` the try's source. */
-  async function pair(body: unknown, address: string): Promise<{ computer: string; token: string; runs_refused: string | null }> {
+  async function pair(body: unknown, address: string, grants?: EmbeddedGrants): Promise<{ computer: string; token: string; runs_refused: string | null }> {
     const allowed = tries.allow(address);
     if (!allowed.ok) throw limited("too many pairing tries from this address", allowed.retryAfterMs);
     const { code, name, hello } = pairBodyOf(body);
+    let grant: EmbeddedGrant | undefined;
+    if (grants) {
+      if (!isObject(body) || !hasExactFields(body, BODY_FIELDS.pairEmbeddedDevice) ||
+          !grants.some((item) => matchesProfile(hello, item.profile))) {
+        throw new ApiError("input_invalid", "Send only code, name and the reserved device's protocol 0.3 hello.");
+      }
+      // Only the code selects a reservation. Even if two profiles could distinguish a collision,
+      // reject ambiguous live codes. The exchange below rechecks the scoped hash and its expiry.
+      const pairing = await paired.reservationFor(grants.map((item) => boardCodeHash(embeddedPairingId(item), code)));
+      grant = grants.find((item) => embeddedPairingId(item) === pairing);
+      if (!grant) throw new ApiError("not_found", "No such embedded pairing code.");
+      if (!matchesProfile(hello, grant.profile)) throw new ApiError("input_invalid", "The hello does not match the reserved device.");
+    }
     const refused = pairRefusal(name, hello);
     if (refused) throw invalid([{ field: "hello.protocol", reason: "invalid", message: refused }]);
     // A hello that serves no kind pairs a computer no agent could pick: refused, the code kept for the updated driver.
-    const unserved = servesNoKind(name, hello);
+    const unserved = grant?.profile === "thermometer.v1" ? undefined : servesNoKind(name, hello);
     if (unserved) throw invalid([{ field: "hello.groups", reason: "invalid", message: unserved }]);
-    const id = newPairedId();
+    const id = grant?.computer ?? newPairedId();
+    const codeHash = grant ? boardCodeHash(embeddedPairingId(grant), code) : sha256Hex(code);
     const token = newMachineToken();
-    const made = await paired.pair(sha256Hex(code), { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) });
-    if (!made) throw new ApiError("not_found", "no such pairing code: make a new one on the console's Computers page");
+    const made = await paired.pair(codeHash, { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) });
+    if (!made) throw new ApiError("not_found", grant ? "No such embedded pairing code." : "no such pairing code: make a new one on the console's Computers page");
     log("computer_paired", { computer: id, kind: hello.kind, os: hello.os, driver: hello.version });
     note(id, name);
-    return { computer: id, token, runs_refused: await runsRefused() };
+    return { computer: id, token, runs_refused: grant ? null : await runsRefused() };
   }
 
   /** DELETE /v2/computers/{id}: its token revoked, a run's hold on it ended, its socket closed with 4401 (a relayed one
@@ -815,15 +847,24 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  subprotocol it asks for names a protocol this server takes, in words naming the side to update: upgradeRefusal). A
    *  minted machine's socket goes to the hub under its name.
    *
-   *  On a runner's listener (`owner`), a paired computer's token comes as `hop`, its SHA-256 alone as the server's
+   *  The embedded path accepts only the assigned board. On a runner's listener (`owner`), its token comes as `hop`, its SHA-256 alone as the server's
    *  relay hop names it (dial-relay.ts reads it off RELAY_TOKEN_HEADER, its proof checked): a paired token as a bearer
    *  is one it does not know, and a hash finds no minted machine (whose token comes as its bearer). */
-  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string, headers?: Record<string, string>) => void, hop?: { readonly tokenSha256: string }): void {
+  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string, headers?: Record<string, string>) => void, hop?: { readonly tokenSha256: string } | "embedded"): void {
     void (async () => {
       if (closing) return deny("503 Service Unavailable", "this server is stopping");
       const bearer = bearerOf(req.headers.authorization);
-      const pairedSha256 = options.owner ? hop?.tokenSha256 : bearer?.startsWith(ATTACH_TOKEN_PREFIX) ? sha256Hex(bearer) : undefined;
-      const found = !options.machinesOnly && pairedSha256 !== undefined ? await paired.byToken(pairedSha256) : undefined;
+      const pairedSha256 = options.owner
+        ? (typeof hop === "object" ? hop.tokenSha256 : undefined)
+        : bearer?.startsWith(ATTACH_TOKEN_PREFIX) ? sha256Hex(bearer) : undefined;
+      const candidate = (!options.machinesOnly || options.embeddedGrant) && pairedSha256 !== undefined ? await paired.byToken(pairedSha256) : undefined;
+      // The dedicated endpoint never falls through to a hosted machine. A reserved pairing also keeps
+      // its original scope on a relay hop and when a driver uses the original attach address.
+      const boardOnly = hop === "embedded" || (candidate !== undefined && reservedPairing(candidate));
+      const needsGrant = options.machinesOnly || boardOnly;
+      const grant = grantedDevice(options.embeddedGrant, candidate);
+      const found = !needsGrant || grant ? candidate : undefined;
+      if (boardOnly && (!found || !matchesProfile(pairedOf(found).hello, grant?.profile))) return deny("401 Unauthorized", TOKEN_REFUSED, { "www-authenticate": "Bearer" });
       // On a runner's listener, a paired computer's token is taken only while its route names this runner and incarnation:
       // any other is one it does not know.
       const row = found !== undefined && options.owner !== undefined && !(await routedHere(found.id)) ? undefined : found;
@@ -853,7 +894,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
             if (home.get(computer.id) === ws) home.delete(computer.id);
           });
         }
-        void hub.accept(computer, attach).then(async (said) => {
+        void hub.accept(computer, attach, boardOnly ? (hello) => matchesProfile(hello, grant?.profile) : undefined).then(async (said) => {
           if (!said.ok) return log(`${event}_refused`, { [field]: computer.id, code: said.error.code, why: said.error.message });
           // The row read for the token may be older than a removal that committed, and its hub.revoke, while this socket
           // was still being accepted (a Postgres read and write are separate connections): read the row again, now that the
@@ -874,6 +915,12 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           // runner beside this server stays, its note alone gone.
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
+          // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
+          if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&
+              (said.value.features?.["wasm.simulated"] === true || said.value.features?.["events.temperature_f"] === true)) {
+            const connection = hub.connection(computer.id);
+            if (connection) await connection.client.call("ping", {}, { signal: AbortSignal.timeout(5000) }).finally(() => connection.close());
+          }
         }).catch((error: unknown) => {
           log(`${event}_refused`, { [field]: computer.id, why: error instanceof Error ? error.message : String(error), level: "error" });
           attach.close(ATTACH_CLOSE.going, "the server could not take this socket");
@@ -958,7 +1005,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     clearTimeout(cut);
   }
 
-  return { createPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, runsRefused };
+  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, runsRefused };
 }
 
 export type AttachRoutes = ReturnType<typeof createAttachRoutes>;
