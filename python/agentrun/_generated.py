@@ -11679,6 +11679,7 @@ class FeaturesWorkspaces(TypedDict):
     enforced: bool
     required_for_tokens: bool
     echoed: bool
+    accounts: bool
     routes: list[str]
 
 
