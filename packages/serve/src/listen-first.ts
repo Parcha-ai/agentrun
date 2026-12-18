@@ -4,6 +4,10 @@
 // server is warming. GET /v2/health says so (503, status "warming", the store "opening"), the API answers 503
 // `unavailable` with a Retry-After, and a browser gets a page that reloads itself. GET /v2/live answers 200: the process is
 // up, and a start is no reason to restart it (liveness.ts). Only node's own modules load here.
+// A server that hands over (AGENTRUN_HANDOFF, handoff.ts) becomes a standby once its start waits for another server's
+// owner lock (standBy): GET /v2/health then answers 200, status "standby", so the platform routes to it and lets the old
+// server go, and every other request is held, unanswered, until the server takes the socket over and answers it as if it
+// had just arrived, or for at most the hold's bound, past which it is answered 503 `unavailable` with a Retry-After.
 import { randomBytes } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -95,16 +99,68 @@ const PAGE = `<!doctype html>
 <body style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 3rem"><p>AgentRun is starting. This page reloads until it is ready.</p></body></html>
 `;
 
+/** How a standby holds requests (standBy): each for at most `ms`, and at most `max` at once; one past `max` is answered
+ *  503 at once. At the takeover they are answered `release` at a time (takeOver). */
+export type Hold = { readonly ms: number; readonly max: number; readonly release: number };
+/** How long one released request keeps its place among the `release` answered at a time (ms): one that takes longer (a
+ *  long poll, an event stream, a slow tool call) lets the next one go, so the queue never waits on it. */
+const RELEASE_SLOT_MS = 1_000;
+/** How long a request held past its bound is asked to wait before it is sent again (Retry-After, s). */
+export const HANDOFF_RETRY_S = 1;
+/** A request (or a WebSocket asked for) a standby holds, and the timer that answers it at its bound. */
+type Held = { readonly req: IncomingMessage; readonly res?: ServerResponse; readonly socket?: Duplex; readonly head?: Buffer; timer?: NodeJS.Timeout; done: boolean };
+/** A listener's hold: off until standBy, then the requests it holds in the order they came. */
+type Holding = { readonly hold: Hold; standby: boolean; readonly held: Held[] };
+const holdings = new WeakMap<Server, Holding>();
+
+/** The server's start on `server` waits for another server's owner lock (handoff.ts): from now its health says standby
+ *  (200) and it holds requests (Hold). Nothing on a listener made without a hold. */
+export function standBy(server: Server): void {
+  const holding = holdings.get(server);
+  if (holding) holding.standby = true;
+}
+
+/** The answer to a request held past its bound, or one over the hold's room: 503 `unavailable`, retryable, with a
+ *  Retry-After. Its body is never read: it is let go. */
+function handingOver(req: IncomingMessage, res: ServerResponse): void {
+  req.resume();
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(503, { "content-type": "application/json", "retry-after": String(HANDOFF_RETRY_S), "cache-control": "no-store", "x-request-id": requestIdOf(req) });
+  res.end(JSON.stringify({ error: { code: "unavailable", message: `AgentRun is handing over to a new server. Send the request again in ${HANDOFF_RETRY_S} s.`, retryable: true, request_id: res.getHeader("x-request-id") } }));
+}
+
+/** Holds `entry` on `holding`: answered at the hold's bound unless the server takes it over first; let go if its caller
+ *  goes away meanwhile. Over the hold's room it is answered at once. */
+function holdOn(holding: Holding, entry: Held, answer: () => void): void {
+  if (holding.held.length >= holding.hold.max) return answer();
+  const drop = () => {
+    if (entry.done) return;
+    entry.done = true;
+    clearTimeout(entry.timer);
+    const at = holding.held.indexOf(entry);
+    if (at >= 0) holding.held.splice(at, 1);
+  };
+  entry.timer = setTimeout(() => {
+    drop();
+    answer();
+  }, holding.hold.ms);
+  (entry.res ?? entry.socket)!.once("close", drop);
+  holding.held.push(entry);
+}
+
 /** The warming answer to one request: health, a browser's page, or the API's 503. Nothing in it is the server's: no
- *  token, no data, so it needs no Host check. */
-function warming(data: string, minFreeBytes: number | undefined) {
+ *  token, no data, so it needs no Host check. A standby's (standBy) health says standby, and its other requests are held
+ *  (holdOn). */
+function warming(data: string, minFreeBytes: number | undefined, holding: () => Holding | undefined) {
   return (req: IncomingMessage, res: ServerResponse): void => {
+    const path = rawPathOf(req);
+    const standby = holding();
+    if (standby?.standby && path !== "/v2/live" && path !== "/v2/health") return holdOn(standby, { req, res, done: false }, () => handingOver(req, res));
     res.setHeader("x-request-id", requestIdOf(req));
     res.setHeader("retry-after", String(WARMING_RETRY_S));
     res.setHeader("cache-control", "no-store");
-    const path = rawPathOf(req);
-    const json = (body: unknown) => {
-      res.writeHead(503, { "content-type": "application/json" });
+    const json = (body: unknown, status = 503) => {
+      res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
     req.resume();
@@ -117,6 +173,11 @@ function warming(data: string, minFreeBytes: number | undefined) {
     if (path === "/v2/health") {
       void freeBytesAt(data, statfs).then((free) => {
         const disk = diskCheck(free, minFreeBytes);
+        // A standby is ready to be routed to (its requests are held until it serves), unless its disk is below the floor.
+        if (standby?.standby && disk === "ok") {
+          res.removeHeader("retry-after");
+          return json({ status: "standby", checks: { store: "standby", disk } }, 200);
+        }
         json({ status: "warming", checks: { store: "opening", disk } });
       });
       return;
@@ -130,22 +191,29 @@ function warming(data: string, minFreeBytes: number | undefined) {
   };
 }
 
-/** A WebSocket asked for while warming: refused, to be asked again. */
-function warmingUpgrade(_req: IncomingMessage, socket: Duplex): void {
-  socket.on("error", () => socket.destroy());
-  socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: ${WARMING_RETRY_S}\r\nContent-Length: 0\r\n\r\n`);
+/** A WebSocket asked for while warming: refused, to be asked again. A standby's is held (holdOn), as a request is. */
+function warmingUpgrade(holding: () => Holding | undefined) {
+  return (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    socket.on("error", () => socket.destroy());
+    const refuse = (retryS: number) => socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: ${retryS}\r\nContent-Length: 0\r\n\r\n`);
+    const standby = holding();
+    if (standby?.standby) return holdOn(standby, { req, socket, head, done: false }, () => refuse(HANDOFF_RETRY_S));
+    refuse(WARMING_RETRY_S);
+  };
 }
 
 /** A server bound on `host` at `port`, answering warming (above) until `takeOver`. Undefined when that port is taken: the
  *  port is then left to the start's own listen, which waits for a server it replaces (a restart, a redeploy) to let go of
  *  the data directory first, and only then takes the port, or passes to the next free one, as it always has. Any other
  *  failure to listen throws. */
-export async function listenFirst(o: { host: string; port: number; data: string; env: NodeJS.ProcessEnv }): Promise<Server | undefined> {
+export async function listenFirst(o: { host: string; port: number; data: string; env: NodeJS.ProcessEnv; hold?: Hold }): Promise<Server | undefined> {
   const mib = minFreeMibOf(o.env);
-  const server = createServer(warming(o.data, mib === undefined ? undefined : mib * 2 ** 20));
+  const holding = (): Holding | undefined => holdings.get(server);
+  const server: Server = createServer(warming(o.data, mib === undefined ? undefined : mib * 2 ** 20, holding));
+  if (o.hold) holdings.set(server, { hold: o.hold, standby: false, held: [] });
   // A request's headers come within 10 s, as the server's own listener has them.
   server.headersTimeout = 10_000;
-  server.on("upgrade", warmingUpgrade);
+  server.on("upgrade", warmingUpgrade(holding));
   try {
     await listenOn(server, o.host, o.port, false);
   } catch (error) {
@@ -156,10 +224,54 @@ export async function listenFirst(o: { host: string; port: number; data: string;
 }
 
 /** The server's own handlers on `server` from now on, in place of the warming ones: a request already being answered
- *  finishes as it began. */
+ *  finishes as it began. The requests a standby held are answered now, in the order they came, as if each had just
+ *  arrived, Hold.release at a time: all at once, one caller's reads would pass what load shedding lets a caller have in
+ *  flight (load-shed.ts) and be refused after their wait. A request that arrives while some are still held takes its
+ *  place behind them; once none is left, requests go straight to the server's handlers. */
 export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: ServerResponse) => void, onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void {
+  const holding = holdings.get(server);
+  holdings.delete(server);
   server.removeAllListeners("request");
   server.removeAllListeners("upgrade");
-  server.on("request", onRequest);
+  const queue = holding?.held.splice(0) ?? [];
+  for (const entry of queue) clearTimeout(entry.timer);
+  if (!holding || queue.length === 0) {
+    server.on("request", onRequest);
+    server.on("upgrade", onUpgrade);
+    return;
+  }
+  let running = 0;
+  const next = (): void => {
+    while (running < holding.hold.release && queue.length > 0) {
+      const entry = queue.shift()!;
+      if (entry.done) continue;
+      entry.done = true;
+      const target = entry.res ?? entry.socket!;
+      if (target.destroyed) continue;
+      running++;
+      let freed = false;
+      const free = () => {
+        if (freed) return;
+        freed = true;
+        clearTimeout(slot);
+        running--;
+        next();
+      };
+      const slot = setTimeout(free, RELEASE_SLOT_MS);
+      target.once("close", free);
+      if (entry.res) onRequest(entry.req, entry.res);
+      else onUpgrade(entry.req, entry.socket!, entry.head!);
+      // An upgrade answered by a socket that stays open (a WebSocket) is the server's from here: its place is let go.
+      if (!entry.res) free();
+    }
+  };
+  // Behind the queue while it lasts, then straight through.
+  server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+    if (queue.length === 0 && running < holding.hold.release) return onRequest(req, res);
+    queue.push({ req, res, done: false });
+    res.once("close", () => { const at = queue.findIndex((e) => e.res === res); if (at >= 0) queue.splice(at, 1); });
+    next();
+  });
   server.on("upgrade", onUpgrade);
+  next();
 }

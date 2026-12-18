@@ -7,7 +7,7 @@ import { backfillNativeCommandOwners } from '../native-command-owner.js';
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
 import { migrationLimits } from "./migration-limits.js";
-import { PgConnection, SCHEMA_NAME } from "./connection.js";
+import { type OwnerHandoff, PgConnection, SCHEMA_NAME } from "./connection.js";
 import { AppliedMigrationChanged, ledgerOf, migrate, migrateMode, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
 
 /** How long Store.schemaState waits for the database before it is Unanswered and its connection is dropped (ms): under
@@ -60,6 +60,9 @@ export interface PostgresStoreOptions {
   /** A server's: told when its owner lock is lost for good (another server took the schema, or it could not be taken back
    *  within ownerWaitMs). Every call is refused from then: the process should exit non-zero, so its platform restarts it. */
   readonly onOwnerLost?: (error: StoreOwned) => void;
+  /** A server's that hands over (AGENTRUN_HANDOFF): it waits for another server's owner lock as a standby
+   *  (connection.ts waitAsStandby), and its store can say it drains and whether a standby waits (Store.handoff). */
+  readonly handoff?: OwnerHandoff;
 }
 
 /** Opens the store in `schema` on the Postgres at `url`. As the server (the default): takes the owner lock (StoreOwned when
@@ -87,6 +90,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     ...(options.ownerWaitMs === undefined ? {} : { ownerWaitMs: options.ownerWaitMs }),
     ...(options.warn ? { onOwnerWait: options.warn } : {}),
     ...(options.onOwnerLost ? { onOwnerLost: options.onOwnerLost } : {}),
+    ...(options.handoff && role === "server" ? { handoff: options.handoff } : {}),
     // Taken back after a loss: the schema must still be one this build's open would take. At least the version this
     // build opened (a later release's migrate may have moved it ahead meanwhile, which this build runs on, as at its
     // open), every applied file this build has still its text (AppliedMigrationChanged), and the runner floor at most
@@ -189,5 +193,6 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   if (role !== "server") return Object.assign(store, { schemaState });
   // The server's readiness reads (GET /v2/health) on the connection's readiness connection, never behind its pool.
   const ready = storeOver(connection.readiness, now, known);
-  return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners } });
+  const handoff = { markDraining: () => connection.markDraining(), standbyWaiting: () => connection.standbyWaiting() };
+  return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners }, handoff });
 }

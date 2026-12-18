@@ -2555,6 +2555,10 @@ export interface Store {
    *  turn on the one connection's queue, as these reads always have, and there is no pool to fill; and on a runner's
    *  store. The server reads the store itself when it is absent. */
   readonly readiness?: Pick<Store, "agents" | "runners">;
+  /** A server's handover of the store to the server that replaces it (handoff.ts): `markDraining` says, on the owner
+   *  lock's session, that this server drains, and `standbyWaiting` whether a server waits to take the store over. On a
+   *  Postgres store opened as the server; absent on SQLite, whose one file a second server never opens beside the first. */
+  readonly handoff?: { markDraining(): Promise<void>; standbyWaiting(): Promise<boolean> };
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */

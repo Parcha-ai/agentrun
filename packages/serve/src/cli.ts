@@ -33,6 +33,7 @@ import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // The rest of the server (server.js, the runner, the harness adapters) loads after the port is bound (listen-first.ts):
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
+import { type HandoffSettings, handoffSettingsOf } from "./handoff.js";
 import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
@@ -717,6 +718,9 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_WEB_JEV_OFF=1: the web tools run without Jev (web-run.ts jevWebOf); read where each run's Web is made, and
   // only checked here.
   // AGENTRUN_API_ONLY_MCP_ORIGINS: the MCP origins its token may save a per_run server at (api-only.ts), read with it alone.
+  // AGENTRUN_HANDOFF=1: a new server stands by and takes the Postgres store over as the old one hands it over (handoff.ts);
+  // a value or a bound that cannot be read stops here.
+  let handoff: HandoffSettings | undefined;
   let apiOnly: boolean;
   let runKeys: boolean;
   let noCostWords: boolean;
@@ -729,6 +733,7 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_WORKSPACE_TOKENS: the tokens whose every request names its workspace (workspace-scope.ts); the start checks them.
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
   try {
+    handoff = handoffSettingsOf(process.env);
     apiOnly = switchFrom(API_ONLY_ENV);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
@@ -800,7 +805,7 @@ if (process.argv[2] === "eval-template") {
   // which waits for a server it replaces, as it always has: no early line then. The banner's "Open " line still means ready.
   let early: Awaited<ReturnType<typeof listenFirst>>;
   try {
-    early = await listenFirst({ host: values.listen ?? DEFAULT_HOST, port, data, env: process.env });
+    early = await listenFirst({ host: values.listen ?? DEFAULT_HOST, port, data, env: process.env, ...(handoff ? { hold: { ms: handoff.holdMs, max: handoff.holdMax, release: handoff.holdRelease } } : {}) });
   } catch (error) {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(1);
@@ -830,7 +835,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(handoff ? { handoff } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),
@@ -930,7 +935,9 @@ if (process.argv[2] === "eval-template") {
       // Then the log records still batched (line-out.ts), within the lines' own bound; with SENTRY_DSN, the issues of
       // faults met just before the stop, within the same bound (sentry.ts flushFaults); and the request spans still
       // batched (otel/request-spans.ts), within the traces' own bound (tracer.ts), which a server alone flushes here.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()])
+      // A handoff drains first (handoff.ts): the requests this server accepted are answered before anything closes.
+      return (serve.handOver?.() ?? Promise.resolve())
+        .then(() => Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]))
         .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS), flushTraces()]))
         .then(() => undefined);
     },
