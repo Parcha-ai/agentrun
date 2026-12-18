@@ -178,10 +178,10 @@ async function cutProofOf(t, journal) {
 
 test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async (t) => {
   const { journal, submissions, turn: counted, attempts } = twoTurns();
-  // The cut's own proof of that journal: every request number in the prefix, the rounds' at $0, so its $300 of ordinary
-  // work is proven on both sides of turn one's round.
+  // The cut's own proof of that journal: every request number in the prefix, the rounds' at $0 and named free, so its $300
+  // of ordinary work is proven on both sides of turn one's round.
   const journalThrough = await cutProofOf(t, journal);
-  assert.deepEqual({ ...journalThrough }, { model: { through: 5, rated: 300_000_000 } });
+  assert.deepEqual({ ...journalThrough }, { model: { through: 5, rated: 300_000_000, free: [2, 4, 5] } });
   const turn = { ...counted, journalThrough };
   const placed = storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts });
   assert.equal(await guardRoomOf(placed.store, "run-1"), 1000 - 100 - 20 - 10);
@@ -241,6 +241,32 @@ test("a turn counter that cannot be read, or learning work whose spend is unknow
   const running = storeOf({ rows: { "audit.run-1": { row: { id: "audit.run-1", state: "running" }, body: {} } } });
   assert.equal(await guardRoomOf(running.store, "run-1"), 0);
   assert.equal(await guardRoomOf(storeOf({ turn: { ...BUDGET, spentUsd: Number.NaN } }).store, "run-1"), 0);
+});
+
+test("a computer still held past the cut is never room for the learning work: the replays and the hold stay within the guard", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { openHoldsOf } = await import("../dist/runner/learning-end.js");
+  // The runner's ledger of the claim: a priced computer's stretch held at $300 since the cut (the counter has $200 spent).
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined);
+  await ledger.over(undefined).admit({ id: "stretch-1", name: "computer", basis: "estimate", holdUsd: 300, owed: true, hold: true, chargedBy: "computer" });
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  const openHoldsUsd = () => ledger.heldUsd();
+  assert.equal(await ledger.heldUsd(), 300);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, openHoldsUsd), 1000 - 200 - 300);
+  // Two replays on the run's key share what is left: $200 spent + $300 held + 2 x $250 is the guard, never past it.
+  const each = await keyedCapOf({ store, runId: "run-1", launch: guarded, openHoldsUsd }, 2);
+  assert.equal(each, 250);
+  assert.ok(200 + 300 + 2 * each <= 1000);
+  // In a run's own process, its ledger's paid holds as its cap reads them; a hold that can't be read leaves no room.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, openHoldsOf({ paid: { capHeldUsd: () => 300 } }).openHoldsUsd), 500);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, openHoldsOf({ paid: { capHeldUsd: () => null } }).openHoldsUsd), 0);
+  assert.deepEqual(openHoldsOf(undefined), {});
+  // Settled at what it ran ($120), the stretch holds nothing more: what it spent is the counter's once a cut covers it.
+  await ledger.over(undefined).settle("stretch-1", 120);
+  assert.equal(await ledger.heldUsd(), 0);
 });
 
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {

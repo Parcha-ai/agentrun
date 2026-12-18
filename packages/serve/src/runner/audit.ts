@@ -83,6 +83,10 @@ export type AuditDeps = {
   /** What the claim queued to start at its run's end (learning-work.ts atRunEnd): run after the end-of-run step, before
    *  the audit's start (withAudit). */
   readonly atEnd?: AtRunEnd;
+  /** What the claim's paid steps and computers hold open now, in the host's USD (runner-ledger.ts RunnerLedger.heldUsd, or
+   *  in a run's own process its ledger's paid holds): what its learning work under its turn's guard is never given
+   *  (learning-end.ts guardRoomOf). Absent: none counted. */
+  readonly openHoldsUsd?: () => Promise<number | null>;
 };
 
 /** The words a second hold within stop_window leaves on its record: what the owner reads. */
@@ -188,7 +192,7 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
     // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf). With no cap, under its
     // turn's guard, what the guard leaves its turn (learning-end.ts learningRoomOf).
     const bound = deps.launch.maxCostUsd !== undefined || guardBound(deps.launch);
-    const room = bound ? async () => (await learningRoomOf(deps.store, runId, deps.launch, entries)) ?? 0 : undefined;
+    const room = bound ? async () => (await learningRoomOf(deps.store, runId, deps.launch, entries, deps.openHoldsUsd)) ?? 0 : undefined;
     await startAudit({ ...deps, runId, ...(room ? { room } : {}) }, { name: served.workflow, digest: served.digest });
   } catch (error) {
     deps.log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);

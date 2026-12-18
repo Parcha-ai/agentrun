@@ -23,6 +23,7 @@
 // A run whose seed could not be read keeps that drop. A run whose seed was read at or before a reset of its agent's
 // learning learns nothing at all, dropped at its entry with reason `reset`. Every read of the agent's runs here reads
 // only those after the reset (learn/compile.ts sinceReset).
+import type { RunLedger } from "./adapter-loop.js";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
@@ -299,6 +300,11 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
   return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
 }
 
+/** What the paid steps and computers of a run's own ledger `ledger` (adapter-loop.ts RunLedger) hold open, as its cap
+ *  reads them, for its learning work's guard room (guardRoomOf's `openHolds`): none without a ledger. */
+export const openHoldsOf = (ledger: Pick<RunLedger, "paid"> | undefined): { openHoldsUsd?: () => Promise<number | null> } =>
+  ledger ? { openHoldsUsd: async () => ledger.paid.capHeldUsd() } : {};
+
 /** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
  *  its start pinned the turn budget. Such a run's learning work is bounded by what the guard leaves its turn, never by a
  *  cap stored for it (it has none). */
@@ -308,14 +314,15 @@ export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): 
 /** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
  *  ledger's turn counter, store/turn-limits.ts readClaimBudget; in a run's own process, its runner's read, Held.turnBudget),
  *  what the run booked that the counter's cut does not prove yet, and what its learning work took beside it
- *  (childrenBesideOf). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
+ *  (childrenBesideOf), and what its paid steps and computers hold open now (`openHolds`, its ledger's: newer than the cut, so
+ *  the counter holds none of it yet). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
  *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
  *  past the journal prefix the cut proves (its journalThrough) is counted on top, as an admission counts it (the kernel's
  *  beforeRequestOf), less the compile rounds of earlier turns, which the cut never proves (earlierRoundsOf). That can
  *  only count high, never low. On a run with rates (`rateOf`), the guard counts the host's
  *  dollars, and what is left is given in the child's own dollars at the highest rate. A counter that can't be read, a
- *  booking of unknown cost, or children whose spend is unknown leave 0: the work drops. */
-export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, entries?: readonly EntryLike[]): Promise<number> {
+ *  booking of unknown cost, children whose spend is unknown, or open holds that can't be read leave 0: the work drops. */
+export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, entries?: readonly EntryLike[], openHolds?: () => Promise<number | null>): Promise<number> {
   const rate = rateOf ? rateOf(undefined) : 1;
   try {
     const runner = held();
@@ -336,8 +343,10 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const proven = journalProvenOf(all.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
+    const open = openHolds ? await openHolds() : 0;
+    if (open === null || !Number.isFinite(open) || open < 0) return 0;
     const spent = turn.spentUsd + Math.max(0, booked - proven);
-    const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - beside * rate) / rate;
+    const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - open - beside * rate) / rate;
     return Number.isFinite(left) ? left : 0;
   } catch {
     return 0;
@@ -365,14 +374,14 @@ async function earlierRoundsOf(store: Store, runId: string, turnId: string, rang
 }
 
 /** What run `runId`'s learning bound leaves at its end: under a cap, learning's ceiling past it (roomAtEndOf, or
- *  auditRoomOf over `entries` already read); with none, under its turn's guard, what the guard leaves (guardRoomOf);
- *  undefined for a run bound by neither (its learning work carries no cap). */
-export async function learningRoomOf(store: Store, runId: string, launch: RunLaunch, entries?: readonly EntryLike[]): Promise<number | undefined> {
+ *  auditRoomOf over `entries` already read); with none, under its turn's guard, what the guard leaves (guardRoomOf, less
+ *  `openHolds`); undefined for a run bound by neither (its learning work carries no cap). */
+export async function learningRoomOf(store: Store, runId: string, launch: RunLaunch, entries?: readonly EntryLike[], openHolds?: () => Promise<number | null>): Promise<number | undefined> {
   const rateOf = rateOfLimits(launch.limits);
   if (launch.maxCostUsd !== undefined) {
     return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
   }
-  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, entries) : undefined;
+  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, entries, openHolds) : undefined;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel

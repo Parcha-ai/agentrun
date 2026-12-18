@@ -40,6 +40,10 @@ export interface LearnedFirstDeps {
    *  startCheck: a check on that key starts there). */
   readonly keyed?: () => boolean;
   readonly atEnd?: AtRunEnd;
+  /** What the claim's paid steps and computers hold open now, in the host's USD (runner-ledger.ts RunnerLedger.heldUsd, or
+   *  in a run's own process its ledger's paid holds): what its learning work under its turn's guard is never given
+   *  (learning-end.ts guardRoomOf). Absent: none counted. */
+  readonly openHoldsUsd?: () => Promise<number | null>;
   /** The host's own fast-tier model (model.ts tierModelOf: AGENT_MODEL_FAST), which a step-down's answer runs on
    *  (promotion.ts PromotionDeps.fastModel). Absent: none. */
   readonly fastModel?: string;
@@ -63,7 +67,7 @@ export interface LearnedFirst {
  *  claim that is refused throws ClaimRefused, as replayClaimed does. */
 export async function learnedFirst(deps: LearnedFirstDeps, laid: readonly LearnedWorkflow[]): Promise<LearnedFirst> {
   const { store, agentId, runId, revisionId, launch, context, log, shown } = deps;
-  const own = { ...(deps.sealKey ? { sealKey: deps.sealKey } : {}), ...(deps.spendOff ? { spendOff: deps.spendOff } : {}), ...(deps.admitAuxiliary ? { admitAuxiliary: deps.admitAuxiliary } : {}), ...(deps.keyed ? { keyed: deps.keyed } : {}), ...(deps.atEnd ? { atEnd: deps.atEnd } : {}) };
+  const own = { ...(deps.sealKey ? { sealKey: deps.sealKey } : {}), ...(deps.spendOff ? { spendOff: deps.spendOff } : {}), ...(deps.admitAuxiliary ? { admitAuxiliary: deps.admitAuxiliary } : {}), ...(deps.keyed ? { keyed: deps.keyed } : {}), ...(deps.atEnd ? { atEnd: deps.atEnd } : {}), ...(deps.openHoldsUsd ? { openHoldsUsd: deps.openHoldsUsd } : {}) };
   // A replay run lays only the workflow it replays (promotion.ts replayLaid).
   const laidFlows = replayLaid(launch, laid);
   if (launch.learning && !launch.replay && !launch.audit) await settleAudits({ store, agentId, revisionId, context, log, shown, ...own });

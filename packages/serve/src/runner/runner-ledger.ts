@@ -164,6 +164,9 @@ export interface RunnerLedger {
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
+  /** What of that its open steps still hold, in USD as spentUsd says it: each paid step and computer stretch admitted and
+   *  not settled yet, at what it was admitted at. */
+  heldUsd(): Promise<number>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -690,6 +693,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       await writes;
       const at = row ?? (await load());
       return spentOf(at) / 1e6;
+    },
+    async heldUsd() {
+      await queue;
+      await writes;
+      const at = row ?? (await load());
+      return (spentOf(at) - at.settled) / 1e6;
     },
     async flush(boundMs) {
       if (pending === 0) return true;
