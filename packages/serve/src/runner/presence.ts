@@ -298,10 +298,14 @@ export function knowsRunToolDenies(version: string | null, server: string = RUNN
  *  cli-run-spec.ts, media-loop.ts, run-child-host.ts). A runner before it reads the launch without the pin and holds a
  *  step to the run's cap alone, or to none. A turn is read only from a complete usage cut, which needs the runner's own
  *  live samples of a claim's computer and browser time (usage-sampler.ts, runner.ts startTimeSampler): a runner without
- *  the sampler leaves every protected turn unread, so it can't run one. The first release tag that carries all of it:
- *  v0.1.0-beta.1012 (the sampler's commit is not in v0.1.0-beta.1011). A later change to what a runner holds a turn to
- *  moves the floor to the release that carries it. */
-export const TURN_BUDGET_FLOOR = "0.1.0-beta.1012";
+ *  the sampler leaves every protected turn unread, so it can't run one. A protected run with no cap of its own is spend
+ *  bound too (run-launch.ts spendBound): its runner holds its metered calls (a Monid call, a media job) against the
+ *  guard. A runner before that meters them as a run with no cap, and holds nothing for an unpriced one. By
+ *  EXPECT_MODE_FLOOR's rule, the floor is set past the newest release tag when that change was written
+ *  (v0.1.0-beta.1033), with room for the releases tagged before it lands. If a release at or past this floor is tagged
+ *  without it, the floor moves past that release. A later change to what a runner holds a turn to moves the floor to
+ *  the release that carries it. */
+export const TURN_BUDGET_FLOOR = "0.1.0-beta.1040";
 
 /** Whether a runner whose row says `version` holds a run to its turn budget (TURN_BUDGET_FLOOR), by knowsLearn's rule. */
 export function knowsTurnBudget(version: string | null, server: string = RUNNER_VERSION): boolean {
