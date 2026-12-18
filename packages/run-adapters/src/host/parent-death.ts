@@ -4,10 +4,13 @@
 // and everything it started. A SIGKILLed host runs no close, and a detached child outlives it: reparented, it sleeps on
 // (the pinned Claude Agent CLI does not exit when its stdin closes), one more per crash. So the child is started with a
 // watch on its parent:
-//  - Linux with util-linux setpriv: `setpriv --pdeathsig KILL --` in front of it. setpriv sets the parent-death signal
-//    and execs the child in place (the same pid, still the host's direct child), so the kernel sends it SIGKILL the
-//    moment the host's spawning thread exits: libuv spawns from the event loop's thread, the main one, so a worker
-//    thread's exit does not trigger it. The signal survives the exec, as the child is not set-user-ID.
+//  - Linux with util-linux setpriv: `setpriv --pdeathsig KILL -- /bin/sh -c <check> sh <host pid> --` in front of it.
+//    setpriv sets the parent-death signal and execs the shell in place, which execs the child in place (the same pid,
+//    still the host's direct child), so the kernel sends it SIGKILL the moment the host's spawning thread exits: libuv
+//    spawns from the event loop's thread, the main one, so a worker thread's exit does not trigger it. The signal
+//    survives both execs, as neither is set-user-ID. setpriv sets the signal only once it has started, and a host that
+//    died before then sends none: so the shell, started after the signal was set, runs the child only while its parent
+//    is still the host (PARENT_CHECK), as the shim does, and else exits 1 having run nothing.
 //  - elsewhere (macOS, or no setpriv): `node parent-watch.js <host pid> -- <child>`, a shim that runs the child and
 //    kills it when the shim is reparented, checked four times a second. A host's kill of the shim alone (SIGKILL)
 //    leaves the child running, so a host that ends its child that way asks for `termGraceMs`: the shim kills a child
@@ -33,15 +36,26 @@ export type ParentWatch = "pdeathsig" | "shim";
 /** The util-linux setpriv that sets the parent-death signal. */
 export const SETPRIV = "/usr/bin/setpriv";
 
+/** The shell that re-checks the parent once setpriv has set the parent-death signal, then execs the child in place. */
+export const PARENT_CHECK_SHELL = "/bin/sh";
+
+/** Run by PARENT_CHECK_SHELL with the host's pid as $1 and the child after it: the child runs only while the shell's
+ *  parent is the host. Its parent is read as the shell starts, after setpriv set the signal: a host that died since sent
+ *  the signal; one that died before is no longer the parent. `[`, `exit` and `unset` are the shell's own, so nothing is
+ *  forked. The shell exports PWD whatever it was given, so PWD is unset before the exec: the child's environment is the
+ *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). */
+export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exec "$@"';
+
 /** The shim, run with this process's node where setpriv cannot be. */
 export const PARENT_WATCH_SHIM = fileURLToPath(new URL("./parent-watch.js", import.meta.url));
 
 let here: ParentWatch | undefined;
-/** The watch this machine supports: pdeathsig on Linux with a setpriv that has `--pdeathsig`, else the shim. Read once. */
+/** The watch this machine supports: pdeathsig on Linux with a setpriv that has `--pdeathsig` and the shell that re-checks
+ *  the parent (PARENT_CHECK_SHELL), else the shim. Read once. */
 export function parentWatchHere(): ParentWatch {
   if (here) return here;
   let pdeathsig = false;
-  if (process.platform === "linux" && existsSync(SETPRIV)) {
+  if (process.platform === "linux" && existsSync(SETPRIV) && existsSync(PARENT_CHECK_SHELL)) {
     try {
       pdeathsig = execFileSync(SETPRIV, ["--help"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5_000 }).includes("--pdeathsig");
     } catch {}
@@ -70,7 +84,7 @@ export function termGraceOf(arg: string): number | undefined {
  *  shim would refuse (termGraceOf) throws a RangeError here, whichever watch `how` is. */
 export function parentWatched(child: Readonly<LaunchCommand>, how: ParentWatch = parentWatchHere(), options: Readonly<ParentWatchOptions> = {}): LaunchCommand {
   if (options.termGraceMs !== undefined && termGraceOf(String(options.termGraceMs)) === undefined) throw new RangeError(`termGraceMs must be a whole number of ms from 1 to ${MAX_TERM_GRACE_MS}, not ${options.termGraceMs}`);
-  if (how === "pdeathsig") return { command: SETPRIV, args: ["--pdeathsig", "KILL", "--", child.command, ...child.args] };
+  if (how === "pdeathsig") return { command: SETPRIV, args: ["--pdeathsig", "KILL", "--", PARENT_CHECK_SHELL, "-c", PARENT_CHECK, "sh", String(process.pid), child.command, ...child.args] };
   const grace = options.termGraceMs === undefined ? [] : ["--term-grace", String(options.termGraceMs)];
   return { command: process.execPath, args: [PARENT_WATCH_SHIM, String(process.pid), ...grace, "--", child.command, ...child.args] };
 }
