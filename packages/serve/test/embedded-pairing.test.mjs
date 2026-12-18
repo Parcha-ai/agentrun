@@ -545,10 +545,10 @@ test("an events-only reservation can announce presence but cannot change profile
   const live = await dial(t, server, token, { device: thermometer });
   await until(async () => (await status(sensor)).body.online, 5000, "sensor hello");
   const mismatch = await dial(t, server, token, { device: hello });
-  assert.equal(await mismatch.closed, 4400);
+  assert.equal(await closeCode(mismatch), 4400);
   assert.equal((await status(sensor)).body.online, true);
   assert.equal((await revoke(sensor)).status, 204);
-  assert.equal(await live.closed, 4401);
+  assert.equal(await closeCode(live), 4401);
 });
 
 test("a signed temperature crossing can operate a separately authorized Board through a CLI runner", { timeout: 180000 }, async (t) => {
