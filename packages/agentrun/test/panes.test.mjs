@@ -92,14 +92,14 @@ test("--pane is checked before any request: a name the server would refuse, or b
  *  [status, body] a refusal of the read) and the removal of one: `removals[name]` its [status, body]; `route` "missing"
  *  answers every removal as serve's router does when it has no such route (404 `no route`), "method" with 405. `seen`
  *  every request. */
-async function panesServer(t, { panes, listing, removals = {}, route, agents = [WIDGET] } = {}) {
+async function panesServer(t, { panes, listing, removals = {}, route, agents = [WIDGET], agentsRefusal } = {}) {
   const seen = [];
   const server = createServer(async (req, res) => {
     for await (const chunk of req) void chunk;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     seen.push(`${req.method} ${req.url}`);
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents, next_cursor: null });
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return agentsRefusal ? json(...agentsRefusal) : json(200, { agents, next_cursor: null });
     if (req.method === "GET" && req.url === "/v2/agents/widget/panes" && listing) return json(...listing);
     if (req.method === "GET" && req.url === "/v2/agents/widget/panes" && panes) return json(200, panes);
     const gone = /^\/v2\/agents\/widget\/panes\/([^/]+)$/.exec(req.url);
@@ -215,7 +215,7 @@ test("every string the server sends is printed without what a terminal acts on: 
     assert.doesNotMatch(out.err, ACTS, `${what}: stderr`);
   };
 
-  const refusing = await panesServer(t, { listing: [403, { error: { code: HOSTILE, message: HOSTILE } }] });
+  const refusing = await panesServer(t, { listing: [500, { error: { code: HOSTILE, message: HOSTILE } }] });
   const ls = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", refusing.base]);
   assert.equal(ls.code, 1);
   assert.match(ls.err, /^agentrun panes ls: \]0;owned \[31mred 2J evil next: \]0;owned/);
@@ -237,6 +237,31 @@ test("every string the server sends is printed without what a terminal acts on: 
   assert.match(agent.err, /agentrun panes ls: the agent bound to acme\/widget has an id this CLI can't use: /);
   assert.equal(agent.out, "");
   clean(agent, "the checkout's agent");
+
+  const unlisted = await panesServer(t, { agentsRefusal: [500, { error: { code: HOSTILE, message: HOSTILE } }] });
+  const lookup = await cli({ ...env, GIT_DIR: git }, ["panes", "ls", "--base-url", unlisted.base]);
+  assert.equal(lookup.code, 1);
+  assert.match(lookup.err, /^The agents were not listed: \]0;owned/);
+  clean(lookup, "the agent lookup refused");
+});
+
+test("a token refused (401, 403) by the panes routes or the agent lookup exits 4, as every command's does, its words printable", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("panes-auth");
+  const git = checkout(dir, "https://github.com/acme/widget");
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
+  for (const status of [401, 403]) {
+    const refusal = [status, { error: { code: status === 401 ? "unauthorized" : "forbidden", message: `refused\u001b[2J ${status}` } }];
+    const { base } = await panesServer(t, { listing: refusal, removals: { "feat-x": refusal } });
+    const ls = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", base]);
+    assert.equal(ls.code, 4, `ls ${status}: ${ls.err}`);
+    assert.equal(ls.err, `agentrun panes ls: ${refusal[1].error.code}: refused [2J ${status}\n`);
+    const rm = await cli(env, ["panes", "rm", "feat-x", "--agent", "widget", "--base-url", base]);
+    assert.equal(rm.code, 4, `rm ${status}: ${rm.err}`);
+    assert.equal(rm.err, `agentrun panes rm: ${refusal[1].error.code}: refused [2J ${status}\n`);
+    const lookup = await panesServer(t, { agentsRefusal: refusal });
+    const bound = await cli({ ...env, GIT_DIR: git }, ["panes", "ls", "--base-url", lookup.base]);
+    assert.equal(bound.code, 4, `lookup ${status}: ${bound.err}`);
+  }
 });
 
 test("agentrun panes ls with no maximum lists 200,000 panes as one table", { timeout: 120_000 }, async (t) => {

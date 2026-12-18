@@ -954,6 +954,18 @@ test("agentrun codex --pane NAME: the start names the pane, joined or made, and 
   assert.equal("pane_name" in plain.seen.runs[0].body, false);
   assert.match(none.err, /To attach again: agentrun codex --run run-7\n/);
 
+  // A capped named start: the line carries the cap, and run again (the pane ended, so the server makes it anew) it is sent.
+  const capped = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  const first = await cli(env, ["codex", "--pane", "feat-x", "--max-cost-usd", "3", "--base-url", capped.base, "--codex", codex], { cwd });
+  assert.equal(first.code, 0, first.err);
+  const line = /To attach again: agentrun (codex --pane feat-x --max-cost-usd 3)\n/.exec(first.err);
+  assert.ok(line, first.err);
+  const after = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  const rerun = await cli(env, [...line[1].split(" "), "--base-url", after.base, "--codex", codex], { cwd });
+  assert.equal(rerun.code, 0, rerun.err);
+  assert.equal(after.seen.runs[0].body.pane_name, "feat-x");
+  assert.equal(after.seen.runs[0].body.max_cost_usd, 3);
+
   // Named panes off (one live pane an agent): refused before any start.
   const off = await projectServer(t, { agents, panes: { panes: [], max_panes: 1 } });
   const refused = await cli(env, ["codex", "--pane", "feat-x", "--base-url", off.base, "--codex", codex], { cwd });

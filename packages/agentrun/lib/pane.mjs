@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename } from "node:path";
-import { fundsLine } from "./follow.mjs";
+import { fundsLine, printable } from "./follow.mjs";
+import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
@@ -126,7 +127,8 @@ async function agentsOf(cli, target, io) {
   let cursor;
   for (let pages = 0; pages < 1000; pages++) {
     const listed = await call(cli, target, io, "GET", `/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-    if (listed.refused) throw cli.fail(1, `The agents were not listed: ${listed.refused.code}: ${listed.refused.message}`);
+    // The server's words printable; a token refused (401, 403) exits as every command's does (4).
+    if (listed.refused) throw cli.fail(refusalExit(listed.refused.status), `The agents were not listed: ${printable(listed.refused.code)}: ${printable(listed.refused.message)}`);
     all.push(...(Array.isArray(listed.answer?.agents) ? listed.answer.agents : []));
     cursor = listed.answer?.next_cursor;
     if (typeof cursor !== "string" || !cursor) break;
@@ -191,9 +193,13 @@ export const paneFlagRefusal = (say, values) =>
 export const paneNamed = (values) => (values.pane !== undefined ? { pane_name: values.pane } : {});
 
 /** The command a pane command's exit line gives to attach again: by the pane's name when it was given one (--pane, with
- *  the --agent given), else by its run. */
-export const againCommand = (say, values, runId) =>
-  values.pane !== undefined ? `${say}${values.agent !== undefined ? ` --agent ${values.agent}` : ""} --pane ${values.pane}` : `${say} --run ${runId}`;
+ *  the --agent and --max-cost-usd given, so a pane started again by it once this one ended has the same cap), else by
+ *  its run (whose cap is its own). */
+export const againCommand = (say, values, runId) => {
+  if (values.pane === undefined) return `${say} --run ${runId}`;
+  const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
+  return `${say}${values.agent !== undefined ? ` --agent ${values.agent}` : ""} --pane ${values.pane}${cap}`;
+};
 
 /** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
  *  whose body is not JSON (a proxy's page) or is serve's router's "no route". A JSON 404 otherwise is the server's own
