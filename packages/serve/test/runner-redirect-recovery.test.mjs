@@ -29,7 +29,8 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
   let claim = await store.claim(id, "runner", { leaseMs: 60_000 });
   const sessions = memorySessionStore();
   const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  const first = runnerLedger(store, claim, 40).over(await open());
+  const firstLedger = runnerLedger(store, claim, 40);
+  const first = firstLedger.over(await open());
   await first.admit({ id: destination, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await first.settle(destination, null, { awaitingCharge: { key: destination } });
   if (!ordinary) {
@@ -41,6 +42,9 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
     await first.admit({ id: "second", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "independent", reported: true });
     await first.settle("second", null, { awaitingCharge: { key: "second" } });
   }
+  // A settle queues its write. The next ledger must see the receipt before delivery.
+  // This handoff assumes success. A timeout, lost claim or crash can outlast the bounded flush.
+  assert.equal(await firstLedger.flush(5_000), true);
   const paid = await open();
   let ledger = runnerLedger(store, claim, 40);
   await ledger.spentUsd();
