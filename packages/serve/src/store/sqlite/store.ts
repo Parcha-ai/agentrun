@@ -2551,11 +2551,13 @@ class SqliteStore implements Store, LeaseStore {
           await lockCommandsOf(tx, runId);
           await d.lockRow(tx, "runs", "id", runId, "update");
           const n = clock();
-          const row = await tx.get<{ at: number | string; free: number | string }>(
-            `SELECT ${n.sql} AS at, CASE WHEN r.state = 'parked' AND r.purged_at IS NULL AND (r.runner IS NULL OR r.claimed_until < ${n.sql})
+          const row = await tx.get<{ at: number | string; parked: number | string | null; free: number | string }>(
+            `SELECT ${n.sql} AS at, r.left_running_at AS parked, CASE WHEN r.state = 'parked' AND r.purged_at IS NULL AND (r.runner IS NULL OR r.claimed_until < ${n.sql})
                AND ${d.jsonText(readableJson(d, "l.body"), ["pane"])} IS NOT NULL THEN 1 ELSE 0 END AS free
              FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ?`, ...n.params, ...n.params, runId);
-          const advanced = Number(row?.free) === 1 && await advanceParkedUsageTurn(tx, runId, randomUUID(), Number(row!.at));
+          // Its cut must reach the park (left_running_at, on the same clock): what came before it is all in.
+          const parked = row?.parked == null ? null : Number(row.parked);
+          const advanced = Number(row?.free) === 1 && await advanceParkedUsageTurn(tx, runId, randomUUID(), Number(row!.at), parked);
           const woken = await tx.runCounted(`UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked'`, ...n.params, runId);
           return { woken: woken > 0, advanced };
         }, { full: true });

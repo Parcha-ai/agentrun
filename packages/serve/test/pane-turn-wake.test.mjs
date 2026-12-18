@@ -144,6 +144,15 @@ test("the attach wakes the pane on its turn, nothing written to its usage, unles
       await store.runs.update(claim, { state: "parked" });
       await store.release(claim);
     },
+    "a tools and gateway checkpoint from before the park": async (store, clock) => {
+      const claim = await store.claim(RUN, "runner-a", { leaseMs: 30_000 });
+      await observe(store, clock.now, { micros: 1_000_000 });
+      clock.now += 1_000;
+      await store.runs.update(claim, { state: "parked" });
+      // Every other source observed through the park: only tools' and the gateway's checkpoints predate it.
+      await observe(store, clock.now, { micros: 1_000_000, sources: ["browser_time", "journal", "compute_time"] });
+      await store.release(claim);
+    },
     "a computer still open": async (store, clock) => {
       const claim = await store.claim(RUN, "runner-a", { leaseMs: 30_000 });
       await observe(store, clock.now, { micros: 1_000_000, open: true });
