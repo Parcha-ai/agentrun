@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs, RegistryVisibilityTimeout, VISIBILITY_TIMEOUT_EXIT, pinsFailure } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -465,7 +465,7 @@ test('--pins fails, naming the pin, when the registry never lists it within the 
   await manifest(root, 'serve', {});
   let waited = 0;
   await assert.rejects(waitForPins(root, 'agentrun', { now: () => waited, wait: async ms => { waited += ms; }, fetchImpl: async () => new Response(null, { status: 404 }) }),
-    /never listed @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full: HTTP 404\)/);
+    error => error instanceof RegistryVisibilityTimeout && /never listed @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full: HTTP 404\)/.test(error.message));
   assert.ok(waited <= 20 * 60_000, `waited ${waited} ms`);
   await assert.rejects(waitForPins(root, 'all', { wait }), /--pins selects one release package/);
 }));
@@ -544,9 +544,26 @@ test('--pins fails, naming the pin, when npm lists it but never serves its tarba
     now: () => waited,
     wait: async ms => { waited += ms; },
     fetchImpl: serving(async () => packument(serve, true), async () => new Response(null, { status: 404 })),
-  }), /never served the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1: HTTP 404/);
+  }), error => error instanceof RegistryVisibilityTimeout && /never served the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1: HTTP 404/.test(error.message));
   assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - LISTING_POLL_MS - 1, `waited ${waited} ms`);
 }));
+
+test('--pins fails at once, and not as a visibility timeout, when npm answers a tarball with a status other than 404', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    wait,
+    fetchImpl: serving(async () => packument(serve, true), async () => new Response(null, { status: 403 })),
+  }), error => !(error instanceof RegistryVisibilityTimeout) && /never served the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1: HTTP 403/.test(error.message));
+}));
+
+test('a --pins wait that ran out on registry visibility exits 4 and says so; any other failure exits 1 with its own message', () => {
+  assert.equal(VISIBILITY_TIMEOUT_EXIT, 4);
+  assert.deepEqual(pinsFailure(new RegistryVisibilityTimeout('Registry packuments never listed @parcha/agentrun-computer@0.1.0-beta.1053 (full)')),
+    { code: 4, line: 'registry visibility timeout after 20 minutes: Registry packuments never listed @parcha/agentrun-computer@0.1.0-beta.1053 (full)' });
+  assert.deepEqual(pinsFailure(new Error('The tarball npm serves for x differs from the verified archive')), { code: 1, line: 'The tarball npm serves for x differs from the verified archive' });
+  assert.deepEqual(pinsFailure('?'), { code: 1, line: 'Registry wait for pins failed' });
+});
 
 // A 200 whose body breaks off: the connection dropped after npm answered.
 const brokenBody = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('socket hang up')); } }));

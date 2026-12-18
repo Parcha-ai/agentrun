@@ -163,7 +163,9 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
   const deps = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins || return');
   const upload = launcher.indexOf('bash scripts/npm-publish-signed.sh ".release/packages/$archive"');
-  const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
+  const self = launcher.indexOf('listed "$1" || return');
+  // listed waits for the launcher and its pins, and once more only when the wait ran out on registry visibility (exit 4).
+  assert.match(launcher, /listed\(\) \{\n\s*local status\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins --self && return 0 \|\| status=\$\?\n\s*\[ "\$status" = 4 \] \|\| return "\$status"\n/);
   assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), '(after a refused upload, npm serves the pins), then the launcher goes up, then npm serves it and its pins, then its tag moves');
   assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"', 'npm dist-tag add "$move" latest'], 'the launcher\'s moves, then latest for packages npm left behind (release-latest-lag.mjs)');
   // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
