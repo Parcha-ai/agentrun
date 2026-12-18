@@ -86,6 +86,11 @@ export function bindJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined):
   return env;
 }
 
+function allowedHostedGateway(base: string): boolean {
+  const host = URL.parse(base)?.hostname.toLowerCase().replace(/\.+$/, "");
+  return !!host && host !== "typesafe.ai" && !host.endsWith(".typesafe.ai");
+}
+
 /** Explicit selection is sticky, even on bad configuration. Only the startup base may receive the operator key. */
 export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | undefined {
   const bound = (env as Bound)[BOUND];
@@ -93,7 +98,7 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   const route = env.AGENTRUN_JEV_ROUTE;
   if (route === undefined) return undefined;
   const base = savedGatewayIn(env) ? undefined : jevGatewayBase(env);
-  if (!base || new URL(base).hostname === "api.typesafe.ai" || (route !== "operator_gateway" && route !== "run_gateway")) return { route: "unavailable" };
+  if (!base || !allowedHostedGateway(base) || (route !== "operator_gateway" && route !== "run_gateway")) return { route: "unavailable" };
   const key = ownKey ?? (savedIn(env).has(OPERATOR_KEY) ? undefined : env[OPERATOR_KEY]);
   if (!key?.trim()) return route === "run_gateway" ? { route, base } : { route: "unavailable" };
   const transport = (send: typeof fetch) => jevProvider({
