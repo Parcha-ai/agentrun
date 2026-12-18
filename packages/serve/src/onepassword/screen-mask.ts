@@ -32,8 +32,8 @@ function formsOf(values: readonly string[], encode: (form: string) => string): {
 /** Where a stream's scan is between chunks: in an escape sequence or not, and just past a line break. */
 type Scan = { mode: "text" | "esc" | "esc1" | "csi" | "osc" | "oscEsc"; afterBreak: boolean };
 
-/** The characters of `chunk` a person sees, and the index of each in it. */
-function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
+/** The characters of `chunk` a person sees, and the index of each in it (none kept with `keepAt` false). */
+function visible(chunk: string, scan: Scan, keepAt = true): { text: string; at: number[] } {
   let text = "";
   const at: number[] = [];
   for (let i = 0; i < chunk.length; i++) {
@@ -62,7 +62,7 @@ function visible(chunk: string, scan: Scan): { text: string; at: number[] } {
     else {
       scan.afterBreak = false;
       text += c;
-      at.push(i);
+      if (keepAt) at.push(i);
     }
   }
   return { text, at };
@@ -85,7 +85,7 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
 
 /** A form as a stream mask looks for it: what a person sees of it, so a value of many lines (a private key) is found
  *  as its output is, past its own line breaks and the spaces that start its lines. */
-const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
+const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }, false).text;
 
 /** Where a value a chunk ended in stands: its form, and how much of it came. */
 type Open = { form: string; at: number };
@@ -173,8 +173,9 @@ export function bytesHold(values: readonly string[], bytes: Buffer): boolean {
   const { raw, seen } = formsOf(values, asBytes);
   if (!raw.length) return false;
   const text = bytes.toString("latin1");
-  const shown = visible(text, { mode: "text", afterBreak: false }).text;
-  return raw.some((form) => text.includes(form)) || seen.some((form) => shown.includes(form));
+  if (raw.some((form) => text.includes(form))) return true;
+  const shown = visible(text, { mode: "text", afterBreak: false }, false).text;
+  return seen.some((form) => shown.includes(form));
 }
 
 /** `text` with each whole occurrence of each of `forms` put as `*`s. */
