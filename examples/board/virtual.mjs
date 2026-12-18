@@ -202,7 +202,7 @@ async function connect(endpoint, computer, token, state, signal) {
   }
 
   const waiting = new Map();
-  let online = false;
+  let phase = "opening";
   const ready = Promise.withResolvers();
   const closed = Promise.withResolvers();
   const timeout = setTimeout(() => ws.terminate(), admissionTimeoutMs);
@@ -251,7 +251,7 @@ async function connect(endpoint, computer, token, state, signal) {
     let code = -32601;
     if (method === "hello") result = hello;
     else if (method === "ping") result = {};
-    else if (method === "wasm.run" && online) {
+    else if (method === "wasm.run" && phase === "admitted") {
       // The job can reach the socket before its event POST returns. Never borrow a later arm's reading.
       const reading = state.snapshot;
       if (reading && params?.event === reading.id) {
@@ -268,9 +268,10 @@ async function connect(endpoint, computer, token, state, signal) {
     }
     const reply = result ? { result } : { error: { code, message: "Board could not accept that request." } };
     ws.send(JSON.stringify({ jsonrpc, id, ...reply }));
-    if (method === "hello") online = true;
+    if (method === "hello" && phase === "opening") phase = "hello";
     // Sending hello alone does not mean the server accepted it. Its RPC ping crosses runner relays too.
-    if (method === "ping" && online) {
+    if (method === "ping" && phase === "hello") {
+      phase = "admitted";
       clearTimeout(timeout);
       ready.resolve();
     }

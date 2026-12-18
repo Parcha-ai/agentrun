@@ -306,6 +306,31 @@ test("a refused upgrade stops the CLI instead of retrying the pairing", { timeou
   }
 });
 
+test("a guest call between hello and admission gets no receipt and consumes no sequence", async (t) => {
+  const { server, ws } = await endpoints(t);
+  const connection = once(ws, "connection");
+  const device = startVirtualBoard({ server, code });
+  const [socket] = await connection;
+  async function call(id, method, params) {
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    const [data] = await once(socket, "message");
+    const reply = JSON.parse(data);
+    assert.equal(reply.id, id);
+    return reply;
+  }
+  await call(1, "ping");
+  await call(2, "hello");
+  const early = await call(3, "wasm.run", { module: dance });
+  await call(4, "ping");
+  const board = await device;
+  t.after(board.close);
+  assert.equal(early.result, undefined);
+  assert.ok(early.error);
+  const { result } = await call(5, "wasm.run", { module: dance });
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.sequence, 1);
+});
+
 test("startup waits for the server to accept the hello reply", async (t) => {
   const { server, ws } = await endpoints(t);
   ws.on("connection", (socket) => {
