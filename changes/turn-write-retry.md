@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-kernel, @parcha/agentrun-serve
-kind: fix
----
-A paid request's or paid call's cost record (`runner.turn`) that the session store refuses for any reason but its fence (`SessionFenced`: a newer writer holds the session) is now written again, the same record, after 100 ms and after another 500 ms, before the refusal stops the booking. Written on a retry, the step is booked as an unrefused write books it, and the booking goes on admitting. The run's next claim, in this process or another, then reads the step at its figure, where a step whose record never landed was booked cut and read at its hold. A write refused on every try still stops the booking, saying its cost could not be recorded, and a fenced write is never retried. A refused write can have landed: its retry then leaves a second record of the turn, the first's but for `at`, which every reader counts once. The per-answer booking a harness reads for its reply (`bookingOfAnswer`) now reads such a turn once too.
