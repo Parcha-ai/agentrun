@@ -4,13 +4,14 @@
 // (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
 import { type MeterFigures, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
-import { isStopCandidate } from "../store/run-life.js";
+import { decodeRunLife, isStopCandidate, type RunLife } from "../store/run-life.js";
 import type { EntryLike } from "../timeline/index.js";
-import { type JournalReadOptions, type PurgeKept, stoppedByPerson, type Store } from "../store/store.js";
-import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, keyMeteredOf, runCostOf } from "../runner/metrics.js";
+import { type JournalReadOptions, type PurgeKept, type Store } from "../store/store.js";
+import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, keyMeteredOf, runCostOf, firstPaidBookings, withoutOpenRequests } from "../runner/metrics.js";
+import { journalSubmissions, type JournalRecords } from "../runner/journal-reader.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
-import { isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, withPaidCosts } from "./journal.js";
+import { inFlightEntries, isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, turnCutOf, withPaidCosts } from "./journal.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -43,10 +44,11 @@ export type SpendJournal = JournalReadOptions | "whole";
 
 // The list and single read already have the row and kind. A standalone read
 // (including the figures kept on purge) needs the kind only for a stopped turn.
-async function idleTurn(store: Store, runId: string): Promise<boolean> {
+async function spendTurn(store: Store, runId: string): Promise<RunLife["tag"] | undefined> {
   const run = await store.runs.get(runId);
-  if (!run || !isStopCandidate(run)) return false;
-  return stoppedByPerson(run, (await store.agents.revision(run.revisionId))?.kind ?? "agentic");
+  if (!run) return undefined;
+  const kind = isStopCandidate(run) ? (await store.agents.revision(run.revisionId))?.kind : undefined;
+  return decodeRunLife(run, kind ?? "agentic").tag;
 }
 
 /** A person's stop leaves the conversation open. The booking can have landed
@@ -55,24 +57,51 @@ export function idleBooking(entries: readonly EntryLike[], model: BookedSpend, i
   return idle && model.requests > 0 ? runCostOf(entries) : undefined;
 }
 
+// An abort can change only the submission. Use the timeline's cut rule when
+// any request still lacks its booking, without reading the run's tasks.
+async function openSubmissions(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal) {
+  if (!openRequestsOf(entries)) return undefined;
+  return journalSubmissions(journal === "whole" ? store.readJournal(runId) : store.readJournal(runId, journal), context);
+}
+
+async function liveCut(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal): Promise<boolean> {
+  const submissions = await openSubmissions(store, runId, context, entries, journal);
+  return submissions !== undefined && turnCutOf({ entries: entries as JournalRecords["entries"], submissions });
+}
+
+/** A model booking precedes the answer that carries its cost. Once a booking
+ *  exists, read each conversation and turn once from the journal, even after
+ *  the answer arrives. Keep the answer reader for records without bookings. */
+export function inFlightBooking(entries: readonly EntryLike[], cut: boolean): RunCost | undefined {
+  const live = inFlightEntries(entries, cut);
+  return live ? runCostOf(live) : undefined;
+}
+
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one
  *  read of its journal (`journal`: SpendJournal); `basis` undefined while it booked no model request. */
-export async function spendOverStore(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL, idle?: boolean): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
+export async function spendOverStore(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL, turn?: RunLife["tag"]): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
   const entries = await runEntries(store, runId, context, journal === "whole" ? undefined : journal);
   if (!entries.length) {
     const kept = await purgeKept(store, runId);
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
   const model = bookedSpend(entries, "model");
-  const cost = idleBooking(entries, model, idle ?? await idleTurn(store, runId));
+  const state = turn ?? await spendTurn(store, runId);
+  const cost = state === "running" ? inFlightBooking(entries, await liveCut(store, runId, context, entries, journal)) : idleBooking(entries, model, state === "idle");
   if (cost) return { usd: cost.atMost ? null : cost.usd, basis: costBasisOf(model) };
-  return { usd: await spentOnce(store, runId, entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
+  // Before the first model booking, the live total still has to count the same paid turns as the meters.
+  // Only list and single reads supply a turn. Purge keeps its original journal even if a follow-up reopens the run.
+  const fallback = turn === "running" ? firstPaidBookings(entries) : entries;
+  return { usd: await spentOnce(store, runId, fallback), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
 /** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
  *  that reads empty): a read-ahead's (read-ahead.ts outsideSnapshot), so the spend is summed after its snapshot commits. */
 export async function spendReads(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL): Promise<void> {
-  if (!(await runEntries(store, runId, context, journal === "whole" ? undefined : journal)).length) await purgeKept(store, runId);
+  const entries = await runEntries(store, runId, context, journal === "whole" ? undefined : journal);
+  if (!entries.length) await purgeKept(store, runId);
+  // Prime the frozen snapshot for spendOverStore's liveCut and the view's journalRecords.
+  else await openSubmissions(store, runId, context, entries, journal);
 }
 
 /** For tests: told each time spendOverStore sums a run's spend over its journal, with the run's id; never for a figure
@@ -109,8 +138,10 @@ type KnownMeters = MeterFigures;
  *  marked call at $0 on its tools meter, as its stored cost has it, and counted (`keyMetered`). */
 export async function metersOverStore(store: Store, runId: string, context: Context, { ended = false }: { readonly ended?: boolean } = {}): Promise<KnownMeters> {
   const raw = await runEntries(store, runId, context);
-  if (!raw.length) return metersOfEntries(store, runId, raw, ended);
-  return parallelDecisionsOn(store, runId, raw, context, await metersOfEntries(store, runId, raw, ended));
+  const ids = booksDecisions(raw) ? parallelChargedDecisions(await decisionsOverStore(store, runId, context)) : undefined;
+  const charged = ids?.size ? bookedDecisionsOf(raw, ids) : undefined;
+  const meters = await metersOfEntries(store, runId, raw, context, ended, ids);
+  return charged?.requests ? parallelDecisionsOn(charged, meters) : meters;
 }
 
 /** A run's decisions Parallel charged on its own API (store-reads/decisions.ts chargedByParallel) on its tools meter, as
@@ -118,19 +149,14 @@ export async function metersOverStore(store: Store, runId: string, context: Cont
  *  of the run's cost (its tokens meter, which /usage reads as its cost less its tools) as they join its tools, so no
  *  total moves. As for a paid call, /usage says no "at most": one booked at its hold, or of no known cost, makes the
  *  meter unknown, its exact charges known beside it. */
-async function parallelDecisionsOn(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, meters: KnownMeters): Promise<KnownMeters> {
-  if (!booksDecisions(raw)) return meters;
-  const ids = parallelChargedDecisions(await decisionsOverStore(store, runId, context));
-  if (!ids.size) return meters;
-  const charged = bookedDecisionsOf(raw, ids);
-  if (!charged.requests) return meters;
+function parallelDecisionsOn(charged: BookedSpend, meters: KnownMeters): KnownMeters {
   const usd = charged.unpriced > 0 || charged.bounded > 0 ? null : charged.known;
   const plus = (figure: number | null) => (figure === null || usd === null ? null : figure + usd);
   return { ...meters, tools: plus(meters.tools), others: plus(meters.others), known: { ...meters.known, others: meters.known.others + charged.known } };
 }
 
 /** metersOverStore's figures over `raw`, the run's entries, before its Parallel decisions join its tools meter. */
-async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, ended: boolean): Promise<KnownMeters> {
+async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, ended: boolean, parallel?: ReadonlySet<string>): Promise<KnownMeters> {
   if (!raw.length) {
     // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
     // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
@@ -144,18 +170,25 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
   }
   const marked = ended ? keyMeteredOf(raw) : undefined;
   const keyMetered = marked ? (bookedSpend(raw, "paid", { keyMetered: marked }).keyMetered ?? 0) : 0;
-  const figures = { ...(await meterFiguresFromYielding(withPaidCosts(raw, marked).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })))), ...(keyMetered > 0 ? { keyMetered } : {}) };
+  const figures = { ...(await meterFiguresFromYielding(withPaidCosts(firstPaidBookings(raw), marked).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })))), ...(keyMetered > 0 ? { keyMetered } : {}) };
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
-  const model = bookedSpend(raw, "model");
-  // A stopped turn keeps its booked model spend even when a tool makes the total unknown.
+  // Live and stopped turns keep their booked subtotal when any price is unknown.
+  let model = bookedSpend(raw, "model");
+  let decisions = 0;
   if (!costIsBooked(raw, isCliRecord(raw))) {
-    if (!model.requests || !(await idleTurn(store, runId))) return figures;
+    if (!model.requests) return figures;
+    const state = await spendTurn(store, runId);
+    if (state === "running") {
+      model = bookedSpend(withoutOpenRequests(raw, await liveCut(store, runId, context, raw, "whole")), "model");
+      // Parallel's own charges join tools. Sum the remaining decisions before /usage rounds across runs.
+      decisions = (parallel?.size ? bookedDecisionsOf(raw, parallel, "except") : bookedSpend(raw, "decisions")).known;
+    } else if (state !== "idle") return figures;
   }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
   // /usage says no "at most": a request booked at its hold (`bounded`) is no spend there, so its meter is unknown, as for
   // a request of no known cost, and its known dollars are the exact charges alone.
-  return { ...figures, tokens: model.bounded > 0 ? null : model.usd, known: { ...figures.known, tokens: model.known } };
+  return { ...figures, tokens: model.bounded > 0 ? null : model.usd, known: { ...figures.known, tokens: model.known + decisions } };
 }
 
 /** What each store's readers last summed of a run's spend (spendOverStore's spentOf, a render of its whole journal), by

@@ -33,7 +33,8 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
       // An ended run's meter figures over the one store: cap.ts meterFiguresFrom over A's journal, its paid tools' charges
       // folded back from the paid-tools session (store-reads/journal withPaidCosts).
       meters = await metersOverStore(store, row.id, ctx, { ended });
-      endedMeters.set(key, meters);
+      // A live run's known subtotal can change while its total stays null.
+      if (row.endedAt) endedMeters.set(key, meters);
     }
     return meters;
   };
