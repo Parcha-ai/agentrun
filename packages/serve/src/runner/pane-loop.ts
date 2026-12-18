@@ -59,7 +59,7 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
@@ -200,6 +200,14 @@ export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refus
   };
 }
 
+
+/** The layers an open pane's journal kept (PANE_LAYERS), or undefined where it kept none or what it kept isn't theirs. */
+function layersKept(data: unknown): { workspace?: string; agent?: string } | undefined {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const { workspace, agent } = data as { workspace?: unknown; agent?: unknown };
+  if ((workspace !== undefined && typeof workspace !== "string") || (agent !== undefined && typeof agent !== "string")) return undefined;
+  return { ...(typeof workspace === "string" ? { workspace } : {}), ...(typeof agent === "string" ? { agent } : {}) };
+}
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
@@ -513,8 +521,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const noExec = noExecRegionOf(archil);
             // The workspace's and the agent's AGENTS.md on the workspace disk, read from here on, beside the pane's setup (its
             // first read on a cold disk takes seconds), and awaited where its instructions are put together.
+            // A pane whose computer has open egress (or keeps one this server does not read) is told the layers its first claim
+            // read, kept in its journal (PANE_LAYERS), at every later claim: a file written on the disk after its start, by a
+            // caller who may not drive it, never reaches its next turn on the open network. Other panes read them at each claim.
+            const openLayers = launch.egress !== undefined || launch.unreadEgress !== undefined;
+            // One kept that isn't readable as layers is told as none, never read from the disk again.
+            const keptEntry = openLayers ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
+            const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
             const layersRead = paneDisk !== undefined && archil !== undefined
-              ? instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
+              ? keptLayers !== undefined
+                ? Promise.resolve(keptLayers)
+                : instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -999,6 +1016,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
+            const layers = layersRead === undefined ? undefined : await layersRead;
+            // Kept before the CLI starts: a claim that can't keep them ends here, before its first turn, and the next one reads
+            // the disk again as this pane's start.
+            if (openLayers && layers !== undefined && keptLayers === undefined) await append(PANE_LAYERS, layers);
+            if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
@@ -1031,7 +1053,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
-                ...(layersRead !== undefined ? { layers: await layersRead } : {}),
+                ...(layers !== undefined ? { layers } : {}),
                 generated: await generatedSections(
                   host.instructionSections ?? [],
                   { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },

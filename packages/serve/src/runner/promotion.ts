@@ -778,10 +778,11 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const self = deps.own && deps.runId !== undefined ? deps.runId : undefined;
   const { inputs, looked, unfit, files, own, unread } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
   const through = own ? `${own} answered through ${down ? "a revision of it" : "this revision itself"}, never counted as the agent's own answer unless graded` : "";
-  // Every run it could be checked on keeps an egress this server does not read (a newer server's, mid-deploy): no verdict,
-  // nothing recorded, so a later claim, once a server that reads them runs or they read again, checks it then.
-  if (!inputs.length && !looked && unread) {
-    log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: each of the ${plural(unread, "run")} it could be checked on keeps an egress this server does not read; a later claim checks it, and it does not serve this run`);
+  // No input it takes, and a run it could be checked on keeps an egress this server does not read (a newer server's,
+  // mid-deploy), whatever the others held: no verdict, no stop and no hold, nothing recorded, as that run may hold the
+  // input it takes. A later claim, once a server that reads them runs or they read again, checks it then.
+  if (!inputs.length && unread) {
+    log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: ${plural(unread, "run")} it could be checked on ${unread === 1 ? "keeps" : "keep"} an egress this server does not read, and no other has an input it takes; a later claim checks it, and it does not serve this run`);
     return;
   }
   if (!inputs.length && down) {

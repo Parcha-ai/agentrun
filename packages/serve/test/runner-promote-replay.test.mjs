@@ -322,6 +322,28 @@ test("a check whose every run keeps an egress this server does not read is left 
   assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
 });
 
+// A run it could be checked on keeps an egress this server does not read, and the one it reads takes no input of it (no
+// `question`): no verdict, no stop, as the unread run may hold an input it takes; once it reads, the next claim checks it.
+test("a check with no input it takes, where one run it could be checked on keeps an egress this server does not read and another doesn't fit, is left undecided, not stopped: once that run reads, the next claim checks it", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 2, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
+  const first = await start("run-1", "What is six times seven");
+  assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
+  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", "prior-0");
+  const { egress: _unread, ...body } = JSON.parse(row.body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(body), "prior-0");
+  await db.close();
+  await start("run-2", "What is seven times six");
+  // On prior-0, which reads now, and run-1, completed on the agent's path since; never prior-1, which takes no input.
+  const runs = await replaysEnded(2);
+  const of = [];
+  for (const one of runs) of.push(readLaunchBody((await server.runs.launch(one.id)).body).replay.of);
+  assert.deepEqual(of.sort(), ["prior-0", "run-1"], "the next claim checks it on the runs it takes");
+  assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
+});
+
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
   const { server, gw, logs, start, replaysEnded } = await world(t);
   const first = await start("run-1", "What is six times seven");

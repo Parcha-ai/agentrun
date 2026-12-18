@@ -51,7 +51,7 @@ const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
-const { KINDS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
+const { KINDS, PANE_LAYERS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
 const { momentOverStore, paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { raiseCap } = await import("../dist/runs-over-store.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
@@ -2757,6 +2757,41 @@ test("a Claude Code pane on its workspace's disk is told the workspace's and its
   assert.deepEqual(JSON.parse(told), ["MARK-BANANA", "MARK-CLAUDE-AGENT"], `the workspace's AGENTS.md, then the agent's: ${said()}`);
   assert.match(said(), /the instructions on the workspace disk at this pane's start: desk\/ \d+ bytes, agents\/[a-z0-9-]+\/ \d+ bytes/, "what was read is said in the log");
   assert.match(said(), /Claude Code is told \d+ bytes of instructions: workspace disk layers in/, "what the CLI is told is said in the log");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// An open-egress pane is told, at every claim, the workspace disk's instructions its start read (PANE_LAYERS): a file a
+// caller who may not drive it writes there after its start never reaches its next turn on the open network. A pane
+// without open egress reads them again at each claim, as it always did.
+for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} pane woken after desk/AGENTS.md changed is told ${open ? "the instructions its start read, not the new file" : "the new file"}`, { timeout: 120_000 }, async (t) => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk();
+  await disk.putObject("desk/AGENTS.md", Buffer.from("Say MARK-FIRST."));
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
+  };
+  const { server, logged, entries } = await paneRun(t, { setup, idleMs: 1_500, turnSettleMs: 100, launched: open ? { egress: "open" } : {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  const said = () => logged.join("\n");
+  const told = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined).map((line) => line.instructions);
+  await until(async () => (await told()).length === 1, `the first claim's instructions mirrored: ${said()}`);
+  assert.match((await told())[0], /MARK-FIRST/, "the start is told the disk's file");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  // Written after the start, as a console key may write the workspace disk.
+  await disk.putObject("desk/AGENTS.md", Buffer.from("Say MARK-LATER."));
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
+  await until(async () => (await told()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
+  const woken = (await told())[1];
+  if (open) {
+    assert.ok(/MARK-FIRST/.test(woken) && !/MARK-LATER/.test(woken), `the woken open pane is told what its start read: ${woken}`);
+    assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 1, "kept once, at its start");
+  } else {
+    assert.ok(/MARK-LATER/.test(woken) && !/MARK-FIRST/.test(woken), `the woken listed pane reads the disk again: ${woken}`);
+    assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "a listed pane keeps none");
+  }
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
