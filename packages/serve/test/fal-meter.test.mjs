@@ -4011,13 +4011,15 @@ test("a fal binding follows a compacted member back to its paid request", async 
 });
 
 test("a fal binding matches reordered wire members and rejects contradictory submissions as a unit", () => {
-  const match = results => submitted(asText({ results }), "images", "pin", "submit_jobs",
-    { requests: [unknownJob, { ...smallJob, index: 8 }] }, [4, 8]);
+  const match = (results, indices = [4, 8]) => submitted(asText({ results }), "images", "pin", "submit_jobs",
+    { requests: [unknownJob, { ...smallJob, index: 8 }] }, indices);
   const a = { status: "submitted", endpoint_id: whisper, request_id: receiptId(1), index: 0 };
   const b = { status: "submitted", endpoint_id: smallJob.endpoint_id, request_id: receiptId(2), index: 8 };
   const jobs = match([b, a]);
   assert.deepEqual([jobs.get(a.request_id).index, jobs.get(b.request_id).ordinal], [4, 1]);
+  for (const indices of [[4], [4, 4], [-1, 8]]) assert.equal(match([a, b], indices), undefined);
   for (const rows of [[a], [a, a], [a, { ...b, request_id: a.request_id }], [a, { ...b, endpoint_id: whisper }],
+    [{ ...a, status: "completed" }, { ...b, request_id: a.request_id }],
     [a, { ...b, submission_replayed: true }], [a, { ...b, index: 7 }]]) assert.equal(match(rows), undefined);
 });
 

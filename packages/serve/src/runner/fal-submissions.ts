@@ -90,22 +90,27 @@ export function submitted(raw: Item, server: string, target: string, tool: strin
   const batch = tool === "submit_jobs";
   const requests = batch ? args.requests : [args];
   if (!body || !Array.isArray(requests) || !requests.every(object)) return;
+  if (indices && (indices.length !== requests.length || new Set(indices).size !== indices.length ||
+      indices.some(i => !Number.isSafeInteger(i) || i < 0))) return;
   const rows = rowsOf(body, batch);
   if (!rows || rows.length !== requests.length) return;
   const result = new Map<string, Submission>();
   const seen = new Set<number>();
+  const ids = new Set<string>();
   for (const [ordinal, request] of requests.entries()) {
     const wire = request.index ?? ordinal;
     const index = indices?.[ordinal] ?? wire;
-    if (typeof index !== "number" || typeof wire !== "number" || !Number.isSafeInteger(index) || !Number.isSafeInteger(wire) || seen.has(wire)) return;
+    if (typeof index !== "number" || typeof wire !== "number" || !Number.isSafeInteger(index) || !Number.isSafeInteger(wire) || wire < 0 || seen.has(wire)) return;
     seen.add(wire);
     const row = batch ? rows.find(item => item.index === wire) : body;
     if (!row || (row.submission_replayed !== undefined && row.submission_replayed !== false)) return;
     const requestId = row.request_id;
     if (!requestId && row.status === "rejected") continue;
     const endpoint = request.endpoint_id;
-    if (typeof requestId !== "string" || !FAL_REQUEST_ID.test(requestId) || result.has(requestId) ||
+    if (typeof requestId !== "string" || !FAL_REQUEST_ID.test(requestId) || ids.has(requestId) ||
         typeof endpoint !== "string" || !endpoint || endpoint !== row.endpoint_id) return;
+    // Terminal siblings still consume their id. A pending member cannot reuse it.
+    ids.add(requestId);
     if (!falPendingStatus(row.status) || row.terminal === true || Object.hasOwn(row, "result")) continue;
     result.set(requestId, { server, target, tool: batch && indices ? "fal.submit_jobs" : "fal." + tool + ".single",
       requestId, endpoint, index, ordinal });
