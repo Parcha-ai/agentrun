@@ -46,6 +46,7 @@ export type DecisionRow = {
   action: unknown;
   usage: { input_tokens: number; output_tokens: number } | null;
   cost_usd: number | null;
+  operator_paid?: true;
   latency_ms: number;
   /** The request's error, as its receipt kept it: whole up to 64 KB, a longer one cut there with `error_truncated`. */
   error?: string;

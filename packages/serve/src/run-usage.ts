@@ -339,7 +339,7 @@ type Group = { meter: UsageMeter; name: string | null; provider?: string | null;
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
-export type DecisionReceiptLike = { operator_paid?: true; model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
+export type DecisionReceiptLike = { cost_usd?: unknown; operator_paid?: true; model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
 
 /** Two bookings as one: their requests, tokens and figures summed; their cost parts kept for the join. */
 function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"]; stopped: { requests: number; usd: number } } {
@@ -390,7 +390,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; ambiguous?: Set<string>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -475,6 +475,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const decisionTokens = new Map<string, { input: number; output: number }>();
   // The host of the deployment each model request's gateway said served it, by its turn (its booking's `servedHost`).
   const servedHosts = new Map<string, unknown>();
+  const ambiguous = options.ambiguous ?? new Set<string>();
   const zeroCost = new Set<string>();
   for (const e of entries) {
     const host = e.kind === RUNNER_RECORDS.turn ? (e.data as { servedHost?: unknown } | undefined)?.servedHost : undefined;
@@ -487,6 +488,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if (e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown; on_model_key?: unknown };
     // A computer's time (compute-cost.ts) by its provider and resource (its tag); a browser's by its provider.
+    const epoch = claimAt?.(Number(e.id))?.epoch;
+    const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     if (conv(e) === paidConv && pendingReports?.has(turnOf(e))) {
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: at(e), pendingReport: true });
     } else if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
@@ -502,7 +505,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model.
       groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) } : { meter: "tokens", name: null, provider: null, at: at(e) });
       // A child receipt may label a zero run share. It cannot waive a charge.
-      if (receipt?.provider === "jev" && receipt.operator_paid === true && zeroCost.has(turnOf(e))) {
+      const missingPayer = operator?.bound && receipt?.cost_usd === 0 && receipt.operator_paid === undefined;
+      if (receipt?.provider === "jev" && (receipt.operator_paid === true || missingPayer) && zeroCost.has(turnOf(e))) {
+        if (missingPayer) ambiguous.add(turnOf(e));
         const group = groups.get(turnOf(e))!;
         group.at = { ...group.at, billable: false };
         group.chargedBy = { provider: "typesafe", fallback: false };
@@ -521,8 +526,6 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
     // Attribute the journal copy before grouping. Two claims can have the same attempt
     // number and different payers, for example after a change to the server's absorption list.
-    const epoch = claimAt?.(Number(e.id))?.epoch;
-    const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     const group = groups.get(turnOf(e));
     // A lost claim can leave a paid request whose host decision never ran.
     if (options.absorbedRanks && epoch !== undefined && operator?.unpricedRanks && group?.absorbed === "cut_unpriced" &&
@@ -537,6 +540,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
     if (d.reported === true) reported.add(turnOf(e));
   }
+  // A recovered zero on the operator route without payer evidence has no
+  // known price. Preserve the original booking on all other routes.
+  if (ambiguous.size) entries = entries.map(e => e.kind === RUNNER_RECORDS.turn && ambiguous.has(turnOf(e))
+    ? { ...e, data: { ...e.data as object, usd: null } } : e);
   // A turn booked with no request of its own (an older record) is its session's: a model's with no name, a paid charge
   // with no charger. A turn given back or never sent used nothing, and says nothing of how a line was priced.
   const found = new Map<string, Group>();
@@ -1070,8 +1077,11 @@ export async function operatorExtra(store: Store, runId: string, entries?: reado
   const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL))
     .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
   const absorbedRanks = new Map<number, Set<string>>();
-  const lines = usageLinesOf(all, await launchOf(store, runId), receipts, undefined, attempts, all, { ended: true, operator, absorbedRanks });
-  return includeOperatorDecisions({ ...lines, absorbedRanks }, operator, attempts);
+  const ambiguous = new Set<string>();
+  const lines = usageLinesOf(all, await launchOf(store, runId), receipts, undefined, attempts, all, { ended: true, operator, absorbedRanks, ambiguous });
+  const extra = includeOperatorDecisions({ ...lines, absorbedRanks }, operator, attempts);
+  if (extra) extra.unpriced += ambiguous.size;
+  return extra;
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */

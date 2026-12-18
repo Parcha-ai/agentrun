@@ -23,7 +23,7 @@ function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
-type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[] };
+type Usage = CostWords & { bound?: true; calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[] };
 type Decision = { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string };
 export type JevAllowanceRow = {
   write: string; epoch: number; spent: number; reported?: true;
@@ -49,7 +49,7 @@ function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision
     ? [...(prev?.bookings ?? []), { id: decision.ledgerId, usd: decision.usd }] : prev?.bookings;
   const unpricedRanks = decision.rankTag && decision.usd === null
     ? [...(prev?.unpricedRanks ?? []), decision.rankTag] : prev?.unpricedRanks;
-  next.decisions = { ...next.decisions, [epoch]: { billable: decision.billable,
+  next.decisions = { ...next.decisions, [epoch]: { ...prev, billable: decision.billable,
     calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }),
     ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
 }
@@ -78,7 +78,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   let queue = Promise.resolve();
   // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
   let live = 0;
-  const change = (id: string, delta: number, reserve: boolean, decision?: Decision) => {
+  const change = (id: string, delta: number, reserve: boolean, decision?: Decision, bound = false) => {
     const turn = queue.then(async () => {
       if (!reserve) live--;
       const late = async (answer: Decision) => {
@@ -100,6 +100,13 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const next: JevAllowanceRow = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
         const pending = { ...prior?.pending };
         if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta, frozen: prior?.learning };
+        // Keep the binding with its claim even if only an operator-paid zero
+        // reaches the journal. A page guard alone supplies no decision binding.
+        if (bound && !refused && !prior?.decisions?.[claim.epoch]?.bound) {
+          next.decisions = { ...prior?.decisions, [claim.epoch]: {
+            calls: 0, usd: 0, billable: true, ...prior?.decisions?.[claim.epoch], bound: true,
+          } };
+        }
         if (!reserve) {
           if (pending[id]?.epoch !== claim.epoch) throw new Error("Operator decision has no outstanding admission");
           delete pending[id];
@@ -130,11 +137,11 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     queue = turn.then(() => {}, () => {});
     return turn;
   };
-  return async (usd: number) => {
+  return async (usd: number, bound = false) => {
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     const id = randomUUID();
-    const operatorOnly = await change(id, hold, true);
+    const operatorOnly = await change(id, hold, true, undefined, bound);
     let settled = false;
     const settle = async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string) => {
       if (settled) return;
