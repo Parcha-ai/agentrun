@@ -792,6 +792,23 @@ test("op refuses a sha256-stamped cache whose check now sees VALIDSIG alone, and
   assert.deepEqual(cacheEntries(cached), []);
 });
 
+test("op refuses a GOODSIG of another key beside a VALIDSIG of the pinned one, and takes the pinned key's id in either case", { skip: NEEDS.gpgv }, (t) => {
+  const validsig = `[GNUPG:] VALIDSIG ${OP_TEST_FINGERPRINT} 2026-12-17 1 0 4 0 22 10 00 ${OP_TEST_FINGERPRINT}\n`;
+  const other = `[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 0123456789ABCDEF another key\n${validsig}`;
+  const why = "the good signature's key id is not the pinned key's";
+  const fx = opFixture(t);
+  fakeGpgv(fx, other);
+  refusedNothingRan(fx, fx.run(), why, "the download was removed and nothing runs");
+  assert.ok(!existsSync(fx.cache), "nothing is cached");
+  const cached = sha256Cache(t);
+  fakeGpgv(cached, other);
+  refusedNothingRan(cached, cached.run(), why, "it set aside op.verified, op, op.sig and nothing runs");
+  assert.deepEqual(cacheEntries(cached), []);
+  const lower = opFixture(t);
+  fakeGpgv(lower, `[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG ${OP_TEST_FINGERPRINT.slice(-16).toLowerCase()} op shim test key\n${validsig}`);
+  assert.deepEqual([lower.run().stdout, readFileSync(join(lower.cache, "op.verified"), "utf8")], ["fake op amd64: --version\n", stampOf("gpg")]);
+});
+
 test("op whose embedded key is broken says so loudly, runs nothing, and leaves a cache as it is", { skip: NEEDS.gpgv }, (t) => {
   const broken = (fx) => writeFileSync(join(fx.root, "op"), readFileSync(join(fx.root, "op"), "utf8").replace(/<<'KEY'\n[^]*?\nKEY\n/, "<<'KEY'\nKEY\n"), { mode: 0o755 });
   const fx = opFixture(t);

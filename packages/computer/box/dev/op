@@ -146,7 +146,8 @@ put_stamp() {
 # count ERE: how many of gpgv's status lines match ERE.
 count() { printf '%s\n' "$status" | grep -c -E "$1" || :; }
 # signed OP SIG: 0 only when gpgv exits 0 and its status is exactly one good signature by the pinned key: one NEWSIG,
-# one GOODSIG, one VALIDSIG whose last field (the primary key's fingerprint) is the pinned one, and no line but those
+# one GOODSIG of the pinned key's long key id, one VALIDSIG whose last field (the primary key's fingerprint) is the
+# pinned one, and no line but those
 # and KEY_CONSIDERED and SIG_ID. Anything else gpgv says about a SIG it was given is a refusal, 1, with $why naming the
 # first line not allowed (an expired or revoked key, a bad signature, no signature data at all, or a line this shim
 # does not know). 2, no check made, is only for what the files checked cannot cause: no base64 or sha256sum here. An
@@ -163,6 +164,9 @@ signed() {
 	[ -z "$why" ] && [ "$grc" = 0 ] || { why=${why:-"gpgv exited $grc"}; return 1; }
 	[ "$(count '^\[GNUPG:\] NEWSIG( |$)')" = 1 ] && [ "$(count '^\[GNUPG:\] GOODSIG ')" = 1 ] && [ "$(count '^\[GNUPG:\] VALIDSIG ')" = 1 ] &&
 		[ "$(count "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$")" = 1 ] || { why="no single good signature by the pinned key"; return 1; }
+	# GOODSIG names the signing key by its long key id, the fingerprint's last 16 hex characters: the pinned key's too.
+	kid=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] GOODSIG ([0-9A-Fa-f]{16}) .*/\1/p' | tr a-f A-F)
+	[ "$kid" = "$(printf '%s' "$OP_KEY_FINGERPRINT" | cut -c25-40)" ] || { why="the good signature's key id is not the pinned key's"; return 1; }
 }
 unchecked() { say "op.sig could not be checked ($why), so the pinned sha256 sums are all that was checked, as without gpgv"; }
 # ident PATH: its device and inode, which renaming keeps and putting another entry there changes; empty without stat.
