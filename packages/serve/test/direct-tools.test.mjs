@@ -890,3 +890,52 @@ test("a protected scrape below its one-page minimum never reaches Firecrawl", as
   assert.equal(sends, 0);
   assert.deepEqual(booked, []);
 });
+
+for (const mode of ["search", "fetch", "denied"]) test(`protected operator ranking uses a single host booking for ${mode}`, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withinCarried } = await import("../dist/paid-calls.js");
+  const { store, direct, assessed, booked, paid, events } = await fixture(t);
+  const gw = await startTypesafeGateway({ keys: ["operator-test"], cost: 0.000005 });
+  t.after(() => gw.close());
+  const assess = direct.host.assessTool;
+  direct.host.assessTool = async c => {
+    const grant = await assess(c);
+    if (mode === "denied" && c.provider === "typesafe") throw Object.assign(new Error("denied"), { status: 403, hook: "assessTool" });
+    return grant;
+  };
+  const tool = mode === "fetch" ? "web_fetch" : "web_search";
+  const env = { [FAUX_ENV]: "1", AGENTRUN_JEV_ROUTE: "operator_gateway", AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
+    AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_PAGE_GUARD: "off", PARALLEL_API_KEY: CANARY,
+    AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname,
+    AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
+    AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname };
+  const plane = { [tool]: "parallel" };
+  const side = heldFor({ store, sealKey: Buffer.alloc(32), env, directTools: (_, runner) => ({ ...direct, runner }) }, {
+    claim, run: { agentId: "agent", revisionId: "revision", signInHanded: null }, claimed: env,
+    launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
+    revision: { kind: "agentic", body: { tools: [tool] } },
+  }, heldRedactor(text => text), () => {});
+  const { answer } = await withinCarried({ call: "web", paid }, () => mode === "fetch"
+    ? side.held.webFetch({ url: "http://public.example/", objective: "read" }, t.signal)
+    : side.held.webSearch({ objective: "widgets delaware", n: 4 }, t.signal), side.ledger);
+  if (mode === "denied") {
+    assert.match(answer.error, /ranking/i);
+    assert.deepEqual(assessed.map(c => c.provider), ["parallel", "typesafe"]);
+    assert.deepEqual(gw.requests, []);
+    assert.equal(booked.length, 2);
+    return;
+  }
+  assert.equal(answer.error ?? answer.refused, undefined);
+  if (mode === "fetch") assert.ok(answer.found.length);
+  else assert.ok(answer.results.length && /^jev ordered/.test(answer.sift));
+  assert.deepEqual(assessed.map(c => c.provider), ["parallel", "typesafe"]);
+  assert.deepEqual(gw.requests.map(r => r.model), ["jev-1.16.0"]);
+  assert.deepEqual(booked.filter(b => b.chargedBy).map(b => b.chargedBy), ["parallel", "typesafe"]);
+  assert.match(booked[2].tag, /^operator_jev_rank:[0-9a-f-]{36}$/);
+  assert.equal(booked[2].id, assessed[1].decision_id + ":0");
+  assert.equal(booked[3].amount, 0.000005);
+  assert.equal(booked.length, 4);
+  assert.equal(events[1].actual_provider_micros, 5);
+  assert.equal((await store.settings.get("runner-jev." + claim.runId)).spent, 5);
+  assert.equal(await side.ledger.spentUsd(), booked[1].amount + 0.000005);
+});
