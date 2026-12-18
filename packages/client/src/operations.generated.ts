@@ -189,7 +189,7 @@ export type DefinitionInput = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider?: string;
     image?: string | {
       from: string;
@@ -282,6 +282,9 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     phone?: {
+      permission?: "allow" | "deny";
+    };
+    embedded?: {
       permission?: "allow" | "deny";
     };
     jev?: {
@@ -409,7 +412,7 @@ export type RunSummary = {
   ended_at: Timestamp | null;
   cost: Cost;
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -942,7 +945,7 @@ export type Run = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -1853,7 +1856,7 @@ export type Features = {
     ask: boolean;
   };
   computers?: {
-    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
   };
   claude_login?: boolean;
   tool_keys?: {
@@ -5284,7 +5287,7 @@ export type ListComputersResponse = {
     id: string;
     name: string;
     kind: string;
-    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
     unserved: string | null;
     runs_refused: string | null;
     os: string;
@@ -5314,7 +5317,7 @@ export type ListComputersResponse = {
     seen_at: string | null;
   }>;
   kinds: Array<{
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     offered: boolean;
     groups: Array<string>;
     tools: Array<string>;
@@ -8275,6 +8278,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   phone?: {
+    permission?: "allow" | "deny";
+  };
+  embedded?: {
     permission?: "allow" | "deny";
   };
   jev?: {

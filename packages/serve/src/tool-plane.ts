@@ -106,9 +106,9 @@ const withoutOwnPermission = (name: string, settings: ToolSettingsMap): ToolSett
  *  `tools_search`, `tools_call` and `codemode` (runner/meta-tools.ts): set to deny, one is not offered to a run. */
 export const SERVE_OWN_TOOLS: readonly string[] = ["learned_workflow", ...META_TOOLS];
 /** A computer kind's tools, one settings key per kind, as `browser` holds the browser's family: every desktop tool is
- *  held to `desktop`, every phone tool to `phone` (the kernel registry's definitions name the key; tool-gate.ts
+ *  held to `desktop`, phone tools to `phone`, Wasm to `embedded` (the kernel registry's definitions name the key; tool-gate.ts
  *  settingsKeyOf reads it there). Allowed by default like a table tool; allow or deny. */
-export const KIND_KEYS: readonly string[] = ["desktop", "phone"];
+export const KIND_KEYS: readonly string[] = ["desktop", "phone", "embedded"];
 /** A decision provider's settings key, its bare id (decisions.ts' providers: Jev, Parallel, OpenRouter's Decisions
  *  models): what an agent's learned workflow's decision nodes may ask (learned-workflow.ts, LS-07), and whose keys the
  *  runner hands its claim. Allowed by default; allow or deny. A workflow agent's own decisions read no setting of it. */

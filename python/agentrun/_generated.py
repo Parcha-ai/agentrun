@@ -276,6 +276,7 @@ __all__ = [
     "DefinitionInputToolSettingsEmailRead",
     "DefinitionInputToolSettingsEmailSearch",
     "DefinitionInputToolSettingsEmailSend",
+    "DefinitionInputToolSettingsEmbedded",
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
@@ -313,6 +314,7 @@ __all__ = [
     "DefinitionToolSettingsEmailRead",
     "DefinitionToolSettingsEmailSearch",
     "DefinitionToolSettingsEmailSend",
+    "DefinitionToolSettingsEmbedded",
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
@@ -1153,6 +1155,7 @@ __all__ = [
     "PutToolSettingsBodyEmailRead",
     "PutToolSettingsBodyEmailSearch",
     "PutToolSettingsBodyEmailSend",
+    "PutToolSettingsBodyEmbedded",
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
@@ -1975,7 +1978,7 @@ class DefinitionPlace2(TypedDict):
 
 
 class _DefinitionComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
 
 
 class DefinitionComputer(_DefinitionComputerRequired, total=False):
@@ -2027,6 +2030,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     llm: DefinitionToolSettingsLlm
     desktop: DefinitionToolSettingsDesktop
     phone: DefinitionToolSettingsPhone
+    embedded: DefinitionToolSettingsEmbedded
     jev: DefinitionToolSettingsJev
     parallel: DefinitionToolSettingsParallel
     openrouter: DefinitionToolSettingsOpenrouter
@@ -2124,6 +2128,10 @@ class DefinitionToolSettingsDesktop(TypedDict, total=False):
 
 
 class DefinitionToolSettingsPhone(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
+class DefinitionToolSettingsEmbedded(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 
@@ -2519,7 +2527,7 @@ class DefinitionInputPlace2(TypedDict):
 
 
 class _DefinitionInputComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
 
 
 class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
@@ -2571,6 +2579,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     llm: DefinitionInputToolSettingsLlm
     desktop: DefinitionInputToolSettingsDesktop
     phone: DefinitionInputToolSettingsPhone
+    embedded: DefinitionInputToolSettingsEmbedded
     jev: DefinitionInputToolSettingsJev
     parallel: DefinitionInputToolSettingsParallel
     openrouter: DefinitionInputToolSettingsOpenrouter
@@ -2668,6 +2677,10 @@ class DefinitionInputToolSettingsDesktop(TypedDict, total=False):
 
 
 class DefinitionInputToolSettingsPhone(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
+class DefinitionInputToolSettingsEmbedded(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 
@@ -4036,7 +4049,7 @@ class CostPlan(TypedDict):
 
 
 class _RunSummaryComputerRequired(TypedDict):
-    kind: Literal["sandbox", "desktop", "phone", "browser"]
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
     provider: str
     state: Literal["starting", "ready", "taken_over", "released", "ended", "failed"]
 
@@ -7590,7 +7603,7 @@ class ListComputersResponsePairedItem(TypedDict):
     id: str
     name: str
     kind: str
-    serves: list[Literal["none", "sandbox", "desktop", "phone", "browser"]]
+    serves: list[Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]]
     unserved: str | None
     runs_refused: str | None
     os: str
@@ -7627,7 +7640,7 @@ class ListComputersResponsePairedItemFeaturesValue(TypedDict):
 
 
 class _ListComputersResponseKindsItemRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
+    kind: Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]
     offered: bool
     groups: list[str]
     tools: list[str]
@@ -8093,7 +8106,7 @@ class RunPlace2(TypedDict):
 
 
 class _RunComputerRequired(TypedDict):
-    kind: Literal["sandbox", "desktop", "phone", "browser"]
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
     provider: str
     state: Literal["starting", "ready", "taken_over", "released", "ended", "failed"]
 
@@ -11685,7 +11698,7 @@ class FeaturesBrowserLive(TypedDict):
 
 
 class FeaturesComputers(TypedDict):
-    kinds: list[Literal["none", "sandbox", "desktop", "phone", "browser"]]
+    kinds: list[Literal["none", "sandbox", "desktop", "phone", "browser", "embedded"]]
 
 
 class FeaturesToolKeys(TypedDict):
@@ -13151,6 +13164,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     llm: PutToolSettingsBodyLlm
     desktop: PutToolSettingsBodyDesktop
     phone: PutToolSettingsBodyPhone
+    embedded: PutToolSettingsBodyEmbedded
     jev: PutToolSettingsBodyJev
     parallel: PutToolSettingsBodyParallel
     openrouter: PutToolSettingsBodyOpenrouter
@@ -13240,6 +13254,10 @@ class PutToolSettingsBodyDesktop(TypedDict, total=False):
 
 
 class PutToolSettingsBodyPhone(TypedDict, total=False):
+    permission: Literal["allow", "deny"]
+
+
+class PutToolSettingsBodyEmbedded(TypedDict, total=False):
     permission: Literal["allow", "deny"]
 
 
