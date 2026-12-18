@@ -764,9 +764,12 @@ test("a host ranking booking sends only one authorized web request", async t => 
   assert.deepEqual(Object.values((await f.operator()).decisions)[0].unpricedRanks, [tag]);
 });
 
-test("environment settings alone cannot activate the runner binding", () => {
-  assert.equal(hostedJev({ AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: "https://example.test",
-    AGENTRUN_JEV_OPERATOR_KEY: "test" }), undefined);
+test("the gateway selector activates only with the startup route and respects an existing binding", () => {
+  const env = { AGENT_MODEL_BASE_URL: "https://example.test", AGENTRUN_JEV_OPERATOR_KEY: "test" };
+  assert.equal(hostedJev(env), undefined);
+  const selected = { ...env, AGENTRUN_JEV_ROUTE: "operator_gateway" };
+  assert.equal(hostedJev(selected).route, "operator_gateway");
+  assert.equal(hostedJev(bindJev(selected, { route: "unavailable" })).route, "unavailable");
 });
 
 test("a protected web call cannot use an ordinary ranking admission", async t => {
