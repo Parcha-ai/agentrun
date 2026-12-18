@@ -4,9 +4,11 @@
 // repo, whichever CLI made it), the run's start or join, and the wait for its session (the run's claim, or its wake from
 // parked), which the attach route answers with 404 until it is up.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
@@ -105,8 +107,8 @@ const parsed = (bytes) => {
 };
 
 /** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`; `{}` once `signal`, when
- *  given, ended it first. */
-export async function call(cli, target, io, method, path, value, { signal } = {}) {
+ *  given, ended it first. `headers`: the request's own (an Idempotency-Key). */
+export async function call(cli, target, io, method, path, value, { signal, headers = {} } = {}) {
   let said;
   const client = {
     ...cli.clientOf(target, io),
@@ -119,7 +121,7 @@ export async function call(cli, target, io, method, path, value, { signal } = {}
       return 1;
     },
   };
-  const { bytes, code, late } = await cli.request(client, { method, path, headers: {}, signal, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  const { bytes, code, late } = await cli.request(client, { method, path, headers, signal, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
   if (late) return {};
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
@@ -192,6 +194,76 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
 /** The agent bound to `repo` here (the first made of those bound to it), or undefined: none is made. */
 export async function boundAgent({ cli, target, io, repo }) {
   return boundTo(await agentsOf(cli, target, io), repo)[0]?.agent_id;
+}
+
+/** The server's capabilities when they say it is AgentRun cloud (`hosted: true`, hostedcaps/1), else undefined: a server
+ *  of one's own, or one whose capabilities can't be read. Cloud binds no agent to a GitHub repository (it connects no
+ *  GitHub account) and keeps each workspace to agents of its own, under ids it scopes to the workspace, so neither the
+ *  repo's agent nor the bare default id is the caller's there: a pane CLI with no --agent runs its own (ownAgent). */
+export async function hostedCapabilities({ cli, target, io }) {
+  const read = await call(cli, target, io, "GET", "/capabilities");
+  return read.answer?.hosted === true ? read.answer : undefined;
+}
+
+/** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
+ *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
+const PANE_BOX = "archil";
+/** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
+ *  when the refusal names none; and how long such a create is waited for in all. */
+const IN_FLIGHT_MS = 500;
+const IN_FLIGHT_BUDGET_MS = 60_000;
+
+/** The pane CLI `name`'s own agent in `agents`, or undefined: the one it made (ownAgent), named `name`, its harness
+ *  `harness`, its id `name` as the server reports it (`name` itself, or `name` behind the workspace's prefix). The
+ *  plain id first, else the first made: the list is newest first. */
+export const ownAgentOf = (agents, name, harness) => {
+  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness).reverse();
+  return (own.find((agent) => agent.agent_id === name) ?? own[0])?.agent_id;
+};
+
+/** The pane CLI `name`'s own agent on a server where the repo's agent and the default id are not the caller's
+ *  (hostedCapabilities): the one listed (ownAgentOf), else one made now with `harness` (labelled `label`), on the box
+ *  the server gives a new agent (capabilities.places.default_place) where it is a sandbox, else on PANE_BOX, the server's
+ *  model for the harness (no model named), unattended, with read, write and bash. Its create carries an Idempotency-Key
+ *  of its definition, so two terminals that race make one agent: the second is answered the first's, at once or once
+ *  the first is made (idempotency_in_progress, waited out). An id taken by another agent of the name, one this CLI did not
+ *  make, is refused, naming --agent. */
+export async function ownAgent({ cli, target, io, name, harness, label, capabilities }) {
+  const say = `agentrun ${name}`;
+  const given = capabilities?.places?.default_place;
+  const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
+  const definition = { id: name, name, instructions: `You are ${label}, run by agentrun ${name}: you work in /workspace.`, harness, place, approvals: "never", tools: ["read", "write", "bash"] };
+  const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
+  let taken = false;
+  for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
+    const listed = ownAgentOf(await agentsOf(cli, target, io), name, harness);
+    if (listed) {
+      io.stderr.write(`${say}: agent ${listed}, this workspace's own\n`);
+      return listed;
+    }
+    const made = await call(cli, target, io, "POST", "/agents", { definition }, { headers: { "Idempotency-Key": key } });
+    const id = made.answer?.agent_id;
+    if (typeof id === "string" && AGENT_ID.test(id)) {
+      io.stderr.write(`${say}: made agent ${id}, this workspace's own\n`);
+      return id;
+    }
+    if (made.refused?.code === "idempotency_in_progress" && Date.now() < until) {
+      const ms = made.refused.retry_after_ms;
+      await sleep(Number.isFinite(ms) && ms > 0 ? Math.min(ms, 5_000) : IN_FLIGHT_MS);
+      continue;
+    }
+    // The id taken: another terminal made the agent past the key's window, so the list is read again, once.
+    if (made.refused?.code === "agent_exists" && !taken) {
+      taken = true;
+      continue;
+    }
+    if (made.refused?.code === "agent_exists") throw cli.fail(1, `${say}: an agent ${name} is here that is not this CLI's ${label} agent. Name one with --agent AGENT_ID.`);
+    if (made.refused) {
+      const words = `${printable(made.refused.code)}: ${printable(made.refused.message)}`;
+      throw cli.fail(refusalExit(made.refused.status), `${say}: no agent was made: ${words}${/[.!?]$/.test(words) ? "" : "."} Name one with --agent AGENT_ID.`);
+    }
+    throw cli.fail(1, `${say}: the server made an agent and named no agent id.`);
+  }
 }
 
 /** A pane's name as the server takes it (serve's pane-names.ts PANE_NAME): 1 to 32 lowercase letters, digits and dashes,

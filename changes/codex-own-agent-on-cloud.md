@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun
+kind: fix
+---
+EXPERIMENTAL: `agentrun codex` with no `--agent` now starts on AgentRun cloud. Cloud binds no agent to a GitHub repository and scopes agent ids to the workspace, so in a GitHub checkout the command used to fail with `input_invalid`, and outside one it started the bare `codex` id, which cloud refused with `forbidden`. When the server's capabilities say `hosted: true`, the command now runs `AGENTRUN_CODEX_AGENT` if it is set. Otherwise it runs the workspace's own Codex agent: the agent named `codex` on the codex harness, whatever id prefix the server reports for it. If there is none, the command makes it. The new agent runs on a sandbox (the server's default box when it names one, otherwise `archil`) with the server's model for the codex harness, `approvals: never`, and `read`, `write` and `bash`. Its create carries an Idempotency-Key derived from its definition, so two terminals that start at once make one agent. A server of your own, which says nothing of `hosted`, picks the agent as before.

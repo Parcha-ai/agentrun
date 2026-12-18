@@ -18,13 +18,16 @@
 // this machine does; `--new` opens one beside the others, several at once, in the agent's one workspace and sandbox;
 // `agentrun codex resume` picks an earlier one. `--pane NAME` starts or joins the agent's pane of that name, one of several
 // a server with named panes runs side by side, each on a box and a checkout of its own.
+//
+// AgentRun cloud (its capabilities' `hosted`) binds no agent to a repo and scopes agent ids to the workspace: there, with
+// no --agent, the command runs AGENTRUN_CODEX_AGENT, else the workspace's own codex agent, made once (pane.mjs ownAgent).
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { AGENT_ID, againCommand, attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, call, dial, ENDED, githubRepo, hostedCapabilities, ID, noAgentHint, originOf, ownAgent, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -360,7 +363,7 @@ export const CODEX = {
   summary: "EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in AgentRun (its tools in the run's sandbox)",
   route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
-    ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
+    ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the workspace's own codex agent, made when there is none)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
     ["--pane NAME", "the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one"],
     ["--new", "with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given"],
@@ -396,14 +399,16 @@ export const CODEX = {
     // The agent the start resolved, which the exit line names so it reaches the same pane from any folder.
     let agent;
     if (runId === undefined) {
-      // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent.
+      // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent. On AgentRun
+      // cloud, which binds no repo and scopes ids to the workspace: AGENTRUN_CODEX_AGENT, else the workspace's own.
       const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
-      agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
+      const hosted = values.agent === undefined && (repo || !env.AGENTRUN_CODEX_AGENT) ? await hostedCapabilities({ cli, target, io }) : undefined;
+      agent = values.agent ?? (hosted ? env.AGENTRUN_CODEX_AGENT || (await ownAgent({ cli, target, io, name: "codex", harness: "codex", label: "Codex", capabilities: hosted })) : repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback, pane: values.pane }) : fallback);
       if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
-      const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
+      const missing = values.agent === undefined && !repo && !hosted ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
       joined = started.existing;
