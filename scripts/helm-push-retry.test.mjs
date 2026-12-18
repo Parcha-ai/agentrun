@@ -72,6 +72,14 @@ test('with HELM_PUSH_RETRY_SECONDS unset, the waits between tries grow by 15 s e
   assert.deepEqual(once.sleeps, ['15']);
 });
 
+test('HELM_PUSH_RETRY_SECONDS with a leading zero is read in base 10', async () => {
+  for (const [given, waits] of [['08', ['8', '16']], ['010', ['10', '20']]]) {
+    const { status, sleeps } = await run({ FAILS: '2', FAIL_WITH: TAG_RACE, HELM_PUSH_RETRY_SECONDS: given });
+    assert.equal(status, 0, given);
+    assert.deepEqual(sleeps, waits, given);
+  }
+});
+
 test('a push that succeeds, or fails for another reason, does not wait', async () => {
   assert.deepEqual((await run({ HELM_PUSH_RETRY_SECONDS: undefined })).sleeps, []);
   assert.deepEqual((await run({ FAILS: '9', FAIL_WITH: 'Error: chart file not found', HELM_PUSH_RETRY_SECONDS: undefined })).sleeps, []);

@@ -11,6 +11,8 @@ set -uo pipefail
 tries="${HELM_PUSH_TRIES:-4}"
 seconds="${HELM_PUSH_RETRY_SECONDS:-15}"
 [[ "$tries" =~ ^[1-9][0-9]*$ && "$seconds" =~ ^[0-9]+$ ]] || { echo "HELM_PUSH_TRIES is a count from 1 and HELM_PUSH_RETRY_SECONDS a number of seconds, not '$tries' and '$seconds'" >&2; exit 2; }
+# Base 10 even with a leading zero: bash arithmetic reads 08 as a bad octal number and 010 as 8.
+seconds=$((10#$seconds))
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 for ((try = 1; ; try++)); do
