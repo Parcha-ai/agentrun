@@ -1061,9 +1061,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
           await previous.finish(recover && ((id, usd, provider) => {
             const dataOf = (kind: string) => now.find(r => r.kind === kind && (r.data as { turn?: number })?.turn === t)?.data;
             const request = dataOf(RUNNER_RECORDS.request) as { ledgerId?: string } | undefined;
-            const recorded = dataOf(RUNNER_RECORDS.turn) as { usd?: number; servedHost?: string } | undefined;
+            // Compare the cap booking. An answer with no reported usage
+            // has a known bound here while its bill remains unknown.
+            const recorded = dataOf(RUNNER_RECORDS.turn) as { usd?: number | null; bookedUsd?: number | null; servedHost?: string } | undefined;
             if (request?.ledgerId !== id || !recorded || recorded.servedHost !== (previous.data as { servedHost?: string }).servedHost ||
-                turnCostOf(recorded).usd !== usd) return Promise.resolve();
+                (recorded.bookedUsd === undefined ? turnCostOf(recorded).usd : recorded.bookedUsd) !== usd) return Promise.resolve();
             recovered = true;
             return recover(id, usd, provider);
           }));

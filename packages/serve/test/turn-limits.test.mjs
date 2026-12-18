@@ -791,7 +791,8 @@ test("the store owns the reservation queue even when its settings accessor wraps
   assert.equal((await settings.get()).settled, 80000);
 });
 
-for (const retry of [false, true]) test("the replacement claim prices a handed-off model answer once, retry ledger write: " + retry, async () => {
+for (const retry of [false, true, "no usage"]) test("the replacement claim prices a handed-off model answer once, retry ledger write: " + retry, async () => {
+  const unpriced = retry === "no usage";
   const { modelPortFor, SessionFenced } = await import("@parcha/agentrun-kernel");
   const { claim, read, turn, store } = sharedRoom(0.2, { "a/tokens": 1 });
   let epoch = 1;
@@ -809,7 +810,7 @@ for (const retry of [false, true]) test("the replacement claim prices a handed-o
   const open = async () => {
     const policy = claim(epoch);
     const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.2 });
-    return modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: cap.before, ...policy });
+    return modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: unpriced ? async request => ({ ...await cap.before(request), noUsageUsd: 0.04 }) : cap.before, ...policy });
   };
   const first = await open();
   const ticket = await first.models.beforeRequest(askModel);
@@ -820,7 +821,7 @@ for (const retry of [false, true]) test("the replacement claim prices a handed-o
   const budget = await claim(epoch).turnBudget();
   const ask = holdUsd => budget.reserve({ meter: "tools", provider: "a", holdUsd });
   assert.ok((await ask(0.100001)).refuse, "the replacement ledger already counts the full hold");
-  const usage = { input: 400, output: 400, cacheRead: 0, usd: 0.04 };
+  const usage = { input: 400, output: 400, cacheRead: 0, usd: unpriced ? null : 0.04 };
   await assert.rejects(first.models.afterRequest(usage, ticket, { end: "answered", usd: usage.usd }), SessionFenced);
   if (retry) {
     await assert.rejects(next.bookCut(), /ledger write failed/);
@@ -835,8 +836,16 @@ for (const retry of [false, true]) test("the replacement claim prices a handed-o
   assert.equal(read().settled, 40_000);
   assert.equal(read().turn.settled, 40_000);
   assert.deepEqual(read().charges[id], { turnId: turn.turnId, micros: 40_000 });
-  turn.spentUsd = 0.04;
-  turn.ledgerCharges = { [id]: { turnId: turn.turnId, micros: 40_000 } };
+  if (unpriced) {
+    const recorded = (await sessions.read("root")).find(r => r.kind === "runner.turn").data;
+    assert.equal(recorded.usd, null);
+    assert.equal(recorded.bookedUsd, 0.04);
+    turn.heldUsd = 0.04;
+    turn.reservationOverlap = { [id]: 40_000 };
+  } else {
+    turn.spentUsd = 0.04;
+    turn.ledgerCharges = { [id]: { turnId: turn.turnId, micros: 40_000 } };
+  }
   assert.ok((await ask(0.160001)).refuse);
   assert.ok((await ask(0.16)).id, "the next step can spend exactly the remaining room");
 });
