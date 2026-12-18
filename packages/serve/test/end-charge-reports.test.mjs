@@ -295,7 +295,7 @@ function listedCost(t, store, clock) {
 }
 
 // Watch the one runner ledger read, including reads inside a store snapshot.
-async function checkReceiptRead(store, expected, unavailable = false) {
+async function receiptRead(store, unavailable) {
   let reads = 0;
   const watched = source => new Proxy(source, {
     get(target, key) {
@@ -317,7 +317,12 @@ async function checkReceiptRead(store, expected, unavailable = false) {
     learning: "off", learningShown: async () => ({ name: x => x }),
   });
   const { cost } = await runRead(runId, "");
-  const getReads = reads;
+  assert.equal(reads, 1, "GET shares the report read with its tools breakdown");
+  return { cost, from };
+}
+
+async function checkReceiptRead(store, expected, unavailable = false) {
+  const { cost, from } = await receiptRead(store, unavailable);
   const parts = await paidPartsOverStore(from, runId);
   const { lines, total } = await runUsageOverStore(from, runId);
   const [line] = lines.filter(line => line.meter === "tools");
@@ -325,7 +330,6 @@ async function checkReceiptRead(store, expected, unavailable = false) {
   assert.deepEqual([cost.tools_usd, parts.tools_usd, line.usd], [expected, expected, expected]);
   assert.deepEqual([cost.usd, cost.billable_usd], unavailable ? [null, null] : [expected, expected]);
   assert.deepEqual(total, unavailable ? { usd: null, so_far_usd: 0, unpriced: 1 } : { usd: expected });
-  assert.equal(getReads, 1, "GET shares the report read with its tools breakdown");
 }
 
 // Leave the first claim at the settle append, or refuse that write and
@@ -520,7 +524,13 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
             const before = checks;
             assert.equal(await healedOverStore(store, runId), false);
             assert.equal(checks, before, "the sweep skips partial totals without reading reports");
-            const { cost } = await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] });
+            const { cost } = await receiptRead(store, unread);
+            // Only an absorbed call can leave a known bill beside an unknown total.
+            const bill = heal === "unpriced receipt" ? 1.5 : null;
+            assert.deepEqual(
+              [cost.usd, cost.so_far_usd, cost.unpriced, cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd],
+              unread ? [null, 0, 2, 2.6, null, null] : [null, 1.5, 1, 1.5, bill, bill],
+            );
             return [cost.usd, cost.so_far_usd, cost.unpriced, (await store.runs.get(runId)).costUsd];
           };
           const first = await partial();
