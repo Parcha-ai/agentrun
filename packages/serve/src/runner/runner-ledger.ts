@@ -28,6 +28,8 @@ import { jevAllowanceKey, type JevAllowanceRow } from "./jev-allowance.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { runnerLine } from "../line-out.js";
+import { logLine } from "../print.js";
 import { learningCeilingOf } from "../learning-work.js";
 import { SERVED_PROVIDERS } from "../model-charger.js";
 import { computeStretchOf } from "../compute-cost.js";
@@ -79,7 +81,7 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
 type Pending = { fal?: true; fixedRating?: true; by?: string; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
-type Open = { readonly fal?: true; readonly jevEpoch?: number; readonly jevTurn?: string; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+type Open = { readonly meteredMcp?: true; readonly fal?: true; readonly jevEpoch?: number; readonly jevTurn?: string; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
@@ -175,6 +177,37 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   return { row: { ...at, charges, folded }, included };
 }
 
+/** What a turn's cut `turn` leaves the ledger's row `at` to count, as admission reads it under an explicit cap
+ *  (`explicit`) or, with none, the turn's guard: `own`, what the ledger settled (the turn's, under the guard), `measured`
+ *  and `heldElsewhere`, the cut's own spend and holds, and `credit`, what of `own` the cut already counts (bookings it
+ *  names, proved by identity, and a computer's time it sampled), in micro-USD; and the row compacted to that read.
+ *  Without a cut, the ledger's own figure alone. */
+function turnSpendOf(at: Row, turn: Budget | undefined, explicit: number | undefined) {
+  const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
+  at = compact;
+  if (turn && at.turn?.id !== turn.turnId) {
+    // Only the initial turn can inherit an untagged run total.
+    const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
+    at = { ...at, turn: { id: turn.turnId, settled, ...(settled && at.compute && { compute: at.compute }) } };
+  }
+  const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
+  const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
+  const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
+  // The cut owns sampled computer time. Until it
+  // covers the latest booked stretch, keep the ledger as a lower bound.
+  // Never offset a tool, model or outstanding hold against a time sample.
+  const sample = turn?.compute;
+  let covered = 0;
+  if (turn && at.compute) {
+    const run = sampled(at.compute, sample?.through ?? 0);
+    const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
+    at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
+    covered = explicit === undefined ? Math.min(current.micros, sample?.turn ?? measured)
+      : Math.min(run.micros, sample?.run ?? measured);
+  }
+  return { at, own, measured, heldElsewhere, credit: Math.min(included + covered, own, measured) };
+}
+
 /** One read of the provider figures committed before delivery. Redirects and
  *  outstanding reports must describe the same version of the runner ledger. */
 export async function receiptReports(settings: Store["settings"] | undefined, runId: string) {
@@ -204,6 +237,11 @@ export interface TurnReservations {
   amendSettled(id: string, usd: number, unpriced?: boolean): Promise<void>;
 }
 
+/** A read of a runner's ledger with the bookings it counted: `usd`, as the read's own figure says it, and `ids`, the
+ *  booking (`ledgerId`) of each step that figure holds with what it holds of it, in the ledger's own micros (host
+ *  dollars at the step's rate, rounded once as it books them), from the same read of the same row. */
+export type LedgerRead = { readonly usd: number; readonly ids: ReadonlyMap<string, number> };
+
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
@@ -211,6 +249,23 @@ export interface RunnerLedger {
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
+  /** What of that its open steps still hold, in USD as spentUsd says it: each paid step and computer stretch admitted and
+   *  not settled yet, at what it was admitted at. */
+  heldUsd(): Promise<number>;
+  /** heldUsd, with the booking of each open step it holds, from the same read. */
+  heldRead?(): Promise<LedgerRead>;
+  /** What of that it settled that the turn's cut `turn` doesn't count yet, in USD as admission reads it (turnSpendOf, at
+   *  admission's own cap read: its settled less what the cut proves of it by booking identity and a computer's sampled
+   *  time): a runner-only step (an operator decision, which books nothing in the run's journal) the cut hasn't caught up
+   *  with. Read against the caller's cut, never one of its own, so what the cut counts and what this counts are one
+   *  read's two halves. Null with no cut given. */
+  settledSinceCutUsd?(turn: Budget | undefined): Promise<number | null>;
+  /** settledSinceCutUsd, with the booking of each step whose settle it holds (each charge it keeps by booking; under the
+   *  guard, the cut's turn's, and none while its row is on another turn), from the same read. A charge the cut proves is
+   *  in `credit` there, so the cut counts it. */
+  settledSinceCutRead?(turn: Budget | undefined): Promise<LedgerRead | null>;
+  /** All its steps settled for the run, with each charge it keeps by booking (learning-end.ts capSpendOf, no cut). */
+  settledRead?(): Promise<LedgerRead>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -464,6 +519,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // A keyed dispatch may still prove nonexecution. Keep it counted and
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
+    let missing = 0;
     const prior = Object.entries(was?.open ?? {});
     const jev = prior.some(([, step]) => step.jevEpoch !== undefined)
       ? await readJev() : undefined;
@@ -483,7 +539,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (turn) turn.settled += step.usd;
       if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd, ...(step.fal && !step.receipt && { fal: true }),
         ...(step.meter && { inherited: { meter: step.meter, ...(step.rate !== undefined && { rate: step.rate }) } }) };
-      const { receipt, ...amount } = step;
+      const { receipt, meteredMcp, ...amount } = step;
+      if (meteredMcp && !receipt) missing++;
       // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
       const kept = receipt?.ceilingUsd;
       const ceiling = kept !== undefined && reservationMicros(kept, step.rate) === step.usd ? { ceilingUsd: kept } : {};
@@ -492,6 +549,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
+    // A claim can be lost before the send. Count candidates only after the transition lands.
+    if (missing && was && was.epoch < claim.epoch) {
+      // The per-run logger also sends a run id to the trace. This event carries only a count.
+      try { runnerLine(logLine("mcp_reclaim_without_receipt", { steps: missing })); }
+      catch { /* Diagnostics must never fail a ledger load. */ }
+    }
     return (row = fresh);
   })().catch((error: unknown) => {
     loading = undefined;
@@ -499,6 +562,20 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   }));
 
   const spentOf = (at: Row): number => at.settled + Object.values(at.open).reduce((sum, step) => sum + step.usd, 0);
+  // The row as admission reads it (take): durable meters replayed onto it (nothing written), an unpriced one refused.
+  const readRow = async (): Promise<Row> => {
+    await queue;
+    await writes;
+    const at = row ? await replayMeters(row) : await load();
+    if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
+    return at;
+  };
+  const heldRead = async (): Promise<LedgerRead> => {
+    const at = await readRow();
+    const ids = new Map<string, number>();
+    for (const step of Object.values(at.open)) if (step.ledgerId) ids.set(step.ledgerId, (ids.get(step.ledgerId) ?? 0) + step.usd);
+    return { usd: (spentOf(at) - at.settled) / 1e6, ids };
+  };
   // A held Jev decision may use the shared pool and TypeSafe's allowance, never the part
   // of another provider's allowance that provider has yet to draw. Rates are already applied.
   const capNow = async (at: Row, tag?: string) => {
@@ -511,6 +588,26 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const reserved = limitsNowOf(limits, commands)!.allowances.reduce((sum, a) =>
       sum + (a.provider === "typesafe" ? 0 : Math.max(0, micro(a.usd) - (paid[a.provider] ?? 0))), 0);
     return cap - reserved / 1e6;
+  };
+  const settledRead = async (): Promise<LedgerRead> => {
+    const at = await readRow();
+    return { usd: at.settled / 1e6, ids: new Map(Object.entries(at.charges ?? {}).map(([id, charge]) => [id, charge.micros] as const)) };
+  };
+  const settledSinceCutRead = async (turn: Budget | undefined): Promise<LedgerRead | null> => {
+    if (!turn) return null;
+    const at = await readRow();
+    // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
+    // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
+    // never changes which of the run's or the turn's spend this reads.
+    const explicit = await capNow(at);
+    const { own, credit } = turnSpendOf(at, turn, explicit);
+    // The bookings `own` holds, from the same row: with a cap, every charge kept by booking (`own` is the run's settled);
+    // under the guard, the cut's turn's, and only while the row's own turn is the cut's (reconcileBookings keeps it), as
+    // `own` is then that turn's settled. A row on another turn names none: `own` there is reset or inherited, never
+    // those charges, so the journal keeps their requests (counted twice at worst, never in neither).
+    const sameTurn = at.turn?.id === turn.turnId;
+    const ids = new Map(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || (sameTurn && charge.turnId === turn.turnId)).map(([id, charge]) => [id, charge.micros] as const));
+    return { usd: Math.max(0, own - credit) / 1e6, ids };
   };
 
   const checkReceipts = (at: Row, own?: string) => {
@@ -540,7 +637,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, options?: { ask?: TurnAsk; compiling?: () => boolean; toChild?: boolean; operator?: boolean }): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, options?: { ask?: TurnAsk; compiling?: () => boolean; toChild?: boolean; meteredMcp?: boolean; operator?: boolean }): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -573,35 +670,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
       const explicit = await capNow(at, request.tag);
-      const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
-      at = compact;
-      if (turn && at.turn?.id !== turn.turnId) {
-        // Only the initial turn can inherit an untagged run total.
-        const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
-        at = { ...at, turn: { id: turn.turnId, settled, ...(settled && at.compute && { compute: at.compute }) } };
-      }
+      const read = turnSpendOf(at, turn, explicit);
+      at = read.at;
       const cap = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
         ? Math.min(learningCeilingOf(explicit), turn.guardUsd) : explicit ?? turn?.guardUsd;
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
         // The runner only sees a subset of all charges. Never subtract
-        // unrelated, earlier model spend from this ledger's open holds.
-        const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
-        const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
-        const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
-        // The cut owns sampled computer time. Until it
-        // covers the latest booked stretch, keep the ledger as a lower bound.
-        // Never offset a tool, model or outstanding hold against a time sample.
-        const sample = turn?.compute;
-        let covered = 0;
-        if (turn && at.compute) {
-          const run = sampled(at.compute, sample?.through ?? 0);
-          const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
-          at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
-          covered = explicit === undefined ? Math.min(current.micros, sample?.turn ?? measured)
-            : Math.min(run.micros, sample?.run ?? measured);
-        }
-        const settledCredit = Math.min(included + covered, own, measured);
+        // unrelated, earlier model spend from this ledger's open holds (turnSpendOf).
+        const { own, measured, heldElsewhere, credit: settledCredit } = read;
         // The turn cut already includes the journal. For ordinary capped runs read it under the
         // same lock as admission, since a direct Jev decision has no child-side cap check.
         const beside = !turn && request.tag === "operator_jev" && childSpend ? await childSpend() : 0;
@@ -649,7 +726,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
     }
     const usd = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(turnBudget && !owed && channel === "tools" && isFalBooking(request.chargedBy, request.tool) && { fal: true as const }), ...(options?.operator && { jevEpoch: claim.epoch, ...(at.turn && { jevTurn: at.turn.id }) }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(options?.meteredMcp && { meteredMcp: true as const }), ...(turnBudget && !owed && channel === "tools" && isFalBooking(request.chargedBy, request.tool) && { fal: true as const }), ...(options?.operator && { jevEpoch: claim.epoch, ...(at.turn && { jevTurn: at.turn.id }) }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -955,7 +1032,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             await writing;
           }
         })),
-        async admit(request) {
+        async admit(request, source) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };
           // The runner's own admission first, at the price the runner knows: never at what the process answers, and
@@ -970,6 +1047,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             ? request.ref ? computeStretchOf(request.ref, request.tag ?? "")?.to : 0 : undefined;
           const held = await take(booking, request.holdUsd, rated?.get(request.id), end, {
             toChild: !!turnBudget && !!child && !request.owed,
+            meteredMcp: source === "metered_mcp" && !!child && !request.hold && !request.onModelKey,
             operator: !child && request.tag === "operator_jev",
           });
           if (!child && request.tag === "operator_jev" && booking.ledgerId) return { ledgerId: booking.ledgerId };
@@ -1057,6 +1135,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const at = row ? await replayJev(row) : await load();
       return spentOf(at) / 1e6;
     },
+    async heldUsd() {
+      return (await heldRead()).usd;
+    },
+    heldRead,
+    async settledSinceCutUsd(turn) {
+      return (await settledSinceCutRead(turn))?.usd ?? null;
+    },
+    settledSinceCutRead,
+    settledRead,
     async flush(boundMs) {
       if (pending === 0) return true;
       let timer: NodeJS.Timeout | undefined;

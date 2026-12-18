@@ -1243,9 +1243,12 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const absorbedRanks = new Map<number, Set<string>>();
   const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, absorbedRanks }) };
   if (prefixes) {
-    prefixes.write(entries, journalThrough!);
+    // Every entry of the run, its compile rounds' too, numbers each session's requests (JournalPrefixes.write).
+    const all = records.entries as unknown as readonly EntryLike[];
+    const compile = (id: number) => inReflect(turns, id);
+    prefixes.write(entries, journalThrough!, undefined, all, compile);
     if (unknowns instanceof AdmissionSteps && unknowns.size) {
-      unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap);
+      unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap, all, compile);
     }
   }
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
@@ -1398,14 +1401,23 @@ class JournalPrefixes {
     }
   }
 
-  write(entries: readonly EntryLike[], result: JournalThrough, overlap?: Record<string, number>) {
+  /** Each session's proven prefix into `result`. Its request numbers are read over `all`, every entry of the run, its
+   *  compile rounds' too (`compile`: whether an entry is in one), as the runner numbers them, so a compile round leaves no
+   *  gap. A compile request's number is a slot in the prefix that adds $0 to it, named in its `free`: compile spend is
+   *  never in usage, so a reader of the prefix (the kernel's admission, learning's guard room) still charges it, never
+   *  credits it against the prefix's amount, and ordinary requests on either side of the round stay proven. Any other
+   *  number with no settled figure still ends the prefix. `overlap`: reservations by ledger id, each of which can bridge a
+   *  gap at its request's number; the ordinary prefix stops at the first unknown. */
+  write(entries: readonly EntryLike[], result: JournalThrough, overlap?: Record<string, number>, all: readonly EntryLike[] = entries, compile: (id: number) => boolean = () => false) {
     const requests = new Map<number, number[]>();
+    const slots = new Map<number, Set<number>>();
     const seen = new Set<number>();
-    for (const e of entries) {
+    for (const e of all) {
       if (e.kind !== RUNNER_RECORDS.request || e.conversationId === undefined) continue;
       const numbers = requests.get(e.conversationId) ?? [];
       const { turn, ledgerId } = e.data as { turn?: number; ledgerId?: string };
-      numbers.push(turn ?? NaN);
+      const n = turn ?? NaN;
+      numbers.push(n);
       // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown.
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
         const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
@@ -1413,14 +1425,17 @@ class JournalPrefixes {
         this.figures.set(e.conversationId, figures);
       }
       requests.set(e.conversationId, numbers);
+      if (compile(Number(e.id))) slots.set(e.conversationId, (slots.get(e.conversationId) ?? new Set<number>()).add(n));
     }
     for (const [key, id] of this.sessions) {
       const figures = this.figures.get(id);
       if (seen.has(id) || !bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
       seen.add(id);
+      const free = slots.get(id);
       let through = 0, rated = 0;
-      while (figures.has(through + 1)) rated += figures.get(++through)!;
-      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
+      while (figures.has(through + 1) || free?.has(through + 1)) rated += figures.get(++through) ?? 0;
+      const proved = [...(free ?? [])].filter((n) => n <= through).sort((a, b) => a - b);
+      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated, ...(proved.length && { free: proved }) };
     }
     return result;
   }

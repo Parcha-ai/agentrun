@@ -23,6 +23,7 @@
 // A run whose seed could not be read keeps that drop. A run whose seed was read at or before a reset of its agent's
 // learning learns nothing at all, dropped at its entry with reason `reset`. Every read of the agent's runs here reads
 // only those after the reset (learn/compile.ts sinceReset).
+import type { RunLedger } from "./adapter-loop.js";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "../timeline/index.js";
@@ -54,17 +55,19 @@ import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
+import { rateOfLimits } from "../run-limits.js";
+import { turnRate, turnRatesOf } from "../turn-rates.js";
 import { shadowRunId } from "../learn/audit.js";
 import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
 import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
 import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
-import { reflectRanges } from "./end-of-run.js";
+import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
+import { attemptTags, operatorExtra } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { operatorExtra } from "../run-usage.js";
-import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf, withOperatorCost } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, endedStretchSpend, journalProvenOf, openRequestsOf, runCostApart, runCostOf, withoutRunnerBookings, withOperatorCost } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -72,7 +75,7 @@ import { type Committed, createReflectHook, type DraftCommit } from "./reflect-h
 import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
-import { held, heldEndOfRun } from "./held.js";
+import { held, heldEndOfRun, type ProcessHolds } from "./held.js";
 import { revisionWithheld, withheldWorkflowsOf } from "./learning-served.js";
 
 /** What the step reads: the run's store (its agent's learning among it), the data directory (the server's tool settings
@@ -249,11 +252,39 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
 }
 
 /** What every cap gate of run `runId` reads as spent beside it on its behalf (adapter-loop.ts RunCapConfig.beside): the
- *  learning work it started (childrenBesideOf), for a capped run with a learning start, the only run whose claims may
- *  start any; none for any other, whose gates read only its own sessions. */
+ *  learning work it started (childrenBesideOf), for a run with a learning start bound by its cap or by its turn's guard
+ *  (guardBound), the only runs whose claims may start any. A step a grade reopens on the same turn is then admitted
+ *  with the replays its end started, never on the room they hold. None for any other, whose gates read only its own
+ *  sessions. */
 export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "settings">, runId: string): (() => Promise<number | null>) | undefined {
-  if (launch.maxCostUsd === undefined || !learningStartOf(launch)) return undefined;
-  return () => childrenBesideOf(store, runId);
+  if (!learningStartOf(launch) || (launch.maxCostUsd === undefined && !guardBound(launch))) return undefined;
+  if (launch.features?.turn_budget_v1 !== true) return () => childrenBesideOf(store, runId);
+  // A protected turn's gates read it at the rate of a charge naming no provider (turn-rates.ts turnRate: the card's "*",
+  // else its highest); learning work may have spent on any provider, so it is handed scaled to count at the highest,
+  // rounded up to the micro. Rates that can't be read: unknown, never nothing.
+  const card = turnRatesOf(launch.turnRates);
+  return async () => {
+    const usd = card ? await childrenBesideOf(store, runId) : null;
+    return usd === null || !card ? null : atHighestRate(usd, card);
+  };
+}
+
+/** `usd` of learning work as a gate reading it at `card`'s rate for a charge naming no provider (its "*", else its
+ *  highest) must be handed so that it counts at the highest: never below `usd` times the highest, up to a micro above. */
+export function atHighestRate(usd: number, card: Readonly<Record<string, number>>): number | null {
+  const highest = Math.max(...Object.values(card));
+  const unnamed = card["*"] ?? highest;
+  const atHighest = usd * highest;
+  let handed = Math.ceil((atHighest / unnamed) * 1e6) / 1e6;
+  // A figure a micro no longer moves (past about 9e9) has no exact micros: unknown, never a figure.
+  if (!Number.isFinite(handed) || handed + 1e-6 === handed) return null;
+  // A float rounding can leave the micro it rounds up to a hair short once read back at `unnamed`: a micro more at a time,
+  // a few times at most; one still short after that is unknown too, never the short figure.
+  for (let step = 0; handed * unnamed < atHighest; step++) {
+    if (step === 16) return null;
+    handed += 1e-6;
+  }
+  return handed;
 }
 
 /** What run `runId`'s learning work took beside it under its cap: its audit's shadow run (shadowBesideOf) and the replay
@@ -288,17 +319,227 @@ export async function shadowBesideOf(store: Pick<Store, "runs">, runId: string):
  *  On a run with rates (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the
  *  child's own cap, which carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its
  *  learning work spends beside it (capSpendOf). */
-export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number> {
+export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf, settled?: number | BookingsRead): Promise<number> {
   const capUsd = capNowOf(launchCapUsd, entries)!;
-  const spent = await capSpendOf(store, runId, entries, rateOf);
+  const spent = await capSpendOf(store, runId, entries, rateOf, settled);
   const left = spent === null ? learningOverCapOf(capUsd) : Math.max(0, learningCeilingOf(capUsd) - spent);
   return rateOf ? left / rateOf(undefined) : left;
 }
 
 /** What run `runId`'s learning bound leaves at its end (auditRoomOf over its journal read now): what a check on its own
  *  key shares among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. */
-export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number> {
-  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
+export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf, settled?: number | BookingsRead): Promise<number> {
+  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf, settled);
+}
+
+/** What a learning room reads of the claim that ends its run (guardRoomOf): `turnBudget`, the claim's own read of its
+ *  turn's counter (store runs.turnBudget at the claim's epoch, fenced to it: a claim that lost the run reads nothing), and
+ *  `openHoldsUsd`, what its paid steps and computers hold open now, in the host's USD. */
+export type RoomReads = {
+  readonly turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>;
+  /** Given the cut `turn` the room read, so what it reads beside the cut is read against that same cut. A plain number
+   *  names no booking it counted, so the room takes none off its journal read. */
+  readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | BookingsRead | null>;
+  /** On a protected turn, its ledger's settled total with its bookings (settledRead), for a capped room (capSpendOf). */
+  readonly settledUsd?: () => Promise<number | BookingsRead>;
+};
+/** A figure read beside the journal with the bookings it counted (`ids`, each a `ledgerId` with what the read holds of
+ *  it in micros, from the same read). */
+export type BookingsRead = { readonly usd: number; readonly ids: ReadonlyMap<string, number> };
+type TurnCut = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
+
+/** What a turn's own ledger reads for a learning room (runner-ledger.ts heldRead, settledSinceCutRead): what it holds open,
+ *  and what it settled that the turn's cut doesn't count yet, read against that cut. */
+export type TurnLedgerReads = {
+  heldRead(): Promise<number | BookingsRead>;
+  settledSinceCutRead(turn: TurnCut | undefined): Promise<number | BookingsRead | null>;
+  /** What it settled for the run in all, with its charges' bookings: for a capped room, which reads no cut. */
+  settledRead(): Promise<number | BookingsRead>;
+};
+
+/** The room reads of an in-process claim: its turn's counter as its admissions read it (turn-limits.ts turnAdmission),
+ *  and the paid steps and computers its own ledger `ledger` (adapter-loop.ts RunLedger) holds open, as its cap reads
+ *  them; no holds read without a ledger. On a protected turn, its turn's ledger too (`turn`, turn-limits.ts
+ *  turnLedgerReads): a tool call it settled at the host's rating books only its provider's price in the journal, so until
+ *  the cut counts it, nothing else counts the rest. Its reads name the bookings they counted, which the room takes off its
+ *  journal read; a settled read that can't be made leaves no room. Without one, naming no booking (so the journal read
+ *  keeps every request). */
+export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"], turn?: TurnLedgerReads): { roomReads: RoomReads } =>
+  ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(turn ? { settledUsd: () => turn.settledRead() } : {}), ...(ledger ? { openHoldsUsd: async (cut) => {
+    const own = ledger.paid.capHeldUsd();
+    if (!turn || own === null) return own;
+    const heldRead = await turn.heldRead();
+    // Settled read after held: a step settled between the two is in one read or both, never in neither.
+    const settledRead = await turn.settledSinceCutRead(cut);
+    return settledRead === null ? null : withRunnerReads(own, heldRead, settledRead);
+  } } : {}) } });
+
+/** `besideUsd` (what another ledger holds open) with a runner ledger's held and settled reads: each below nothing holds
+ *  nothing, never room. The bookings the two reads counted are named only when both name theirs, so a read that can't
+ *  name its bookings leaves every request in the journal read (counted twice at worst, never in neither); a booking both
+ *  read (held at the first, settled by the second) counts at the larger of the two. */
+function withRunnerReads(besideUsd: number, heldRead: number | BookingsRead, settledRead: number | BookingsRead): number | BookingsRead {
+  const held = typeof heldRead === "number" ? heldRead : heldRead.usd;
+  const settled = typeof settledRead === "number" ? settledRead : settledRead.usd;
+  const usd = Math.max(0, held) + besideUsd + Math.max(0, settled);
+  if (typeof heldRead === "number" || typeof settledRead === "number") return usd;
+  const ids = new Map(heldRead.ids);
+  for (const [id, micros] of settledRead.ids) ids.set(id, Math.max(micros, ids.get(id) ?? 0));
+  return { usd, ids };
+}
+
+/** Whether `holds` is what a run's process hands for its ledger's open holds (held.ts ProcessHolds). */
+const processHoldsOf = (holds: unknown): ProcessHolds | null => {
+  const at = holds as Partial<ProcessHolds> | null | undefined;
+  const fine = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+  return at && typeof at === "object" && fine(at.heldUsd) ? { heldUsd: at.heldUsd } : null;
+};
+
+/** The room reads of a claim whose run works in its own process (run-child-host.ts heldFor): `turnBudget`, the claim's
+ *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldRead) and on the
+ *  process's own (a browser session's reserve is held there alone), the latter as the process hands it with its end step
+ *  (`hand`, held.ts HeldEndOfRunInput.openHolds). Each counted in full: a computer's stretch is metered on both
+ *  (compute-cost.ts teeMeter), by two meters that number their holds apart, so nothing ties one ledger's stretch to the
+ *  other's and none is taken off. Such a stretch counts twice, so the room reads low by at most one stretch of each live
+ *  computer's price, never high. Beside them, what the runner's ledger settled that the turn's cut doesn't count yet
+ *  (`runnerSettled`, runner-ledger.ts settledSinceCutRead, read against the room's own cut): a runner-only step, an
+ *  operator decision, books nothing in the run's journal, so until the cut catches up nothing else counts it. Each runner
+ *  read names the bookings it counted, which the room alone takes off its journal read. A runner's figure below nothing
+ *  holds nothing, never room. Before it is handed, or where it can't be read: no room. */
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number | BookingsRead>, runnerSettled: (turn: TurnCut | undefined) => Promise<number | BookingsRead | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+  let processHeld: (() => Promise<unknown>) | undefined;
+  return {
+    roomReads: {
+      turnBudget,
+      openHoldsUsd: async (turn) => {
+        if (!processHeld) return null;
+        const [ownRead, handed] = await Promise.all([runnerHeld(), processHeld()]);
+        // Settled read after held: a step settled between the two is held at the first read, settled at the second, or
+        // both, never in neither.
+        const settledRead = await runnerSettled(turn);
+        const theirs = processHoldsOf(handed);
+        if (theirs === null || settledRead === null) return null;
+        return withRunnerReads(theirs.heldUsd, ownRead, settledRead);
+      },
+    },
+    hand: (openHolds) => {
+      processHeld = typeof openHolds === "function" ? (openHolds as () => Promise<unknown>) : undefined;
+    },
+  };
+}
+
+/** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
+ *  its start pinned the turn budget. Such a run's learning work is bounded by what the guard leaves its turn, never by a
+ *  cap stored for it (it has none). */
+export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): boolean =>
+  launch.maxCostUsd === undefined && launch.features?.turn_budget_v1 === true;
+
+/** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
+ *  ledger's turn counter, store/turn-limits.ts readClaimBudget, read by the claim's own `reads.turnBudget`, never at the
+ *  run's epoch read now, which may be a later claim's; in a run's own process, its runner's read, Held.turnBudget),
+ *  what the run booked that the counter's cut does not prove yet (but the bookings `reads.openHoldsUsd` names as counted
+ *  there, held or settled), and what its learning work took beside it
+ *  (childrenBesideOf), and what its paid steps and computers hold open now (`reads.openHoldsUsd`, its ledger's: newer than the cut, so
+ *  the counter holds none of it yet). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
+ *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
+ *  past the journal prefix the cut proves (its journalThrough) is counted on top, as an admission counts it (the kernel's
+ *  beforeRequestOf), less the compile rounds of earlier turns, which the cut never proves (earlierRoundsOf), and less a
+ *  computer's stretches its sampled time already counts (endedStretchSpend, never more than the sample). That can
+ *  only count high, never low. On a run with rates (`rateOf`), the guard counts the host's
+ *  dollars, and what is left is given in the child's own dollars at the highest rate. No claim's read, a counter that
+ *  can't be read (a fenced claim's), a booking of unknown cost, children whose spend is unknown, or open holds that can't
+ *  be read leave 0: the work drops. */
+export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, entries?: readonly EntryLike[], reads?: RoomReads): Promise<number> {
+  const rate = rateOf ? rateOf(undefined) : 1;
+  try {
+    const runner = held();
+    const read = runner ? () => runner.turnBudget() : reads?.turnBudget;
+    if (!read) return 0;
+    const turn = await read();
+    // The counter's own figures: one that isn't a figure (a spend left unknown while a reservation answers for it) leaves
+    // no room, never counts as nothing.
+    const figure = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+    if (!figure(turn.guardUsd) || !figure(turn.spentUsd) || !figure(turn.heldUsd)) return 0;
+    // What it holds open, read before its journal: a step booked between the two reads is in the journal read, and the
+    // holds read names only the bookings it counted, so the room takes only those off the journal read. Each step is
+    // counted at least once, twice at worst, never in neither. With no reader of it, no room (never counted as nothing
+    // held). Against the same cut as `turn.spentUsd`: a second read could count something the first didn't, and drop it
+    // from both.
+    if (!reads?.openHoldsUsd) return 0;
+    const holds = await reads.openHoldsUsd(turn);
+    const open = typeof holds === "number" ? holds : holds?.usd ?? null;
+    if (open === null || !Number.isFinite(open) || open < 0) return 0;
+    const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
+    const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
+    const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
+    // A request whose booking the holds read named as counted (held or settled on the runner's ledger, until the cut
+    // counts it by that booking) is that read's: never counted here too. A read that names none takes none off.
+    const own = typeof holds === "number" || holds === null ? all : withoutRunnerBookings(all, holds.ids, rateOf);
+    const counted = earlier ? own.filter((entry) => !inReflect(earlier, Number(entry.id))) : own;
+    const booked = bookedCapSpend(counted, rateOf);
+    if (booked === null) return 0;
+    // What the cut proves of those bookings, as the kernel's admission credits it: never a compile round's request (a $0
+    // slot in the proof), never more than a proven request holds now, and nothing for a session whose proof also holds a
+    // request the holds read took out.
+    const unrounded = (from: readonly EntryLike[]) => from.filter((entry) => !inReflect(rounds, Number(entry.id)));
+    const proven = journalProvenOf(unrounded(own), turn.journalThrough, rateOf, unrounded(all));
+    const beside = await childrenBesideOf(store, runId);
+    if (beside === null) return 0;
+    // A computer's time the cut sampled (its `compute`, through its newest open computer's `through`) is in the turn's
+    // spend, and the stretches it ran in are in `booked`, which no prefix proves: what both hold is taken off once, never
+    // more than either holds (the stretches that ended by then, against the sample), as the runner's ledger admits.
+    const stretches = endedStretchSpend(counted, turn.compute?.through ?? 0, rateOf);
+    if (stretches === null) return 0;
+    const sampled = Math.min(stretches, Math.max(0, turn.compute?.turn ?? 0) / 1e6);
+    const spent = turn.spentUsd + Math.max(0, booked - proven - sampled);
+    const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - open - beside * rate) / rate;
+    return Number.isFinite(left) ? left : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Of `ranges`, run `runId`'s end-of-run turns (compile rounds), those asked in a turn before `turnId`, its current one. The usage cut never
+ *  counts a round (run-usage.ts usageIn reads none, so its journalThrough proves none), so guardRoomOf would count every
+ *  earlier turn's rounds against the current guard for good. A round is placed in the turn its claim worked (run-usage.ts
+ *  attemptTags over the run's attempts and the turn boundaries its follow-ups wrote): a grader's feedback steer reopens
+ *  the run on the same turn, so a round before the newest reopen can still be this turn's. Undefined, every round counted,
+ *  where that can't be read: no boundary (one turn so far), a store that keeps no attempts or boundaries, a newest
+ *  boundary that isn't `turnId`'s. A round with no attempt to place it stays counted. */
+async function earlierRoundsOf(store: Store, runId: string, turnId: string, ranges: readonly ReflectRange[]): Promise<ReflectRange[] | undefined> {
+  const turns = await store.usageSnapshots?.turns?.(runId);
+  if (!turns?.length || turns.at(-1)!.turnId !== turnId) return undefined;
+  const rows = await store.runAttempts?.forRun?.(runId);
+  if (!rows?.length) return undefined;
+  const tags = attemptTags(rows, turns);
+  const earlier = ranges.filter((range) => {
+    const tag = tags.atEntry(range.from);
+    return tag.attempt !== null && tag.turnId !== turnId;
+  });
+  return earlier.length ? earlier : undefined;
+}
+
+/** What run `runId`'s learning bound leaves at its end: under a cap, learning's ceiling past it (roomAtEndOf, or
+ *  auditRoomOf over `entries` already read); with none, under its turn's guard, what the guard leaves (guardRoomOf, less
+ *  the claim's `reads`); undefined for a run bound by neither (its learning work carries no cap). */
+export async function learningRoomOf(store: Store, runId: string, launch: RunLaunch, entries?: readonly EntryLike[], reads?: RoomReads): Promise<number | undefined> {
+  // A protected turn's figures are the host's at its launch's turn rates, as its admissions rate them (turn-limits.ts
+  // turnAdmission), never its limits' rates; one naming no provider at the highest of them, so what is left is given in
+  // the child's dollars at the highest rate. Rates that can't be read leave no room, as its admissions stop.
+  const protectedTurn = launch.features?.turn_budget_v1 === true;
+  if (protectedTurn && !turnRatesOf(launch.turnRates)) return 0;
+  const rateOf = protectedTurn ? turnRate(launch.turnRates, runId, true) : rateOfLimits(launch.limits);
+  // On a protected turn under a cap, its turn's ledger's settled total too; one that can't be read leaves no room.
+  const settled = protectedTurn && launch.maxCostUsd !== undefined && reads?.settledUsd ? await reads.settledUsd().catch(() => null) : undefined;
+  if (settled === null) return 0;
+  const room = launch.maxCostUsd !== undefined
+    ? await (entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf, settled) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf, settled))
+    // Under the guard, never entries read before its holds (guardRoomOf reads its journal after them).
+    : guardBound(launch) ? await guardRoomOf(store, runId, rateOf, undefined, reads) : undefined;
+  // On a protected turn, a room its child's cap can't hold in whole micros (a turn rate so small that what is left, in the
+  // child's dollars, has no exact figure) is none, under a cap or the guard: a cap that overflows would be written as no
+  // cap at all.
+  return room === undefined || !protectedTurn || Number.isSafeInteger(Math.round(room * 1e6)) ? room : 0;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel
@@ -312,13 +553,16 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
  *  unknown (a held figure is the cap's, never a charge). Only a request held at no figure (none is, under a cap) leaves
  *  the spend itself unknown: then nothing more is sent under the cap, and the words say the spend is unknown, as the
  *  kernel's unknownSpend refusal does, never "no room". */
-export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
+export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf, settled?: number | BookingsRead): Promise<number | null> {
   // On a run with rates, the host's dollars: its sessions at their providers' rates, and its learning work, whose cost
-  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way).
-  const spent = bookedCapSpend(entries, rateOf);
+  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way). With
+  // its turn's ledger's settled total (`settled`, a protected tool call at the host's rating), less the requests it names.
+  const own = settled === undefined || typeof settled === "number" ? entries : withoutRunnerBookings(entries, settled.ids, rateOf);
+  const spent = bookedCapSpend(own, rateOf);
   if (spent === null) return null;
+  const ledger = settled === undefined ? 0 : Math.max(0, typeof settled === "number" ? settled : settled.usd);
   const beside = await childrenBesideOf(store, runId);
-  return beside === null ? null : spent + (rateOf ? beside * rateOf(undefined) : beside);
+  return beside === null ? null : spent + ledger + (rateOf ? beside * rateOf(undefined) : beside);
 }
 
 /**

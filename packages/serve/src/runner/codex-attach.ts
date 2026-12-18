@@ -192,8 +192,11 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
     '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
     "esac",
-    `O=${baked}/${version}/package/vendor/$T/bin/codex`,
-    'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    // The server's image bakes with this script (scripts/bake-pane-codex.mjs), so its copy is under `pinned/`; the E2B
+    // template (scripts/build-e2b-codex.mjs) unpacks npm's tarball in place, so its copy is under `package/`.
+    `for O in ${baked}/${version}/pinned/vendor/$T/bin/codex ${baked}/${version}/package/vendor/$T/bin/codex; do`,
+    '  if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    "done",
     `D=${root}/${version}`,
     // `pinned/` only ever appears whole, by the one rename below. Earlier versions unpacked into `package/` in place, which
     // an interrupted fetch could leave half done: it is never read or moved, so a machine fetches once more.

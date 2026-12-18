@@ -19,6 +19,10 @@ export const DECISION_KEY = "decision:";
 
 const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.code, forGood: error.forGood, ...(error.figures ? { figures: error.figures } : {}) });
 
+/** Whether `free` names request numbers of a prefix through `through` alone, each once. */
+const slotsValid = (free: unknown, through: number): boolean =>
+  free === undefined || (Array.isArray(free) && free.every((n, i) => Number.isSafeInteger(n) && n >= 1 && n <= through && free.indexOf(n) === i));
+
 /** A single cumulative reading at admission. Earlier turns still draw on
  * an explicit run limit. The guard belongs to the current user turn only. */
 export interface TurnBudget {
@@ -32,8 +36,9 @@ export interface TurnBudget {
   readonly heldUsd: number;
   readonly earlierUsd: number;
   readonly earlierHeldUsd: number;
-  /** Last contiguous booking and its cumulative rated micros in the pinned journal. */
-  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number }>>;
+  /** Last contiguous booking and its cumulative rated micros in the pinned journal. `free`: the request numbers in that
+   *  prefix that prove nothing of it (a compile round's, whose spend no cut holds), each once, from 1 to `through`. */
+  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number; free?: readonly number[] }>>;
   /** Only exposures from the active logical turn, by journal request identity. */
   readonly heldByFlight?: Readonly<Record<string, number>>;
 }
@@ -233,9 +238,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       const prefixes = new Map<string, number>();
       if (proof && request.journal) for (const { key, turn: n, usd, by } of request.journal) {
         if (!Object.hasOwn(proof, key) || absorbed(by)) continue;
-        const { through, rated } = proof[key]!;
-        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0) throw new Error("Invalid journal prefix.");
-        if (n > 0 && n <= through) prefixes.set(key, (prefixes.get(key) ?? 0) + usd);
+        const { through, rated, free } = proof[key]!;
+        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0 || !slotsValid(free, through)) throw new Error("Invalid journal prefix.");
+        // A free slot's spend is never in the proof: it stays charged, never credited against the proof's amount.
+        if (n > 0 && n <= through && !free?.includes(n)) prefixes.set(key, (prefixes.get(key) ?? 0) + usd);
       }
       let included = 0;
       for (const [key, current] of prefixes) included += Math.min(current, proof![key]!.rated / 1e6);
