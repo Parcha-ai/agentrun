@@ -217,17 +217,18 @@ export function completedMask(values: readonly string[], stdout: string, stderr:
   const left = shown(out, forward, reverse.subarray(err.length));
   const right = shown(err, reverse, forward.subarray(out.length));
   const forms = formsOf(values, (form) => Buffer.from(form).toString("latin1"));
-  // Each stream as it is, and as a terminal shows it: a colour code between fragments must not hide them. A match in
-  // the shown text covers the raw bytes from its first character to its last, the codes between them too.
+  // Each stream as it is, without its escape sequences, and as a terminal shows it: neither a colour code nor a line
+  // break between fragments may hide them. A match in a projection covers the raw bytes from its first character to
+  // its last, whatever lies between them.
   const raw = (bytes: Buffer): Seen => ({ text: bytes.toString("latin1"), at: (i) => i });
-  const coloured = (bytes: Buffer): Seen => {
-    const { text, at } = visible(bytes.toString("latin1"), { mode: "text", afterBreak: false, sequencesOnly: true });
+  const projected = (sequencesOnly: boolean) => (bytes: Buffer): Seen => {
+    const { text, at } = visible(bytes.toString("latin1"), { mode: "text", afterBreak: false, sequencesOnly });
     return { text, at: (i) => at[i]! };
   };
   const both = (x: Seen, y: Seen, needles: readonly string[]) =>
     alternating(x, y, left, right, needles) && alternating(y, x, right, left, needles);
   const hex = ({ text, at }: Seen) => ({ text: lowerHex(text), at });
-  if (![raw, coloured].every((view) => {
+  if (![raw, projected(true), projected(false)].every((view) => {
     const a = view(out), b = view(err);
     return both(a, b, forms.exact) && both(hex(a), hex(b), forms.hex);
   })) {
