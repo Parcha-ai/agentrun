@@ -963,3 +963,16 @@ for (const recovered of [false, true]) test("an unpriced model owns the remainin
   assert.ok((await ask(epoch, 0.160001)).refuse);
   assert.ok((await ask(epoch, 0.16)).id);
 });
+
+test("gateway requests reserve the most expensive possible serving deployment until settlement", async () => {
+  const { claim, read } = sharedRoom(0.3, { "*": 1, openai: 1, "azure/tokens": 3, "azure/tools": 5 });
+  const { servedProviderOfHost } = await import("../dist/model-charger.js");
+  const ask = () => runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 0.3, servedBy: servedProviderOfHost,
+    modelOf: () => ({ ...model, chargedBy: "openai" }) }).before(askModel);
+  const results = await Promise.all([ask(), ask()]);
+  assert.equal(results.filter(r => r.refuse).length, 1);
+  const first = results.find(r => !r.refuse);
+  assert.equal(read().open[first.reservation.id].usd, 300_000);
+  await first.reservation.settle(0.04, "openai");
+  assert.equal(read().settled, 40_000);
+});

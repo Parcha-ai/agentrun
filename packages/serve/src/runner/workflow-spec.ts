@@ -591,7 +591,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           label: SESSION,
           // The model booking is the run's rule itself (no second booking); a refusal parks the run through the loop's hook.
           beforeRequest: parkOnRefusal(run.before, hooks, flight, steps, pause),
-          ...(admission.recoverReservation && { recoverReservation: admission.recoverReservation }),
+          ...(admission.recoverReservation && { recoverReservation: admission.recoverReservation,
+            rateOf: admission.rateOf, servedBy: servedProviderOfHost }),
           // Every request its model nodes' proxies forward, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(redact),
           // A model node's request billed past the bound its hold was priced on: the cap's warn line (print.ts warnHoldShort).

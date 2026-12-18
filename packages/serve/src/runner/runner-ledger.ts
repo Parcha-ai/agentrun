@@ -26,6 +26,7 @@ import { turnRate, type Meter, type Rate } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { evidenceOf, limitsOf, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { SERVED_PROVIDERS } from "../model-charger.js";
 import { computeStretchOf } from "../compute-cost.js";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
@@ -152,6 +153,7 @@ export async function chargeMismatches(store: Pick<Store, "settings">, runId: st
 }
 
 export interface TurnAsk {
+  routed?: true;
   meter: Meter;
   provider?: string;
   holdUsd: number | null;
@@ -386,7 +388,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, meter?: Meter, unpriced = false): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, meter?: Meter, unpriced = false, routed = false): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -405,10 +407,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
     const channel = meter ?? (request.tool === "compute" || request.tool === "browser" ? request.tool : "tools");
     const rate = rateOf?.(request.chargedBy, channel);
-    const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
+    // The gateway names the serving deployment only in its response. Cover
+    // every possible token rate while open, retaining the primary for a
+    // priced answer with no deployment header.
+    const holdRate = routed && channel === "tokens" && rateOf && rate !== undefined
+      ? Math.max(rate, ...SERVED_PROVIDERS.map(by => rateOf(by, channel))) : rate;
+    const counted = (usd: number): number => (holdRate === undefined ? usd : usd * holdRate);
     // A trusted admission supplies its exact incremental rating separately from the
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
-    let bookedMicros = ratedMicros ?? reservationMicros(Number.isFinite(held) && held >= 0 ? held : 0, rate);
+    let bookedMicros = ratedMicros ?? reservationMicros(Number.isFinite(held) && held >= 0 ? held : 0, holdRate);
     if (!owed) {
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
@@ -565,7 +572,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const id = randomUUID();
       try {
         await take({ id, ledgerId: id, name: ask.meter, holdUsd: ask.holdUsd ?? 0, basis: "estimate",
-          ...(ask.provider && { chargedBy: ask.provider }) }, ask.holdUsd ?? 0, undefined, undefined, ask.meter, ask.holdUsd === null);
+          ...(ask.provider && { chargedBy: ask.provider }) }, ask.holdUsd ?? 0, undefined, undefined, ask.meter, ask.holdUsd === null, ask.routed);
       } catch (error) {
         if (!(error instanceof CapRefusal)) throw error;
         return { refuse: error.message, code: error.code, forGood: false, ...(error.figures && { figures: error.figures }) };

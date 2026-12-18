@@ -238,6 +238,7 @@ export function runCap(options: RunCapOptions): RunCap {
       const reservation = await turn.reserve({
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : "tokens",
+        ...(!request.paid && options.servedBy && !request.model.startsWith(DECISION_KEY) && { routed: true as const }),
         ...(provider !== undefined && { provider }),
         ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
       });

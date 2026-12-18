@@ -24,7 +24,7 @@ const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.c
 export interface TurnBudget {
   /** Optional host-owned admission, after the key and allowance checks. */
   /** Null is an unpriced request. It needs exclusive use of the remaining room. */
-  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
+  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;
