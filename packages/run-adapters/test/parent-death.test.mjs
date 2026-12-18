@@ -148,6 +148,32 @@ test('under the parent-death signal, a child whose host lives runs its command i
   assert.deepEqual(JSON.parse(out), { pid: child.pid, ppid: process.pid, argv: ['a b', '--x', '$1'], env, input: 'through' });
 });
 
+// The shell between setpriv and the child is dash's /bin/sh, given the child's environment: a hostile one runs nothing
+// before the exec (dash reads no ENV when not interactive, and imports no functions). dash passes on every variable whose
+// name is a shell identifier as given, but not one whose name is not (it never imports it), and it sets IFS, OPTIND and
+// PPID itself when they are given: the watch's documented limits, none of them in a machine's allowlist.
+test('under the parent-death signal, a hostile environment runs nothing before the child, which runs once with its arguments as given; identifier-named variables reach it as given, others are the documented limits', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agentrun-hostile-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ran = join(dir, 'ran');
+  const sourced = join(dir, 'sourced');
+  const startup = join(dir, 'startup.sh');
+  writeFileSync(startup, `echo sourced >> ${JSON.stringify(sourced)}\n`);
+  const report = `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x"); process.stdout.write(JSON.stringify({ argv: process.argv.slice(1), env: process.env }));`;
+  const watched = parentWatched({ command: process.execPath, args: ['-e', report, 'a b', '$IFS', '--x'] }, 'pdeathsig');
+  const kept = { PATH: process.env.PATH ?? '/usr/bin:/bin', ENV: startup, BASH_ENV: startup, PS1: '$(touch pwned) ', PS4: 'p4', MAIL: '/m', SHELLOPTS: 'xtrace', given_lower: 'kept' };
+  const dropped = { 'A-B': 'dash', 'a.b': 'dot', '1X': 'digit', 'BASH_FUNC_exec%%': '() { echo pwned; }' };
+  const child = spawn(watched.command, watched.args, { stdio: ['ignore', 'pipe', 'inherit'], env: { ...kept, ...dropped, IFS: ':', OPTIND: '9', PPID: '4242' } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  assert.deepEqual(await new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal }))), { code: 0, signal: null });
+  const seen = JSON.parse(out);
+  assert.equal(readFileSync(ran, 'utf8'), 'x', 'the child ran once');
+  assert.equal(existsSync(sourced), false, 'no startup file ran');
+  assert.deepEqual(seen.argv, ['a b', '$IFS', '--x'], 'its arguments as given');
+  assert.deepEqual(seen.env, { ...kept, IFS: ' \t\n', OPTIND: '1', PPID: String(process.pid) }, 'identifier-named variables as given; non-identifier names dropped; IFS, OPTIND and PPID set by the shell; nothing added');
+});
+
 test('the parent-death signal follows the thread that spawned the child, the event loop\'s: a worker thread ending does not end it, the host dying does', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
   const h = await host(t, 'pdeathsig', { workers: 2, endWorker: true });
   assert.deepEqual(await h.next(), { worker: 'exited' });

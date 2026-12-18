@@ -43,7 +43,10 @@ export const PARENT_CHECK_SHELL = "/bin/sh";
  *  parent is the host. Its parent is read as the shell starts, after setpriv set the signal: a host that died since sent
  *  the signal; one that died before is no longer the parent. `[`, `exit` and `unset` are the shell's own, so nothing is
  *  forked. The shell exports PWD whatever it was given, so PWD is unset before the exec: the child's environment is the
- *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). */
+ *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). The shell reads no startup
+ *  file and imports no functions, so nothing in the child's environment runs before the exec. Its limits, none of them in
+ *  a machine's allowlist: a variable whose name is not a shell identifier (`A-B`, `a.b`) is not passed on, and IFS,
+ *  OPTIND and PPID, when given, reach the child as the shell sets them. */
 export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exec "$@"';
 
 /** The shim, run with this process's node where setpriv cannot be. */
