@@ -1,17 +1,44 @@
 import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { isMain } from "../../../../scripts/is-main.mjs";
 import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
+// Closing the control pipe asks the watcher to kill the group. Wait for both the CLI
+// and any remaining writers before removing its home, even on a timed-out test.
+async function waitForExit(app) {
+  const signal = AbortSignal.timeout(5_000);
+  if (app.exitCode === null && app.signalCode === null) await once(app, "exit", { signal });
+  for (let poll = 1; ; poll++) {
+    try {
+      process.kill(-app.pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") return;
+      throw error;
+    }
+    // Under a non-reaping init, signal 0 still sees zombies. Check the detached
+    // session only if it lingers. Without ps, keep waiting for ESRCH.
+    if (process.platform === "linux" && poll % 10 === 0) {
+      const states = await promisify(execFile)("ps", ["--sid", String(app.pid), "-o", "stat="], { signal })
+        .then(({ stdout }) => stdout.trim().split(/\s+/), () => []);
+      if (states.length && states.every(state => state.startsWith("Z"))) return;
+    }
+    await delay(20, undefined, { signal });
+  }
+}
+
 export async function startCodex(t, command, args) {
-  const { spawn } = await import("node:child_process");
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
   let app;
-  t.after(() => {
+  t.after(async () => {
     for (const pipe of app?.stdio ?? []) pipe.destroy();
+    if (app?.pid) await waitForExit(app);
     rmSync(home, { recursive: true, force: true });
   });
   // No turn runs, so the provider is never called: nothing listens on its port.
