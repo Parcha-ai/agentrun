@@ -22,7 +22,7 @@ import { journalSessions } from "../dist/runner/sessions.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { judgeFromProviders, runWorkflow } from "@parcha/agentrun-dsl";
-import { knownLinesOverStore } from "../dist/store-view.js";
+import { knownLinesOverStore, paidPartsOverStore } from "../dist/store-view.js";
 import { runUsageOverStore, usageJournalSample, usageLinesOf } from "../dist/run-usage.js";
 import { heldJev } from "../dist/runner/held-jev.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
@@ -968,7 +968,7 @@ async function workflowStore(f, claim) {
   return { recovery, harness, close: () => harness.close(BACKGROUND_CONTEXT) };
 }
 
-async function workflowBooking(f, claim, { after = false, legacy = false, bound = true, crash = false } = {}) {
+async function workflowBooking(f, claim, { after = false, legacy = false, bound = true, crash = false, independentUsd = 0 } = {}) {
   const { recovery, harness, close } = await workflowStore(f, claim);
   const sessions = journalSessions(harness, BACKGROUND_CONTEXT, f.store);
   const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, ...(bound && { hostDecisionCharger: "typesafe" }) });
@@ -978,7 +978,7 @@ async function workflowBooking(f, claim, { after = false, legacy = false, bound 
     : crash ? { providers: { parallel: { id: "parallel" } }, default: "parallel" } : { providers: { jev: { id: "jev" } }, default: "jev" };
   const answer = bound ? judgeFromProviders(providers) : async req => ({
     answers: Object.fromEntries(Object.keys(req.questions).map(key => [key, { type: "noul", noul: 0.92 }])),
-    cost_usd: crash ? 0.01 : 0, cost_basis: "reported", provider: crash ? "other" : "jev",
+    cost_usd: crash ? 0.01 : independentUsd, cost_basis: "reported", provider: crash ? "other" : "jev",
   });
   let id;
   try {
@@ -1020,6 +1020,30 @@ for (const mode of ["marked", "bound legacy", "unbound legacy"]) test(`durable J
   assert.equal(cost.usd, expected);
   assert.deepEqual(lines.map(l => [l.billable, l.usd]), [[!bound, expected]]);
   if (expected === null) assert.equal(lines[0].unpriced, 1);
+});
+
+for (const hostSpend of [false, true]) test(`an independent Jev decision keeps its payer beside equal host spend (hostSpend=${hostSpend})`, async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server, absorbed: true, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const host = explicitCapTurn(f, claim);
+  const id = await workflowBooking(f, claim, { bound: false, independentUsd: 0.01 });
+  assert.notEqual(id, "other");
+  if (hostSpend) await host.decide();
+  const journal = f.store.journal(claim);
+  const data = { state: "ended", costUsd: 0.01, metrics: { path: "agent" } };
+  const end = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end", data };
+  journal.stage({ run: data, effect: end.id });
+  await commitWrites(journal, [{ type: "entry", value: end }], BACKGROUND_CONTEXT);
+  const { lines, total } = await runUsageOverStore(f.store, "run");
+  const expected = hostSpend ? 0.02 : 0.01;
+  assert.equal(total.usd, expected);
+  await checkCost(server, expected, 0.01);
+  assert.equal((await paidPartsOverStore(f.store, "run")).absorbed_usd, hostSpend ? 0.01 : 0);
+  assert.deepEqual(lines.map(l => [l.meter, l.provider, l.charged_by, l.billable, l.usd]), [
+    ["tokens", "jev", null, true, 0.01],
+    ...(hostSpend ? [["tools", "typesafe", "typesafe", false, 0.01]] : []),
+  ]);
 });
 
 for (const mode of ["before", "after", "same price", "unrelated"]) test(`one host charge per decision when a crash loses the receipt (${mode})`, async t => {
