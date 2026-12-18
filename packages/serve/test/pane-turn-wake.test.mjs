@@ -16,21 +16,22 @@ const RUN = "run-1";
 const scope = { source: "sample", kind: "session", id: "example", version: "1" };
 const iso = (ms) => new Date(ms).toISOString();
 
-/** Run `id` on `store`: a codex pane (`pane`), protected (`flag`), with `cap` as its explicit cap. */
-async function createRun(store, id, { pane = true, flag = true, cap } = {}) {
+/** Run `id` on `store`: a codex pane (`pane`), protected (`flag`) with its usage sampled live (`live`), with `cap` as its
+ *  explicit cap. */
+async function createRun(store, id, { pane = true, flag = true, live = true, cap } = {}) {
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "" }, place: { mode: "runner" }, host_scope: scope, turn_id: "one",
     // A protected launch carries the host's turn rates; at 1 a rated micro is a provider micro.
-    ...(pane ? { pane: "codex" } : {}), ...(flag ? { features: { turn_budget_v1: true }, turn_rates: { "*": 1 } } : {}),
+    ...(pane ? { pane: "codex" } : {}), ...(flag ? { features: { turn_budget_v1: true, ...(live ? { live_usage_v1: true } : {}) }, turn_rates: { "*": 1 } } : {}),
     ...(cap === undefined ? {} : { max_cost_usd: cap }),
   } });
 }
 
-/** A run of `RUN` on its own store: a codex pane (`pane`), protected (`flag`), with `cap` as its explicit cap. */
-async function paneRun(t, { pane = true, flag = true, cap } = {}) {
+/** A run of `RUN` on its own store: a codex pane (`pane`), protected (`flag`) and live (`live`), with `cap` as its cap. */
+async function paneRun(t, { pane = true, flag = true, live = true, cap } = {}) {
   const { store, file, clock } = await storeOn(t);
   await agentWithRevision(store);
-  await createRun(store, RUN, { pane, flag, cap });
+  await createRun(store, RUN, { pane, flag, live, cap });
   const tx = await raw(file);
   t.after(() => tx.close());
   return { store, file, clock, tx };
@@ -396,6 +397,73 @@ test("an observation that fails or runs past its time still wakes the pane, at o
   assert.equal(await paneWake(hanging, process.env, () => clock.now, 200)(RUN), true);
   assert.ok(Date.now() - from < 2_000, "woken at the bound");
   assert.deepEqual(calls, ["wake"]);
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+/** `store` with its wakes counted in `calls` and `usage` over its usage snapshots, each else as the store has it. */
+function spied(store, calls, usage = {}, runs = {}) {
+  return new Proxy(store, { get: (target, key) => {
+    if (key === "runs") return { ...target.runs, get: target.runs.get.bind(target.runs), launch: target.runs.launch.bind(target.runs),
+      wake: (id) => (calls.push("wake"), target.runs.wake(id)), wakeTurn: (id) => (calls.push("wakeTurn"), target.runs.wakeTurn(id)), ...runs };
+    if (key === "usageSnapshots") return { ...target.usageSnapshots, head: target.usageSnapshots.head.bind(target.usageSnapshots),
+      recordSource: target.usageSnapshots.recordSource.bind(target.usageSnapshots),
+      recordTimeSample: (...args) => (calls.push("time"), target.usageSnapshots.recordTimeSample(...args)), ...usage };
+    return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+  } });
+}
+
+test("a read of the run's head held past the bound still wakes the pane at the bound, on its turn", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  const calls = [];
+  const waiting = new Promise((resolve) => setTimeout(() => resolve("still waiting"), 2_000));
+  const woken = paneWake(spied(store, calls, { head: () => new Promise(() => {}) }), process.env, () => clock.now, 200)(RUN);
+  assert.equal(await Promise.race([woken, waiting]), true, "woken at the bound");
+  assert.deepEqual(calls, ["wake"]);
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+test("a journal sample another producer superseded opens no turn: no time sample, the pane woken on its turn", async (t) => {
+  const { store, clock, tx } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 60_000;
+  const calls = [];
+  // Another producer's write lands between the journal's read and its write.
+  const racing = spied(store, calls, { recordSource: async (sample) => {
+    await observe(store, clock.now, { micros: 1_000_000, sources: ["tools"] });
+    return store.usageSnapshots.recordSource(sample);
+  } });
+  const before = await cuts(tx);
+  assert.equal(await paneWake(racing, process.env, () => clock.now)(RUN), true);
+  assert.deepEqual(calls, ["wake"]);
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+  assert.equal((await cuts(tx)).length, before.length + 1, "only the other producer's write");
+});
+
+test("a protected pane without live usage wakes on its turn: its time is never sampled and no browser index is started", async (t) => {
+  const { store, clock, tx } = await paneRun(t, { live: false });
+  const claim = await store.claim(RUN, "runner-a", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "parked" });
+  await store.release(claim);
+  clock.now += 60_000;
+  const calls = [];
+  const index = () => tx.all("SELECT key FROM settings WHERE key LIKE ?", "usage-entry.%");
+  const indexed = await index();
+  assert.equal(await paneWake(spied(store, calls), process.env, () => clock.now)(RUN), true);
+  assert.deepEqual(calls, ["wake"]);
+  assert.deepEqual(await index(), indexed, "no browser index");
+  assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
+});
+
+test("a turn's wake the store refuses still wakes the pane, on its turn", async (t) => {
+  const { store, clock } = await paneRun(t);
+  await interaction(store, clock, 1_000_000);
+  clock.now += 60_000;
+  await observe(store, clock.now, { micros: 1_000_000, sources: ["tools", "gateway"] });
+  const calls = [];
+  const busy = spied(store, calls, {}, { wakeTurn: async () => { calls.push("wakeTurn"); throw new Error("the run's commands are busy"); } });
+  assert.equal(await paneWake(busy, process.env, () => clock.now)(RUN), true);
+  assert.deepEqual(calls.filter((call) => call !== "time"), ["wakeTurn", "wake"]);
   assert.equal((await store.usageSnapshots.head(RUN)).turnId, "one");
 });
 

@@ -7,7 +7,7 @@
 // No part of the request reaches the store: only the run id the route checked.
 import { usageJournalSample } from "./run-usage.js";
 import type { Store } from "./store/store.js";
-import { sampleTime } from "./usage-sampler.js";
+import { enabled as liveUsage, sampleTime } from "./usage-sampler.js";
 
 /** How long an attach waits for the parked run's usage to be observed before it wakes it on its current turn: what a
  *  person's first attach after a park may wait beyond today's wake. */
@@ -15,16 +15,19 @@ export const PANE_WAKE_SAMPLE_MS = 1_000;
 
 export function paneWake(store: Store, env: NodeJS.ProcessEnv, now: () => number = Date.now, sampleMs = PANE_WAKE_SAMPLE_MS): (runId: string) => Promise<boolean> {
   return async (runId) => {
-    const head = await store.usageSnapshots.head(runId).catch(() => undefined);
-    if (!head?.turnBudgetV1) return store.runs.wake(runId);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let late = false;
+    // The bound covers every read from the attach on, the run's own head and launch among them.
     const observed = await Promise.race([
       (async () => {
+        const head = await store.usageSnapshots.head(runId);
+        // Only a protected run whose usage is sampled live opens its next turn: any other run's time is never sampled, and
+        // sampling it here would start a browser index its later browser entries never reach.
+        if (late || !head?.turnBudgetV1 || !await liveUsage(store, runId)) return false;
         const sample = await usageJournalSample(store, runId, now());
         if (late || !sample) return false;
-        await store.usageSnapshots.recordSource(sample);
-        if (late) return false;
+        // A journal sample another producer superseded refreshed nothing: the turn stays as it is.
+        if (await store.usageSnapshots.recordSource(sample) === "stale" || late) return false;
         // Bound to the epoch the journal was read at: a claim taken since makes the time sample write nothing.
         await sampleTime(store, runId, now, env, sample.claimEpoch);
         return true;
@@ -36,6 +39,7 @@ export function paneWake(store: Store, env: NodeJS.ProcessEnv, now: () => number
     ]);
     clearTimeout(timer);
     if (!observed) return store.runs.wake(runId);
-    return (await store.runs.wakeTurn(runId)).woken;
+    // A turn's wake the store refuses (busy with the run's commands, say) still wakes the pane, on its current turn.
+    return store.runs.wakeTurn(runId).then(({ woken }) => woken, () => store.runs.wake(runId));
   };
 }
