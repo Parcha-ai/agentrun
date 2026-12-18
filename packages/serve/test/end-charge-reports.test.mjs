@@ -8,7 +8,7 @@ import { drainReportsFor } from "../dist/runner/end-reports.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
@@ -271,9 +271,14 @@ async function retryEnd(t, live, mode) {
   const sessions = journalSessions(harness, ctx, store);
   const writer = await sessions.open(TOOL_SESSION);
   const tools = runCap({ ...cap, sessions });
-  const paid = await tools.tools(writer);
-  await paid.admit({ ...job("A", "fal", 2.6), pending: true });
-  await paid.rememberCharge("A", { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 });
+  const child = await tools.tools(writer);
+  const report = mode === "report" || mode === "ack";
+  const paid = report ? runnerLedger(store, claim, 20, () => {}).over(child) : child;
+  const receipt = { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 };
+  const batch = mode === "batch" ? { call: "one", tool: "fal.submit_jobs" } : {};
+  await paid.admit({ ...job("A", "fal", 2.6), ...batch, pending: true });
+  await paid.rememberCharge("A", receipt);
+  if (mode === "batch") await paid.admit({ ...job("B", "fal", 1), ...batch, pending: true });
   if (mode === "model") {
     const model = await sessions.open("chat");
     await model.append([{ kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } }]);
@@ -302,15 +307,27 @@ async function retryEnd(t, live, mode) {
     }
     return append(rows);
   };
-  if (mode === "committed") gate.resolve();
-  let late = paid.settle("A", mode === "committed" ? 1.5 : 2.6);
+  const settled = mode === "committed" || report;
+  if (settled) gate.resolve();
+  let late = paid.settle("A", mode === "committed" ? 1.5 : 2.6, report ? { awaitingCharge: receipt } : undefined);
   if (mode === "reopen") {
     await assert.rejects(late, /settle refused/);
     reopening = true;
     late = tools.tools(writer);
   }
   await Promise.race([reached.promise, late]);
-  if (mode === "committed") await late;
+  if (settled) await late;
+  if (report) {
+    writer.append = async rows => {
+      if (rows.some(r => r.kind === "runner.charge")) {
+        if (mode === "ack") { await append(rows); await writer.sync(); }
+        throw new Error("lost delivery");
+      }
+      return append(rows);
+    };
+    await assert.rejects(paid.amend("job", () => 1.5), /lost delivery/);
+    assert.equal((await store.settings.get(runnerLedgerKey(runId))).awaiting.job.reported, 1.5);
+  }
   clock.now += 60_001;
   const second = await storeOn(t, { file, clock, role: "runner" });
   const ended = Promise.withResolvers();
@@ -327,10 +344,25 @@ async function retryEnd(t, live, mode) {
     assert.equal(starts, 0);
     assert.equal((await store.runs.get(runId)).state, "stopped");
     gate.resolve();
-    if (mode !== "committed") await assert.rejects(late, /no longer|fenced/i);
+    if (!settled) await assert.rejects(late, /no longer|fenced/i);
     const turns = (await records(store)).filter(e => e.kind === "runner.turn");
     const expected = mode === "committed" ? 1.5 : 2.6;
+    if (report) {
+      await runner.close();
+      const [line] = await usage(store, clock, true);
+      assert.equal(line.billable, true);
+      assert.deepEqual([line.usd, (await store.runs.get(runId)).costUsd, (await paidPartsOverStore(store, runId)).tools_usd], [1.5, 1.5, 1.5]);
+      assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 1);
+      return;
+    }
     assert.deepEqual(turns.map(e => e.data.usd), live ? [expected] : []);
+    if (mode === "batch") {
+      const lines = await usage(store, clock, false);
+      assert.ok(lines.every(l => l.billable));
+      assert.deepEqual(lines.map(l => l.usd).sort(), [2.6, null]);
+      assert.equal(lines.reduce((n, l) => n + l.quantity, 0), 1);
+      return;
+    }
     if (mode === "model") {
       assert.equal((await records(store)).filter(e => e.kind === "runner.request" && e.data.model === "example").length, 1);
       assert.equal(turns.some(e => e.data.cut && e.data.bookedUsd === 3), false);
@@ -362,6 +394,9 @@ for (const live of [true, false]) for (const mode of ["settle", "reopen"]) {
   test("retry stop after losing the " + mode + " write, live usage " + live,
     { timeout: 20_000 }, t => retryEnd(t, live, mode));
 }
+test("retry stop redelivers the runner's committed lower report once", t => retryEnd(t, true, "report"));
+test("retry stop redelivers no duplicate after a lost acknowledgement", t => retryEnd(t, true, "ack"));
+test("retry stop counts a batch with a priced and a pending job once", t => retryEnd(t, true, "batch"));
 test("retry stop preserves a previously committed figure", { timeout: 20_000 }, t => retryEnd(t, true, "committed"));
 test("retry stop books only priced receipts and leaves bare holds unknown",
   { timeout: 20_000 }, t => retryEnd(t, true, "mixed"));
