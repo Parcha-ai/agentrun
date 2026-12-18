@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { beforeRequestOf, capRequestOf, DECISION_SESSION, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { modelPortFor } from "@parcha/agentrun-kernel";
+import { beforeRequestOf, capRequestOf, DECISION_SESSION, parkOf, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { learningCeilingOf } from "../dist/learning-work.js";
 import { servedProviderOfHost } from "../dist/model-charger.js";
@@ -233,10 +234,27 @@ test("a routed output share fits its part of the same turn", async () => {
   assert.ok(read().open[result.reservation.id].usd <= 200_000);
 });
 
-test("an unknown serving rate or incomplete receipt cannot turn into a wait or a reservation", async () => {
-  const { cap, read, turn, policy } = room(0.2, card);
-  await assert.rejects(cap({ servedBy: servedProviderOfHost,
-    turnBudget: async () => ({ ...await policy.turnBudget(), routedRate: () => NaN }) }).before(routed), /rate/i);
+test("an invalid serving rate is a permanent refusal before the model receives a ticket", async () => {
+  const { cap, read, policy } = room(0.2, card);
+  const sessions = memorySessionStore();
+  const message = "Not sent. This run needs positive, finite turn rates. Start a new run.";
+  for (const rate of [NaN, Infinity, 0, -1, undefined]) {
+    const booking = cap({ sessions, servedBy: servedProviderOfHost,
+      turnBudget: async () => ({ ...await policy.turnBudget(), routedRate: () => rate }) });
+    const verdict = await booking.before(routed);
+    assert.deepEqual(verdict, { refuse: message, code: "spend_cap_reached", forGood: true, limit: "usd" });
+    assert.deepEqual(parkOf({ ...verdict, message: verdict.refuse }, 0.2), { outcome: "failed", error: message });
+    const port = await modelPortFor(await sessions.open("chat"), { key: "chat", beforeRequest: booking.before });
+    await assert.rejects(port.models.beforeRequest(routed), {
+      name: "HarnessRunError", reason: "refused", final: true, refusal: "spend_cap_reached", turns: 0, message,
+    });
+    assert.deepEqual(await sessions.read("chat"), []);
+    assert.deepEqual(read()?.open ?? {}, {});
+  }
+});
+
+test("an incomplete receipt cannot turn into a wait or a reservation", async () => {
+  const { cap, read, turn } = room(0.2, card);
   turn.raiseUnavailable = () => new Error("incomplete receipt");
   turn.spentUsd = 0.2;
   await assert.rejects(cap().before(ask), /incomplete receipt/);
