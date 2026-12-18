@@ -1138,7 +1138,8 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
           assert.deepEqual(before, records);
           assert.deepEqual(before.filter(r => r.kind === "runner.turn").map(r => [r.data.usd, r.data.recoveredEntry]), [[price, undefined]]);
           const id = request.ledgerId;
-          if (arm === "different price") assert.equal((await f.ledger()).open[id].usd, held);
+          // Ordinary settlement uses the same cost for both writes, so an injected mismatch leaves the hold in place.
+          if (arm === "different price") assert.equal((await f.ledger()).open[id]?.usd, held);
           else {
             const budget = await turnAdmission(launch, f.store, next).turnBudget();
             const take = holdUsd => budget.reserve({ meter: "tools", holdUsd });
@@ -1200,3 +1201,25 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     assert.equal((await f.operator())?.decisions, undefined);
   });
 }
+
+test("an operator-paid decision without a charged_by field keeps its payer on the run read", async t => {
+  const f = await fixture(t, { absorbed: true, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const { sessions, harness, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const writer = await sessions.open(DECISION_SESSION);
+  const decisions = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).decisions(writer);
+  const model = { id: "jev", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+  await decisions.admit({ kind: "decision", id: "ask", model, inputTokens: 10000 });
+  await decisionTurn(f, claim).decide();
+  await appendDecision(harness, { decision_id: "ask", provider: "jev", model: model.id, cost_usd: 0.01,
+    cost_basis: "reported", usage: { input_tokens: 120, output_tokens: 0 } });
+  await decisions.settle("ask", { end: "charged", usd: 0.01 });
+  assert.equal((await writer.read()).find(r => r.kind === "runner.request").data.charged_by, undefined);
+  await f.store.runs.update(claim, { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  assert.deepEqual(usage.lines.map(l => [l.meter, l.billable, l.usd]), [["tokens", false, 0.01]]);
+  const read = await runCostOverStore(f.store, "run", usage.total.usd);
+  assert.equal(read.absorbed_usd, 0.01);
+  assert.equal(billableOfRead(usage.total.usd, null, read.absorbed_usd).billable_usd, 0);
+});

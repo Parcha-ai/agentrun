@@ -237,6 +237,7 @@ for (const hold of [1, 2]) {
     assert.equal(await run.own(0.4), 0.4);
     const { line, total } = await run.usage();
     assert.deepEqual([line("fal").usd, line("other").usd, total.usd], [1.5, 0.4, 1.9], "/usage");
+    assert.equal((await paidPartsOverStore(run.store, runId)).absorbed_usd, null, "the raw journal still lacks the source price");
     assert.deepEqual(await readOf(run), { tools_usd: 1.9, lines: { usd: 1.9, billable_usd: 1.9 }, billable: 1.9 }, "the read, at /usage's figures");
   });
   test(`the run read, source held ${hold} redirected at 1.5 and refused, C never reports: the read bills 1.5, C absorbed, as /usage`, async (t) => {
