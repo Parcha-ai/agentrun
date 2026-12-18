@@ -40,6 +40,8 @@ const BY_REF = {
   "google/gemini-4-neon": price(3, 15, 0.15, 0), "openrouter/google/gemini-4-neon": price(3, 15, 0.15, 0.083333), "agent-model/gemini-4-neon": price(3.3, 16.5, 0.165, 0),
   "google/gemini-4-carbon": price(4, 20, 0.2, 0), "openrouter/google/gemini-4-carbon": price(4, 20, 0.2, 0.375), "agent-model/gemini-4-carbon": price(4.4, 22, 0.22, 0),
   "google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0), "openrouter/google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0.083333), "agent-model/gemini-4-hydrogen": price(1.65, 8.25, 0.0825, 0),
+  // Gemini Helium, serve's own entries (local-models.ts ADDED_MODELS) at Google's list price, Hydrogen's.
+  "google/gemini-helium": price(1.5, 7.5, 0.075, 0), "openrouter/google/gemini-helium": price(1.5, 7.5, 0.075, 0), "agent-model/gemini-helium": price(1.65, 8.25, 0.0825, 0),
   "google/gemini-4-argon": price(4, 20, 0.2, 0), "openrouter/google/gemini-4-argon": price(4, 20, 0.2, 0), "agent-model/gemini-4-argon": price(4.4, 22, 0.22, 0),
   ...Object.fromEntries(["xai/grok-4.7", "openrouter/x-ai/grok-4.7", "agent-model/grok-4.7"].map((ref) => [ref, price(2, 6, 0.5, 0, above(200_000, 4, 12, 1, 0))])),
   "deepseek/deepseek-flash": price(0.3, 1.2, 0.006, 0), "openrouter/deepseek/deepseek-v4.1-flash": price(0.051, 0.48, 0.018, 0), "agent-model/deepseek-flash": price(0.3, 1.2, 0.006, 0),

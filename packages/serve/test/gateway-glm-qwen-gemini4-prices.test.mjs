@@ -23,6 +23,9 @@ const PRICES = {
   "gemini-4-carbon": GEMINI_4_ARGON,
   "gemini-4-neon": { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 },
   "gemini-4-hydrogen": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
+  // Gemini Helium, Hydrogen's successor, at Hydrogen's prices (https://ai.google.dev/gemini-api/docs/pricing, read
+  // 2026-12-18): serve's own catalog row (local-models.ts ADDED_MODELS), as pi-ai 1.8.0 does not list it.
+  "gemini-helium": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
 };
 
 test("each route, bare or under the gateway's own name, is priced at its provider's bill", async () => {
@@ -61,5 +64,5 @@ test("the rates are per million tokens on one flat price: no long-context tier, 
   }
   // Fireworks bills a token written to the cache as input; Google's implicit cache and Z.AI's bill no write.
   assert.equal(PRICES["fireworks/qwen4-max"].cacheWrite, PRICES["fireworks/qwen4-max"].input);
-  for (const id of ["glm-5.4", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]) assert.equal(catalogPrice(catalog, id, undefined).cacheWrite, 0, id);
+  for (const id of ["glm-5.4", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"]) assert.equal(catalogPrice(catalog, id, undefined).cacheWrite, 0, id);
 });
