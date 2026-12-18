@@ -55,7 +55,9 @@ export function checkTerminalRendering(
         if (node.node === "report" || node.node === "agent") continue;
         const properties = ((Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined) as { properties?: Record<string, unknown> } | undefined)?.properties;
         if (properties && Object.prototype.hasOwnProperty.call(properties, "report_markdown")) {
-          fail("STRUCTURE_INVALID", ptr, `root (${node.label}): a ${node.node} node must not emit report_markdown — the report node owns the report; drop the field from schema "${node.out}"`);
+          const name = node.label?.trim() ? ` (${node.label})` : "";
+          const schema = node.out?.trim() ? `schema "${node.out}"` : "the output schema";
+          fail("STRUCTURE_INVALID", ptr, `root${name}: ${node.node === "extract" ? "an extract" : "a decide"} node must not emit report_markdown — the report node owns the report; drop the field from ${schema}`);
         }
       }
     }
@@ -76,7 +78,9 @@ export function workflowWarnings(workflow: Workflow): string[] {
       case "parallel": list(node.branches).forEach(visit); break;
       case "map":
         if (node.resultPath === undefined && node.body && typeof node.body === "object" && !(node.body as { as?: unknown }).as) {
-          warnings.push(`map "${node.label}": each item's result is its whole state, including ${node.itemsPath}; set resultPath (or an as in the body) for a large map`);
+          const name = typeof node.label === "string" && node.label.trim() ? `map "${node.label}"` : "map";
+          const items = typeof node.itemsPath === "string" && node.itemsPath.trim() ? node.itemsPath : "the mapped list";
+          warnings.push(`${name}: each item's result is its whole state, including ${items}; set resultPath (or an as in the body) for a large map`);
         }
         visit(node.body); break;
       case "loop": visit(node.body); break;
