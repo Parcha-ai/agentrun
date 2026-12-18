@@ -323,7 +323,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
   const run = await store.runs.get(runId);
-  const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && !reflect
+  const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && (!reflect || reflect.until !== undefined)
     ? inFlightEntries(entries, read.turnCut === true) : undefined;
   const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.

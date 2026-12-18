@@ -231,13 +231,12 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}), ...(stopped.requests > 0 ? { stopped } : {}) };
 }
 
-/** The run's decisions whose ids are in `ids` (each booked as `decision:<id>`), as bookedSpend reads its decisions, with
- *  every other decision left out: the ones a vendor charged as a paid call (store-reads/decisions.ts
- *  parallelChargedDecisions), which the run's tools figures count beside its paid tool calls. */
-export function bookedDecisionsOf(entries: readonly EntryLike[], ids: ReadonlySet<string>): BookedSpend {
+/** The decisions a vendor charged as paid calls, selected by receipt id. The tools meter takes
+ *  those turns and the live token subtotal takes the rest, including decisions without a receipt. */
+export function bookedDecisionsOf(entries: readonly EntryLike[], ids: ReadonlySet<string>, select: "only" | "except" = "only"): BookedSpend {
   const named = (e: EntryLike) => (e.data as { model?: unknown } | undefined)?.model;
   const kept = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && typeof named(e) === "string" && (named(e) as string).startsWith("decision:") && ids.has((named(e) as string).slice("decision:".length))).map(turnOf));
-  return bookedSpend(entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || kept.has(turnOf(e))), "decisions");
+  return bookedSpend(entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || kept.has(turnOf(e)) === (select === "only")), "decisions");
 }
 
 /** What one call of a tool booked, over `entries` (every conversation of the run's journal, in log order), by the run's

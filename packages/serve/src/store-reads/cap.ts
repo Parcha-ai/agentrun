@@ -138,7 +138,7 @@ export async function metersOverStore(store: Store, runId: string, context: Cont
   const raw = await runEntries(store, runId, context);
   const ids = booksDecisions(raw) ? parallelChargedDecisions(await decisionsOverStore(store, runId, context)) : undefined;
   const charged = ids?.size ? bookedDecisionsOf(raw, ids) : undefined;
-  const meters = await metersOfEntries(store, runId, raw, context, charged?.known ?? 0);
+  const meters = await metersOfEntries(store, runId, raw, context, ids);
   return charged?.requests ? parallelDecisionsOn(charged, meters) : meters;
 }
 
@@ -154,7 +154,7 @@ function parallelDecisionsOn(charged: BookedSpend, meters: KnownMeters): KnownMe
 }
 
 /** metersOverStore's figures over `raw`, the run's entries, before its Parallel decisions join its tools meter. */
-async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, parallelKnown: number): Promise<KnownMeters> {
+async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, parallel?: ReadonlySet<string>): Promise<KnownMeters> {
   if (!raw.length) {
     // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
     // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
@@ -177,9 +177,8 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     const state = await spendTurn(store, runId);
     if (state === "running") {
       model = bookedSpend(withoutOpenRequests(raw, await liveCut(store, runId, context, raw, "whole")), "model");
-      // Parallel's own charges already join tools by receipt id.
-      const decisionMicros = Math.round(bookedSpend(raw, "decisions").known * 1e6);
-      decisions = Math.max(0, decisionMicros - Math.round(parallelKnown * 1e6)) / 1e6;
+      // Parallel's own charges join tools. Sum the remaining decisions before /usage rounds across runs.
+      decisions = (parallel?.size ? bookedDecisionsOf(raw, parallel, "except") : bookedSpend(raw, "decisions")).known;
     } else if (state !== "idle") return figures;
   }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
