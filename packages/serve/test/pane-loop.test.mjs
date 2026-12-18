@@ -2776,7 +2776,8 @@ for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} 
   };
   const { server, logged, entries } = await paneRun(t, { setup, idleMs: 1_500, turnSettleMs: 100, launched: open ? { egress: "open" } : {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
   const said = () => logged.join("\n");
-  const told = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined).map((line) => line.instructions);
+  const toldLines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined);
+  const told = async () => (await toldLines()).map((line) => line.instructions);
   await until(async () => (await told()).length === 1, `the first claim's instructions mirrored: ${said()}`);
   assert.match((await told())[0], /MARK-FIRST/, "the start is told the disk's file");
   await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
@@ -2785,6 +2786,10 @@ for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} 
   assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
   await until(async () => (await told()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
   const woken = (await told())[1];
+  // Codex's own reads of the box's folder: an open pane's config reads no project doc and trusts no project config there,
+  // at its start and at its wake; a listed pane's is as it was (the fake doesn't model the CLI's discovery itself).
+  const folders = (await toldLines()).map((line) => line.folder);
+  assert.deepEqual(folders, [0, 1].map(() => (open ? { docBytes: "0", fallbacks: "[]", trust: "untrusted" } : { docBytes: null, fallbacks: null, trust: "trusted" })), JSON.stringify(folders));
   if (open) {
     assert.ok(/MARK-FIRST/.test(woken) && !/MARK-LATER/.test(woken), `the woken open pane is told what its start read: ${woken}`);
     assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 1, "kept once, at its start");

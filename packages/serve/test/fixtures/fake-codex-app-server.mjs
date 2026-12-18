@@ -89,7 +89,14 @@ if (mcp) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // What the config says of the box's folder: whether Codex would read project docs there (project_doc_max_bytes, the
+  // fallback names) and load its .codex/config.toml (the folder's trust_level). The real CLI's discovery isn't modelled.
+  const folder = {
+    docBytes: /^project_doc_max_bytes = (\d+)$/m.exec(config)?.[1] ?? null,
+    fallbacks: /^project_doc_fallback_filenames = (.*)$/m.exec(config)?.[1] ?? null,
+    trust: /^\[projects\."\/workspace"\]\n(?:#.*\n)*trust_level = "([a-z]+)"$/m.exec(config)?.[1] ?? null,
+  };
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null, folder })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;

@@ -95,6 +95,9 @@ export type PaneCommon = {
   readonly log: (line: string) => void;
   /** The agent's own instructions, then what the claim found or made of the agent's repository (agent-repo.ts). */
   readonly instructions?: string;
+  /** The run's computer has open egress (or keeps an egress this server does not read): a CLI that would read
+   *  instructions or settings from its working folder reads none (codex-attach.ts sessionConfig). */
+  readonly openEgress?: boolean;
 };
 
 /** The agentrun MCP server as the session is given it (pane-mcp.ts), with the agent's own MCP servers it serves. */

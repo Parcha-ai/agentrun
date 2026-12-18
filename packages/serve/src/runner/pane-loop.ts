@@ -524,9 +524,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A pane whose computer has open egress (or keeps one this server does not read) is told the layers its first claim
             // read, kept in its journal (PANE_LAYERS), at every later claim: a file written on the disk after its start, by a
             // caller who may not drive it, never reaches its next turn on the open network. Other panes read them at each claim.
-            const openLayers = launch.egress !== undefined || launch.unreadEgress !== undefined;
+            const openPane = launch.egress !== undefined || launch.unreadEgress !== undefined;
             // One kept that isn't readable as layers is told as none, never read from the disk again.
-            const keptEntry = openLayers ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
+            const keptEntry = openPane ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
             const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
             const layersRead = paneDisk !== undefined && archil !== undefined
               ? keptLayers !== undefined
@@ -1019,7 +1019,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const layers = layersRead === undefined ? undefined : await layersRead;
             // Kept before the CLI starts: a claim that can't keep them ends here, before its first turn, and the next one reads
             // the disk again as this pane's start.
-            if (openLayers && layers !== undefined && keptLayers === undefined) await append(PANE_LAYERS, layers);
+            if (openPane && layers !== undefined && keptLayers === undefined) await append(PANE_LAYERS, layers);
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
               serverFacts: host.serverFacts,
@@ -1031,6 +1031,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               },
               ...(secrets ? { secrets } : {}),
               makeBox,
+              ...(openPane ? { openEgress: true } : {}),
               dir: join(home, "private"),
               ...(paneSlot ? { paneSlot } : {}),
               hooks,
