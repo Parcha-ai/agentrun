@@ -1416,6 +1416,28 @@ for (const resume of ["operator", "run key", "never bound", "completed", "direct
   }
 });
 
+for (const missing of ["turn", "claim epoch", "first attempt"]) test(`learning across bindings needs a proven boundary (missing ${missing})`, async t => {
+  const server = await storeOn(t);
+  const f = await fixture(t, { server, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  server.clock.now = claim.until + 1;
+  const next = await f.store.claim("run", "recovery");
+  const attempts = await f.store.runAttempts.forRun("run");
+  assert.deepEqual(attempts.map(a => a.attempt), [1, 2]);
+  const records = missing === "turn" ? attempts.map(a => ({ ...a, turn: undefined }))
+    : missing === "claim epoch" ? attempts.filter(a => a.epoch !== next.epoch) : attempts.filter(a => a.attempt !== 1);
+  t.mock.method(f.store.runAttempts, "forRun", async () => records);
+  const recovered = missing === "turn" ? { ...next, turn: undefined } : next;
+  const answer = await explicitCapTurn(f, recovered).decide();
+  assert.equal(answer.cost_usd, 0.01);
+  assert.equal(answer.operator_paid, undefined);
+  assert.equal(await f.customer(), 10_000);
+  assert.equal((await f.operator()).learning, undefined);
+});
+
 test("learning across bindings ignores an earlier turn after a direct end and reopen", async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
