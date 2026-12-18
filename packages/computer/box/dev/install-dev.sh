@@ -35,7 +35,8 @@ PNPM_VERSION=12.22.0
 PNPM_SHA512=894940a3d9a57dfa6fd373990fb4e41e09c2f2d76d982ed1d75275d39267f988fb4e2d40900cbe9921c68d97c67aa1a1096d276633db248f7b34927ac9ddb7a4
 PG_MAJOR=17
 SERVICES=/usr/local/bin/agentrun-dev-services
-# The 1Password CLI's shim (this folder's op): the binary itself is never in the image.
+# The 1Password CLI's shim (this folder's op): the binary itself is never in the image. gpgv, from Debian, is what the
+# shim checks 1Password's signature on the download with.
 OP_SHIM=/usr/local/bin/op
 # The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
 # ssh-keysign and ssh-agent come with them, and lose them here; a tool runs with no_new_privs anyway).
@@ -72,7 +73,7 @@ packages() {
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
 		build-essential pkg-config libpq-dev libffi-dev libssl-dev \
 		"postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" valkey-server \
-		jq zip unzip openssh-client procps lsof less >/dev/null
+		jq zip unzip openssh-client procps lsof less gpgv >/dev/null
 	rm -rf /var/lib/apt/lists/*
 	rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem
 	# The server's own programs, which Debian keeps off PATH (psql and pg_isready are on it already).
@@ -157,7 +158,7 @@ checked() {
 	tool_uid
 	added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)
 	[ -z "$added" ] || { echo "the dev image adds setuid or setgid files: $added" >&2; exit 1; }
-	for x in gcc g++ make pkg-config jq zip unzip ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
+	for x in gcc g++ make pkg-config jq zip unzip gpgv ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
 		command -v "$x" >/dev/null || { echo "the image has no $x" >&2; exit 1; }
 	done
 	[ "$(go env GOVERSION)" = "go$GO_VERSION" ] || { echo "the image's go is not $GO_VERSION" >&2; exit 1; }

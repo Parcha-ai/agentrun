@@ -64,12 +64,15 @@ A computer ends everything a command started when that command returns, daemons 
 started to keep them. So an agent runs `agentrun-dev-services start` with its background tool (`bash_background`), or
 from a terminal or coding CLI that stays open. Servers started from a plain `bash` call stop when that call returns.
 
-`op` in the image is a shim, not the 1Password CLI. 1Password's terms give no right to redistribute the binary, so the
-image doesn't carry it. On a user's first `op` call, the shim downloads the pinned release from
-`cache.agilebits.com`, checks its SHA-256, and unpacks it into `$HOME/.local/share/agentrun-op`. Later calls run it
-from there. A download whose sum doesn't match is removed, and nothing runs. The first call needs egress to
-`cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to `AGENTRUN_BOX_ALLOW` where
-boxes' hosts are limited.
+`op` in the image is a shim, not the 1Password CLI: `op` is fetched from 1Password on first use and verified, and is
+not redistributed, since 1Password's terms give no right to redistribute the binary. On a user's first `op` call, the
+shim downloads the pinned release from `cache.agilebits.com` and checks three things: the zip's SHA-256, the binary's
+SHA-256, and, with gpgv, the zip's detached signature against 1Password's code-signing key, whose fingerprint the shim
+pins. Then it puts the binary in `$HOME/.local/share/agentrun-op` with a stamp written only after those checks. Later
+calls run it from there while the stamp and the binary's size still match. A failed check removes the download, and
+nothing runs. The first call needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't
+include: add it to `AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it
+doesn't retry.
 
 The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
 files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as

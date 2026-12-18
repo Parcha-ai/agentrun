@@ -1,44 +1,116 @@
 #!/bin/sh
 # op (the dev box image's): the 1Password CLI, installed for the user who runs it on that user's first call. The image
 # does not carry the binary itself, because 1Password's terms give no right to redistribute it. The first call
-# downloads the pinned release from 1Password's own download host over https, checks it against the SHA-256 pinned
-# here, and unpacks it into a folder of the user's, $HOME/.local/share/agentrun-op/v<version>. Every call after that
-# runs it from there, and this script runs it with the arguments given. A download whose sum is not the pinned one is
-# removed and nothing runs. It needs egress to cache.agilebits.com on that first call. It holds no account and no token:
-# signing in is op's own business, with whatever the run gives it.
+# downloads the pinned release from 1Password's own download host over https and runs it only once three checks pass:
+# the zip's SHA-256 and the op binary's SHA-256 are the ones pinned here, and gpgv finds op.sig, the detached signature
+# in the zip, made by 1Password's code-signing key (embedded below, its fingerprint pinned). Then op goes into a folder of
+# the user's, $HOME/.local/share/agentrun-op/v<version>, beside a stamp written only after those checks. Every call
+# after that runs it from there when the stamp names the pinned sum and op's size is the one the stamp recorded;
+# anything else downloads and checks it again. A failed check removes the download, says which check failed, and runs
+# nothing. The first call needs egress to cache.agilebits.com, and tries once. It holds no account and no token: signing
+# in is op's own business, with whatever the run gives it.
 set -eu
 
-# The release, pinned for each architecture: the sums of 1Password's zips, whose op is signed by its code-signing key
-# (primary fingerprint 3FEF 9748 469A DBE1 5DA7 CA80 AC2D 6274 2012 EA22). A sum that reads TODO-pin stops the first
-# call, saying so. There is no other download: a mismatch runs nothing.
+# The release, pinned for each architecture: the sums of 1Password's zip and of the op inside it, read from the
+# published v2.43.0 zips. A sum that reads TODO-pin stops the first call, saying so. There is no other download.
 OP_VERSION=2.43.0
-OP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
-OP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
+OP_ZIP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
+OP_ZIP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
+OP_SHA256_AMD64=146b8df0456c97298137edbb15cde30ab84f7aec8aac3ba18dfb0b23184b76a2
+OP_SHA256_ARM64=5ecbc161a1d821f57dabf0d76bb9d0a87a82caa563c3058c34490b31ced95be8
+# 1Password's code-signing key's primary fingerprint, as gpgv's VALIDSIG status line ends with it.
+OP_KEY_FINGERPRINT=3FEF9748469ADBE15DA7CA80AC2D62742012EA22
+
+# The key, as https://downloads.1password.com/linux/keys/1password.asc dearmored (gpgv reads no armor), in base64:
+#   curl -fsSL https://downloads.1password.com/linux/keys/1password.asc | gpg --dearmor | base64 -w 76
+op_key() {
+	base64 -d <<'KEY'
+mQINBFkeAh4BEACy6fUHiFi/YvXZ2E5Gs7qFL8TSKQGLt0g8w/NtBotMNveW2NzgaXcmJ2E0aXY7
+nBRtpIgRRrb7XuskDZwGmVx4PQshaZuIozS0T1kdMitobi4k3g2M551yf1bPWl1neVJ5Mmbpknna
+IG6VjMHxcRKE0xXDYhpBtt7QQQw1HT8vOjUOXBUfVIj2o7I/+cRGNgDdkbuGRccC8hSGyiWXy4FY
+8xPvxMSCXoL5w531ewaGl/M+mAOC3c6T7S05CcNN50Z6wulCiDZGvuJ2547E5iU9KClAEchJH9yQ
+2PkLHy3OQi0lBt+4PmGeBOIxvFVXGbtGGtx6oFZxVaYDzF+BHHHRRdUs75pWzRm5y/3j0j+O4UKL
+WvMx3SN7gRRu6gP5nvOw6wdyYerci2NHx1JJKlM6d6zxEj+cJ4GoBeJQhJi3UVpDy0HhTX3iid9Z
+z1ansQrSujXU2t82695WTGau5sarheDya4niKfVOh4IDMBbA17fnqJbSttYiL5i4+eqXbkAItdq+
+skhqqUElrROC0RKiXhX00nHu+ASHYupr/1Ac9/jdk0wGTNb1ue76aBGJHZA0U67onp/MkVEOCv04
+nHRZbHArM0w52v40VIaUax5ZYfLSOIkqIkPHoywmhR7W6QVlBbjP6zWVrTAWEnPx2VDQVk1CX29n
+/kM/J1kE60poZQARAQABtDNDb2RlIHNpZ25pbmcgZm9yIDFQYXNzd29yZCA8Y29kZXNpZ25AMXBh
+c3N3b3JkLmNvbT6JAlQEEwEIAD4CGwMFCwkIBwMFFQoJCAsFFgIDAQACHgECF4AWIQQ/75dIRprb
+4V2nyoCsLWJ0IBLqIgUCaAf6fgUJHDSngAAKCRCsLWJ0IBLqItFpD/0QlwqC5Z0YX3y8zX1J1uMk
+L/eQIxHJzq7aJeh7Nh5MofGl9SA0YPhU3JEwyVAZYmXzelMAc65YevrY7VK2yqUi8Oec7OtaMQx3
+Kf3hxnY69kqfkIJr+qBOZCIofpdpZYFBUyf0bSknt6YOlPQJezJJ0w47n87/Mrqn3BM29x8CQm4Z
+bbnEp8AjWUysCmwjFoc8os+kpRAylUKE/3WZb/LHErTbGjjX8d/QaCR8HYYGjsBzx3EAxn3/zlpD
+doIZ3NGUZ6EoGWRZHnGDZySMFjBPetYtXKBwPFGxxWxjlH2Me8j0z8jlIl5OmaypIA8b2QSl0BuR
+CX2fgMnCSOQWK68xTc7+3aV8cqXhVww1j56TrIMCQL/majXd9SWO4AyXsqKC5qv/hTC+x6EulEsk
+gbo+W0Y8wAgO9PA438e5RucLugqSYMNPvXuj1IPY1OncBQagWup0KzBskSox9b44QrC1uPkuMELI
+vugWAGJ8XpV+PcWsxLIrSBou5sSEmmnT9Q4Uag/u24EEbenbG+6KvIi9QN6fDrryqmmUEBoboXWX
+EOJrVhjtUg4HH84RNUjF12bd4kcupwEnZd/31ajITCotC5BcTvm0WGs2dmDQaX+9PlvxRSUWgZjD
+o7y8QVRMbYOvZ9zYvsIBfsOEMPeJwqarla1aZxSyuv8BFYE/g27dXYkCMwQQAQgAHRYhBPAnWT97
+enshT+2Lyy37ftAFej6jBQJZH38iAAoJEC37ftAFej6jNj8QAM5NpjCS0FYP3eLUoGYECUHKAkCP
+im37Wuz0E1L8zwg02XQbzwQ/99hpCbsgqm8s/cCIprfJ0ioGnMa25IJN0keLLgocJQHeq+7Dw+tG
+rqVFU3Dnpyg2F7FBSTL5fvGYtPJe8Om7FFS9bm6nDytkvQ7fnyZxC3l+WyxlcQeYahgW4YIMZ4qO
+BY+ZE4m+Y2SXTAm3qKIbJJ/oixSVXCJSg964G7A7PN7RMqfKsbwL2ec4CsnOfYl6xe38muPXChvw
+ZtoW1VtNZiBYkKfEOg4U57cJqclNp8GQRXcSfHY3G9hRIaJic6KFrjBlgwVHpRpSxhj1ydp/Rghb
+jUBzuY22hgpHeVdw2wFDVef9st+3XHu6JiEHrGpWjc7VTpCiiYaHAPIFWMu8B9gnQrxc9ZXw0OzS
+4vu82mAiyitvw+dY3V4U5uo0q56iyswmDs2S2Kn8/510n2vdCqEtaKMV5cV+cnF1aU1PdRct/ZMf
+qOC+VcfTiS/Svx5/BCie0nIATJGcYtuX9fFd4Z0V3T0N6aM7QENgOny7X/zJgp5dWbgkv3Qyz83r
+z32cfcv9gSf8yUjV3/NsxrzCeKxFWFn+oPh3+PTforlP1OsyZORh9IgtoQ5Jqk6YYnSsYkJfseZV
+QigVpaD2nWwSmmQHMnHmwDvPCXKaBqnE2TXnoqXw4o8nSRvYiQEcBBABCAAGBQJZH3WeAAoJEL1Y
+5xxC89TUrRoH/iGhamPA0Z/ldEtBhSYGj/307UvFywP2tlXTeJqma1XwEBzXvx6j9Xn8pLIlvFh3
+/ouLmP36bY+Ftj8Im3EWGnmVm5joe5S2hDLQI7FDbWGUwJePDNaMxC/SsvVzkXJzjAvajVAReB3P
+u93SfsraNV/nNMGO4ALW+1Z1p/tzgwW7G4YpiXmRZ1EcL688MQKB/B8IrKajadMk5avGsoPc53MF
+EDOboZ3lA7F9WnuS6OSX3zBqyiPYxWskAiVf2TVKlBU54ptBq8ruhKAQqn54VJ9A3jX31XAcEv1Y
+Bw44bPvZzMPxc51ufODSWN80Y5Tui5hpxQVKjCfhjtBaYrwtTnuIXQQQEQIAHRYhBCIx3/CGnuOl
+iFrn1PeHeivJxAwxBQJZsEYgAAoJEPeHeivJxAwxo6oAn1dFjYZNzLyIhZeKaeIiZwGmq/9EAJ4+
+fRg9P4I7jHwe0BN3iNAG1nKbGg==
+KEY
+}
 
 say() { echo "op (agentrun dev image): $*" >&2; }
 
 case "$(uname -m)" in
-x86_64 | amd64) arch=amd64; sum=$OP_SHA256_AMD64 ;;
-aarch64 | arm64) arch=arm64; sum=$OP_SHA256_ARM64 ;;
+x86_64 | amd64) arch=amd64; zip_sum=$OP_ZIP_SHA256_AMD64; sum=$OP_SHA256_AMD64 ;;
+aarch64 | arm64) arch=arm64; zip_sum=$OP_ZIP_SHA256_ARM64; sum=$OP_SHA256_ARM64 ;;
 *) say "no 1Password CLI download for $(uname -m)"; exit 1 ;;
 esac
-case "$OP_VERSION:$sum" in *TODO-pin*) say "the 1Password CLI's version and sha256 are not pinned in this image yet, so nothing is downloaded"; exit 1 ;; esac
+case "$OP_VERSION:$zip_sum:$sum" in *TODO-pin*) say "the 1Password CLI's version and sha256 are not pinned in this image yet, so nothing is downloaded"; exit 1 ;; esac
 
 dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"
-if [ ! -x "$dir/op" ]; then
-	command -v curl >/dev/null && command -v unzip >/dev/null || { say "curl and unzip are needed for the first call"; exit 1; }
-	part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
-	trap 'rm -rf "$part"' EXIT
-	url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
-	say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
-	curl -fsSL --proto =https -o "$part/op.zip" "$url" || { say "the download failed: this computer needs egress to cache.agilebits.com (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"; exit 1; }
-	got=$(sha256sum "$part/op.zip" | cut -c1-64)
-	[ "$got" = "$sum" ] || { say "the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
-	unzip -q -o "$part/op.zip" op -d "$part/unpacked" || { say "the download holds no op"; exit 1; }
-	mkdir -p "$dir"
-	chmod 0755 "$part/unpacked/op"
-	mv -f "$part/unpacked/op" "$dir/op"
-	rm -rf "$part"
-	trap - EXIT
+stamp="$dir/op.verified"
+if [ -x "$dir/op" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$sum $(wc -c <"$dir/op" | tr -d ' ')" ]; then
+	exec "$dir/op" "$@"
 fi
+
+for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
+part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+trap 'rm -rf "$part"' EXIT
+url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
+say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
+curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
+	say "the download failed: the 1Password CLI needs egress to cache.agilebits.com, once, to cache it (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"
+	exit 1
+}
+got=$(sha256sum "$part/op.zip" | cut -c1-64)
+[ "$got" = "$zip_sum" ] || { say "the download reads sha256 $got, not the pinned $zip_sum, so it was removed and nothing runs"; exit 1; }
+unzip -q -o "$part/op.zip" op op.sig -d "$part/unpacked" || { say "the download holds no op and op.sig, so it was removed and nothing runs"; exit 1; }
+got=$(sha256sum "$part/unpacked/op" | cut -c1-64)
+[ "$got" = "$sum" ] || { say "the op in the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
+if command -v gpgv >/dev/null; then
+	op_key >"$part/key.gpg"
+	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$part/unpacked/op.sig" "$part/unpacked/op" 2>/dev/null) || status=
+	printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$" || {
+		say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT), so the download was removed and nothing runs"
+		exit 1
+	}
+else
+	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
+fi
+mkdir -p "$dir"
+chmod 0755 "$part/unpacked/op"
+printf '%s %s\n' "$sum" "$(wc -c <"$part/unpacked/op" | tr -d ' ')" >"$part/stamp"
+rm -f "$stamp"
+mv -f "$part/unpacked/op" "$dir/op"
+mv -f "$part/stamp" "$stamp"
+rm -rf "$part"
+trap - EXIT
 exec "$dir/op" "$@"

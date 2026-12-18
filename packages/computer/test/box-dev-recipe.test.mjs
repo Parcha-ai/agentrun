@@ -5,11 +5,13 @@
 // alone, as a user that is not root.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
 import { parse } from "yaml";
 import { DEV_RECIPE, devRecipeHash, recipeHash } from "../box/recipe.mjs";
 
@@ -262,29 +264,214 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
   assert.ok(alive(otherValkey) && alive(sleeper) && alive(otherPostgres), "and no one else's");
 });
 
-test("op is a shim, never the 1Password CLI: its first call downloads the pinned release from 1Password's host into the user's home, and runs nothing whose sha256 is not the pinned one", (t) => {
-  const OP = read("op");
+// The op shim's rows run a copy of the shim whose pins are swapped for fixtures': the sums of zips built here, and a
+// throwaway ed25519 key that signed the two fake op binaries below (its private half was never kept). Its curl serves
+// those zips by the URL's file name from a folder, or fails as a closed-egress box's curl does, and logs every request.
+// No row reads the network. The rows that unpack need unzip, and the ones that check a signature need gpgv.
+const OP_TEST_KEY = "mDMEayRy1hYJKwYBBAHaRw8BAQdAbcLjJDdtOrI3k7LH6+ICVVPo+LFZ5mgynv+k8EP4ece0EG9wIHNoaW0gdGVzdCBrZXmIkwQTFgoAOxYhBMhZ5TN+z3haACeT4Nx78nSGA+WFBQJrJHLWAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJENx78nSGA+WFHaQA/3kDSrC76zzWXHj+nHoASyB5Yi1j7AqdUK+Q5zsRrht3AQDJa98bBCqoVTdjPfcpbaT0h2wVVOpGIK/Y3ffFZqLlBA==";
+const OP_TEST_FINGERPRINT = "C859E5337ECF785A002793E0DC7BF2748603E585";
+const OP_FAKE = {
+  amd64: { op: '#!/bin/sh\necho "fake op amd64: $*"\n', sig: "iHUEABYKAB0WIQTIWeUzfs94WgAnk+Dce/J0hgPlhQUCayRy1wAKCRDce/J0hgPlhXY0AP91asFXXdpMdkUcEsbDUzT/8MWj9Y8ec2Xwqxee6wjfsAD+M865Jv2cbzauTgt/n0S1akGAnp9170uTkEwU7dzkiQI=" },
+  arm64: { op: '#!/bin/sh\necho "fake op arm64: $*"\n', sig: "iHUEABYKAB0WIQTIWeUzfs94WgAnk+Dce/J0hgPlhQUCayRy1wAKCRDce/J0hgPlhVEMAP9ZRvlcMeDTT+Tzobchn0F3sgA5zDeTJ06+QxCrile9pAD/eOnrkord4ecOwXke9Uzb+czSWI2ZZFF7yN0Mb5zpvAs=" },
+};
+const OP = read("op");
+const OP_VERSION = /^OP_VERSION=(\S+)$/m.exec(OP)?.[1];
+const has = (name) => spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
+const NEEDS = { unzip: !has("unzip") && "needs unzip", gpgv: !has("unzip") ? "needs unzip" : !has("gpgv") && "needs gpgv" };
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+/** A zip of the files given, stored (no compression), as unzip reads it. */
+function zip(files) {
+  const local = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, data] of Object.entries(files)) {
+    const body = Buffer.from(data);
+    const file = Buffer.from(name);
+    const crc = crc32(body);
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0);
+    head.writeUInt16LE(20, 4);
+    head.writeUInt16LE(33, 12);
+    head.writeUInt32LE(crc, 14);
+    head.writeUInt32LE(body.length, 18);
+    head.writeUInt32LE(body.length, 22);
+    head.writeUInt16LE(file.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(20, 4);
+    entry.writeUInt16LE(20, 6);
+    entry.writeUInt16LE(33, 14);
+    entry.writeUInt32LE(crc, 16);
+    entry.writeUInt32LE(body.length, 20);
+    entry.writeUInt32LE(body.length, 24);
+    entry.writeUInt16LE(file.length, 28);
+    entry.writeUInt32LE(offset, 42);
+    local.push(head, file, body);
+    central.push(entry, file);
+    offset += head.length + file.length + body.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(central.length / 2, 8);
+  end.writeUInt16LE(central.length / 2, 10);
+  end.writeUInt32LE(central.reduce((size, part) => size + part.length, 0), 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, ...central, end]);
+}
+
+/**
+ * A home, a served folder and a shim pinned to the fixtures: each arch's zip of its fake op and op.sig, pinned by the
+ * zip's and the op's sum. `serve` replaces what is served for an arch (a tampered zip); `key: "1password"` keeps the
+ * shim's own key and fingerprint, so the test key's signature is another key's.
+ */
+function opFixture(t, { serve = {}, binSum = {}, key = "test" } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "box-dev-op-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const [bin, home, served] = ["bin", "home", "served"].map((name) => join(root, name));
+  for (const folder of [bin, home, served]) mkdirSync(folder);
+  let shim = OP;
+  for (const [arch, fake] of Object.entries(OP_FAKE)) {
+    const pinned = zip({ op: fake.op, "op.sig": Buffer.from(fake.sig, "base64") });
+    writeFileSync(join(served, `op_linux_${arch}_v${OP_VERSION}.zip`), serve[arch] ?? pinned);
+    const ARCH = arch.toUpperCase();
+    shim = shim.replace(new RegExp(`^OP_ZIP_SHA256_${ARCH}=\\S+$`, "m"), `OP_ZIP_SHA256_${ARCH}=${sha256(pinned)}`);
+    shim = shim.replace(new RegExp(`^OP_SHA256_${ARCH}=\\S+$`, "m"), `OP_SHA256_${ARCH}=${binSum[arch] ?? sha256(fake.op)}`);
+  }
+  if (key === "test") shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${OP_TEST_FINGERPRINT}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${OP_TEST_KEY}\nKEY\n`);
+  writeFileSync(join(root, "op"), shim, { mode: 0o755 });
+  const log = join(root, "curl.log");
+  writeFileSync(join(bin, "curl"), `#!/bin/sh\nfor arg; do url=$arg; done\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\necho "$url" >>"${log}"\nfile="${served}/\${url##*/}"\n[ -f "$file" ] || { echo "curl: (6) Could not resolve host: \${url#https://}" >&2; exit 6; }\ncp "$file" "$out"\n`, { mode: 0o755 });
+  const run = ({ machine = "x86_64", path = `${bin}:${process.env.PATH}`, env = {} } = {}) => {
+    writeFileSync(join(bin, "uname"), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
+    return spawnSync("/bin/sh", [join(root, "op"), "--version"], { encoding: "utf8", env: { PATH: path, HOME: home, TMPDIR: root, ...env } });
+  };
+  const requests = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+  const left = () => spawnSync("/bin/sh", ["-c", `ls -A "${root}" | grep '^agentrun-op\\.' || true`], { encoding: "utf8" }).stdout;
+  return { root, bin, home, served, run, requests, left, cache: join(home, `.local/share/agentrun-op/v${OP_VERSION}`) };
+}
+const url = (arch) => `https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip`;
+
+test("op is a shim, never the 1Password CLI: its one download is 1Password's own, pinned by the zip's and the binary's sha256 and by 1Password's key", () => {
   assert.equal(spawnSync("sh", ["-n", fileURLToPath(dev("op"))]).status, 0);
   assert.match(OP, /^#!\/bin\/sh\n/);
-  assert.deepEqual([...OP.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), ["https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"]);
+  const code = OP.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+  assert.deepEqual([...code.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), ["https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"]);
   assert.ok(OP.includes('dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"'), "the user's own folder");
   assert.ok(INSTALL.includes('install -m 0755 -o root -g root "$here/op" "$OP_SHIM"'), "the image installs the shim");
   assert.ok(!/cache\.agilebits\.com/.test(INSTALL), "the build never downloads the CLI");
   const pinned = (name) => new RegExp(`^${name}=(\\S+)$`, "m").exec(OP)?.[1];
-  const sums = [pinned("OP_SHA256_AMD64"), pinned("OP_SHA256_ARM64")];
-  for (const sum of sums) assert.match(sum ?? "", /^([0-9a-f]{64}|TODO-pin)$/);
-  // A curl that answers anything at all: what it wrote is never run unless its sha256 is the pinned one.
-  const home = mkdtempSync(join(tmpdir(), "box-dev-op-"));
+  for (const name of ["OP_ZIP_SHA256_AMD64", "OP_ZIP_SHA256_ARM64", "OP_SHA256_AMD64", "OP_SHA256_ARM64"]) assert.match(pinned(name) ?? "", /^[0-9a-f]{64}$/, name);
+  assert.equal(pinned("OP_KEY_FINGERPRINT"), "3FEF9748469ADBE15DA7CA80AC2D62742012EA22", "1Password's code-signing key");
+  assert.ok(/apt-get install [^\n]* gpgv\b/.test(INSTALL) && /for x in [^\n]* gpgv /.test(INSTALL), "the image installs gpgv and checks it is there");
+});
+
+test("op's embedded key is 1Password's code-signing key, the one its fingerprint pin names", { skip: !has("gpg") && "needs gpg" }, (t) => {
+  const home = mkdtempSync(join(tmpdir(), "box-dev-op-key-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  writeFileSync(join(home, "curl"), '#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\nprintf "not the CLI" > "$out"\n', { mode: 0o755 });
-  writeFileSync(join(home, "unzip"), "#!/bin/sh\necho unzip ran >&2\nexit 99\n", { mode: 0o755 });
-  const ran = spawnSync("sh", [fileURLToPath(dev("op")), "--version"], { encoding: "utf8", env: { PATH: `${home}:${process.env.PATH}`, HOME: home, TMPDIR: home } });
+  writeFileSync(join(home, "key.gpg"), Buffer.from(/<<'KEY'\n([^]*?)\nKEY\n/.exec(OP)[1], "base64"));
+  const shown = spawnSync("gpg", ["--homedir", home, "--batch", "--quiet", "--show-keys", "--with-colons", join(home, "key.gpg")], { encoding: "utf8" });
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.deepEqual(shown.stdout.split("\n").filter((line) => line.startsWith("fpr:")).map((line) => line.split(":")[9]), [/^OP_KEY_FINGERPRINT=(\S+)$/m.exec(OP)[1]]);
+});
+
+test("op runs nothing from a tampered zip: the sum is checked before anything is unpacked, the download is removed and nothing is cached", { skip: NEEDS.unzip }, (t) => {
+  const evil = zip({ op: '#!/bin/sh\necho "tampered op ran"\n', "op.sig": Buffer.from(OP_FAKE.amd64.sig, "base64") });
+  const fx = opFixture(t, { serve: { amd64: evil } });
+  writeFileSync(join(fx.bin, "unzip"), `#!/bin/sh\necho unzip ran >>"${fx.root}/unzip.log"\nexit 99\n`, { mode: 0o755 });
+  const ran = fx.run();
   assert.equal(ran.status, 1, ran.stderr);
-  assert.doesNotMatch(ran.stderr, /unzip ran/, "nothing unpacked");
-  if (pinned("OP_VERSION") === "TODO-pin" || sums.includes("TODO-pin")) assert.match(ran.stderr, /not pinned in this image yet, so nothing is downloaded/);
-  else assert.match(ran.stderr, /the download reads sha256 [0-9a-f]{64}, not the pinned [0-9a-f]{64}, so it was removed and nothing runs/);
-  assert.equal(spawnSync("sh", ["-c", `ls -A "${home}" | grep -v '^curl$' | grep -v '^unzip$' | grep -v '^\\.local$' || true`], { encoding: "utf8" }).stdout, "", "no download is left behind");
-  assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
+  assert.match(ran.stderr, new RegExp(`the download reads sha256 ${sha256(evil)}, not the pinned [0-9a-f]{64}, so it was removed and nothing runs`));
+  assert.doesNotMatch(ran.stdout, /op ran|fake op/, "nothing ran");
+  assert.ok(!existsSync(join(fx.root, "unzip.log")), "nothing was unpacked");
+  assert.equal(fx.left(), "", "no download is left behind");
+  assert.ok(!existsSync(fx.cache), "and nothing is cached");
+});
+
+test("op runs nothing whose binary is not the pinned one, or whose signature is not 1Password's key's", { skip: NEEDS.gpgv }, (t) => {
+  // The zip is the pinned one, its op is not.
+  const wrongBin = opFixture(t, { binSum: { amd64: "0".repeat(64) } });
+  let ran = wrongBin.run();
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, new RegExp(`the op in the download reads sha256 ${sha256(OP_FAKE.amd64.op)}, not the pinned 0{64}, so it was removed and nothing runs`));
+  assert.ok(!existsSync(wrongBin.cache) && wrongBin.left() === "" && !ran.stdout.includes("fake op"));
+  // Every sum pinned, but the shim's key is 1Password's: the test key's signature is refused.
+  const otherKey = opFixture(t, { key: "1password" });
+  ran = otherKey.run();
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, /op\.sig is not a good signature by 1Password's code-signing key \(3FEF9748469ADBE15DA7CA80AC2D62742012EA22\), so the download was removed and nothing runs/);
+  assert.ok(!existsSync(otherKey.cache) && otherKey.left() === "" && !ran.stdout.includes("fake op"));
+});
+
+test("op caches after one verified download: later calls run the cached binary without a request, and a cached binary that changed is downloaded and checked again", { skip: NEEDS.gpgv }, (t) => {
+  const fx = opFixture(t);
+  let ran = fx.run();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, "fake op amd64: --version\n");
+  assert.match(ran.stderr, /installing the 1Password CLI v[\d.]+ for this user/);
+  assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), `${sha256(OP_FAKE.amd64.op)} ${OP_FAKE.amd64.op.length}\n`, "the stamp, written after the checks");
+  assert.equal(fx.left(), "");
+  for (let i = 0; i < 2; i++) {
+    ran = fx.run();
+    assert.deepEqual([ran.status, ran.stdout, ran.stderr], [0, "fake op amd64: --version\n", ""], "from the cache, saying nothing");
+  }
+  assert.deepEqual(fx.requests(), [url("amd64")], "one download");
+  writeFileSync(join(fx.cache, "op"), '#!/bin/sh\necho "swapped op ran"\n', { mode: 0o755 });
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.deepEqual(fx.requests(), [url("amd64"), url("amd64")], "a cached op whose size is not the stamp's is downloaded again");
+});
+
+test("op downloads the zip of the machine's architecture, and none for another", { skip: NEEDS.gpgv }, (t) => {
+  for (const [machine, arch] of [["x86_64", "amd64"], ["aarch64", "arm64"], ["arm64", "arm64"]]) {
+    const fx = opFixture(t);
+    const ran = fx.run({ machine });
+    assert.deepEqual([ran.status, ran.stdout], [0, `fake op ${arch}: --version\n`], ran.stderr);
+    assert.deepEqual(fx.requests(), [url(arch)], machine);
+  }
+  const fx = opFixture(t);
+  const ran = fx.run({ machine: "riscv64" });
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, /no 1Password CLI download for riscv64/);
+  assert.deepEqual(fx.requests(), []);
+});
+
+test("op with no egress exits 1 after one try, saying the 1Password CLI needs egress to cache.agilebits.com", (t) => {
+  const egress = /the download failed: the 1Password CLI needs egress to cache\.agilebits\.com, once, to cache it/;
+  const fx = opFixture(t);
+  rmSync(fx.served, { recursive: true });
+  let ran = fx.run();
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, egress);
+  assert.deepEqual(fx.requests(), [url("amd64")], "one request, no retry");
+  assert.ok(!existsSync(fx.cache) && fx.left() === "");
+  // The real curl, through a proxy nothing listens on: refused at once, as a closed-egress box's is.
+  rmSync(join(fx.bin, "curl"));
+  ran = fx.run({ env: { https_proxy: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", ALL_PROXY: "http://127.0.0.1:9" } });
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, egress);
+  assert.ok(!existsSync(fx.cache) && fx.left() === "");
+});
+
+test("op without gpgv says the signature is not checked and runs on the pinned sums alone", { skip: NEEDS.unzip }, (t) => {
+  const fx = opFixture(t);
+  // A PATH of the commands the shim and the fake curl use, and no gpgv.
+  const only = join(fx.root, "only");
+  mkdirSync(only);
+  for (const name of ["cat", "cp", "wc", "tr", "base64", "sha256sum", "cut", "mktemp", "rm", "mkdir", "chmod", "mv", "grep", "unzip"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim(), join(only, name));
+  for (const name of ["curl", "uname"]) symlinkSync(join(fx.bin, name), join(only, name));
+  const ran = fx.run({ path: only });
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.match(ran.stderr, /gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are/);
+});
+
+test("op downloads nothing while its pins read TODO-pin: no unpinned fallback, not one request", (t) => {
+  const fx = opFixture(t);
+  writeFileSync(join(fx.root, "op"), OP.replace(/^(OP_(?:ZIP_)?SHA256_(?:AMD64|ARM64))=\S+$/gm, "$1=TODO-pin"), { mode: 0o755 });
+  const ran = fx.run();
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, /not pinned in this image yet, so nothing is downloaded/);
+  assert.deepEqual(fx.requests(), [], "curl never ran");
 });
 
 test("stop stops valkey even when postgres does not end, exits 1, and names the one that did not; AGENTRUN_DEV_STOP_SECONDS reads as decimal", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
@@ -310,18 +497,6 @@ test("stop stops valkey even when postgres does not end, exits 1, and names the 
   assert.match(stop.stderr, new RegExp(`postgres \\(${ownPostgres}\\) did not end within 8 s of INT`));
   assert.ok(await gone(ownValkey), "valkey is stopped all the same");
   assert.ok(alive(ownPostgres), "the stopped postmaster is still there, for the caller to see");
-});
-
-test("op downloads nothing while its pins read TODO-pin: no unpinned fallback, not one request", (t) => {
-  const home = mkdtempSync(join(tmpdir(), "box-dev-op-todo-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const shim = join(home, "op");
-  writeFileSync(shim, read("op").replace(/^(OP_SHA256_(?:AMD64|ARM64))=\S+$/gm, "$1=TODO-pin"), { mode: 0o755 });
-  writeFileSync(join(home, "curl"), `#!/bin/sh\necho "$*" >> "${home}/curl.log"\nexit 1\n`, { mode: 0o755 });
-  const ran = spawnSync("sh", [shim, "--version"], { encoding: "utf8", env: { PATH: `${home}:${process.env.PATH}`, HOME: home, TMPDIR: home } });
-  assert.equal(ran.status, 1);
-  assert.match(ran.stderr, /not pinned in this image yet, so nothing is downloaded/);
-  assert.ok(!existsSync(join(home, "curl.log")), "curl never ran");
 });
 
 test("the dev image installs no way to root: no sudo or its kin from apt, no setuid or setgid bit set, and what the build brings with one loses it", () => {
