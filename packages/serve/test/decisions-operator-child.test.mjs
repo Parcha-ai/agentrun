@@ -930,7 +930,7 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
   });
 }
 
-for (const match of ["same", "other tag", "other epoch", "zero"]) {
+for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy"]) {
   test(`a priced host ranking reconciles only its pending booking (${match})`, async t => {
     const { judgeRequest } = await import("@parcha/agentrun-web/server");
     const cost = match === "zero" ? 0 : 0.000005;
@@ -946,7 +946,9 @@ for (const match of ["same", "other tag", "other epoch", "zero"]) {
     await rank.decide(request, { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
     await turn.ledger.flush(5000);
     assert.equal(f.gw.requests.length, 1);
-    // The host settled, but the child never wrote the answer to its paid session.
+    // A copied tag cannot use the same host settlement twice.
+    if (match === "settled copy") await paid.settle("rank", cost);
+    if (match === "copy" || match === "settled copy") await paid.admit({ ...toolStep("copy", cost), chargedBy: "typesafe", tag });
     let end = claim;
     if (match === "other epoch") {
       await f.store.release(claim);
@@ -957,7 +959,7 @@ for (const match of ["same", "other tag", "other epoch", "zero"]) {
     }
     await f.store.runs.update(end, { state: "ended" });
     const usage = await runUsageOverStore(f.store, "run");
-    const pending = match === "other tag" || match === "other epoch";
+    const pending = match !== "same" && match !== "zero";
     assert.deepEqual(usage.total, pending ? { usd: null, so_far_usd: cost, unpriced: 1 } : { usd: cost });
     assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending ? 2 : 1);
     const sample = await usageJournalSample(f.store, "run");

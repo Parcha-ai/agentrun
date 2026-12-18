@@ -468,6 +468,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A decision Parallel answered on its own API (chargedByParallel) is a paid call Parallel charged at its list price, on
   // Parallel's `tools` line beside its web tools' calls, not a model's tokens: it is on one line, never on both.
   const groups = new Map<string, Group>();
+  const pricedRanks = new Map<number, Map<string, string | undefined>>();
   const claimAt = options.operator && lastAtOrBelow(attempts.toSorted((a, b) => a.epoch - b.epoch), row => row.journalFrom);
   const reported = new Set<string>();
   const estimated = new Set<string>();
@@ -514,6 +515,15 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const epoch = claimAt?.(Number(e.id))?.epoch;
     const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     const group = groups.get(turnOf(e));
+    // A priced host answer can precede the journal settlement. A completed
+    // booking takes precedence, and each host tag covers at most one pending turn.
+    if (options.overlap && pendingReports?.size && epoch !== undefined && operator?.pricedRanks &&
+        group?.meter === "tools" && group.name === "typesafe" && typeof d.tag === "string") {
+      let ranks = pricedRanks.get(epoch);
+      if (!ranks) pricedRanks.set(epoch, ranks = new Map(operator.pricedRanks.map(tag => [tag, undefined])));
+      if (!group.pendingReport) ranks.delete(d.tag);
+      else if (ranks.has(d.tag) && !ranks.get(d.tag)) ranks.set(d.tag, turnOf(e));
+    }
     // A lost claim can leave a paid request whose host decision never ran.
     if (options.overlap && epoch !== undefined && operator?.unpricedRanks && (group?.absorbed === "cut_unpriced" || group?.pendingReport) &&
         group.name === "typesafe" && typeof d.tag === "string") {
@@ -526,6 +536,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       if (group.meter === "tokens") group.chargedBy = { provider: "typesafe", fallback: false };
     }
     if (d.reported === true) reported.add(turnOf(e));
+  }
+  if (pricedRanks.size) {
+    const covered = new Set<string>();
+    for (const ranks of pricedRanks.values()) for (const turn of ranks.values()) if (turn) covered.add(turn);
+    // includeOperatorDecisions supplies the price and booking proof from the host.
+    entries = entries.filter(e => !covered.has(turnOf(e)));
   }
   // A turn booked with no request of its own (an older record) is its session's: a model's with no name, a paid charge
   // with no charger. A turn given back or never sent used nothing, and says nothing of how a line was priced.

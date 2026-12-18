@@ -23,7 +23,7 @@ export function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
-type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[] };
+type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[]; pricedRanks?: string[] };
 type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
 
 export const jevAllowanceKey = (runId: string) => `runner-jev.${runId}`;
@@ -59,8 +59,10 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           ? [...(prev?.bookings ?? []), { id: decision.ledgerId, usd: decision.usd }] : prev?.bookings;
         const unpricedRanks = decision.rankTag && decision.usd === null
           ? [...(prev?.unpricedRanks ?? []), decision.rankTag] : prev?.unpricedRanks;
+        const pricedRanks = decision.rankTag && decision.usd !== null
+          ? [...(prev?.pricedRanks ?? []), decision.rankTag] : prev?.pricedRanks;
         next.decisions = { ...prior?.decisions, [claim.epoch]: { billable: decision.billable,
-          calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }),
+          calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpricedRanks && { unpricedRanks }), ...(pricedRanks && { pricedRanks }),
           ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
       }
       if (refused || prior?.reported) next.reported = true;
@@ -89,7 +91,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId } : undefined);
+      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined);
     };
   };
 }
