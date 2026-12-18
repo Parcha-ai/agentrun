@@ -857,7 +857,6 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           // step with a `least` for less (what the run's cap has left), never below that least; a step with no `least`
           // is sent at its price whatever the process says, and held at it here.
           const { booked: _booked, fitUsd: fit, ...rest } = given;
-          if (!child && operator && booking.ledgerId) return { ledgerId: booking.ledgerId };
           let sent = held;
           if (request.least && typeof fit === "number" && Number.isFinite(fit) && fit >= request.least.usd && fit < held) {
             sent = fit;
