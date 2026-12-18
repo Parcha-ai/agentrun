@@ -160,7 +160,7 @@ test("only shadow opts in, only read and screenshot send, and telemetry carries 
   await call(seen, "read", []);
   await call(seen, "read", [{ mimeType: "image/png", data: "not a png" }]);
   await call(seen, "read", [image(png(4 * 1024 * 1024))]);
-  for (const source of ["native_browser", "host_browser", "kernel", "python"]) {
+  for (const source of ["native_browser", "host_browser", "javascript", "python"]) {
     seen.uncovered(source, 2);
     assert.ok(logs.some(line => line.includes(source) && line.includes("not_covered") && line.includes("count=2")));
   }
@@ -264,7 +264,7 @@ test("browser and script display images are counted by source without sending an
     });
     assert.deepEqual(result.images, [image()], result.text);
   }
-  assert.deepEqual(logs, ["host_browser", "native_browser", "kernel", "python"].map(source =>
+  assert.deepEqual(logs, ["host_browser", "native_browser", "javascript", "python"].map(source =>
     "run_image_observation runner=local source=" + source + " outcome=not_covered count=1"));
   assert.equal(got.length, 0);
 });

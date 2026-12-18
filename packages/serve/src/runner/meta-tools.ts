@@ -240,7 +240,7 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       const answer = language === "python"
         ? await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) })
         : await runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
-      if (answer.images?.length) options.runImages?.uncovered(language === "python" ? "python" : "kernel", answer.images.length);
+      if (answer.images?.length) options.runImages?.uncovered(language === "python" ? "python" : "javascript", answer.images.length);
       return answer;
     },
   };

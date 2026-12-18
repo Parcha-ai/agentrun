@@ -10,9 +10,9 @@ import type { LaunchHook } from "./trigger-launch-hook.js";
 
 type Image = { readonly data: string; readonly mimeType: string };
 type Tool = "read" | "computer_screenshot";
-type Uncovered = "native_browser" | "host_browser" | "kernel" | "python" | "other_host";
+type Uncovered = "native_browser" | "host_browser" | "javascript" | "python" | "other_host";
 type Source = Tool | Uncovered;
-type Outcome = "sent" | "unsupported" | "failed" | "cancelled" | "busy" | "oversize" | "invalid" | "not_covered";
+type Outcome = "sent" | "unsupported" | "failed" | "cancelled" | "busy" | "oversize" | "invalid" | "malformed" | "not_covered";
 export type ImageChannel = "standalone" | "unsupported" | ((tool: Tool, image: Image) => Promise<unknown>);
 export interface RunImages {
   readonly channel: "standalone" | "unsupported" | "available";
@@ -118,6 +118,7 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     if (stop.aborted) return record(tool, "cancelled");
     // Keep only the two immutable strings, even when a tool reuses its image object after returning.
     const { data, mimeType } = image;
+    if (typeof data !== "string" || typeof mimeType !== "string") return record(tool, "malformed");
     if (!data || mimeType.length > 32) return record(tool, "invalid");
     if (data.length > 4 * Math.ceil(MAX_IMAGE / 3)) return record(tool, "oversize");
     const size = Buffer.byteLength(data, "base64");
@@ -144,7 +145,15 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     uncovered: (source, count) => record(source, "not_covered", count),
     observe(tool, images) {
       if (tool !== "read" && tool !== "computer_screenshot") return record("other_host", "not_covered", images.length);
-      for (const image of images) enqueue(tool, image);
+      if (!Array.isArray(images)) return record(tool, "malformed");
+      for (const image of images) {
+        try {
+          enqueue(tool, image);
+        } catch {
+          // An unreadable block must leave the tool answer and the other observations intact.
+          record(tool, "malformed");
+        }
+      }
     },
   };
 }
