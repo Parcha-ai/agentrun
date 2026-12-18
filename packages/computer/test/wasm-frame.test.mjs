@@ -75,7 +75,7 @@ test("frame data precedes the final voice section and shares its module budget",
 
 test("decline malformed images, undeclared output, and hidden frame sections before dispatch", async () => {
 	const board = fixture();
-	for (const invalid of [frame.slice(1), frame + "1", frame.slice(1) + "\n", frame.replace("1", "²"), [], 1]) {
+	for (const invalid of [frame.slice(8), frame + "00000000", frame.slice(1), frame + "1", frame.slice(1) + "\n", frame.replace("1", "²"), [], 1]) {
 		await assert.rejects(board.run({ ...input, frame: invalid }), { kind: "invalid" });
 	}
 	const original = fixture();
