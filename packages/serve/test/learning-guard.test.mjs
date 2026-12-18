@@ -721,6 +721,42 @@ test("a hold-only step booked through the runner's ledger stays counted from the
   assert.equal(await room(next), 1000 - 200);
 });
 
+test("a meter that books a computer's stretch and lets its hold go while the room reads is counted at least once: holds read first, then the journal, never an audit's earlier entries", async () => {
+  // The room reads the holds: a $300 stretch is booked into the journal at that moment and its hold let go.
+  const ticking = () => {
+    const journal = [];
+    const { store } = storeOf({ journal });
+    const reads = { ...claimReads(store), openHoldsUsd: async () => (journal.push(...booking(1, 300)), 0) };
+    return { store, reads };
+  };
+  // The audit read its entries before (none booked yet): the room never takes them for its journal.
+  const audit = ticking();
+  assert.equal(await learningRoomOf(audit.store, "run-1", guarded, [], audit.reads), 1000 - 300);
+  const own = ticking();
+  assert.equal(await guardRoomOf(own.store, "run-1", undefined, undefined, own.reads), 1000 - 300);
+});
+
+test("a runner step settled between the room's held and settled reads is counted at least once: held is read first", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const budget = { ...BUDGET, spentUsd: 200, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 50, basis: "Jev input" });
+  // Its settle lands right after the settled read: held still counts it.
+  const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), async (turn) => {
+    const settled = await ledger.settledSinceCutUsd(turn);
+    await paid.settle("decision-1", 50);
+    return settled;
+  });
+  reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  const { store } = storeOf();
+  assert.equal(await guardRoomOf(store, "run-1", undefined, [], reads.roomReads), 1000 - 200 - 50);
+});
+
 test("on a run with a cap, the settled read counts what admission counts: the run's spend, under the same cap read", async (t) => {
   const { storeOn, queued } = await import("./store-helpers.mjs");
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");

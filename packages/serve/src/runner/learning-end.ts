@@ -403,7 +403,10 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
       openHoldsUsd: async (turn) => {
         if (!processHeld) return null;
         const before = runnerStretches();
-        const [own, handed, settled] = await Promise.all([runnerHeld(), processHeld(), runnerSettled(turn)]);
+        const [own, handed] = await Promise.all([runnerHeld(), processHeld()]);
+        // Settled read after held: a step settled between the two is held at the first read, settled at the second, or
+        // both, never in neither.
+        const settled = await runnerSettled(turn);
         const theirs = processHoldsOf(handed);
         if (theirs === null || settled === null) return null;
         const mine = heldThroughout(before, runnerStretches());
@@ -449,6 +452,13 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const read = runner ? () => runner.turnBudget() : reads?.turnBudget;
     if (!read) return 0;
     const turn = await read();
+    // What it holds open, read before its journal: a step booked and let go between the two reads is in the journal
+    // read, or held at the holds read, or both (counted twice, never in neither). With no reader of it, no room (never
+    // counted as nothing held). Against the same cut as `turn.spentUsd`: a second read could count something the first
+    // didn't, and drop it from both.
+    if (!reads?.openHoldsUsd) return 0;
+    const open = await reads.openHoldsUsd(turn);
+    if (open === null || !Number.isFinite(open) || open < 0) return 0;
     const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
     const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
     const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
@@ -463,11 +473,6 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const proven = journalProvenOf(own.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
-    // What it holds open, read: with no reader of it, no room (never counted as nothing held).
-    if (!reads?.openHoldsUsd) return 0;
-    // Against the same cut as `turn.spentUsd`: a second read could count something the first didn't, and drop it from both.
-    const open = await reads.openHoldsUsd(turn);
-    if (open === null || !Number.isFinite(open) || open < 0) return 0;
     // A computer's time the cut sampled (its `compute`, through its newest open computer's `through`) is in the turn's
     // spend, and the stretches it ran in are in `booked`, which no prefix proves: what both hold is taken off once, never
     // more than either holds (the stretches that ended by then, against the sample), as the runner's ledger admits.
@@ -510,7 +515,8 @@ export async function learningRoomOf(store: Store, runId: string, launch: RunLau
   if (launch.maxCostUsd !== undefined) {
     return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
   }
-  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, entries, reads) : undefined;
+  // Under the guard, never entries read before its holds (guardRoomOf reads its journal after them).
+  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, undefined, reads) : undefined;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel
