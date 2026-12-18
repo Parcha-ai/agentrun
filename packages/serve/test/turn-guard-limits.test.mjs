@@ -87,16 +87,20 @@ test("a late correction to an earlier turn's line counts once against the cap an
   assert.equal(read.cap_remaining_micros, 8_000_000 - 6_000_000 - 250_000);
 });
 
-test("a lost routed answer keeps the full reservation without reporting zero spend", async t => {
-  const { api, store, claim } = await protectedRun(t, 0.5);
+for (const cap of [0.3, 0.5]) test("a lost routed answer keeps the full reservation without reporting zero spend, cap " + cap, async t => {
+  const { api, store, claim } = await protectedRun(t, cap);
   const sample = { runId: id, turnId: "one", claimEpoch: claim.epoch, observedThrough: "2100-01-01T00:00:00.000Z" };
   await store.usageSnapshots.recordTimeSample({ ...sample, revision: 20, source: "compute_time", complete: true, lines: [] });
   const lost = { sourceLineId: "routed", turnId: "one", meter: "tokens", provider: "openai", providerMicros: null,
     model: "example", attempt: 1, billable: true, unit: "request", quantity: "1", basis: "unpriced" };
   assert.equal(await store.usageSnapshots.recordSource({ ...sample, revision: 21, source: "journal", complete: false,
     lines: [lost], unmatched: [], admissionJournal: { lines: [], reserved: 300000, overlap: { routed: 300000 } } }), "stored");
-  const { turn_budget: budget } = (await api("GET", "/runs/" + id)).body;
-  assert.equal(budget.turn_spent_micros, null);
-  assert.equal(budget.cap_remaining_micros, 200000);
-  assert.equal(budget.guard_remaining_micros, 999700000);
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const ledger = protectedLedger(store, claim, { turnRates: { "*": 1 }, maxCostUsd: cap });
+  await assert.rejects(ledger.over().admit({ id: "over", name: "tool", basis: "estimate", holdUsd: 0.21 }), { name: "UsageCutUnavailable" });
+  const { body } = await api("GET", "/runs/" + id);
+  assert.doesNotMatch(JSON.stringify(body), /spend_cap_reached|suggested_cap_usd|raise the cap/i);
+  assert.equal(body.turn_budget.turn_spent_micros, null);
+  assert.equal(body.turn_budget.cap_remaining_micros, cap === 0.3 ? 0 : 200000);
+  assert.equal(body.turn_budget.guard_remaining_micros, 999700000);
 });
