@@ -56,10 +56,10 @@ export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefi
   function bindSteps(runId: string) {
     write = stepMarks(runId, live.log);
   }
-  function markOnce(step: string, startedAt: number) {
+  function markOnce(step: string, startedAt: number, endedAt?: number) {
     if (marked.has(step)) return;
     marked.add(step);
-    write(step, startedAt);
+    write(step, startedAt, undefined, endedAt);
   }
 
   // Only the caller knows which tickets are the session's own. Its first
@@ -70,7 +70,8 @@ export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefi
     ownTurns.add(turn);
     if (firstRequestAt !== undefined) return false;
     firstRequestAt = stepNow();
-    markOnce("loop.model.request", firstRequestAt);
+    // A point: it ends where it began, on this one reading of the clock.
+    markOnce("loop.model.request", firstRequestAt, firstRequestAt);
     return true;
   }
   function began(ticket?: ModelTicket) {

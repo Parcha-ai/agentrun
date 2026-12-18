@@ -35,29 +35,30 @@ export function stepLine(run: string, step: string, ms: number, fields: StepFiel
 }
 
 /** Says run `run`'s steps on `log`: mark(step, startedAt) says step `step`, begun at `startedAt` (stepNow()) and ended
- *  now. No log, no line. */
-export type StepMarks = (step: string, startedAt: number, fields?: StepFields) => void;
+ *  now, or at `endedAt` (stepNow()) when given. A point passes the one reading it took as both, so the clock is read once
+ *  for it. No log, no line. */
+export type StepMarks = (step: string, startedAt: number, fields?: StepFields, endedAt?: number) => void;
 
 /** Run `run`'s marks on `log` (a site's own log; none says nothing). A log that throws is never the run's failure.
  *  Its end and its start are each read to the ms on the one clock (performance.timeOrigin + stepNow()), and `ms` is
  *  their difference, so `at` less `ms` is the start to the ms: steps that began at one moment (a model request, its
  *  first token and its answer) read as one start, never a ms apart by rounding. */
 export function stepMarks(run: string, log: ((line: string) => void) | undefined): StepMarks {
-  return (step, startedAt, fields) => {
+  return (step, startedAt, fields, endedAt) => {
     if (!log) return;
     try {
-      const { ms, at } = stepSpan(startedAt);
+      const { ms, at } = stepSpan(startedAt, endedAt);
       log(stepLine(run, step, ms, fields, at));
     } catch {}
   };
 }
 
-/** A step begun at `startedAt` (stepNow()) and ended now: its end (`at`, epoch ms) and its length, each end read to the
- *  ms on the one clock, so `at` less `ms` is its start to the ms (stepMarks). A step under a ms (a point: a request
- *  leaving, a run queued) reads 0 at its start's ms, never 1 because its two ends fell either side of a ms's half. */
-export function stepSpan(startedAt: number): { readonly ms: number; readonly at: number } {
-  const now = stepNow();
+/** A step begun at `startedAt` (stepNow()) and ended at `endedAt` (stepNow(), now by default): its end (`at`, epoch ms)
+ *  and its length, each end read to the ms on the one clock, so `at` less `ms` is its start to the ms (stepMarks). A step
+ *  under a ms reads 0 at its start's ms, never 1 because its two ends fell either side of a ms's half. A point (a request
+ *  leaving, a run queued) passes its one reading as both ends, so it reads 0 however long its mark took to be said. */
+export function stepSpan(startedAt: number, endedAt: number = stepNow()): { readonly ms: number; readonly at: number } {
   const start = Math.round(performance.timeOrigin + startedAt);
-  const at = now - startedAt < 1 ? start : Math.round(performance.timeOrigin + now);
+  const at = endedAt - startedAt < 1 ? start : Math.round(performance.timeOrigin + endedAt);
   return { ms: at - start, at };
 }
