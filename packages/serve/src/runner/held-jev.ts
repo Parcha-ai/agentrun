@@ -139,7 +139,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       const deadlineMs = ctx.deadlineMs === null ? 30_000 : Math.min(ctx.deadlineMs, 30_000);
       return send(jevHoldUsd(asked), false, signal, async () => {
         try {
-          return await raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs });
+          const answer = await raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs });
+          // A reported free answer has a known payer even though it adds no host spend.
+          return answer.cost_usd === 0 && answer.cost_basis === "reported" ? { ...answer, operator_paid: true as const } : answer;
         } catch (error) {
           if (deadline.aborted && signal.reason === deadline.reason && error instanceof DecisionProviderError &&
               !error.unsent && (error.code === "aborted" || error.code === "timeout")) {
