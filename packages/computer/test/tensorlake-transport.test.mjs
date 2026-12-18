@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import childProcess, { ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import fs, { existsSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -86,6 +89,47 @@ test("the native master gets private files only until ready and exec uses only t
 });
 
 const certificate = { host: "ssh-ed25519 " + Buffer.from("test host").toString("base64"), line: "test certificate" };
+
+test("closing the master removes its directory even when OpenSSH unlinks the control socket during cleanup", async (t) => {
+	const control = createServer();
+	const master = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+	let directory, socket, raced = false;
+	const spawn = t.mock.method(childProcess, "spawn", (_cmd, _args, { cwd }) => {
+		directory = cwd;
+		socket = join(cwd, "control");
+		control.listen(socket, () => master.stdout.write("ready\n"));
+		return master;
+	});
+	const remove = fs.rmSync;
+	const rm = t.mock.method(fs, "rmSync", (path, options) => {
+		if (control.listening && (path === directory || path === socket)) {
+			control.close(); // The master wins the unlink.
+			raced = !existsSync(socket);
+			// Node can stop its recursive walk at the vanished entry, before rmdir.
+			if (path === directory && options.recursive) return;
+		}
+		remove(path, options);
+	});
+	syncBuiltinESMExports();
+	const client = new certificateSsh.Client();
+	const sock = new PassThrough();
+	try {
+		const ready = once(client, "ready");
+		client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: (key) => key.toString() === "test host" });
+		await ready;
+		client.end();
+		assert.ok(raced);
+		assert.ok(!existsSync(directory));
+	} finally {
+		spawn.mock.restore();
+		rm.mock.restore();
+		syncBuiltinESMExports();
+		client.destroy();
+		sock.destroy();
+		if (control.listening) control.close();
+		if (directory) remove(directory, { recursive: true, force: true });
+	}
+});
 
 test("the native client checks the supplied host key before creating the master", (t) => {
 	const client = new certificateSsh.Client();
