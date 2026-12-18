@@ -967,20 +967,20 @@ export function receiptProjection(entries: readonly EntryLike[]) {
 }
 
 /** After a retry, a delivery on the original receipt can remove its ceiling
- *  without resolving an earlier delivery to another receipt. Only a source
- *  with a unit bound can commit to a different receipt. */
+ *  without resolving an earlier delivery to another receipt. A unit-bound
+ *  source can also redirect before it has a price. */
 export function mayHaveRedelivered(entries: readonly EntryLike[]): boolean {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return false;
-  let keyed = 0, delivered = false;
+  let keyed = 0, bounded = false;
   for (const entry of entries) {
     if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
     const data = entry.data as { usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
     if (!data?.awaitingCharge) continue;
     keyed++;
-    if (data.awaitingCharge.unitLimit !== undefined && typeof data.usd === "number") delivered = true;
+    if (data.awaitingCharge.unitLimit !== undefined && (data.usd === null || typeof data.usd === "number")) bounded = true;
   }
-  return delivered && keyed > 1;
+  return bounded && keyed > 1;
 }
 
 // Only turns with a receipt can have been amended.

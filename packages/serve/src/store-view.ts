@@ -1005,10 +1005,12 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
-  const billed = reportedEntries(entries, reports);
+  // As on the tools line, a redirect alone must leave unrelated
+  // acknowledgements at their journaled prices.
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const billed = reportedEntries(entries, reports, rawGap);
   // A missing acknowledgement withholds the destination from the display
   // only. The known lines still include its durable charge.
-  const rawGap = unpricedPaidCalls(entries).size > 0;
   if (!reports.pendingRedirects?.length && !rawGap && !unpricedPaidCalls(billed).size) return undefined;
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);

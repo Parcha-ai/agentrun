@@ -17,7 +17,7 @@ const id = "run-1", source = "job", destination = "render";
 const key = runnerLedgerKey(id);
 const marker = { intended: receiptDigest(source), observed: receiptDigest(destination), usd: 0.4 };
 
-async function fixture(t, { estimated = true, live = false, ordinary = false, offline = false, report = 0.4 } = {}) {
+async function fixture(t, { estimated = true, live = false, ordinary = false, offline = false, report = 0.4, unpricedSource = false, second = false } = {}) {
   const { store } = await storeOn(t);
   if (live) {
     await store.runs.createInline({
@@ -34,7 +34,12 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
   await first.settle(destination, null, { awaitingCharge: { key: destination } });
   if (!ordinary) {
     await first.admit({ id: source, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
-    await first.rememberCharge(source, { key: source, ceilingUsd: 2.6, limitUsd: 2.6, ...(estimated ? { unitLimit: 260 } : {}) });
+    if (unpricedSource) await first.settle(source, null, { awaitingCharge: { key: source, limitUsd: 2.6, unitLimit: 260 } });
+    else await first.rememberCharge(source, { key: source, ceilingUsd: 2.6, limitUsd: 2.6, ...(estimated ? { unitLimit: 260 } : {}) });
+  }
+  if (second) {
+    await first.admit({ id: "second", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "independent", reported: true });
+    await first.settle("second", null, { awaitingCharge: { key: "second" } });
   }
   const paid = await open();
   let ledger = runnerLedger(store, claim, 40);
@@ -64,7 +69,7 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
       const row = await read();
       assert.equal(await store.settings.replaceIf(key, row, update(row), claim), true);
     },
-    async deliver(child, loss, to = destination) {
+    async deliver(child, loss, to = destination, fromKey = source) {
       const delivery = ledger.over({ ...paid, amend: async (_, price) => {
         const result = await paid.amend(to, async (...args) => {
           await price(...args);
@@ -73,7 +78,7 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
         });
         if (loss === "after") throw new Error("delivery lost");
         return result;
-      } }).amend(source, () => report);
+      } }).amend(fromKey, () => report);
       if (loss) await assert.rejects(delivery, /delivery lost/);
       else await delivery;
     },
@@ -123,6 +128,34 @@ function checkPartial({ cost, usage }, known, bill) {
   assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, known, 1]);
   assert.deepEqual(usage.total, { usd: null, so_far_usd: known, unpriced: 1 });
   assert.equal(cost.billable_usd, bill);
+}
+
+for (const loss of ["after", undefined]) {
+  const state = loss ? "unacknowledged" : "confirmed";
+  test(`an unrelated job keeps its acknowledged price on the bill beside a redirect (${state})`, async t => {
+    const f = await fixture(t, { second: true });
+    await f.deliver(0.9, loss);
+    await f.deliver(0.9, undefined, "second", "second");
+    await f.finish(loss ? { stored: 4.4 } : {});
+    const { cost, line } = await f.view();
+    const bill = loss ? 2.2 : 1.3;
+    assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 1.3, 1]);
+    assert.deepEqual([cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill, bill, bill]);
+    assert.equal(line("independent").usd, 0.4, "usage keeps the runner report");
+  });
+
+  test(`a unit-bound job without a price reconciles a redirect (${state})`, async t => {
+    const f = await fixture(t, { unpricedSource: true });
+    await f.deliver(0.9, loss);
+    await f.finish();
+    const { cost, usage, line } = await f.view();
+    const known = loss ? 0 : 0.4;
+    const bill = loss ? 0.9 : 0.4;
+    assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, known, loss ? 2 : 1]);
+    assert.deepEqual(usage.total, { usd: null, so_far_usd: known, unpriced: loss ? 2 : 1 });
+    assert.deepEqual([line("fal").usd, line("other").usd], loss ? [null, 0.9] : [0.4, null]);
+    assert.deepEqual([cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill, bill, bill]);
+  });
 }
 
 for (const child of [0.9, 0.4]) {
