@@ -19,6 +19,8 @@
 //    none: its SIGKILL reaches the child itself.
 // The watch goes INSIDE the host's confinement (the machine applies its confine prefix to the watched command): the
 // kernel clears a parent-death signal when credentials change, so it is set after any switch of user the prefix makes.
+// The prefix must exec in place (setpriv): under one that forks, the watch's parent is the prefix's process, not the
+// host, and both the check and the shim exit 1 having run nothing.
 // The child's environment is the machine's: the watch adds nothing to it.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";

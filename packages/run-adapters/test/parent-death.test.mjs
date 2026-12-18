@@ -163,6 +163,23 @@ test('under the parent-death signal, a child whose host lives runs its command i
   assert.deepEqual(JSON.parse(out), { pid: child.pid, ppid: process.pid, argv: ['a b', '--x', '$1'], env, input: 'through' });
 });
 
+// A confinement goes in front of the watched command (the machines' confined()) and must exec in place, as setpriv does.
+// One that forks and stays is the watch's parent in place of the host: both watches then exit 1 having run nothing.
+for (const how of ['pdeathsig', 'shim']) {
+  test(`under a confinement that execs in place the child runs; under one that forks, the watch (${how}) exits 1 having run nothing`, { skip: !linux ? 'needs /proc' : how === 'pdeathsig' && !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'parent-check-confine-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ran = join(dir, 'ran');
+    const watched = parentWatched({ command: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv[1], "")', ran] }, how);
+    const under = (script) => spawnSync('/bin/sh', ['-c', script, 'sh', watched.command, ...watched.args], { stdio: 'ignore', timeout: 10_000 });
+    assert.equal(under('exec "$@"').status, 0, 'in place: the child ran and exited 0');
+    assert.ok(existsSync(ran), 'in place: the child ran its command');
+    rmSync(ran);
+    assert.equal(under('"$@"; exit $?').status, 1, 'forked: the watch exits 1');
+    assert.equal(existsSync(ran), false, 'forked: the child ran nothing');
+  });
+}
+
 // The shell between setpriv and the child is dash's /bin/sh, given the child's environment: a hostile one runs nothing
 // before the exec (dash reads no ENV when not interactive, and imports no functions). dash passes on every variable whose
 // name is a shell identifier as given, but not one whose name is not (it never imports it), and it sets IFS, OPTIND and
