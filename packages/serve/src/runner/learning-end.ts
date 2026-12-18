@@ -35,7 +35,7 @@ import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Probl
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
-import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
+import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
@@ -595,18 +595,25 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   if (problems.length) return refused(problems);
   // With learning.repick on, what is committed is the draft with its answer's re-pick reading the run's pages on its
   // second pass (learn/repick.ts), through the same checks and dry run, so the digest that serves is the doc the
-  // promotion check replays. A re-pick the rewrite does not reach, or a rewrite they refuse (one past CAPS.file even on
-  // one line), leaves the draft as compiled, which the log says (the latter by rule alone).
+  // promotion check replays. The host's marker is not counted against CAPS.file (check.ts unmarkedBytes): the cap bounds
+  // what the compile model wrote. A re-pick the rewrite does not reach, or a rewrite they refuse, leaves the draft as
+  // compiled, which the log and the compile's record (`repick`) say (the latter by rule alone).
   let text = json;
+  let said: DraftRepick | undefined;
   const doc: unknown = repick?.repick ? JSON.parse(json) : undefined;
   const site = repickSiteOf(doc);
   const rewritten = repick?.repick ? repickRewrite(doc, site, repick.repick_max_chars) : undefined;
-  if (site && repick?.repick && !rewritten) deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  if (site && repick?.repick && !rewritten) {
+    said = { outcome: "unreached" };
+    deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  }
   if (rewritten) {
     const marked = workflowText(rewritten);
     const again = marked === json ? [] : await checked(marked);
-    if (!again.length) text = marked;
-    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
+    const rules = [...new Set(again.map((problem) => problem.rule))];
+    said = rules.length ? { outcome: "refused", rules } : { outcome: "rewritten" };
+    if (!rules.length) text = marked;
+    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${rules.join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
   // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
@@ -622,6 +629,7 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     errors: [],
     kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
+    ...(said ? { repick: said } : {}),
   };
 }
 
@@ -681,7 +689,8 @@ async function loopOfRun(store: Store, runId: string) {
   return loopOf(await learningOfRun(store, runId));
 }
 
-/** A rewritten workflow.json's text: indented as JSON.stringify indents, or on one line when only that fits CAPS.file. */
+/** A rewritten workflow.json's text: indented as JSON.stringify indents when that fits CAPS.file, else on one line (the
+ *  checks measure it without the host's marker, check.ts unmarkedBytes: the draft's own bytes on one line). */
 const workflowText = (doc: unknown): string => {
   const text = `${JSON.stringify(doc, null, 2)}\n`;
   return Buffer.byteLength(text) <= CAPS.file ? text : `${JSON.stringify(doc)}\n`;

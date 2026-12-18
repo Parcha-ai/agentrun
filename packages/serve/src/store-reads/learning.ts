@@ -107,12 +107,20 @@ function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors" | 
   const out: Pick<Learning, "compiled" | "draft_errors" | "compile"> = { ...(errors.length ? { draft_errors: errors } : {}), ...(compile ? { compile } : {}) };
   const record = row.compiled;
   if (record && typeof record === "object" && typeof (record as { workflow?: unknown }).workflow === "string") {
-    const { workflow, attempts, digest, stopped } = record as { workflow: string; attempts?: unknown; digest?: unknown; stopped?: unknown };
+    const { workflow, attempts, digest, stopped, repick } = record as { workflow: string; attempts?: unknown; digest?: unknown; stopped?: unknown; repick?: unknown };
     const tries = Array.isArray(attempts) ? attempts.filter((one) => one && typeof one === "object" && typeof (one as { ok?: unknown }).ok === "boolean").map((one) => ({ ok: (one as { ok: boolean }).ok, errors: texts((one as { errors?: unknown }).errors) })) : [];
     // `promoted` is never kept: runLearningOverStore reads it from the agent's promotion records (promotedOf).
-    out.compiled = { workflow, attempts: tries, ...(typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { digest } : {}), ...(stopped === "learning_bound" ? { stopped } : {}) };
+    const said = repickKept(repick);
+    out.compiled = { workflow, attempts: tries, ...(typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { digest } : {}), ...(stopped === "learning_bound" ? { stopped } : {}), ...(said ? { repick: said } : {}) };
   }
   return out;
+}
+
+/** A kept compile record's `repick` (learn/compile.ts DraftRepick), read as untrusted: undefined when out of shape. */
+function repickKept(value: unknown): NonNullable<Learning["compiled"]>["repick"] {
+  const { outcome, rules } = (value ?? {}) as { outcome?: unknown; rules?: unknown };
+  if (outcome === "rewritten" || outcome === "unreached") return { outcome };
+  return outcome === "refused" && Array.isArray(rules) && rules.every((rule) => typeof rule === "string") ? { outcome, rules: rules as string[] } : undefined;
 }
 
 /** The learning end a kept row says, at the time it was kept: merged with its commit, else dropped with its reason. */
