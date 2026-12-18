@@ -120,10 +120,13 @@ for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw o
     assert.equal(row?.charges, undefined);
   } else {
     assert.match(second.message, /cap|budget/i);
-    assert.equal(row.by.typesafe, 5);
-    assert.equal(row.settled, 5);
-    assert.deepEqual(row.turn, { id: "one", settled: 5 });
-    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 5 }]);
+    assert.equal(row.by.typesafe, 6);
+    assert.equal(row.settled, 6);
+    assert.deepEqual(row.turn, { id: "one", settled: 6 });
+    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 6 }]);
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.ledgerCharges.find(c => c.id === Object.keys(row.charges)[0]).providerMicros, 5);
+    assert.deepEqual(sample.lines.filter(line => line.billable && line.charged_by === "typesafe").map(line => line.providerMicros), [5]);
   }
   assert.equal(f.gw.requests.length, absorbed ? 3 : 2);
   assert.equal((await f.operator()).spent, absorbed ? 18 : 12);
@@ -154,6 +157,16 @@ async function sampleDecision(store) {
   const sample = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
   assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
 }
+
+test("a fractional decision keeps its rounded-up admission cost after sampling", async t => {
+  const f = await fixture(t, { live: true, cap: 0.0001, turnRoom: 1_000_000_000 });
+  const turn = decisionTurn(f, await f.firstClaim(), 0.0001);
+  await turn.decide();
+  const ask = () => turn.ledger.over().admit(toolStep("fits after five micros", 0.000095));
+  await assert.rejects(ask(), { name: "CapRefusal" });
+  await sampleDecision(f.store);
+  await assert.rejects(ask(), { name: "CapRefusal" });
+});
 
 for (const cap of [undefined, 0.05]) {
   test(`sampled operator settlements count once against the ${cap ? "run cap across turns" : "turn guard"}`, async t => {
