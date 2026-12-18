@@ -933,3 +933,24 @@ for (const cap of [0.5, null]) test("a synced receipt retries the host correctio
   assert.equal(read().turn.settled, 10_000);
   assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
 });
+
+for (const recovered of [false, true]) test("an unpriced model owns the remaining room until it reports a cost, reclaim: " + recovered, async () => {
+  const { claim, read } = sharedRoom(0.2, { "*": 1 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 0.2, modelOf: () => undefined });
+  const answer = await cap.before(askModel);
+  const ask = async (epoch, holdUsd) => (await claim(epoch).turnBudget()).reserve({ meter: "tools", holdUsd });
+  const { id } = answer.reservation;
+  assert.ok((await ask(1, 0.2)).refuse, "a concurrent tool cannot spend the unpriced model's room");
+  assert.equal(read().open[id].unpriced, true);
+  assert.equal(read().open[id].usd, 200_000);
+  await answer.reservation.settle(null);
+  const epoch = recovered ? 2 : 1;
+  assert.ok((await ask(epoch, 0.000001)).refuse);
+  assert.ok(read().open[id]);
+  assert.equal(read().settled, 0);
+  if (recovered) await claim(2).recoverReservation(id, 0.04);
+  else await answer.reservation.settle(0.04);
+  assert.equal(read().settled, 40_000);
+  assert.ok((await ask(epoch, 0.160001)).refuse);
+  assert.ok((await ask(epoch, 0.16)).id);
+});

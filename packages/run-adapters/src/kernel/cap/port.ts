@@ -23,7 +23,8 @@ const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.c
  * an explicit run limit. The guard belongs to the current user turn only. */
 export interface TurnBudget {
   /** Optional host-owned admission, after the key and allowance checks. */
-  reserve?(ask: { holdUsd: number; meter: RateMeter; provider?: string; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
+  /** Null is an unpriced request. It needs exclusive use of the remaining room. */
+  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;

@@ -236,7 +236,7 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
       const provider = request.paid?.charged_by ?? by;
       const reservation = await turn.reserve({
-        holdUsd: answer?.holdUsd ?? request.feeUsd ?? 0,
+        holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : "tokens",
         ...(provider !== undefined && { provider }),
         ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
