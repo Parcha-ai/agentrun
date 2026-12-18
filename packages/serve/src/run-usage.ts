@@ -46,6 +46,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // The time of browsers a create race left running that the run never held (charged under browser-cost.ts unheldTag) is
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
+import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -367,20 +368,25 @@ function rankedTurns(entries: readonly EntryLike[], pending: Set<string>, claimA
 }
 
 // Price the journal copy before applying the same payer rule to interrupted and completed rankings.
-export async function paidForCost(store: Store, runId: string, entries: EntryLike[], launch?: RunLaunch, leaving?: Absorbed) {
-  const operator = hasTypesafeCall(entries) ? await operatorDecisions(store, runId) : undefined;
-  const attempts = (operator || holdsAbsorbed(entries, true)) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
+export async function paidForCost(store: Store, runId: string, entries: EntryLike[], launch?: RunLaunch,
+    { raw = entries, ended = true, leaving }: { raw?: EntryLike[]; ended?: boolean; leaving?: Absorbed } = {}) {
+  const operator = await operatorDecisions(store, runId);
+  const attempts = (operator || holdsAbsorbed(raw, ended)) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   const pending = new Set<string>();
-  if (launch?.features?.live_usage_v1) unpricedPaidCalls(entries, pending);
+  if (ended && launch?.features?.live_usage_v1) unpricedPaidCalls(entries, pending);
   const priced = priceRanks(entries, pending, attempts, operator);
-  const excluded = new Set<string>();
-  const absorbed_usd = absorbedUsdOf(priced, attempts, true, leaving, launch, operator, excluded);
-  const billable = pending.size ? undefined : withoutAbsorbed(priced, true, undefined, excluded);
+  // The raw journal owns ordinary absorbed cuts. Only operator lines take their payer from the claim.
+  let absorbed_usd = absorbedUsdOf(raw, attempts, ended, leaving, launch);
+  const absorbedTurns = new Set<string>();
+  if (operator) {
+    const receipts = booksDecisions(priced) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL))
+      .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
+    const { lines } = usageLinesOf(priced, launch, receipts, undefined, attempts, priced, { ended, operator, absorbedTurns });
+    const operatorPaid = infraUsdOf(lines.filter(line => !line.absorbed && line.charged_by === "typesafe"));
+    absorbed_usd = absorbed_usd === null || operatorPaid === null ? null : Math.round((absorbed_usd + operatorPaid) * 1e12) / 1e12;
+  }
+  const billable = !ended || pending.size ? undefined : withoutAbsorbed(priced, true, undefined, absorbedTurns);
   return { billable, absorbed_usd };
-}
-
-export function hasTypesafeCall(entries: readonly EntryLike[]) {
-  return entries.some(e => e.kind === RUNNER_RECORDS.request && (e.data as { charged_by?: unknown })?.charged_by === "typesafe");
 }
 
 function priceRanks(entries: EntryLike[], pending: Set<string>, attempts: readonly RunAttemptRow[],
@@ -959,14 +965,11 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
  *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
  *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). `leaving`: the lines of that kind left out
  *  of the sum, as the run read's known lines read them (store-view.ts knownLinesOverStore). */
-export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, leaving?: Absorbed, launch?: Pick<RunLaunch, "model" | "features">,
-    operator?: Awaited<ReturnType<typeof operatorDecisions>>, absorbedTurns?: Set<string>): number | null {
-  if (!operator && !holdsAbsorbed(entries, ended)) return 0;
+export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, leaving?: Absorbed, launch?: Pick<RunLaunch, "model" | "features">): number | null {
+  if (!holdsAbsorbed(entries, ended)) return 0;
   let sum = 0;
-  for (const line of usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended, operator, absorbedTurns }).lines) {
-    // Operator-paid calls carry the payer on their usage line, without an absorbed-cut reason.
-    const operatorPaid = operator && !line.billable && line.charged_by === "typesafe";
-    if (line.absorbed ? line.absorbed === leaving : !operatorPaid) continue;
+  for (const line of usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
+    if (!line.absorbed || line.absorbed === leaving) continue;
     if (line.usd === null) return null;
     sum += line.usd;
   }

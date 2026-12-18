@@ -60,7 +60,7 @@ import {
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
-import { absorbedUsdOf, billedEntries, paidForCost, hasTypesafeCall, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed } from "./run-usage.js";
+import { billedEntries, paidForCost, unpricedPaidCalls, receiptProjection, usageReports, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -958,7 +958,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
   const reports = reportsFor(runRow, checked);
   const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
-  const { billable, absorbed_usd } = await paidForCost(store, runId, paid, launch);
+  const { billable, absorbed_usd } = await paidForCost(store, runId, paid, launch, { raw: entries });
   if (!billable) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
@@ -975,10 +975,7 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
  *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
  *  none): 0 with none, null while one's cost is unknown. */
 async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false, launch?: RunLaunch): Promise<number | null> {
-  const entries = jobEntriesOf(records);
-  const operator = hasTypesafeCall(entries) ? await operatorDecisions(store, runId) : undefined;
-  const attempts = (operator || holdsAbsorbed(entries, ended)) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  return absorbedUsdOf(entries, attempts, ended, undefined, launch, operator);
+  return (await paidForCost(store, runId, jobEntriesOf(records), launch, { ended })).absorbed_usd;
 }
 
 /** The known lines of an ended run `runId` whose every unknown part is a paid call it absorbs with no figure (run-usage.ts
@@ -1004,7 +1001,7 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
-  const { billable, absorbed_usd: absorbed } = await paidForCost(store, runId, billed, launch, "cut_unpriced");
+  const { billable, absorbed_usd: absorbed } = await paidForCost(store, runId, billed, launch, { leaving: "cut_unpriced" });
   if (!billable) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
@@ -1075,8 +1072,8 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
-  if (hasTypesafeCall(jobEntriesOf(records))) await operatorDecisions(store, runId);
-  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
+  const operator = await operatorDecisions(store, runId);
+  if (ended || operator) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
