@@ -2453,6 +2453,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
         const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
+        // end commit asks again (journalTarget): both inside one release margin from the end's ask, so a write that outlasted
+        // the first wait gets no second whole margin between the late stop's read and the end's commit. Each end commit
+        // takes the end's deadline once; an end commit no ask came before keeps the whole margin.
+        let endFlushBy: number | undefined;
+        const endFlushMs = (): number => {
+          const by = endFlushBy;
+          endFlushBy = undefined;
+          return by === undefined ? loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS : Math.max(0, by - Date.now());
+        };
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2573,7 +2583,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS)));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(endFlushMs())));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -2602,8 +2612,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return (await loopDeps.stillHolds?.()) === true;
               case "ledgerSettled":
                 // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
-                // for up to the release's margin as its end commit's are (journalTarget), never past it.
-                return void (await heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS));
+                // for up to the release's margin, which its end commit's wait then shares (endFlushMs).
+                endFlushBy = Date.now() + (loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS);
+                return void (await heldSide.ledger.flush(endFlushBy - Date.now()));
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();

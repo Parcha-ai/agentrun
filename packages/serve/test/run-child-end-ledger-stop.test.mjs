@@ -130,3 +130,47 @@ test("a run in a process of its own whose end finds nothing in flight on its run
   assert.equal((await api("GET", `/runs/${runId}`)).body.result?.final_answer, "Answered.");
   assert.deepEqual(bounds, [], "no flush of the runner's ledger armed its bound");
 });
+
+// A ledger write that outlasts the end's wait (the release's margin) is not waited for a second whole margin by the end's
+// commit: both waits share the one margin from the end's ask (run-child-host.ts endFlushMs), so nothing of the ledger
+// stands between the end's read of its late stop and its commit once that margin is spent. Each wait the bound cuts is
+// said on the claim's log with the bound it had.
+test("a run's end whose ledger write outlasts its wait commits with what is left of that one margin, never a second whole one", { timeout: 150_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const MARGIN_MS = 2_345;
+  const lines = [];
+  // The paid call's settle write (its row with a figure settled) never answers until the test ends.
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  t.after(() => open());
+  const watchRunnerStore = (store) => {
+    const settings = store.settings;
+    const replaceIf = settings.replaceIf.bind(settings);
+    settings.replaceIf = async (key, stored, row, ...rest) => {
+      if (key.startsWith(runnerLedgerKey("")) && row?.settled > 0) await opened;
+      return replaceIf(key, stored, row, ...rest);
+    };
+  };
+  const server = await serve(t, { faux: FAUX_MCP, accounts: true, openSetup: true, childRuns: { log: (line) => void lines.push(line) }, runnerTiming: { releaseMarginMs: MARGIN_MS }, watchRunnerStore });
+  const { api } = server;
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN }, prices: { paid: 0.05 } })).status, 200);
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
+  const made = await whenFree(() => api("POST", "/agents", agent("payer-held", { tools: ["mcp:fake/paid"] })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const started = await whenFree(() => api("POST", "/agents/payer-held/runs", { input: { content: 'Call mcp__fake__paid with {"query":"ada"}' }, max_cost_usd: 1 }));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const ended = await until(async () => {
+    const row = await server.store.runs.get(runId);
+    return row?.state !== "running" && row?.state !== "queued" && row;
+  }, "the run's end", 90_000);
+  assert.equal(ended.state, "ended", `${JSON.stringify(ended)}\n${lines.slice(-20).join("\n")}`);
+  // The end's wait, cut at the margin, then its commit's: what the end's ask left of the margin, nothing like a whole one.
+  // (The claim's release that follows waits its own margin again: it is not the end's.)
+  const bounds = lines.filter((line) => line.includes("event=runner_ledger_unflushed")).map((line) => Number(/bound_ms=(\d+)/.exec(line)?.[1]));
+  assert.ok(bounds.length >= 2, `the end's wait and its commit's were each cut: ${JSON.stringify(bounds)}\n${lines.slice(-20).join("\n")}`);
+  assert.ok(bounds[0] > MARGIN_MS / 2, `the end's own wait had the margin: ${JSON.stringify(bounds)}`);
+  assert.ok(bounds[1] < MARGIN_MS / 2, `the end's commit had only what the end's wait left of the margin: ${JSON.stringify(bounds)}`);
+});
