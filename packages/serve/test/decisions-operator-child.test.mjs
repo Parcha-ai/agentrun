@@ -14,7 +14,8 @@ import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { judgeFromProviders, runWorkflow } from "@parcha/agentrun-dsl";
+import { runUsageOverStore, usageJournalSample, usageLinesOf } from "../dist/run-usage.js";
 import { heldJev } from "../dist/runner/held-jev.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { FAUX_ENV } from "../dist/model.js";
@@ -854,7 +855,13 @@ test("a decision outstanding at the job-end marker answers during learning as op
   const journal = f.store.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
   const turn = decisionTurn(f, claim, 1);
-  const decision = turn.held.child.provider.decide(ask, { decisionId: "late", signal: t.signal, deadlineMs: null });
+  await turn.ledger.over(undefined).admit({ id: "other", name: "other", holdUsd: 0.005, basis: "test" });
+  const neighbour = (await f.ledger()).open.other;
+  const receipts = [];
+  const decision = runWorkflow({ ...judgments, root: { node: "chain", steps: [judgments.root.steps[2]] } }, { doc: "sample" }, {
+    runJudge: judgeFromProviders({ providers: { jev: turn.held.child.provider }, default: "jev" }),
+    recordDecision: async receipt => { receipts.push(receipt); },
+  });
   await Promise.race([sent.promise, decision]);
   const [id] = Object.keys((await f.operator()).pending);
   try {
@@ -867,14 +874,25 @@ test("a decision outstanding at the job-end marker answers during learning as op
   assert.deepEqual((await usageJournalSample(f.store, "run")).lines, [], "learning must not add to the published job bill");
   await turn.ledger.flush(5000);
   assert.equal(await f.customer(), 0);
-  assert.equal((await decision).cost_usd, 0, "a child journal cannot mirror the operator charge");
+  assert.deepEqual((await f.ledger()).open, { other: neighbour });
+  const [receipt] = receipts;
+  assert.equal(receipt.cost_usd, 0);
+  assert.equal(receipt.operator_paid, true);
+  const copy = usageLinesOf([
+    { id: 1, conversationId: 8, kind: "runner.request", data: { turn: 1, model: "decision:" + receipt.id } },
+    { id: 2, conversationId: 8, kind: "runner.turn", data: { turn: 1, usd: 0, bookedUsd: 0, rule: "answered" } },
+  ], undefined, new Map([[receipt.id, receipt]]));
+  assert.deepEqual(copy.lines.map(l => [l.charged_by, l.billable, l.usd]), [["typesafe", false, 0]]);
   await f.store.runs.update(claim, { state: "ended", costUsd: 0.02, metrics: { path: "agent" } });
   assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
   const row = await f.operator();
   assert.equal(row.spent, 10_000);
   assert.deepEqual(row.pending, {});
   assert.deepEqual(row.late, { [id]: { epoch: claim.epoch, turnId: "one", usd: 0.01, billable: false } });
+  const ledger = await f.ledger();
   await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding admission/);
+  assert.deepEqual(await f.ledger(), ledger);
+  assert.deepEqual(await f.operator(), row);
 });
 
 for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a frozen decision ${when} stays on turn one as operator evidence`, async t => {
