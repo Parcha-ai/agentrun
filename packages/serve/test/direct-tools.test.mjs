@@ -955,7 +955,7 @@ test("protected run_gateway refuses ranking before admission even with a handed 
   const { hostedJev } = await import("../dist/jev-operator.js");
   const { direct, paid, assessed, booked, events } = await fixture(t);
   const web = withJevRunKey({ AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: "https://gateway.example",
-    TYPESAFE_API_KEY: "direct-test" }, () => "run-test");
+    TYPESAFE_API_KEY: "fake-test-key" }, () => "run-test");
   assert.equal(hostedJev(web).route, "run_gateway");
   bindDirectWeb(web, direct);
   let sends = 0;
