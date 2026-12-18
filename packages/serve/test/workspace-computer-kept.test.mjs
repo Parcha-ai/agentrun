@@ -534,7 +534,11 @@ test("a headless run naming an AWS workspace disk on a GCP default uses AWS for 
   assert.deepEqual(opened, [[diskId, region, key]]);
   assert.deepEqual(shell, [undefined, 0, "hello"]);
   assert.deepEqual(disk.calls.find(call => call.op === "exec").image, { baseImage: image });
-  const kept = await readKept(store.settings, runId);
+  // The run's own claim writes its kept row at the park (keepKept), through its runner's store: the run can read
+  // input_required here before that write lands, so wait for the row, bounded.
+  let kept;
+  for (const end = Date.now() + 15_000; (kept = await readKept(store.settings, runId)) === undefined && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(kept, "the park writes the run's kept row");
   assert.deepEqual([kept.disk, kept.region], [diskId, region]);
   assert.deepEqual(boxes, [[region, key]]);
   const mount = account.computers.get(kept.id).mount;
