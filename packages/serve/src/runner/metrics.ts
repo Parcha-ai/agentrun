@@ -411,16 +411,22 @@ export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<R
 
 /** What `entries` booked for computers' stretches that ended by `through` (ms; a stretch's booking names its end in its
  *  ref, compute-cost.ts computeStretchOf), as bookedCapSpend counts them: the stretches a usage cut whose sampled computer
- *  time runs to `through` holds too, as the runner's ledger admits on (runner-ledger.ts). Null when that is unknown. */
+ *  time runs to `through` holds too, as the runner's ledger admits on (runner-ledger.ts). Each is its own request and its
+ *  charges (turnOf: a session numbers its requests once each); a number two requests share counts none. Null when that is
+ *  unknown. */
 export function endedStretchSpend(entries: readonly EntryLike[], through: number, rateOf?: RateOf): number | null {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   const ended = new Set<string>();
+  const requests = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.kind === RUNNER_RECORDS.request) requests.set(turnOf(entry), (requests.get(turnOf(entry)) ?? 0) + 1);
+  }
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request || Number(entry.conversationId) !== paid) continue;
     const data = entry.data as { tool?: unknown; ref?: unknown; tag?: unknown };
     if (data.tool !== COMPUTE_TOOL || typeof data.ref !== "string" || typeof data.tag !== "string") continue;
     const stretch = computeStretchOf(data.ref, data.tag);
-    if (stretch && stretch.to <= through) ended.add(turnOf(entry));
+    if (stretch && stretch.to <= through && requests.get(turnOf(entry)) === 1) ended.add(turnOf(entry));
   }
   if (!ended.size) return 0;
   const all = bookedCapSpend(entries, rateOf);
