@@ -18,7 +18,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { runUsageOverStore, usageJournalSample } = await import("../dist/run-usage.js");
+const { runUsageOverStore, usageJournalSample, usageLinesOf } = await import("../dist/run-usage.js");
 const { turnBudget } = await import("../dist/turn-budget.js");
 const { billableUsdOf, runCostOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { healEndedCosts } = await import("../dist/cost-heal.js");
@@ -693,6 +693,27 @@ test("rule: a mark of another version, or one a later request makes stale, reads
   const marked = keyMeteredOf(journal(...booked, end(4, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] })));
   assert.equal(runCostOf(journal(...booked), { keyMetered: marked }).usd, 0);
   assert.equal(runCostOf(journal(...booked)).usd, null, "unmarked, unknown");
+});
+
+test("rule: an ended run's marked call proves no ledger charge, and any read that counts unknowns keeps it as one", () => {
+  const mark = { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] };
+  const marked = journal(falRequest(2, 1, { ledgerId: "ledger-1", heldUsd: 0.5 }), unknownTurn(3, 1), end(4, mark));
+  const read = (entries, extra = {}) => {
+    const ledgerCharges = [];
+    const unknowns = new Map();
+    const { lines } = usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true, ledgerCharges, unknowns, boundaries: [{ turnId: "turn-1" }], ...extra });
+    return { line: lines.find((line) => line.on_model_key), ledgerCharges, unknowns: [...unknowns.values()] };
+  };
+  const closed = read(marked);
+  assert.equal(closed.line.key_metered_unknown_calls, 1);
+  assert.equal(closed.line.usd, 0, "the bill reads the marked call at $0");
+  assert.deepEqual(closed.ledgerCharges, [], "no ledger charge is proved for it");
+  assert.deepEqual(closed.unknowns, [["ledger-1"]], "its reservation stays an unknown");
+  const priced = journal(falRequest(2, 1, { ledgerId: "ledger-1", heldUsd: 0.5 }), { id: 3, kind: "runner.turn", conversationId: PAID, data: { turn: 1, usd: 0.25 } }, end(4));
+  const control = read(priced);
+  assert.equal(control.line.usd, 0.25);
+  assert.deepEqual(control.ledgerCharges.map((charge) => [charge.id, charge.providerMicros]), [["ledger-1", 250000]], "control: a priced call proves its charge");
+  assert.deepEqual(control.unknowns, [], "control: no unknown");
 });
 
 test("rule: the switch off marks nothing new, and keeps what an earlier end marked", () => {

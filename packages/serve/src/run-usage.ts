@@ -689,7 +689,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
     if (options.unknowns && (group.meter === "tools" || group.meter === "tokens")) {
       const line = lines.at(-1)!;
-      if (line.billable && (line.usd === null || line.upper_bound)) {
+      // A call its close marked key-metered has no cost of its own: it stays an unknown here, its known $0 no measure.
+      if (line.billable && (line.usd === null || line.upper_bound || (line.key_metered_unknown_calls ?? 0) > 0)) {
         const pending = new Map<string, string>();
         for (const entry of requests) {
           const key = turnOf(entry);
