@@ -3642,3 +3642,34 @@ for (const method of ["command/exec", "thread/shellCommand"]) {
     assert.equal(dispatched, 1);
   });
 }
+
+for (const [route, stale] of [["operator_gateway", false], ["run_gateway", false], ["operator_gateway", true]]) test(`the in-process pane guard holds the page on ${route} after ${stale ? "release" : "the operator ceiling"}`, { timeout: 120_000 }, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { webOf, webPay } = await import("../dist/web-run.js");
+  const gw = await startTypesafeGateway({ cost: 0.01 });
+  t.after(() => gw.close());
+  let tools;
+  const { bindJev, hostedJev } = await import("../dist/jev-operator.js");
+  const hostEnv = bindJev({ AGENTRUN_PAGE_GUARD: "gate", AGENTRUN_JEV_OPERATOR_RUN_USD: stale ? "1" : "0.01" },
+    hostedJev({ AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "test" }));
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const { server, entries } = await paneRun(t, { ownProcesses: true, launched: { plane }, hostEnv,
+    hosted: { paneWeb: env => { tools = env; return { web_search: async () => ({}), web_fetch: async () => ({}) }; } } });
+  await until(async () => (await entries()).some(e => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), "pane tools ready");
+  const page = text => webOf(tools).guardRead({ url: "https://example.test/", text, form: "text" });
+  await page("first");
+  assert.equal(gw.requests.length, 1);
+  if (stale) {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "pane released");
+  }
+  const next = await page("second");
+  assert.equal(gw.requests.length, 1);
+  assert.ok(next.withheld && next.retryable);
+  assert.doesNotMatch(next.withheld, /second/);
+  assert.equal((await server.settings.get("runner-jev." + RUN)).spent, 10000);
+  if (route === "operator_gateway") {
+    assert.equal(hostedJev(tools).ranking, undefined);
+    await assert.rejects(webPay(tools, false)({ by: "jev", usd: 0.01 }, async () => assert.fail("sent")), { code: "operator_jev_unavailable", unsent: true });
+  }
+});

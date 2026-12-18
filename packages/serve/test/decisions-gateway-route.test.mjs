@@ -82,7 +82,7 @@ async function gatewayFor(t, options) {
  *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
  *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
  *  model key is opened only where its model is real. Each run's row once all end. */
-async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple }) {
+async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple, placement }) {
   const workflow = structuredClone(FLOW);
   if (triple) for (const as of ["second", "third"]) workflow.root.steps.push({ ...workflow.root.steps[0], as, label: as });
   if (model !== undefined) workflow.root.steps[0].model = model;
@@ -98,8 +98,10 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   });
   for (const [name, value] of Object.entries(sealed)) await putSealedKey(server, SEAL_KEY, name, value);
   await server.agents.create({ id: "agent-1", name: "Judge" }, { id: "rev-1", kind: "workflow", body: { workflow } });
+  const local = placement === "documents" ? { documents: dir } : placement === "login" ? { harness: "claude-agent" } : {};
+  if (placement === "login") await server.settings.put("claude_login", (await import("../dist/claude-login.js")).settingFor("agentrun", dir));
   for (const run of runs) {
-    const launch = { body: { ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
+    const launch = { body: { ...local, ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
     await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
   }
   const deps = {
@@ -107,6 +109,12 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
     routeOf: async () => assert.fail("a judge-only workflow resolves no model route"),
     computerForClaim: async () => ({ release: async () => {} }),
   };
+  if (placement) {
+    const { staysInRunner } = await import("../dist/runner/run-child-host.js");
+    const launch = { ...local, place: { mode: "runner" } };
+    const place = await staysInRunner(deps, local.harness ?? "pi", launch, "run-1", { kind: "process" });
+    assert.equal(place.stays, placement !== "child");
+  }
   const createLoop = isolated
     ? (await import("../dist/runner/run-child-host.js")).childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => isolated.push(line) })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) });
@@ -641,4 +649,18 @@ test("a workflow with room for exactly one Jev hold does not reserve the same de
   assert.equal(gw.requests.length, 1, rows["run-1"].summary);
   assert.equal(rows["run-1"].state, "ended");
   assert.equal(journal.entries.find(e => e.kind === "runner.request").data.charged_by, "typesafe");
+});
+
+for (const placement of ["documents", "login", "child"]) test(`operator decisions share the run ceiling on ${placement}`, async t => {
+  const gw = await gatewayFor(t, { cost: 0.01 });
+  const env = { ...hosted(gw), PATH: process.env.PATH, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.01" };
+  const { rows, store, journal } = await workflowRuns(t, { gw, env, isolated: [], placement, triple: true, runs: [{ id: "run-1", doc: "sample" }] });
+  assert.equal(gw.requests.length, 1, rows["run-1"].summary);
+  assert.equal(rows["run-1"].state, "failed");
+  assert.match(JSON.stringify(journal), /operator.*ceiling/i);
+  assert.equal((await store.settings.get("runner-jev.run-1")).spent, 10000);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.equal(usage.total.usd, 0.01);
+  assert.equal(usage.lines.filter(line => line.usd > 0).length, 1);
 });
