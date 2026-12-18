@@ -191,8 +191,8 @@ test("SDK failed completed-end commit preserves accepted answer and usage for re
   assert.equal(entries.filter(e => e.kind === "agentrun.end").length, 1); assert.equal(f.routes(), 0);
 });
 
-for (const failure of ["close", "read"]) {
-  test(`an SDK job with no completion stays unpriced when inbox ${failure} exhausts the runner's retries`, async t => {
+for (const [failure, reader] of [["close"], ["read"], ["read", "throwing"], ["read", "absent"]]) {
+  test(`an SDK job with no completion stays unpriced after self-close retries: inbox ${failure}, ${reader ?? "normal"} launch reader`, async t => {
     const f = await fixture(t, "codex-sdk"), { store, id, key } = f;
     const inbox = await store.settings.get(key);
     await store.settings.put(key, { ...inbox, expires_at: Date.now() - 1 });
@@ -206,9 +206,11 @@ for (const failure of ["close", "read"]) {
         return store.settings.replaceIf(name, ...args);
       },
     }) });
+    const launch = reader === "absent" ? undefined : async () => { throw new Error("launch unavailable"); };
+    const runnerStore = reader ? proxy(store, { runs: proxy(store.runs, { launch }) }) : store;
     let attempts = 0;
     const runner = startRunner({
-      store, name: "sdk", pollMs: 20, interruptBackoffMs: 1,
+      store: runnerStore, name: "sdk", pollMs: 20, interruptBackoffMs: 1,
       createLoop(deps) {
         attempts++;
         return f.loop(observed, deps.journal, deps.signal);

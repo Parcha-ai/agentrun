@@ -1496,7 +1496,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A failed inbox read can prevent even the start marker from landing before the retries run out.
       if (!cutModels && !entries.length && claim.selfCloses) {
         const launch = readLaunchBody((await store.runs.launch?.(claim.runId))?.body);
-        if (launch?.sdk || launch?.cli_learning) return costUnread;
+        if (!launch || launch.sdk || launch.cli_learning) return costUnread;
       }
       return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) }));
     } catch {
