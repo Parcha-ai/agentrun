@@ -8,8 +8,9 @@
 //   store's row of the name go.
 // - the janitor (sweepPaneFolders, jobs/pane-folder-janitor.ts): a folder whose pane has ended, or that has none, and that
 //   neither its pane nor anything else changed for the days the operator keeps them (AGENTRUN_PANE_FOLDER_DAYS); a
-//   sync.json left beside no folder the same way.
-// Each removes the name's folder with its exec spill folder and its sync.json beside it (removeFolder), and takes the name
+//   sync.json left beside no folder, and a tombstone no remover holds, the same way.
+// Each removes the name's folder with its exec spill folder and its sync.json beside it (removeFolder: each renamed to the
+// remover's own tombstone, its hold checked again, and only the tombstone removed), and takes the name
 // only while its row is the run whose end and release it checked. A link where the folders are (Mode 1's wt or wt/<agent>)
 // is never followed: both refuse it (localPaneFolders).
 // Both take the name in the store first (Runs.forgetPane, under the agent's pane lock, only once its run has ended): a
@@ -19,14 +20,14 @@
 // time holds a name (removerOf): another that finds it held refuses (DELETE, retryable) or passes it by (the janitor),
 // so no remover lets the mark go while another still removes.
 import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { lstat, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ApiError } from "./errors.js";
 import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn, RESERVED_PANE_NAMES } from "./pane-names.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { KeptPane, Store } from "./store/index.js";
 import { spillFolderOf, syncMetaOf } from "./workspace/archil.js";
-import { localWorkspace } from "./workspace/local.js";
+import { localFolderOf, localWorkspace } from "./workspace/local.js";
 import { DISK_DIR, paneFoldersKey } from "./workspace/paths.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/workspace.js";
 
@@ -76,28 +77,110 @@ async function listed(folders: Workspace): Promise<Entry[]> {
   });
 }
 
+/** What a remover renames a path of wt/<agent> to before it removes it: `<path>.removing-<its token>`, in the same
+ *  folder, a name no pane, spill folder or sync.json has (ownerOf owns none). A token starts with the time its hold was
+ *  taken (removerOf), so the janitor tells an old one. */
+const TOMBSTONE = ".removing-";
+const TOMBSTONE_OF = /^(.+)\.removing-((\d+)-[0-9a-f-]{36})$/;
+
+/** `from` of wt/<agent> renamed `to` in that folder, in one step, never over something at `to`: false when nothing is at
+ *  `from`. This machine's folder by rename(2); a disk's by `mv` in its exec (its file API has no rename), so a region
+ *  whose disk runs no exec removes no pane folder (424). */
+async function renameIn(folders: Workspace, from: string, to: string): Promise<boolean> {
+  const local = localFolderOf(folders);
+  if (local !== undefined) {
+    const there = async (path: string) => lstat(join(local, path)).then(() => true, (error: unknown) => ((error as NodeJS.ErrnoException)?.code === "ENOENT" ? false : Promise.reject(error)));
+    if (!(await there(from))) return false;
+    if (await there(to)) throw new Error(`${to} is there already`);
+    await rename(join(local, from), join(local, to));
+    return true;
+  }
+  const done = await folders.exec(["sh", "-c", 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 4; fi; if [ -e "$2" ] || [ -L "$2" ]; then exit 3; fi; exec mv -T -- "$1" "$2"', "sh", from, to], { env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, timeoutMs: 60_000 });
+  if (done.code === 4) return false;
+  if (done.code !== 0) throw new Error(`${from} could not be renamed (${done.code === 3 ? `${to} is there already` : `exit ${done.code}: ${done.stderr.slice(0, 200)}`})`);
+  return true;
+}
+
 /** Pane `name`'s spill folder and its sync.json, then its folder, removed: whole trees, no link in them followed; one not
- *  there is gone. Its own two beside it, never another name's: a pane started again in the name finds no link an earlier
- *  synced claim recorded, which would take a regular file of the new checkout for that link. The folder last, so a
- *  removal cut short leaves the folder a DELETE asked again still finds. */
-async function removeFolder(folders: Workspace, name: string, remover: Remover): Promise<void> {
+ *  there is gone. Its own two beside it, never another name's (sharersOf): a pane started again in the name finds no link
+ *  an earlier synced claim recorded, which would take a regular file of the new checkout for that link. The folder last,
+ *  so a removal cut short leaves the folder a DELETE asked again still finds.
+ *  Each is first renamed to this remover's tombstone (TOMBSTONE), its hold checked again, and only then is the tombstone
+ *  removed: never the path itself, so a remover that stalls past its hold, and finds it taken over (a later pane of the
+ *  name may have its folder at the path by then), removes nothing a later pane has. It renames the tombstone back where
+ *  the path is free again, else leaves it to the janitor, and stops. */
+async function removeFolder(folders: Workspace, name: string, remover: Remover, others: readonly string[] = []): Promise<void> {
   const { spill, meta } = besideOf(name);
   for (const path of [spill, meta, name]) {
+    if (others.includes(path)) continue;
     await remover.check();
-    await folders.remove(path, { recursive: true, force: true });
+    const tomb = `${path}${TOMBSTONE}${remover.token}`;
+    if (!(await renameIn(folders, path, tomb))) continue;
+    try {
+      await remover.check();
+    } catch (lost) {
+      await renameIn(folders, tomb, path).catch(() => false);
+      throw lost;
+    }
+    await folders.remove(tomb, { recursive: true, force: true });
   }
 }
 
+/** The other names among `stored` (the agent's kept panes and removal marks) whose folder, or what is beside it, is a path
+ *  of pane `name`'s (its folder and what is beside it, besideOf), or the reverse: only names an earlier build made among
+ *  RESERVED_PANE_NAMES (`work` spills into `exec-out`'s folder). Its removal holds them too, is refused while one has not
+ *  ended or its sandbox is not let go, and never removes their folders. */
+function sharersOf(name: string, stored: Iterable<string>): string[] {
+  const pathsOf = (one: string): string[] => [one, ...Object.values(besideOf(one))];
+  const own = new Set(pathsOf(name));
+  return [...new Set(stored)].filter((other) => other !== name && pathsOf(other).some((path) => own.has(path))).sort();
+}
+
+/** The first of `sharers` whose pane has not ended, or whose sandbox is not let go yet (stillHeld). */
+async function blockingSharer(store: PaneFolderDeps["store"], kept: readonly KeptPane[], sharers: readonly string[]): Promise<KeptPane | undefined> {
+  for (const pane of kept.filter((one) => sharers.includes(one.name))) {
+    if (!isFinalRunState(pane.state) || (await stillHeld(store, pane.runId))) return pane;
+  }
+  return undefined;
+}
+
+/** Each of `names` held for this remover (removerOf), in order, or none: `busy` with the run the holder named when another
+ *  holds one (each taken already let go). */
+async function removersOf(settings: PaneFolderDeps["store"]["settings"], agentId: string, names: readonly string[], runId: string | undefined): Promise<Remover | { readonly busy: true; readonly runId?: string }> {
+  const held: Remover[] = [];
+  for (const name of names) {
+    const one = await removerOf(settings, agentId, name, runId);
+    if ("busy" in one) {
+      for (const taken of held) await taken.release();
+      return one;
+    }
+    held.push(one);
+  }
+  return {
+    token: held[0]!.token,
+    check: async () => { for (const one of held) await one.check(); },
+    release: async () => { for (const one of held) await one.release(); },
+  };
+}
+
 /** How often a remover renews its hold of a name (removerOf) while it removes, and how long a hold not renewed stands
- *  before another remover takes it over: only one whose process went down mid-removal stops renewing. */
+ *  before another remover takes it over: only one whose process went down mid-removal, or that stalled, stops renewing.
+ *  A hold's time is its server's clock (the settings store keeps values, and has no clock of its own to stamp them), so a
+ *  takeover waits PANE_REMOVER_SKEW_MS more for servers whose clocks differ. A takeover too early costs no work either:
+ *  the remover it was taken from removes only its own tombstones (removeFolder). */
 export const PANE_REMOVER_RENEW_MS = 60_000;
 export const PANE_REMOVER_STALE_MS = 5 * 60_000;
+export const PANE_REMOVER_SKEW_MS = 60_000;
 
-type RemoverHold = { readonly token: string; readonly at: number };
+const removerKey = (name: string, agentId: string): string => `pane.remover.${name}.${agentId}`;
+
+type RemoverHold = { readonly token: string; readonly at: number; readonly runId?: string };
 const isRemoverHold = (value: unknown): value is RemoverHold => typeof value === "object" && value !== null && typeof (value as RemoverHold).token === "string" && typeof (value as RemoverHold).at === "number";
 
-/** One remover's hold of a name: `check` throws once it is no longer this remover's; `release` lets its own row go. */
+/** One remover's hold of a name: `check` throws once it is no longer this remover's (or a renewal of it failed);
+ *  `release` lets its own row go; `token` names its tombstones. */
 interface Remover {
+  readonly token: string;
   check(): Promise<void>;
   release(): Promise<void>;
 }
@@ -107,25 +190,25 @@ interface Remover {
  *  name's mark go under it, so the name is let go only once its one remover has finished. A hold not renewed for
  *  PANE_REMOVER_STALE_MS (its remover's process gone) is taken over, so a removal cut short is finished; the remover it
  *  was taken from checks before each step (`check`) and stops. */
-async function removerOf(settings: PaneFolderDeps["store"]["settings"], agentId: string, name: string): Promise<Remover | undefined> {
-  const key = `pane.remover.${name}.${agentId}`;
-  let mine: RemoverHold = { token: randomUUID(), at: Date.now() };
+async function removerOf(settings: PaneFolderDeps["store"]["settings"], agentId: string, name: string, runId: string | undefined): Promise<Remover | { readonly busy: true; readonly runId?: string }> {
+  const key = removerKey(name, agentId);
+  let mine: RemoverHold = { token: `${Date.now()}-${randomUUID()}`, at: Date.now(), ...(runId !== undefined ? { runId } : {}) };
   const saved = await settings.putIfAbsent(key, mine);
-  const held = (isRemoverHold(saved) && saved.token === mine.token) || (isRemoverHold(saved) && Date.now() - saved.at > PANE_REMOVER_STALE_MS && (await settings.replaceIf(key, saved, mine)));
-  if (!held) return undefined;
+  const held = (isRemoverHold(saved) && saved.token === mine.token) || (isRemoverHold(saved) && Date.now() - saved.at > PANE_REMOVER_STALE_MS + PANE_REMOVER_SKEW_MS && (await settings.replaceIf(key, saved, mine)));
+  if (!held) return { busy: true, ...(isRemoverHold(saved) && saved.runId !== undefined ? { runId: saved.runId } : {}) };
   let lost = false;
   let renewing: Promise<void> = Promise.resolve();
   const timer = setInterval(() => {
     renewing = renewing.then(async () => {
-      const next = { token: mine.token, at: Date.now() };
-      // A store that fails the write answers nothing: the hold stands as it was, renewed at the next turn.
-      const renewed = await settings.replaceIf(key, mine, next).catch(() => undefined);
-      if (renewed === true) mine = next;
-      else if (renewed === false) lost = true;
+      const next = { ...mine, at: Date.now() };
+      // A renewal that fails, or that the store does not answer, is a hold this remover can't show it has: it stops.
+      if (await settings.replaceIf(key, mine, next).catch(() => false)) mine = next;
+      else lost = true;
     });
   }, PANE_REMOVER_RENEW_MS);
   timer.unref();
   return {
+    token: mine.token,
     check: async () => {
       await renewing;
       const now = await settings.get(key);
@@ -201,16 +284,22 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   const there = folders === undefined ? false : (await folders.stat(name).catch(failed("could not be read"))) !== undefined;
   const removing = (await deps.store.runs.removingPanes(agentId)).includes(name);
   if (kept === undefined && !there && !removing) throw unknown();
-  // One remover of the name at a time: another delete, or the janitor, removing it now is waited out, never joined.
-  const remover = await removerOf(deps.store.settings, agentId, name);
-  if (remover === undefined) throw new ApiError("pane_not_deletable", `The pane ${name}'s folder is being removed by another delete or the server's clean-up: ask again once that has finished.`, { retryable: true, details: { reason: "stopping" } });
+  // A name an earlier build made whose folder another's spills into (sharersOf): refused while that one works there.
+  const all = await deps.store.runs.keptPanes(agentId);
+  const sharers = sharersOf(name, [...all.map((one) => one.name), ...(await deps.store.runs.removingPanes(agentId))]);
+  const blocking = await blockingSharer(deps.store, all, sharers);
+  if (blocking) throw new ApiError("pane_not_deletable", `The pane ${name} shares a folder with the pane ${blocking.name} (run ${blocking.runId}), which has not ended or whose sandbox is not let go yet: delete ${name} once it has.`, { retryable: true, details: { reason: "live", run_id: blocking.runId } });
+  // One remover of the name (and of those it shares a folder with) at a time: another delete, or the janitor, removing
+  // it now is waited out, never joined.
+  const remover = await removersOf(deps.store.settings, agentId, [name, ...sharers], kept?.runId);
+  if ("busy" in remover) throw new ApiError("pane_not_deletable", `The pane ${name}'s folder is being removed by another delete or the server's clean-up: ask again once that has finished.`, { retryable: true, details: { reason: "stopping", ...(remover.runId !== undefined ? { run_id: remover.runId } : {}) } });
   try {
     // Taken only while the name's row is still the run whose end and release were checked above (none, or a removal's
     // mark, as read): a pane of the name started since, ended or not, keeps its folder.
     if ((await deps.store.runs.forgetPane(agentId, name, kept?.runId ?? (removing ? "" : null))) === "live") {
       throw nameMoved(name, (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name), kept);
     }
-    if (folders !== undefined) await removeFolder(folders, name, remover).catch(failed("was not removed"));
+    if (folders !== undefined) await removeFolder(folders, name, remover, sharers).catch(failed("was not removed"));
     await remover.check().catch(failed("was not removed"));
     await deps.store.runs.releasePane(agentId, name);
   } finally {
@@ -268,13 +357,15 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
         const last = Math.max(listedAt, pane?.endedAt ?? 0, ...(await Promise.all([".git/index", ".git/logs/HEAD"].map((file) => folders!.stat(`${name}/${file}`).then((stat) => stat?.mtimeMs ?? 0, () => 0)))));
         if (last === 0 || now - last < deps.keepMs) continue;
       }
-      // One remover of the name at a time: one a DELETE holds is left to it.
-      const remover = await removerOf(deps.store.settings, id, name);
-      if (remover === undefined) continue;
+      // A name sharing a folder with another (sharersOf) waits while that one works there; one remover of them at a time.
+      const sharers = sharersOf(name, [...kept.keys(), ...removing]);
+      if (await blockingSharer(deps.store, [...kept.values()], sharers)) continue;
+      const remover = await removersOf(deps.store.settings, id, [name, ...sharers], pane?.runId);
+      if ("busy" in remover) continue;
       try {
         // Taken only while the name's row is still what this read (a pane started and ended since keeps its folder).
         if ((await deps.store.runs.forgetPane(id, name, pane?.runId ?? (removing.has(name) ? "" : null))) === "live") continue;
-        await removeFolder(folders, name, remover);
+        await removeFolder(folders, name, remover, sharers);
         await remover.check();
         await deps.store.runs.releasePane(id, name);
         removed.push(`${id}/${name}`);
@@ -282,6 +373,21 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
         deps.log?.(`the pane folder ${name} of agent ${id} could not be removed: ${(error as Error)?.message ?? error}`);
       } finally {
         await remover.release();
+      }
+    }
+    // A tombstone (removeFolder) a remover left, as old as a folder kept idle, whose token holds no name any more: one
+    // that lost its hold with the path taken again, or whose process went down while it removed it.
+    for (const entry of entries) {
+      const found = TOMBSTONE_OF.exec(entry.name);
+      if (found === null || now - Number(found[3]) < deps.keepMs) continue;
+      const owner = ownerOf({ ...entry, name: found[1]! });
+      const holds = await Promise.all([...new Set([...(owner === undefined ? [] : [owner]), ...RESERVED_PANE_NAMES])].map((one) => deps.store.settings.get(removerKey(one, id))));
+      if (holds.some((one) => isRemoverHold(one) && one.token === found[2])) continue;
+      try {
+        await folders.remove(entry.name, { recursive: true, force: true });
+        removed.push(`${id}/${entry.name}`);
+      } catch (error) {
+        deps.log?.(`the tombstone ${entry.name} of agent ${id} could not be removed: ${(error as Error)?.message ?? error}`);
       }
     }
   }

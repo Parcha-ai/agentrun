@@ -285,6 +285,19 @@ test("a .git already in the workspace (a folder, a file, a link) means nothing i
   assert.match(made.note, /no HEAD/);
 });
 
+test("the thread's words name the checkout it works in: a pane with a folder of its own name is told no other pane's uncommitted work is there; a pane in the agent's shared workspace keeps the words it had", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const { folder, workspace } = await agentWorkspace(dir);
+  git(folder, "init", "-q");
+  const shared = await cloneAgentRepo({ workspace, repo: "acme/app", web: "http://127.0.0.1:9" });
+  assert.match(shared.note, /^This workspace is the agent's own: every pane of the agent works in it/);
+  const own = await cloneAgentRepo({ workspace, repo: "acme/app", web: "http://127.0.0.1:9", ownCheckout: true });
+  assert.match(own.note, /^This workspace is this pane's own checkout/);
+  assert.match(own.note, /another pane's uncommitted work is not here/);
+  assert.doesNotMatch(own.note, /every pane of the agent works in it/);
+  assert.match(own.note, /cloned nothing/);
+});
+
 test("a clone that fails (the App not installed, GitHub refusing) leaves no .git, tells the thread why, and is tried again at the next pane; no repository named, nothing is cloned", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = await privateRepo(t, dir);

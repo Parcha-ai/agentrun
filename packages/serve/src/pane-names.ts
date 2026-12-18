@@ -59,15 +59,18 @@ export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = paneFo
  *  would share them with the other. A pane an earlier build made in one keeps working, and is deleted as any other. */
 export const RESERVED_PANE_NAMES: readonly string[] = ["work", "exec-out"];
 
-/** A run create body's `pane_name`, each issue: only beside `pane`, a name PANE_NAME takes, and none of
- *  RESERVED_PANE_NAMES. */
+/** The refusal of a start that would make a pane named one of RESERVED_PANE_NAMES. */
+export const reservedPaneName = (name: string): InputIssue => ({ field: "pane_name", reason: "not_allowed", message: `pane_name ${JSON.stringify(name)} is reserved for a new pane: the server names its own folders ${RESERVED_PANE_NAMES.join(" and ")}`, fix: "Choose another name." });
+
+/** A run create body's `pane_name`, each issue: only beside `pane`, and a name PANE_NAME takes. One of
+ *  RESERVED_PANE_NAMES is refused only where it would make a pane (runs-over-store.ts startRun): a start that joins its
+ *  live pane takes it. */
 export function paneNameIssues(body: Record<string, unknown>): InputIssue[] {
   if (body.pane_name === undefined) return [];
   if (body.pane === undefined) return [{ field: "pane_name", reason: "not_an_option", message: "pane_name names a pane: it is sent with pane", fix: "Send pane, or remove pane_name." }];
   if (typeof body.pane_name !== "string" || !PANE_NAME.test(body.pane_name)) {
     return [{ field: "pane_name", reason: "wrong_type", message: "pane_name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit", expected: PANE_NAME.source }];
   }
-  if (RESERVED_PANE_NAMES.includes(body.pane_name)) return [{ field: "pane_name", reason: "not_allowed", message: `pane_name ${JSON.stringify(body.pane_name)} is reserved: the server names its own folders ${RESERVED_PANE_NAMES.join(" and ")}`, fix: "Choose another name." }];
   return [];
 }
 

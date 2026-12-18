@@ -609,6 +609,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const borrowFrom = cloning ? await mirrored : undefined;
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
+              ...(launch.paneFolders ? { ownCheckout: true } : {}),
               ...(borrowFrom !== undefined ? { mirror: borrowFrom } : {}),
               signal: held.signal,
               ...(mode === 2 && noExec
