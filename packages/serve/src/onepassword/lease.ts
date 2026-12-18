@@ -22,7 +22,7 @@ import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type Va
 export const LEASE_TTL_MS = 5 * 60_000;
 
 /** One reference's answer to a claim: its value, or why it has none, in words that never hold a value. */
-export type Granted = { value: string } | { refused: string };
+export type Granted = { value: string } | { refused: string; replaced?: true };
 
 export interface LeaseDeps {
   /** The store's sealed keys (the saved token's row) and the seal key it opens under. */
@@ -37,7 +37,7 @@ export interface LeaseDeps {
 }
 
 /** The connection a lease read with: its token and which version of it (the sealed row's digest, or the environment's). */
-type Connection = { token: string; version: string; reader: VaultReader };
+type Connection = { token: string; version: string; reader: VaultReader; replacedGeneration: number | undefined };
 const sealedVersion = (row: Uint8Array) => createHash("sha256").update(row).digest("hex");
 
 /** Why no value is granted while no token is set. */
@@ -65,6 +65,11 @@ export class VaultLease {
    *  again closes a lookup for sharing but leaves its values valid. */
   get connectionGeneration(): number {
     return this.changes;
+  }
+
+  /** A pane can retry a lookup across one rotation. A reconnect starts fresh after a disconnect. */
+  directlyReplaces(generation: number): boolean {
+    return this.connection?.replacedGeneration === generation;
   }
 
   /** A queued command must still belong to this connection. Compare the sealed revision under the bridge's
@@ -139,6 +144,7 @@ export class VaultLease {
       const one = this.held.get(ref);
       return !one || this.now() - one.at >= this.ttl;
     };
+    let replaced = false;
     if (known.some(stale)) {
       // One read at a time: an ask that comes while one runs waits for it, then reads what is still stale.
       while (this.reading) await this.reading.catch(() => undefined);
@@ -150,6 +156,9 @@ export class VaultLease {
         this.reading = this.read(current, wanted);
         try {
           await this.reading;
+          // Another command can install a new account during this read. Distinguish its discarded answer
+          // from a real refusal by the account that is still connected.
+          replaced = this.connection !== undefined && this.connection !== current;
         } finally {
           this.reading = undefined;
         }
@@ -157,7 +166,9 @@ export class VaultLease {
     }
     for (const ref of known) {
       const one = this.held.get(ref);
-      out.set(ref, one && !stale(ref) ? { value: one.value } : { refused: this.refusals.get(ref) ?? this.failed ?? "1Password did not answer for it" });
+      if (one && !stale(ref)) out.set(ref, { value: one.value });
+      else if (replaced) out.set(ref, { refused: "the 1Password connection changed during the read", replaced: true });
+      else out.set(ref, { refused: this.refusals.get(ref) ?? this.failed ?? "1Password did not answer for it" });
     }
     return out;
   }
@@ -219,6 +230,8 @@ export class VaultLease {
         }
       }
     } catch (error) {
+      // A failed read from the previous connection cannot purge its replacement.
+      if (this.dropped || this.connection !== connection) return;
       const failure = failureOf(error);
       if (failure.kind === "rate_limited") {
         for (const ref of refs) this.refusals.set(ref.ref, `1Password's rate limit (${failure.message})`);
@@ -270,11 +283,12 @@ export class VaultLease {
     }
     if (this.connection && this.connection.version === version && this.connection.token === token) return this.connection;
     // A token saved since (or the first read): nothing read with another token stays.
+    const replacedGeneration = this.connection && this.changes;
     if (this.connection) this.discardConnection();
     const maker = this.deps.maker ?? (await makerFor(this.deps.env));
     // A sealed row or the reader's factory may have answered after the claim ended.
     if (this.dropped) return undefined;
-    this.connection = { token, version, reader: vaultReader(token, maker) };
+    this.connection = { token, version, reader: vaultReader(token, maker), replacedGeneration };
     return this.connection;
   }
 

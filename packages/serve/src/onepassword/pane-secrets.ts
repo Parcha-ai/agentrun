@@ -167,12 +167,18 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const audit = [...got.audit];
       // A lookup can finish after its deadline before the timer's callback gets a turn.
       const stopped = () => signal?.aborted || (deadline !== undefined && performance.now() >= deadline);
+      // A discarded read has no named values to pair with a token. It shares the one retry allowed
+      // when rotation is first observed by the token lookup below.
+      const canRetry = () => !retry && lease.directlyReplaces(generation);
+      if (got.replaced && !stopped() && canRetry()) {
+        return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
+      }
       if (tokenInBox && !Object.keys(got.refused).length && !stopped()) {
         let token = await connection(lease);
         // Rotation purges the lease, but the named values above may still belong to the previous account.
         // Recheck the owner's grants and both reads once, within the original command's deadline.
         if (names.length && "value" in token && generation !== lease.connectionGeneration && !stopped()) {
-          if (!retry) return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
+          if (canRetry()) return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
           token = { refused: "the 1Password connection changed again while reading the named keys" };
         }
         const slot = { name: TOKEN_ENV, to: PANE_TO, source: "1password" as const };

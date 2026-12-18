@@ -462,6 +462,60 @@ for (const change of ["rotation", "second rotation", "lease swap", "disconnect",
   });
 }
 
+for (const change of ["rotation", "named key alone", "old read fails", "unchanged refusal", "disconnect", "disconnect and reconnect", "abort", "second rotation", "two rotations during one read"]) {
+  test(`a concurrent command changes the connection during a named lookup: ${change}`, { timeout: 10_000 }, async (t) => {
+    const stop = new AbortController();
+    const withToken = change !== "named key alone";
+    const tokenInBox = withToken ? new AbortController().signal : undefined;
+    const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], { lease: () => lease, tokenInBox });
+    const next = onePasswordFixture(await scratch(t));
+    if (change === "unchanged refusal") fx.edit((fixture, token) => { fixture.tokens[token].vaults = []; });
+    const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+    const reads = [];
+    // A second, token-only command samples the replacement while the first command awaits the SDK.
+    const replace = async (token) => {
+      env.OP_SERVICE_ACCOUNT_TOKEN = token;
+      await lease.paneToken();
+    };
+    const maker = async (token) => {
+      const account = token === fx.token ? fx : next;
+      const client = await fakeMaker(account.path)(token);
+      return { ...client, secrets: { async resolveAll(refs) {
+        reads.push(account === fx ? "first" : "replacement");
+        const answer = await client.secrets.resolveAll(refs);
+        if (reads.length === 1 && change !== "unchanged refusal") {
+          if (change === "disconnect and reconnect") await replace(undefined);
+          await replace(change === "disconnect" ? undefined : next.token);
+          if (change === "abort") stop.abort();
+          if (change === "old read fails") throw new Error("old connection unavailable");
+          if (change === "two rotations during one read") await replace(fx.token);
+        } else if (reads.length === 2 && change === "second rotation") {
+          await replace(fx.token);
+        }
+        return answer;
+      } } };
+    };
+    const lease = new VaultLease({ env, store: { sealedKeys: { get: async () => undefined } }, maker });
+    const got = await secrets.grant(["GH_TOKEN"], stop.signal);
+    const succeeds = change === "rotation" || change === "old read fails" || !withToken;
+    if (succeeds) {
+      assert.ok("env" in got);
+      assert.equal(got.env.GH_TOKEN, next.values.github);
+      assert.equal(got.env.OP_SERVICE_ACCOUNT_TOKEN, withToken ? next.token : undefined);
+      assert.ok((await got.recheck())());
+      assert.deepEqual(audit, []);
+      got.audit(got.env);
+      const granted = withToken ? ["GH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"] : ["GH_TOKEN"];
+      assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), granted.map((name) => [name, "granted"]));
+    } else {
+      assert.ok("refused" in got);
+      assert.ok(audit.some((line) => line.name === "GH_TOKEN"));
+      assert.ok(audit.every((line) => line.outcome === "refused"));
+    }
+    assert.deepEqual(reads, succeeds || change === "second rotation" ? ["first", "replacement"] : ["first"]);
+  });
+}
+
 test("a connection withdrawn while named keys resolve leaves no grant on the timeline for an unsent command", async (t) => {
   const env = {};
   const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], {

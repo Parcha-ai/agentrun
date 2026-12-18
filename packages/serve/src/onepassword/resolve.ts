@@ -28,6 +28,8 @@ export type SecretAudit = { name: string; to: string; source: "1password" } & ({
 export interface Resolved {
   /** Every slot that has a value: literals as given, references as resolved. */
   readonly values: Record<string, string>;
+  /** A concurrent connection replacement discarded an in-flight read. */
+  readonly replaced?: true;
   /** Each slot whose reference has no value, and why (no value, never the reference). */
   readonly refused: Record<string, string>;
   readonly audit: readonly SecretAudit[];
@@ -52,6 +54,7 @@ export async function resolveSlots(slots: Readonly<Record<string, string>>, { le
   if (!refs.length) return { values, refused, audit };
   const got: Map<string, Granted> = lease ? await lease.grant(refs.map(([, held]) => held.ref)) : new Map(refs.map(([, held]) => [held.ref, { refused: "no 1Password lease for this run" }]));
   const granted: string[] = [];
+  let replaced = false;
   for (const [name, { prefix, ref }] of refs) {
     const answer = got.get(ref) ?? { refused: "1Password did not answer for it" };
     if ("value" in answer) {
@@ -59,11 +62,12 @@ export async function resolveSlots(slots: Readonly<Record<string, string>>, { le
       granted.push(answer.value);
       audit.push({ name, to, source: "1password", outcome: "granted" });
     } else {
+      if (answer.replaced) replaced = true;
       refused[name] = answer.refused;
       audit.push({ name, to, source: "1password", outcome: "refused", reason: answer.refused });
     }
   }
   // Carried before anyone holds them: what the run writes with them is cut from its first byte.
   if (granted.length) carry(granted);
-  return { values, refused, audit };
+  return { values, refused, audit, ...(replaced ? { replaced: true } : {}) };
 }
