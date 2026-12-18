@@ -3,6 +3,7 @@ import { once } from "node:events";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -218,7 +219,7 @@ test("a separate CLI runner rechecks queued subscriptions before any model work"
   }
   assert.equal((await owner("PATCH", cancel, { enabled: false })).status, 200);
   assert.equal((await host.revoke(board)).status, 204);
-  const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+  const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const runner = spawn(process.execPath, [cli, "runner", "--data", server.data, "--faux", FAUX], {
     env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url }, stdio: ["ignore", "pipe", "pipe"],
   });
