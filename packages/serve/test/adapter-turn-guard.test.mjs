@@ -40,7 +40,7 @@ test("a guarded run that learns counts the keyed replays its end started at each
     });
   };
   // Its revision's learning, its turn's guard, no cap: the replay's hold leaves the reopened step a cent, too little for it.
-  const learns = { features: { live_usage_v1: true, turn_budget_v1: true }, learning: { seed: null, section: "" } };
+  const learns = { features: { live_usage_v1: true, turn_budget_v1: true }, turnRates: { "*": 1 }, learning: { seed: null, section: "" } };
   const guarded = await run(learns);
   assert.equal(guarded.sent.length, 0, "the step the replay's hold leaves no room for is never sent");
   assert.notEqual(guarded.row.state, "ended", guarded.row.summary);

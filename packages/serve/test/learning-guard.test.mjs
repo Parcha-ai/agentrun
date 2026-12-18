@@ -216,6 +216,76 @@ test("a protected turn's journal past its cut's proof counts at the turn's rates
   assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { "*": 2 }, limits: { rates: { "cap-model": 1 } } }, undefined, claimReads(store)), (1000 - 400 - 200) / 2);
 });
 
+/** A run whose end started one keyed replay, ended at `costUsd`; no audit shadow. */
+const replayStore = (costUsd) => ({
+  settings: { get: async (key) => (key === "learning_work:run-1" ? { children: [{ run: "replay-1", kind: "replay", at: 1, keyed: true }] } : undefined) },
+  runs: { get: async (id) => (id === "replay-1" ? { id, state: "ended", costUsd } : undefined), launch: async () => ({ body: {} }) },
+});
+
+test("a protected run's learning work counts at its turn's highest rate at each later admission, on rated sessions and on separate key pricing, rounded up to the micro", async () => {
+  const { spentBesideOf } = await import("../dist/runner/learning-end.js");
+  const { turnRate } = await import("../dist/turn-rates.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const learns = { learning: { seed: null, section: "" } };
+  const card = { "*": 3, expensive: 7 };
+  // A $1 replay that may have spent on `expensive`: $7 of the guard. A gate reads it at the "*" rate, 3: it is handed as
+  // 7/3 rounded up to the micro, never a hair below $7 once rated.
+  const beside = spentBesideOf({ ...learns, ...guarded, turnRates: card }, replayStore(1), "run-1");
+  // $0.03 and $0.57 are spends whose 7/3 in floats, read back at 3, lands a hair under 7x; at $0.033 even the micro it
+  // rounds up to does (0.077 x 3 is 0.23099...), so it is handed a micro more.
+  for (const child of [1, 0.03, 0.57, 0.033]) {
+    const handed = await spentBesideOf({ ...learns, ...guarded, turnRates: card }, replayStore(child), "run-1")();
+    assert.ok(handed * 3 >= child * 7, `${child}: ${handed} x 3 >= ${child} x 7`);
+    assert.ok(handed * 3 < child * 7 + 3e-6 + 1e-9, `${child}: ${handed} x 3 within a micro of ${child} x 7`);
+  }
+  const model = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "provider" };
+  const step = (name, holdUsd) => ({ id: name, name, tool: name, holdUsd, basis: "quoted" });
+  /** A step at the "*" rate (3) on a fresh turn's $1,000 guard, the replay beside it, on `paths`' reading. */
+  const admit = async (paths, holdUsd) => {
+    const sessions = Object.assign(memorySessionStore(), { beside });
+    const turn = { guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+    const cap = runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => turn, rateOf: turnRate(card, "run-1"), ...paths });
+    return (await cap.tools(await sessions.open(TOOL_SESSION))).admit(step(`s-${holdUsd}`, holdUsd));
+  };
+  // $1,000 less the replay's $7 (and the micro it is rounded up by) leaves just under $993: $330.99 of a step at 3x fits,
+  // $331.01 is refused. Read at "*" alone ($3 beside), $331.01 would fit.
+  for (const [name, paths] of [["rated sessions", {}], ["separate key pricing", { modelKeyUsd: () => 1e9, keyRateOf: () => 1 }]]) {
+    await assert.rejects(admit(paths, 331.01), CapRefused, name);
+    await admit(paths, 330.99);
+  }
+});
+
+test("learning work's spend beside a protected run: a card with no \"*\" hands it as is (its unnamed rate is its highest); unreadable rates leave it unknown, never nothing; a capped run with no turn budget reads it as on main", async () => {
+  const { spentBesideOf } = await import("../dist/runner/learning-end.js");
+  const learns = { learning: { seed: null, section: "" } };
+  assert.equal(await spentBesideOf({ ...learns, ...guarded, turnRates: { cheap: 2, expensive: 7 } }, replayStore(1), "run-1")(), 1);
+  assert.equal(await spentBesideOf({ ...learns, ...guarded, turnRates: { "*": 7 } }, replayStore(1.5), "run-1")(), 1.5);
+  for (const turnRates of [undefined, {}, { "*": 0 }]) assert.equal(await spentBesideOf({ ...learns, ...guarded, turnRates }, replayStore(1), "run-1")(), null, JSON.stringify(turnRates));
+  // Unknown child spend stays unknown.
+  assert.equal(await spentBesideOf({ ...learns, ...guarded, turnRates: { "*": 3, expensive: 7 } }, { ...replayStore(1), settings: { get: async () => { throw new Error("unread"); } } }, "run-1")().catch(() => "threw"), "threw");
+  assert.equal(await spentBesideOf({ ...learns, maxCostUsd: 5 }, replayStore(1.25), "run-1")(), 1.25);
+});
+
+test("learning work's spend too large to carry micros at the highest rate is unknown, at once: never a figure a hair short, never a loop that does not end", { timeout: 5000 }, async () => {
+  const { spentBesideOf, atHighestRate } = await import("../dist/runner/learning-end.js");
+  const learns = { learning: { seed: null, section: "" } };
+  // Handed about 1e11, which a micro no longer moves; and one a micro can't move whose figure reads back a hair short.
+  assert.equal(atHighestRate(1e5, { "*": 1, big: 1e6 }), null);
+  assert.equal(atHighestRate(10000000019.18, { "*": 3, expensive: 7 }), null);
+  assert.equal(await spentBesideOf({ ...learns, ...guarded, turnRates: { "*": 1, big: 1e6 } }, replayStore(1e5), "run-1")(), null);
+  // Just under the edge, a figure still: what the highest rate makes of it, rounded up to the micro.
+  assert.equal(atHighestRate(1e3, { "*": 1, big: 1e6 }), 1e9);
+});
+
+test("a protected run's learning room that its child's cap can't hold in whole micros is none, under the guard or a cap: a turn rate of 1e-304 never writes a cap that overflows into none", async () => {
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { "*": 1e-304 } }, undefined, claimReads(store)), 0);
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, turnRates: { "*": 1 } }, undefined, claimReads(store)), 800);
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, maxCostUsd: 5, turnRates: { "*": 1e-304 } }, [], claimReads(store)), 0);
+  assert.equal(await learningRoomOf(store, "run-1", { ...guarded, maxCostUsd: 5, turnRates: { "*": 1 } }, [], claimReads(store)), learningCeilingOf(5));
+});
+
 test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async (t) => {
   const { journal, submissions, turn: counted, attempts } = twoTurns();
   // The cut's own proof of that journal: every request number in the prefix, the rounds' at $0 and named free, so its $300

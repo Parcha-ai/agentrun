@@ -253,7 +253,33 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
  *  sessions. */
 export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "settings">, runId: string): (() => Promise<number | null>) | undefined {
   if (!learningStartOf(launch) || (launch.maxCostUsd === undefined && !guardBound(launch))) return undefined;
-  return () => childrenBesideOf(store, runId);
+  if (launch.features?.turn_budget_v1 !== true) return () => childrenBesideOf(store, runId);
+  // A protected turn's gates read it at the rate of a charge naming no provider (turn-rates.ts turnRate: the card's "*",
+  // else its highest); learning work may have spent on any provider, so it is handed scaled to count at the highest,
+  // rounded up to the micro. Rates that can't be read: unknown, never nothing.
+  const card = turnRatesOf(launch.turnRates);
+  return async () => {
+    const usd = card ? await childrenBesideOf(store, runId) : null;
+    return usd === null || !card ? null : atHighestRate(usd, card);
+  };
+}
+
+/** `usd` of learning work as a gate reading it at `card`'s rate for a charge naming no provider (its "*", else its
+ *  highest) must be handed so that it counts at the highest: never below `usd` times the highest, up to a micro above. */
+export function atHighestRate(usd: number, card: Readonly<Record<string, number>>): number | null {
+  const highest = Math.max(...Object.values(card));
+  const unnamed = card["*"] ?? highest;
+  const atHighest = usd * highest;
+  let handed = Math.ceil((atHighest / unnamed) * 1e6) / 1e6;
+  // A figure a micro no longer moves (past about 9e9) has no exact micros: unknown, never a figure.
+  if (!Number.isFinite(handed) || handed + 1e-6 === handed) return null;
+  // A float rounding can leave the micro it rounds up to a hair short once read back at `unnamed`: a micro more at a time,
+  // a few times at most; one still short after that is unknown too, never the short figure.
+  for (let step = 0; handed * unnamed < atHighest; step++) {
+    if (step === 16) return null;
+    handed += 1e-6;
+  }
+  return handed;
 }
 
 /** What run `runId`'s learning work took beside it under its cap: its audit's shadow run (shadowBesideOf) and the replay
@@ -470,11 +496,14 @@ export async function learningRoomOf(store: Store, runId: string, launch: RunLau
   const protectedTurn = launch.features?.turn_budget_v1 === true;
   if (protectedTurn && !turnRatesOf(launch.turnRates)) return 0;
   const rateOf = protectedTurn ? turnRate(launch.turnRates, runId, true) : rateOfLimits(launch.limits);
-  if (launch.maxCostUsd !== undefined) {
-    return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
-  }
-  // Under the guard, never entries read before its holds (guardRoomOf reads its journal after them).
-  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, undefined, reads) : undefined;
+  const room = launch.maxCostUsd !== undefined
+    ? await (entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf))
+    // Under the guard, never entries read before its holds (guardRoomOf reads its journal after them).
+    : guardBound(launch) ? await guardRoomOf(store, runId, rateOf, undefined, reads) : undefined;
+  // On a protected turn, a room its child's cap can't hold in whole micros (a turn rate so small that what is left, in the
+  // child's dollars, has no exact figure) is none, under a cap or the guard: a cap that overflows would be written as no
+  // cap at all.
+  return room === undefined || !protectedTurn || Number.isSafeInteger(Math.round(room * 1e6)) ? room : 0;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel
