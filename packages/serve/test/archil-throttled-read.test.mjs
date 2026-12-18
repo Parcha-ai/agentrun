@@ -48,20 +48,21 @@ async function fakeSentry(t) {
 
 const slowDown = () => new FakeDiskError(503, "SlowDown", "Please reduce your request rate.");
 
-/** A fake disk whose every read (a listing or a ranged GET) fails with what `fault()` gives, when it gives one. */
+/** A fake disk whose reads fail with what `fault(op)` gives, when it gives one: op "listPage" a listing, "getRange" a
+ *  file's bytes. */
 class FailingDisk extends FakeArchilDisk {
   fault = () => undefined;
-  #meet() {
-    const error = this.fault();
+  #meet(op) {
+    const error = this.fault(op);
     if (error) throw error;
   }
-  async listPage(...args) { this.#meet(); return super.listPage(...args); }
-  async getRange(...args) { this.#meet(); return super.getRange(...args); }
+  async listPage(...args) { this.#meet("listPage"); return super.listPage(...args); }
+  async getRange(...args) { this.#meet("getRange"); return super.getRange(...args); }
 }
 
 test("a run's files on a disk Archil throttles answer unavailable (503, retryable) and file no Sentry issue; another failure is still a 500 with one", { timeout: 120_000 }, async (t) => {
   const sentry = await fakeSentry(t);
-  withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server", ARCHIL_API_KEY: "fake-test-key-archil" }, ENV_NAMES);
+  withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server", ARCHIL_API_KEY: "fake-test-key" }, ENV_NAMES);
   const said = [];
   const write = process.stderr.write;
   t.mock.method(process.stderr, "write", function (line, ...rest) {
@@ -83,8 +84,9 @@ test("a run's files on a disk Archil throttles answer unavailable (503, retryabl
 
   assert.deepEqual((await api("GET", list)).body.files.map((file) => file.path), ["report.md"]);
 
-  disk.fault = slowDown;
-  for (const path of [list, read]) {
+  // Throttled at every call, then at a file's bytes alone, its listing answered.
+  for (const [path, failing] of [[list, ["listPage", "getRange"]], [read, ["listPage", "getRange"]], [read, ["getRange"]]]) {
+    disk.fault = (op) => (failing.includes(op) ? slowDown() : undefined);
     const answer = await api("GET", path);
     assert.equal(answer.status, 503, `${path}: ${JSON.stringify(answer.body)}`);
     const { code, retryable, retry_after_ms, message } = answer.body.error;
@@ -109,14 +111,14 @@ test("a run's files on a disk Archil throttles answer unavailable (503, retryabl
   assert.doesNotMatch(filed[0], /HTTP 503/);
 });
 
-test("which disk failures are a wait: a 429, a 5xx or no answer; never a 501, a refused key, or an append that may have landed", async () => {
+test("which disk failures are a wait: a 429, a 5xx, no answer or a call given up on at its time; never a 501, a refused key, or an append that may have landed", async () => {
   const failsWith = async (error, call = (workspace) => workspace.stat("a.txt")) => {
     const disk = new FakeArchilDisk();
     for (const op of ["listPage", "appendObject"]) disk[op] = async () => { throw error; };
     return call(archilWorkspace(disk, "agents/a/runs/r/work", { tell: { runId: "r", log: () => {} } })).then(() => assert.fail("it fails"), (thrown) => thrown);
   };
   const noAnswer = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
-  for (const error of [new FakeDiskError(429, "TooManyRequests", "slow"), new FakeDiskError(500, "InternalError", "oops"), slowDown(), noAnswer]) {
+  for (const error of [new FakeDiskError(429, "TooManyRequests", "slow"), new FakeDiskError(500, "InternalError", "oops"), slowDown(), noAnswer, new DOMException("The operation was aborted due to timeout", "TimeoutError")]) {
     const thrown = await failsWith(error);
     assert.ok(thrown instanceof WorkspaceError);
     assert.equal(answerOf(thrown).status, 503, error.message);

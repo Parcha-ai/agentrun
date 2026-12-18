@@ -120,9 +120,10 @@ const passing = new WeakSet<WorkspaceError>();
 
 /** `why`, the WorkspaceError archil.ts made of Archil's `error`, marked when the same call may succeed later: Archil
  *  throttled it (a 429, a 503 SlowDown), failed (any other 5xx but 501, a call its file API does not do) or never
- *  answered. A WorkspaceError another site makes of it (an append that may have landed) carries no mark. */
+ *  answered, a call this server gave up on at its time (archil-disk.ts's TimeoutError, which has no code) among them. A WorkspaceError another site makes of it (an append that may have landed) carries no mark. */
 export function markPassing(why: WorkspaceError, error: unknown): WorkspaceError {
-  if (archilAgain(error) && answeredStatus(error) !== 501) passing.add(why);
+  const timedOut = [...layers(error)].some((layer) => field(layer, "name") === "TimeoutError");
+  if ((timedOut || archilAgain(error)) && answeredStatus(error) !== 501) passing.add(why);
   return why;
 }
 
