@@ -71,9 +71,9 @@ SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's
 the shim pins, from a key that hasn't expired or been revoked. Then it puts the binary and `op.sig` in
 `$HOME/.local/share/agentrun-op`, and after them a stamp that names what was checked: `gpg`, or `sha256` where gpgv
 was missing. Later calls run the binary from there while it is a regular file and the stamp and its size still match.
-A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`, a bad
-one sets aside the binary, `op.sig` and stamp that call checked (never ones another call has put since) and runs
-nothing, and a check that can't be made at all (gpgv gives no verdict, the key won't decode, or there is no scratch
+A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`. Anything
+else gpgv reports is a refusal that sets aside the binary, `op.sig` and stamp that call checked (never ones another
+call has put since) and runs nothing. Only a check this machine can't make (no `base64` or `sha256sum`, or no scratch
 folder in `TMPDIR`) leaves the cache as it is and runs the binary, as without gpgv. Where the cache folder is
 read-only, a good signature still runs the binary, and the stamp stays `sha256`. Anything else is downloaded and
 checked again. Each entry is put by renaming a checked copy over its path, so calls racing through a first use each

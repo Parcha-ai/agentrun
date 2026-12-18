@@ -10,10 +10,11 @@
 # regular file, the stamp names the pinned sum, and op's size is the one the stamp recorded. A "sha256" stamp, where
 # gpgv is there now, has op checked against op.sig first, under the same rules: a good one makes the stamp "gpg", a bad
 # one sets aside the op, op.sig and stamp it checked (never ones another call has put since) and runs nothing, and a
-# check that cannot be made at all (no key decoded, no verdict from gpgv) leaves the cache as it is and runs op, as
-# without gpgv. Anything else (a folder or a link where op should be, too) is replaced by a fresh download, checked
-# again. Each entry is put by renaming a checked copy over its path, so racing calls each find a whole one. The size is
-# the cheap check, not a second hash: only the user can write that folder, and that user could rewrite the stamp or this
+# check that cannot be made at all for a reason of this computer's (no base64 or sha256sum, no scratch folder) leaves
+# the cache as it is and runs op, as without gpgv. Anything gpgv says other than one good signature by the pinned key is
+# a refusal. Anything else (a folder or a link where op should be, too) is replaced by a fresh download, checked again.
+# Each entry is put by renaming a checked copy over its path, so racing calls each find a whole one. The size is the
+# cheap check, not a second hash: only the user can write that folder, and that user could rewrite the stamp or this
 # script's PATH just as well. A failed check removes the download, says which check failed, and runs nothing. The first
 # call needs egress to cache.agilebits.com, and tries once. It holds no account and no token: signing in is op's own
 # business, with whatever the run gives it.
@@ -26,8 +27,10 @@ OP_ZIP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1fac
 OP_ZIP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
 OP_SHA256_AMD64=146b8df0456c97298137edbb15cde30ab84f7aec8aac3ba18dfb0b23184b76a2
 OP_SHA256_ARM64=5ecbc161a1d821f57dabf0d76bb9d0a87a82caa563c3058c34490b31ced95be8
-# 1Password's code-signing key's primary fingerprint, as gpgv's VALIDSIG status line ends with it.
+# 1Password's code-signing key's primary fingerprint, as gpgv's VALIDSIG status line ends with it, and the sha256 of
+# the key below as decoded, which tells a key damaged in this file apart from anything a download can do.
 OP_KEY_FINGERPRINT=3FEF9748469ADBE15DA7CA80AC2D62742012EA22
+OP_KEY_SHA256=ecd06dc2e2e94e4e9d7cffef9f5376d3a87df19067986f7ac60139ab245a6bf0
 
 # The key, as https://downloads.1password.com/linux/keys/1password.asc dearmored (gpgv reads no armor), in base64:
 #   curl -fsSL https://downloads.1password.com/linux/keys/1password.asc | gpg --dearmor | base64 -w 76
@@ -140,21 +143,26 @@ put_stamp() {
 	put "$new_stamp" "$stamp"
 }
 
-# signed OP SIG: 0 when SIG is a good signature of OP (a GOODSIG, and a VALIDSIG whose last field, the primary key's
-# fingerprint, is the pinned one) with none of the lines gpgv still exits 0 beside: a signature by an expired or revoked
-# key, an expired signature, or a bad or unchecked one; 1 when gpgv's check gives such a verdict ($why names its line);
-# 2 when no check could be made at all (the key would not decode, or gpgv gave no verdict, as when it cannot run or read
-# its files), with $why saying which. Then the pinned sums are all there is, as without gpgv. $part holds the key and
-# gpgv's home.
+# count ERE: how many of gpgv's status lines match ERE.
+count() { printf '%s\n' "$status" | grep -c -E "$1" || :; }
+# signed OP SIG: 0 only when gpgv exits 0 and its status is exactly one good signature by the pinned key: one NEWSIG,
+# one GOODSIG, one VALIDSIG whose last field (the primary key's fingerprint) is the pinned one, and no line but those
+# and KEY_CONSIDERED and SIG_ID. Anything else gpgv says about a SIG it was given is a refusal, 1, with $why naming the
+# first line not allowed (an expired or revoked key, a bad signature, no signature data at all, or a line this shim
+# does not know). 2, no check made, is only for what the files checked cannot cause: no base64 or sha256sum here. An
+# embedded key that does not decode to its pinned sum is this shim's own defect: it says so and exits, running nothing
+# and setting nothing aside. $part holds the key and gpgv's home.
 signed() {
 	why=
-	{ op_key >"$part/key.gpg" && [ -s "$part/key.gpg" ]; } 2>/dev/null || { why="the key would not decode"; return 2; }
-	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || :
-	verdict=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] (GOODSIG|EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) .*/\1/p')
-	[ -n "$verdict" ] || { why="gpgv gave no verdict"; return 2; }
-	why=$(printf '%s\n' "$verdict" | grep -v '^GOODSIG$' | head -n 1) || :
-	[ -z "$why" ] && printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$" && return 0
-	return 1
+	for x in base64 sha256sum; do command -v "$x" >/dev/null || { why="$x is missing"; return 2; }; done
+	op_key >"$part/key.gpg" 2>/dev/null || :
+	[ "$(sha256sum <"$part/key.gpg" | cut -c1-64)" = "$OP_KEY_SHA256" ] || { say "the embedded 1Password key in this shim is broken (its sha256 is not the pinned $OP_KEY_SHA256), so nothing runs"; exit 1; }
+	grc=0
+	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || grc=$?
+	why=$(printf '%s\n' "$status" | sed -n -E '/^$/d; /^\[GNUPG:\] (NEWSIG|KEY_CONSIDERED|SIG_ID|GOODSIG|VALIDSIG)( |$)/d; s/^\[GNUPG:\] ([A-Z_]+).*/gpgv says \1/p; t; s/.*/gpgv printed a line that is not a status line/p' | head -n 1) || :
+	[ -z "$why" ] && [ "$grc" = 0 ] || { why=${why:-"gpgv exited $grc"}; return 1; }
+	[ "$(count '^\[GNUPG:\] NEWSIG( |$)')" = 1 ] && [ "$(count '^\[GNUPG:\] GOODSIG ')" = 1 ] && [ "$(count '^\[GNUPG:\] VALIDSIG ')" = 1 ] &&
+		[ "$(count "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$")" = 1 ] || { why="no single good signature by the pinned key"; return 1; }
 }
 unchecked() { say "op.sig could not be checked ($why), so the pinned sha256 sums are all that was checked, as without gpgv"; }
 # ident PATH: its device and inode, which renaming keeps and putting another entry there changes; empty without stat.
@@ -174,7 +182,7 @@ set_aside() {
 	fi
 	moved="${moved:+$moved, }${1##*/}"
 }
-refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so $1"; exit 1; }
+refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ ($why)}, so $1"; exit 1; }
 
 kind= stamped_sum= stamped_size=
 if [ -f "$dir/op" ] && [ ! -L "$dir/op" ] && [ -x "$dir/op" ] && [ -f "$stamp" ] && [ ! -L "$stamp" ]; then

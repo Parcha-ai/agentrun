@@ -345,13 +345,16 @@ function opFixture(t, { serve = {}, binSum = {}, key = { key: OP_TEST_KEY, finge
   for (const folder of [bin, home, served]) mkdirSync(folder);
   let shim = OP;
   for (const [arch, fake] of Object.entries(OP_FAKE)) {
-    const pinned = zip({ op: fake.op, "op.sig": Buffer.from((arch === "amd64" && key.sig) || fake.sig, "base64") });
+    const pinned = zip({ op: fake.op, "op.sig": Buffer.from(arch === "amd64" && key.sig !== undefined ? key.sig : fake.sig, "base64") });
     writeFileSync(join(served, `op_linux_${arch}_v${OP_VERSION}.zip`), serve[arch] ?? pinned);
     const ARCH = arch.toUpperCase();
     shim = shim.replace(new RegExp(`^OP_ZIP_SHA256_${ARCH}=\\S+$`, "m"), `OP_ZIP_SHA256_${ARCH}=${sha256(pinned)}`);
     shim = shim.replace(new RegExp(`^OP_SHA256_${ARCH}=\\S+$`, "m"), `OP_SHA256_${ARCH}=${binSum[arch] ?? sha256(fake.op)}`);
   }
-  if (key !== "1password") shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${fingerprint ?? key.fingerprint}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${key.key}\nKEY\n`);
+  if (key !== "1password") {
+    shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${fingerprint ?? key.fingerprint}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${key.key}\nKEY\n`);
+    shim = shim.replace(/^OP_KEY_SHA256=\S+$/m, `OP_KEY_SHA256=${sha256(Buffer.from(key.key, "base64"))}`);
+  }
   writeFileSync(join(root, "op"), shim, { mode: 0o755 });
   const log = join(root, "curl.log");
   // OP_TEST_DELAY holds a call's download back that many seconds; OP_TEST_BARRIER=N holds each download until N calls
@@ -389,6 +392,17 @@ test("op is a shim, never the 1Password CLI: its one download is 1Password's own
   for (const name of ["OP_ZIP_SHA256_AMD64", "OP_ZIP_SHA256_ARM64", "OP_SHA256_AMD64", "OP_SHA256_ARM64"]) assert.match(pinned(name) ?? "", /^[0-9a-f]{64}$/, name);
   assert.equal(pinned("OP_KEY_FINGERPRINT"), "3FEF9748469ADBE15DA7CA80AC2D62742012EA22", "1Password's code-signing key");
   assert.ok(/apt-get install [^\n]* gpgv\b/.test(INSTALL) && /for x in [^\n]* gpgv /.test(INSTALL), "the image installs gpgv and checks it is there");
+});
+
+test("op's embedded key decodes to its pinned sha256, and its v4 fingerprint is 1Password's 3FEF9748469ADBE15DA7CA80AC2D62742012EA22", () => {
+  const key = Buffer.from(/<<'KEY'\n([^]*?)\nKEY\n/.exec(OP)[1], "base64");
+  assert.equal(sha256(key), /^OP_KEY_SHA256=(\S+)$/m.exec(OP)[1], "the decoded key is the one the shim pins");
+  // An old-format public-key packet with a two-byte length (0x99): its v4 fingerprint is the SHA-1 of the packet itself.
+  assert.equal(key[0], 0x99, "a public-key packet");
+  assert.equal(key[3], 4, "a v4 key");
+  const fingerprint = createHash("sha1").update(key.subarray(0, 3 + key.readUInt16BE(1))).digest("hex").toUpperCase();
+  assert.equal(fingerprint, "3FEF9748469ADBE15DA7CA80AC2D62742012EA22");
+  assert.equal(fingerprint, /^OP_KEY_FINGERPRINT=(\S+)$/m.exec(OP)[1]);
 });
 
 test("op's embedded key is 1Password's code-signing key, the one its fingerprint pin names", { skip: !has("gpg") && "needs gpg" }, (t) => {
@@ -539,13 +553,13 @@ test("op refuses a good signature by a key other than the pinned fingerprint's, 
   const refused = (fx, why) => {
     const ran = fx.run();
     assert.equal(ran.status, 1, ran.stderr);
-    assert.match(ran.stderr, new RegExp(`op\\.sig is not a good signature by 1Password's code-signing key \\([0-9A-F]{40}\\)${why ? ` \\(gpgv says ${why}\\)` : ""}, so the download was removed and nothing runs`));
+    assert.match(ran.stderr, new RegExp(`op\\.sig is not a good signature by 1Password's code-signing key \\([0-9A-F]{40}\\) \\(${why}\\), so the download was removed and nothing runs`));
     assert.ok(!existsSync(fx.cache) && fx.left() === "" && !ran.stdout.includes("fake op"), "nothing ran or was cached");
   };
   // The test key, its good signature, and a fingerprint pin that is not the test key's: the pin alone refuses it.
-  refused(opFixture(t, { fingerprint: "0".repeat(40) }), "");
-  refused(opFixture(t, { key: OP_EXPIRED }), "EXPKEYSIG");
-  refused(opFixture(t, { key: OP_REVOKED }), "REVKEYSIG");
+  refused(opFixture(t, { fingerprint: "0".repeat(40) }), "no single good signature by the pinned key");
+  refused(opFixture(t, { key: OP_EXPIRED }), "gpgv says KEYEXPIRED");
+  refused(opFixture(t, { key: OP_REVOKED }), "gpgv says REVKEYSIG");
 });
 
 test("op downloads the zip of the machine's architecture, and none for another", { skip: NEEDS.gpgv }, (t) => {
@@ -594,7 +608,7 @@ test("op without gpgv says the signature is not checked, runs on the pinned sums
 });
 
 test("op refuses a cached op stamped by its sums alone whose signature gpgv now finds by an expired or revoked key, and sets it aside", { skip: NEEDS.gpgv }, (t) => {
-  for (const [key, why] of [[OP_EXPIRED, "EXPKEYSIG"], [OP_REVOKED, "REVKEYSIG"]]) {
+  for (const [key, why] of [[OP_EXPIRED, "KEYEXPIRED"], [OP_REVOKED, "REVKEYSIG"]]) {
     const fx = opFixture(t, { key });
     assert.equal(fx.run({ path: noGpgv(fx) }).status, 0, "installed without gpgv");
     assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"));
@@ -612,7 +626,7 @@ test("op with gpgv that cannot make a check (no base64 to decode the key) keeps 
   assert.equal(fx.run({ path: noGpgv(fx) }).status, 0, "installed without gpgv");
   let ran = fx.run({ path: noGpgv(fx, { name: "no-base64", with: ["gpgv"], without: ["base64"] }) });
   assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
-  assert.match(ran.stderr, /op\.sig could not be checked \(the key would not decode\), so the pinned sha256 sums are all that was checked, as without gpgv/);
+  assert.match(ran.stderr, /op\.sig could not be checked \(base64 is missing\), so the pinned sha256 sums are all that was checked, as without gpgv/);
   assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"), "the stamp stays sha256");
   assert.deepEqual(cacheEntries(fx), ["op", "op.sig", "op.verified"], "nothing is set aside");
   ran = fx.run();
@@ -646,7 +660,7 @@ test("op that refuses a cached op.sig sets aside only what it checked: a set ano
 function sha256Cache(t, sig) {
   const fx = opFixture(t);
   assert.equal(fx.run({ path: noGpgv(fx) }).status, 0, "installed without gpgv");
-  if (sig) writeFileSync(join(fx.cache, "op.sig"), Buffer.from(sig, "base64"));
+  if (sig !== undefined) writeFileSync(join(fx.cache, "op.sig"), Buffer.from(sig, "base64"));
   return fx;
 }
 
@@ -698,6 +712,71 @@ test("op runs a verified sha256-stamped cache whose folder is read-only, saying 
   assert.match(ran.stderr, /op\.sig is good, but the stamp in \S+ could not be upgraded to gpg, so a later call checks op\.sig again/);
   assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"), "the stamp is still sha256");
   assert.deepEqual(fx.requests(), [url("amd64")]);
+});
+
+/** A gpgv on the fixture's PATH that prints STATUS on its status fd and exits CODE, whatever it is given. */
+const fakeGpgv = (fx, status, code = 0) => writeFileSync(join(fx.bin, "gpgv"), `#!/bin/sh\nprintf '%s' '${status}'\nexit ${code}\n`, { mode: 0o755 });
+const refusedNothingRan = (fx, ran, why, tail) => {
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.doesNotMatch(ran.stdout, /fake op/, `${why}: op did not run`);
+  assert.ok(ran.stderr.includes(`op.sig is not a good signature by 1Password's code-signing key (${OP_TEST_FINGERPRINT}) (${why}), so ${tail}`), `${why}: ${ran.stderr}`);
+};
+
+test("op refuses an op.sig gpgv finds no signature in (junk or empty), with the real gpgv: no check is never a pass", { skip: NEEDS.gpgv }, (t) => {
+  for (const [name, sig] of [["junk", Buffer.from("not a signature").toString("base64")], ["empty", ""]]) {
+    const fx = opFixture(t, { key: { key: OP_TEST_KEY, fingerprint: OP_TEST_FINGERPRINT, sig } });
+    refusedNothingRan(fx, fx.run(), "gpgv says NODATA", "the download was removed and nothing runs");
+    assert.ok(!existsSync(fx.cache), `${name}: nothing is cached`);
+    const cached = sha256Cache(t, sig);
+    refusedNothingRan(cached, cached.run(), "gpgv says NODATA", "it set aside op.verified, op, op.sig and nothing runs");
+    assert.deepEqual(cacheEntries(cached), [], `${name}: the cache is set aside`);
+  }
+});
+
+test("op allows only one GOODSIG and VALIDSIG of the pinned key: VALIDSIG alone, an unknown status line, or a failed gpgv with nothing it knows is refused", { skip: NEEDS.gpgv }, (t) => {
+  const validsig = `[GNUPG:] VALIDSIG ${OP_TEST_FINGERPRINT} 2026-12-17 1 0 4 0 22 10 00 ${OP_TEST_FINGERPRINT}\n`;
+  const good = `[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG DC7BF2748603E585 op shim test key\n${validsig}`;
+  for (const [status, code, why] of [
+    [`[GNUPG:] NEWSIG\n${validsig}`, 0, "no single good signature by the pinned key"],
+    [`${good}[GNUPG:] SOMETHING_NEW 1\n`, 0, "gpgv says SOMETHING_NEW"],
+    ["", 2, "gpgv exited 2"],
+    [`${good}${good}`, 0, "no single good signature by the pinned key"],
+  ]) {
+    const fx = opFixture(t);
+    fakeGpgv(fx, status, code);
+    refusedNothingRan(fx, fx.run(), why, "the download was removed and nothing runs");
+    assert.ok(!existsSync(fx.cache), `${why}: nothing is cached`);
+  }
+  // And the same fake gpgv saying the good status runs op: the refusals above are the status, not the fake.
+  const passes = opFixture(t);
+  fakeGpgv(passes, good);
+  assert.deepEqual([passes.run().stdout, readFileSync(join(passes.cache, "op.verified"), "utf8")], ["fake op amd64: --version\n", stampOf("gpg")]);
+});
+
+test("op refuses a sha256-stamped cache whose check now sees VALIDSIG alone, and sets it aside", { skip: NEEDS.gpgv }, (t) => {
+  const cached = sha256Cache(t);
+  fakeGpgv(cached, `[GNUPG:] NEWSIG\n[GNUPG:] VALIDSIG ${OP_TEST_FINGERPRINT} 2026-12-17 1 0 4 0 22 10 00 ${OP_TEST_FINGERPRINT}\n`);
+  refusedNothingRan(cached, cached.run(), "no single good signature by the pinned key", "it set aside op.verified, op, op.sig and nothing runs");
+  assert.deepEqual(cacheEntries(cached), []);
+});
+
+test("op whose embedded key is broken says so loudly, runs nothing, and leaves a cache as it is", { skip: NEEDS.gpgv }, (t) => {
+  const broken = (fx) => writeFileSync(join(fx.root, "op"), readFileSync(join(fx.root, "op"), "utf8").replace(/<<'KEY'\n[^]*?\nKEY\n/, "<<'KEY'\nKEY\n"), { mode: 0o755 });
+  const fx = opFixture(t);
+  broken(fx);
+  let ran = fx.run();
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, /the embedded 1Password key in this shim is broken \(its sha256 is not the pinned [0-9a-f]{64}\), so nothing runs/);
+  assert.doesNotMatch(ran.stdout, /fake op/);
+  assert.ok(!existsSync(fx.cache), "nothing is installed");
+  const cached = sha256Cache(t);
+  broken(cached);
+  ran = cached.run();
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, /the embedded 1Password key in this shim is broken/);
+  assert.doesNotMatch(ran.stdout, /fake op/);
+  assert.deepEqual(cacheEntries(cached), ["op", "op.sig", "op.verified"], "the cache is not set aside: it is not the cache's fault");
+  assert.equal(readFileSync(join(cached.cache, "op.verified"), "utf8"), stampOf("sha256"));
 });
 
 test("op trusts a gpg stamp without checking op.sig again", { skip: NEEDS.gpgv }, (t) => {
