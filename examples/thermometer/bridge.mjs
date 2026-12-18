@@ -79,7 +79,9 @@ async function stream({ address, token }) {
     handshakeTimeout: 10000, maxPayload: 4096, perMessageDeflate: false,
   });
   const ready = Promise.withResolvers();
-  const timeout = setTimeout(() => socket.terminate(), 12000);
+  // The upgrade has its own deadline. A store writer can still delay admission by ten seconds.
+  let timeout;
+  socket.once("open", () => { timeout = setTimeout(() => socket.terminate(), 12000); });
   let lines, last = Date.now();
   let helloSent = false;
   const presence = new AbortController();

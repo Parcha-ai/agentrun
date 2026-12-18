@@ -12,7 +12,7 @@ import { WebSocketServer } from "ws";
 
 const script = fileURLToPath(new URL("thermometer/bridge.mjs", import.meta.url));
 const computer = "cmp-cccccccccccccccc";
-async function fixture(t, holdFirstPair) {
+async function fixture(t, { holdFirstPair, slowAdmission = false } = {}) {
   const home = await mkdtemp(join(tmpdir(), "thermometer-"));
   const code = "K7PD-W3QX";
   const token = "art_" + randomBytes(32).toString("base64url");
@@ -37,13 +37,27 @@ async function fixture(t, holdFirstPair) {
       res.writeHead(response).end(JSON.stringify({ firings: crossed ? [{ key: "accepted" }] : [] }));
     }
   });
-  const ws = new WebSocketServer({ server, path: "/v2/embedded-device/attach" });
+  const ws = new WebSocketServer({
+    server, path: "/v2/embedded-device/attach",
+    verifyClient: slowAdmission ? (_info, accept) => setTimeout(() => accept(true), 4000) : undefined,
+  });
   ws.on("connection", (client, request) => {
     client.on("error", () => {});
     if (!accept) return client.close(4401);
     client.on("message", (bytes) => replies.push(JSON.parse(bytes.toString())));
     assert.equal(request.headers.authorization, "Bearer " + token);
     assert.equal(client.protocol, "agentrun.computer.0.3");
+    if (slowAdmission) {
+      client.send(JSON.stringify({ id: 0, method: "hello", jsonrpc: "2.0" }));
+      client.once("message", () => {
+        const ready = setTimeout(() => {
+          assert.equal(requests.length, 1, "no reading before admission");
+          client.send(JSON.stringify({ id: 1, method: "ping", jsonrpc: "2.0" }));
+        }, 9000);
+        client.once("close", () => clearTimeout(ready));
+      });
+      return;
+    }
     if (rejectHello) {
       client.send(JSON.stringify({ id: 0, method: "hello", jsonrpc: "2.0" }));
       client.once("message", () => setTimeout(() => client.close(4400), 200));
@@ -61,7 +75,7 @@ async function fixture(t, holdFirstPair) {
   });
   const endpoint = `http://127.0.0.1:${server.address().port}/v2/embedded-device`;
   async function run(args, input, flags = []) {
-    const child = spawn(process.execPath, [...flags, script, ...args], { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, timeout: 15000 });
+    const child = spawn(process.execPath, [...flags, script, ...args], { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, timeout: slowAdmission ? 30000 : 15000 });
     let output = "", errors = "";
     child.stdout.on("data", (chunk) => output += chunk);
     child.stderr.on("data", (chunk) => errors += chunk);
@@ -145,7 +159,7 @@ test("interrupting the pairing prompt leaves the code and local reservation avai
 for (const signal of ["SIGINT", "SIGTERM"]) {
   test(`interrupting a pending pairing with ${signal} frees the local reservation`, { skip: process.platform === "win32" }, async (t) => {
     const received = Promise.withResolvers();
-    const { pair, requests, file } = await fixture(t, received.resolve);
+    const { pair, requests, file } = await fixture(t, { holdFirstPair: received.resolve });
     const result = await pair(undefined, async child => {
       child.stdin.end("K7PD-W3QX\n");
       child.once("exit", () => received.reject(new Error("no pairing request")));
@@ -234,6 +248,15 @@ test("the bridge waits for admission after hello before forwarding its first rea
   assert.equal(result.exit, 1);
   assert.equal(result.output, "");
   assert.doesNotMatch(result.errors, /Bridge online/);
+});
+
+test("a four-second upgrade leaves time for a nine-second admission wait", async (t) => {
+  const f = await fixture(t, { slowAdmission: true });
+  assert.equal((await f.pair()).exit, 0);
+  const result = await f.stream("86\n");
+  assert.equal(result.exit, 0, result.errors);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(JSON.parse(result.output), { value: 86, unit: "F", firings: 0 });
 });
 
 test("a disconnected bridge aborts the pending POST and prints no delivery", async (t) => {
