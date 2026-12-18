@@ -37,9 +37,10 @@ async function learningBoundary(store: Store, claim: Claim) {
       // Without a turn budget, the first claim of the current turn sets the
       // journal boundary. A retry of that turn can still be learning.
       const attempts = await store.runAttempts.forRun(claim.runId);
-      const turn = claim.turn ?? attempts.find(a => a.epoch === claim.epoch)?.turn;
-      const first = attempts.find(a => a.turn === turn);
-      if (first && Number(end.id) < first.journalFrom) return;
+      const turn = attempts.find(a => a.epoch === claim.epoch)?.turn;
+      if (turn === undefined) return;
+      const first = attempts.find(a => a.turn === turn && a.attempt === 1);
+      if (!first || Number(end.id) < first.journalFrom) return;
     }
     return { turnId: head?.turnId };
   } finally { await journal.close(BACKGROUND_CONTEXT); }
