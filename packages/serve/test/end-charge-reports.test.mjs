@@ -272,7 +272,7 @@ async function retryEnd(t, live, mode, end = "stop") {
   const writer = await sessions.open(TOOL_SESSION);
   const tools = runCap({ ...cap, sessions });
   const child = await tools.tools(writer);
-  const report = mode === "report" || mode === "ack";
+  const report = mode === "report" || mode === "ack" || mode === "above";
   const paid = report ? runnerLedger(store, claim, 20, () => {}).over(child) : child;
   const receipt = { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 };
   const batch = mode === "batch" ? { call: "one", tool: "fal.submit_jobs" } : {};
@@ -328,14 +328,36 @@ async function retryEnd(t, live, mode, end = "stop") {
       return append(rows);
     };
     await assert.rejects(paid.amend("job", () => 1.5), /lost delivery/);
-    assert.equal((await store.settings.get(runnerLedgerKey(runId))).awaiting.job.reported, 1.5);
+    const key = runnerLedgerKey(runId);
+    const ledger = await store.settings.get(key);
+    assert.equal(ledger.awaiting.job.reported, 1.5);
+    if (mode === "above") {
+      // Persist an inconsistent report. The journal's priced receipt still caps it.
+      const raised = structuredClone(ledger);
+      raised.awaiting.job.reported = 3;
+      assert.ok(await store.settings.replaceIf(key, ledger, raised, claim));
+    }
   }
   if (end === "failure with pending") {
     await paid.admit({ ...job("B", "fal", 2.6), pending: true });
     await paid.rememberCharge("B", { ...receipt, key: "other" });
   }
+  if (end === "parked stop") {
+    await store.release(claim, { state: "parked" });
+    await store.command(runId, { kind: "stop" });
+  }
   clock.now += 60_001;
   const second = await storeOn(t, { file, clock, role: "runner" });
+  let refused = false;
+  if (end === "unread report") {
+    const settings = second.store.settings;
+    const get = settings.get.bind(settings);
+    t.mock.method(settings, "get", async key => {
+      if (key !== runnerLedgerKey(runId)) return get(key);
+      refused = true;
+      throw new Error("report unavailable");
+    });
+  }
   const ended = Promise.withResolvers();
   let starts = 0;
   const runner = startRunner({ store: second.store, now: () => clock.now, name: "second", pollMs: 20,
@@ -356,13 +378,21 @@ async function retryEnd(t, live, mode, end = "stop") {
   try {
     await ended.promise;
     assert.equal(starts, end === "stop" ? 0 : 1);
-    assert.equal((await store.runs.get(runId)).state, end === "stop" ? "stopped" : "failed");
+    const row = await store.runs.get(runId);
+    assert.equal(row.state, end === "stop" || end === "parked stop" ? "stopped" : "failed");
     gate.resolve();
     if (!settled) await assert.rejects(late, /no longer|fenced/i);
     const turns = (await records(store)).filter(e => e.kind === "runner.turn");
     const expected = mode === "committed" ? 1.5 : 2.6;
     if (report) {
       await runner.close();
+      if (mode === "above" || end === "unread report") {
+        assert.equal(refused, end === "unread report");
+        assert.equal(row.costUsd, refused ? null : 2.6);
+        assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);
+        assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 0);
+        return;
+      }
       if (end === "failure with pending") {
         assert.deepEqual(turns.map(turn => turn.data.usd), [1.5], "only the committed report was applied");
         return;
@@ -416,9 +446,16 @@ for (const live of [true, false]) for (const mode of ["settle", "reopen"]) {
 for (const live of [false, true]) {
   test("a failed loop prices the committed lower report after lost delivery, live usage " + live,
     t => retryEnd(t, live, "report", "failure"));
+  test("a failed loop applies the lower report without settling an unrelated pending receipt, live usage " + live,
+    t => retryEnd(t, live, "report", "failure with pending"));
 }
-test("a failed loop applies the lower report without settling an unrelated pending receipt",
-  t => retryEnd(t, true, "report", "failure with pending"));
+for (const end of ["stop", "failure"]) {
+  test("a report above the priced ceiling cannot raise the cost on " + end, t => retryEnd(t, false, "above", end));
+}
+test("a failed loop leaves cost unknown when the committed report cannot be read",
+  t => retryEnd(t, false, "report", "unread report"));
+test("a stop during a failed parked resume applies the committed lower report",
+  t => retryEnd(t, false, "report", "parked stop"));
 test("retry stop applies the committed lower report without live usage", t => retryEnd(t, false, "report"));
 test("retry stop redelivers the runner's committed lower report once", t => retryEnd(t, true, "report"));
 test("retry stop redelivers no duplicate after a lost acknowledgement", t => retryEnd(t, true, "ack"));
