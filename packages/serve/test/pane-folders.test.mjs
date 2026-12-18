@@ -13,6 +13,7 @@ process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
 const { agentDirName, agentWorkspaceKey, paneFolderKey, paneFoldersKey } = await import("../dist/workspace/paths.js");
 const { deleteAgentPane, localPaneFolders, sweepPaneFolders } = await import("../dist/pane-folders.js");
 const { archilWorkspace } = await import("../dist/workspace/index.js");
+const { syncMetaOf } = await import("../dist/workspace/archil.js");
 const { storedFolder } = await import("../dist/workspace/synced-folder.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { agent, scratch, serve, withEnv } = await import("./support.mjs");
@@ -118,6 +119,11 @@ test("named folders on, a local agent none of whose panes has a folder yet (no w
   assert.equal(existsSync(root), false);
   const unknown = await remove("nope");
   assert.deepEqual([unknown.status, unknown.body.error?.code], [404, "pane_not_found"], JSON.stringify(unknown.body));
+  // The names the server gives its own folders are no new pane's.
+  for (const name of ["work", "exec-out"]) {
+    const refused = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex", pane_name: name });
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.fields?.[0]?.field, refused.body.error?.fields?.[0]?.reason], [422, "input_invalid", "pane_name", "not_allowed"], JSON.stringify(refused.body));
+  }
   // A pane that failed before its runner opened its workspace: no folder, and no wt/<agent> at all.
   const failed = await start("feat-x");
   const claim = await server.store.claim(failed, "runner-t");
@@ -352,6 +358,94 @@ test("the janitor removes a sync.json left beside no folder whose pane has ended
   const swept = await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY });
   assert.deepEqual(swept.sort(), ["agent-1/feat-gone", "agent-1/orphan"]);
   assert.deepEqual(["feat-gone", "orphan", "feat-live", "feat-held"].filter((name) => existsSync(join(root, `${name}.sync.json`))), ["feat-live", "feat-held"]);
+});
+
+test("two DELETEs of one name at once: one removes, the other is refused (retryable) and lets nothing go, so no new pane of the name starts until that removal ends, and the new pane's work survives it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const data = await scratch(t);
+  const env = { AGENTRUN_PANES_PER_AGENT: "4" };
+  const pane = (id) => store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", pane: { name: "feat-x", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  await pane("run-x");
+  const claim = await store.claim("run-x", "runner-a");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  const root = join(data, "disk", "wt", agentDirName("agent-1"));
+  await mkdir(join(root, "feat-x", "src"), { recursive: true });
+  await writeFile(join(root, "feat-x", "old.txt"), "old");
+  const plain = localPaneFolders(data);
+  // DELETE A, held at the removal of the folder itself while DELETE B runs and a new pane of the name is asked for.
+  let during;
+  const slowed = async (agentId) => {
+    const folders = await plain(agentId);
+    return new Proxy(folders, { get(target, key) {
+      if (key === "remove") return async (path, options) => {
+        if (path === "feat-x" && during === undefined) {
+          during = {};
+          during.b = await deleteAgentPane({ store, env, folders: plain }, "agent-1", "feat-x").then(() => "removed", (e) => e);
+          during.start = await pane("run-new").then(() => "started", (e) => e);
+          // A pane the name started meanwhile works in its folder at once.
+          if (during.start === "started") {
+            await mkdir(join(root, "feat-x"), { recursive: true });
+            await writeFile(join(root, "feat-x", "new.txt"), "new");
+          }
+        }
+        return target.remove(path, options);
+      };
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  };
+  await deleteAgentPane({ store, env, folders: slowed }, "agent-1", "feat-x");
+  if (during.start === "started") assert.ok(existsSync(join(root, "feat-x", "new.txt")), "the new pane's work survives the first delete's removal");
+  assert.ok(during.b?.code === "pane_not_deletable" && during.b.extra.retryable === true && during.b.extra.details.reason === "stopping", `the second delete is refused, retryable: ${during.b?.message ?? during.b}`);
+  assert.ok(during.start instanceof PaneRemoving, "no pane of the name starts while its folder is removed");
+  assert.equal(existsSync(join(root, "feat-x")), false);
+  // The name again: its new pane's work stays.
+  await pane("run-new");
+  await mkdir(join(root, "feat-x"), { recursive: true });
+  await writeFile(join(root, "feat-x", "new.txt"), "new");
+  assert.deepEqual([existsSync(join(root, "feat-x", "new.txt")), await store.runs.removingPanes("agent-1")], [true, []]);
+  assert.deepEqual((await store.runs.livePanes("agent-1")).map((one) => one.runId), ["run-new"]);
+});
+
+test("a symlinked wt is never followed either: DELETE is 424 and the janitor passes it by, what it points at untouched", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const data = await scratch(t);
+  await store.runs.create({ id: "run-x", agentId: "agent-1", revisionId: "rev-1", pane: { name: "feat-x", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  const claim = await store.claim("run-x", "runner-a");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  const outside = join(data, "outside");
+  await mkdir(join(outside, agentDirName("agent-1"), "feat-x"), { recursive: true });
+  await writeFile(join(outside, agentDirName("agent-1"), "feat-x", "keep.txt"), "k");
+  const old = new Date(T0 - 30 * DAY);
+  await utimes(join(outside, agentDirName("agent-1"), "feat-x"), old, old);
+  await mkdir(join(data, "disk"), { recursive: true });
+  await symlink(outside, join(data, "disk", "wt"));
+  await assert.rejects(deleteAgentPane({ store, env: { AGENTRUN_PANES_PER_AGENT: "4" }, folders: localPaneFolders(data) }, "agent-1", "feat-x"), (e) => e.code === "upstream_failed" && e.status === 424);
+  assert.deepEqual(await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY }), []);
+  assert.ok(existsSync(join(outside, agentDirName("agent-1"), "feat-x", "keep.txt")));
+  assert.deepEqual(await store.runs.removingPanes("agent-1"), []);
+});
+
+test("a pane an earlier build named work keeps its sync.json where the disk's helper put it (beside its parent, sync.json): its delete removes that, and the name started again reads no link", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const disk = new FakeArchilDisk();
+  const folders = archilWorkspace(disk, paneFoldersKey("agent-1"));
+  const paneOf = () => archilWorkspace(disk, paneFolderKey("agent-1", "work"));
+  await store.runs.create({ id: "run-w", agentId: "agent-1", revisionId: "rev-1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  const claim = await store.claim("run-w", "runner-a");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  await paneOf().write("latest", "tool.sh");
+  // Written where a synced claim of the pane writes it: syncMetaOf of its root.
+  await folders.write(syncMetaOf(paneFolderKey("agent-1", "work")).slice(paneFoldersKey("agent-1").length + 1), JSON.stringify({ modes: {}, links: { latest: "tool.sh" } }));
+  assert.deepEqual((await storedFolder(paneOf().syncStore())).linkObjects, ["latest"]);
+  await deleteAgentPane({ store, env: { AGENTRUN_PANES_PER_AGENT: "4" }, folders: async () => folders }, "agent-1", "work");
+  assert.equal(await paneOf().syncStore().readMeta(), undefined, "its sync.json is gone");
+  await paneOf().write("latest", "a regular file");
+  const stored = await storedFolder(paneOf().syncStore());
+  assert.deepEqual([stored.linkObjects, stored.meta.links], [[], {}]);
 });
 
 test("a name taken for its folder's removal refuses every start of it until the removal ends, so no pane mounts a folder under removal; a removal cut short is finished by the janitor, whatever its age", async (t) => {

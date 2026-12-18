@@ -15,13 +15,17 @@
 // Both take the name in the store first (Runs.forgetPane, under the agent's pane lock, only once its run has ended): a
 // mark that refuses every start of the name while the folder and its exec spill folder beside it (archil.ts
 // spillFolderOf) are removed, so no pane mounts a folder under removal. The mark goes once both are (Runs.releasePane). A
-// removal cut short keeps it: the name's next DELETE, or the janitor's next sweep, finishes the removal.
+// removal cut short keeps it: the name's next DELETE, or the janitor's next sweep, finishes the removal. One remover at a
+// time holds a name (removerOf): another that finds it held refuses (DELETE, retryable) or passes it by (the janitor),
+// so no remover lets the mark go while another still removes.
+import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ApiError } from "./errors.js";
-import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn } from "./pane-names.js";
+import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn, RESERVED_PANE_NAMES } from "./pane-names.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { KeptPane, Store } from "./store/index.js";
+import { spillFolderOf, syncMetaOf } from "./workspace/archil.js";
 import { localWorkspace } from "./workspace/local.js";
 import { DISK_DIR, paneFoldersKey } from "./workspace/paths.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/workspace.js";
@@ -42,10 +46,27 @@ export const localPaneFolders = (data: string): PaneFoldersOf => async (agentId)
   return localWorkspace(wt);
 };
 
-const SPILL = ".exec-out";
-/** A pane folder's sync.json beside it (archil.ts syncMetaOf: `<root>.sync.json`): its modes and links, which a synced
- *  sandbox's claim records and a later one of the name would read again. */
-const SYNC_META = ".sync.json";
+/** What pane `name`'s folder keeps beside it in wt/<agent>, as the disk's own helpers name them for its root: its exec
+ *  spill folder (archil.ts spillFolderOf) and its sync.json (syncMetaOf), the modes and links a synced sandbox's claim
+ *  records and a later claim of the name would read again. */
+function besideOf(name: string): { readonly spill: string; readonly meta: string } {
+  const at = (path: string): string => path.slice("wt/".length);
+  return { spill: at(spillFolderOf(`wt/${name}`)), meta: at(syncMetaOf(`wt/${name}`)) };
+}
+
+/** The pane name an entry of wt/<agent> is kept for: its folder, its spill folder or its sync.json (besideOf), else none.
+ *  A name the disk's helpers treat as a run's (pane-names.ts RESERVED_PANE_NAMES, which no new start takes) keeps its two
+ *  where they put them. */
+function ownerOf(entry: Entry): string | undefined {
+  const base = entry.name.replace(/\.(exec-out|sync\.json)$/, "");
+  for (const name of [entry.name, base, ...RESERVED_PANE_NAMES]) {
+    if (name === PANE_MAIN || !PANE_NAME.test(name)) continue;
+    const beside = besideOf(name);
+    if (entry.kind === "dir" && (entry.name === name || entry.name === beside.spill)) return name;
+    if (entry.kind === "file" && entry.name === beside.meta) return name;
+  }
+  return undefined;
+}
 
 /** What is in `folders` (wt/<agent>): nothing when it is not there yet. */
 async function listed(folders: Workspace): Promise<Entry[]> {
@@ -59,10 +80,63 @@ async function listed(folders: Workspace): Promise<Entry[]> {
  *  there is gone. Its own two beside it, never another name's: a pane started again in the name finds no link an earlier
  *  synced claim recorded, which would take a regular file of the new checkout for that link. The folder last, so a
  *  removal cut short leaves the folder a DELETE asked again still finds. */
-async function removeFolder(folders: Workspace, name: string): Promise<void> {
-  await folders.remove(`${name}${SPILL}`, { recursive: true, force: true });
-  await folders.remove(`${name}${SYNC_META}`, { recursive: true, force: true });
-  await folders.remove(name, { recursive: true, force: true });
+async function removeFolder(folders: Workspace, name: string, remover: Remover): Promise<void> {
+  const { spill, meta } = besideOf(name);
+  for (const path of [spill, meta, name]) {
+    await remover.check();
+    await folders.remove(path, { recursive: true, force: true });
+  }
+}
+
+/** How often a remover renews its hold of a name (removerOf) while it removes, and how long a hold not renewed stands
+ *  before another remover takes it over: only one whose process went down mid-removal stops renewing. */
+export const PANE_REMOVER_RENEW_MS = 60_000;
+export const PANE_REMOVER_STALE_MS = 5 * 60_000;
+
+type RemoverHold = { readonly token: string; readonly at: number };
+const isRemoverHold = (value: unknown): value is RemoverHold => typeof value === "object" && value !== null && typeof (value as RemoverHold).token === "string" && typeof (value as RemoverHold).at === "number";
+
+/** One remover's hold of a name: `check` throws once it is no longer this remover's; `release` lets its own row go. */
+interface Remover {
+  check(): Promise<void>;
+  release(): Promise<void>;
+}
+
+/** Agent `agentId`'s pane `name` held for one remover: a settings row written only when absent, with its own token, and
+ *  renewed while it removes. A second DELETE or sweep finds it held (undefined) and never removes beside it, nor lets the
+ *  name's mark go under it, so the name is let go only once its one remover has finished. A hold not renewed for
+ *  PANE_REMOVER_STALE_MS (its remover's process gone) is taken over, so a removal cut short is finished; the remover it
+ *  was taken from checks before each step (`check`) and stops. */
+async function removerOf(settings: PaneFolderDeps["store"]["settings"], agentId: string, name: string): Promise<Remover | undefined> {
+  const key = `pane.remover.${name}.${agentId}`;
+  let mine: RemoverHold = { token: randomUUID(), at: Date.now() };
+  const saved = await settings.putIfAbsent(key, mine);
+  const held = (isRemoverHold(saved) && saved.token === mine.token) || (isRemoverHold(saved) && Date.now() - saved.at > PANE_REMOVER_STALE_MS && (await settings.replaceIf(key, saved, mine)));
+  if (!held) return undefined;
+  let lost = false;
+  let renewing: Promise<void> = Promise.resolve();
+  const timer = setInterval(() => {
+    renewing = renewing.then(async () => {
+      const next = { token: mine.token, at: Date.now() };
+      // A store that fails the write answers nothing: the hold stands as it was, renewed at the next turn.
+      const renewed = await settings.replaceIf(key, mine, next).catch(() => undefined);
+      if (renewed === true) mine = next;
+      else if (renewed === false) lost = true;
+    });
+  }, PANE_REMOVER_RENEW_MS);
+  timer.unref();
+  return {
+    check: async () => {
+      await renewing;
+      const now = await settings.get(key);
+      if (lost || !isRemoverHold(now) || now.token !== mine.token) throw new Error(`another remover took the pane ${name} over`);
+    },
+    release: async () => {
+      clearInterval(timer);
+      await renewing;
+      await settings.removeIf(key, mine).catch(() => false);
+    },
+  };
 }
 
 /** Everything in agent `agentId`'s wt/<agent> removed, at the agent's purge: its panes' folders and their spill folders. */
@@ -92,7 +166,7 @@ async function stillHeld(store: PaneFolderDeps["store"], runId: string): Promise
 }
 
 export interface PaneFolderDeps {
-  readonly store: { readonly runs: Pick<Store["runs"], "keptPanes" | "forgetPane" | "releasePane" | "removingPanes">; readonly computerIntervals: Pick<Store["computerIntervals"], "forRun"> };
+  readonly store: { readonly runs: Pick<Store["runs"], "keptPanes" | "forgetPane" | "releasePane" | "removingPanes">; readonly computerIntervals: Pick<Store["computerIntervals"], "forRun">; readonly settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf" | "removeIf"> };
   readonly folders: PaneFoldersOf;
 }
 
@@ -127,13 +201,21 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   const there = folders === undefined ? false : (await folders.stat(name).catch(failed("could not be read"))) !== undefined;
   const removing = (await deps.store.runs.removingPanes(agentId)).includes(name);
   if (kept === undefined && !there && !removing) throw unknown();
-  // Taken only while the name's row is still the run whose end and release were checked above (none, or a removal's
-  // mark, as read): a pane of the name started since, ended or not, keeps its folder.
-  if ((await deps.store.runs.forgetPane(agentId, name, kept?.runId ?? (removing ? "" : null))) === "live") {
-    throw nameMoved(name, (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name), kept);
+  // One remover of the name at a time: another delete, or the janitor, removing it now is waited out, never joined.
+  const remover = await removerOf(deps.store.settings, agentId, name);
+  if (remover === undefined) throw new ApiError("pane_not_deletable", `The pane ${name}'s folder is being removed by another delete or the server's clean-up: ask again once that has finished.`, { retryable: true, details: { reason: "stopping" } });
+  try {
+    // Taken only while the name's row is still the run whose end and release were checked above (none, or a removal's
+    // mark, as read): a pane of the name started since, ended or not, keeps its folder.
+    if ((await deps.store.runs.forgetPane(agentId, name, kept?.runId ?? (removing ? "" : null))) === "live") {
+      throw nameMoved(name, (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name), kept);
+    }
+    if (folders !== undefined) await removeFolder(folders, name, remover).catch(failed("was not removed"));
+    await remover.check().catch(failed("was not removed"));
+    await deps.store.runs.releasePane(agentId, name);
+  } finally {
+    await remover.release();
   }
-  if (folders !== undefined) await removeFolder(folders, name).catch(failed("was not removed"));
-  await deps.store.runs.releasePane(agentId, name);
 }
 
 export interface SweepDeps extends PaneFolderDeps {
@@ -166,14 +248,12 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
     const removing = new Set(await deps.store.runs.removingPanes(id));
     if (folders === undefined || (entries.length === 0 && removing.size === 0)) continue;
     const kept = new Map((await deps.store.runs.keptPanes(id)).map((one) => [one.name, one]));
-    // Each pane name with a folder, a spill folder or a sync.json here (main has none: a sync.json beside no folder is
-    // one a removal before it kept), and each whose removal is unfinished.
+    // Each pane name with a folder, a spill folder or a sync.json here (ownerOf; main has none: a sync.json beside no
+    // folder is one a removal before it kept), and each whose removal is unfinished.
     const names = new Map<string, number>();
     for (const entry of entries) {
-      const meta = entry.kind === "file" && entry.name.endsWith(SYNC_META);
-      if (entry.kind !== "dir" && !meta) continue;
-      const name = meta ? entry.name.slice(0, -SYNC_META.length) : entry.name.endsWith(SPILL) ? entry.name.slice(0, -SPILL.length) : entry.name;
-      if (name !== PANE_MAIN && PANE_NAME.test(name)) names.set(name, Math.max(names.get(name) ?? 0, entry.mtimeMs));
+      const name = ownerOf(entry);
+      if (name !== undefined) names.set(name, Math.max(names.get(name) ?? 0, entry.mtimeMs));
     }
     for (const name of removing) names.set(name, 0);
     for (const [name, listedAt] of names) {
@@ -188,14 +268,20 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
         const last = Math.max(listedAt, pane?.endedAt ?? 0, ...(await Promise.all([".git/index", ".git/logs/HEAD"].map((file) => folders!.stat(`${name}/${file}`).then((stat) => stat?.mtimeMs ?? 0, () => 0)))));
         if (last === 0 || now - last < deps.keepMs) continue;
       }
-      // Taken only while the name's row is still what this read (a pane started and ended since keeps its folder).
-      if ((await deps.store.runs.forgetPane(id, name, pane?.runId ?? (removing.has(name) ? "" : null))) === "live") continue;
+      // One remover of the name at a time: one a DELETE holds is left to it.
+      const remover = await removerOf(deps.store.settings, id, name);
+      if (remover === undefined) continue;
       try {
-        await removeFolder(folders, name);
+        // Taken only while the name's row is still what this read (a pane started and ended since keeps its folder).
+        if ((await deps.store.runs.forgetPane(id, name, pane?.runId ?? (removing.has(name) ? "" : null))) === "live") continue;
+        await removeFolder(folders, name, remover);
+        await remover.check();
         await deps.store.runs.releasePane(id, name);
         removed.push(`${id}/${name}`);
       } catch (error) {
         deps.log?.(`the pane folder ${name} of agent ${id} could not be removed: ${(error as Error)?.message ?? error}`);
+      } finally {
+        await remover.release();
       }
     }
   }

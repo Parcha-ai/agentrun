@@ -54,13 +54,20 @@ export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = paneFo
   return namedFolders ? max : Math.min(max, 1);
 }
 
-/** A run create body's `pane_name`, each issue: only beside `pane`, and a name PANE_NAME takes. */
+/** Names no new pane takes: the disk's helpers read a folder named `work` as a run's folder, with its spill folder
+ *  (`exec-out`) and its sync.json beside it named for that (archil.ts spillFolderOf, syncMetaOf), so a pane of either name
+ *  would share them with the other. A pane an earlier build made in one keeps working, and is deleted as any other. */
+export const RESERVED_PANE_NAMES: readonly string[] = ["work", "exec-out"];
+
+/** A run create body's `pane_name`, each issue: only beside `pane`, a name PANE_NAME takes, and none of
+ *  RESERVED_PANE_NAMES. */
 export function paneNameIssues(body: Record<string, unknown>): InputIssue[] {
   if (body.pane_name === undefined) return [];
   if (body.pane === undefined) return [{ field: "pane_name", reason: "not_an_option", message: "pane_name names a pane: it is sent with pane", fix: "Send pane, or remove pane_name." }];
   if (typeof body.pane_name !== "string" || !PANE_NAME.test(body.pane_name)) {
     return [{ field: "pane_name", reason: "wrong_type", message: "pane_name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit", expected: PANE_NAME.source }];
   }
+  if (RESERVED_PANE_NAMES.includes(body.pane_name)) return [{ field: "pane_name", reason: "not_allowed", message: `pane_name ${JSON.stringify(body.pane_name)} is reserved: the server names its own folders ${RESERVED_PANE_NAMES.join(" and ")}`, fix: "Choose another name." }];
   return [];
 }
 
