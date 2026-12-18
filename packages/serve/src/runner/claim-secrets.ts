@@ -43,7 +43,7 @@ export interface ClaimSecretsDeps {
   /** `put`, `replaceIf`, `removeIf` and `clock` for the ChatGPT sign-in alone, which a run renews and seals again under a
    *  lease on the store's clock (chatgpt-plan.ts). `runs.launch` for a claim given its run's id: its launch's sealed
    *  column, which holds the run's own tool keys. */
-  readonly store: { readonly settings?: Pick<Settings, "get">; readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
+  readonly store: { readonly settings?: Pick<Settings, "get" | "putIfAbsent">; readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
