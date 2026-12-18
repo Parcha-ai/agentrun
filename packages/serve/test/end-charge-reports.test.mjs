@@ -350,6 +350,21 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
       assert.ok(await store.settings.replaceIf(key, ledger, raised, claim));
     }
   }
+  if (heal === "unpriced model") {
+    const model = await sessions.open("chat");
+    await model.append([
+      { kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } },
+      { kind: "runner.turn", data: { turn: 1, usd: null, bookedUsd: null, rule: "answered" } },
+    ]);
+  } else if (heal === "unbooked CLI") {
+    const chat = await sessions.open("chat");
+    await chat.append([{ kind: "agentrun.message", data: { role: "model", text: "Done" } }]);
+  } else if (heal === "unpriced receipt") {
+    await paid.admit(job("B", "fal", 1));
+    await paid.settle("B", null, { awaitingCharge: { key: "second" } });
+    await assert.rejects(paid.amend("second", () => 0.25), /lost delivery/);
+    assert.equal((await store.settings.get(runnerLedgerKey(runId))).awaiting.second.reported, 0.25);
+  }
   if (end === "failure with pending") {
     await paid.admit({ ...job("B", "fal", 2.6), pending: true });
     await paid.rememberCharge("B", { ...receipt, key: "other" });
@@ -431,6 +446,31 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
       if (mode === "above" || end === "unread report") {
         assert.equal(refused, end === "unread report");
         assert.equal(row.costUsd, refused ? null : 2.6);
+        if (heal && heal !== "view" && heal !== "sweep") {
+          let unread = true, checks = 0;
+          const get = store.settings.get.bind(store.settings);
+          t.mock.method(store.settings, "get", async key => {
+            if (key === runnerLedgerKey(runId)) {
+              checks++;
+              if (unread) throw new Error("report still unavailable");
+            }
+            return get(key);
+          });
+          const partial = async () => {
+            const before = checks;
+            assert.equal(await healedOverStore(store, runId), false);
+            assert.equal(checks, before, "the sweep skips partial totals without reading reports");
+            const { cost } = await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] });
+            return [cost.usd, cost.so_far_usd, cost.unpriced, (await store.runs.get(runId)).costUsd];
+          };
+          const first = await partial();
+          unread = false;
+          assert.deepEqual([first, await partial()], [[null, 0, 2, null], [null, 1.5, 1, null]]);
+          const journal = await records(store);
+          assert.deepEqual(journal.filter(e => e.kind === "runner.turn"), turns);
+          assert.equal(journal.some(e => e.kind === "runner.charge"), false);
+          return;
+        }
         if (heal) {
           const get = store.settings.get.bind(store.settings);
           const unavailable = t.mock.method(store.settings, "get", async key => {
@@ -514,6 +554,10 @@ for (const end of ["stop", "failure"]) {
 }
 test("a failed loop leaves cost unknown when the committed report cannot be read",
   t => retryEnd(t, false, "report", "unread report"));
+for (const missing of ["unpriced model", "unbooked CLI", "unpriced receipt"]) {
+  test("the known subtotal takes a lower report without healing an " + missing,
+    t => retryEnd(t, false, "report", "unread report", missing));
+}
 for (const heal of ["view", "sweep"]) {
   test("the " + heal + " ignores a report above the receipt ceiling when healing",
     t => retryEnd(t, false, "above", "unread report", heal));
