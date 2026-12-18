@@ -4078,6 +4078,10 @@ for (const row of paneCapRows) test(`a pane turn's cap counts its model once aft
   const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
   let feed = async () => {};
   let quiet = false;
+  // At most one timer feed is pending: a tick that finds one still running is skipped, so the drain before the
+  // stand-in's first ask stays one feed long however slow the machine is.
+  let feeding = false;
+  const times = { start: Date.now() };
   // Set, and any sample in flight drained, before the runner's first model request is written: the journal is then
   // never sampled with that request open, so the cut before the stand-in's sample is a complete one with no model line.
   let booking = false;
@@ -4085,6 +4089,7 @@ for (const row of paneCapRows) test(`a pane turn's cap counts its model once aft
     if (key === "commit") return async (batches, ...rest) => {
       if (!booking && batches.flat().some((w) => w.type === "entry" && w.value.kind === RUNNER_RECORDS.request)) {
         booking = true;
+        times.request = Date.now() - times.start;
         await queue;
       }
       return target.commit(batches, ...rest);
@@ -4122,7 +4127,9 @@ for (const row of paneCapRows) test(`a pane turn's cap counts its model once aft
     web_search: async () => {
       for (let i = 0; i < 200 && !(serverRef && entriesRef); i++) await new Promise((resolve) => setTimeout(resolve, 25));
       quiet = true;
+      times.stub = Date.now() - times.start;
       await queue;
+      times.ask = Date.now() - times.start;
       try {
         if (row.tool !== null) await ask(row.tool);
         edge.before = [await ask(row.edge + 0.000001)];
@@ -4160,18 +4167,27 @@ for (const row of paneCapRows) test(`a pane turn's cap counts its model once aft
     // Before the model is asked, the journal is sampled with no model request booked (a valid prior cut); from then on
     // only the stub samples it.
     const timer = setInterval(() => {
-      if (quiet) return;
-      serial(async () => feed(!booking)).catch(() => {});
+      if (quiet || feeding) return;
+      feeding = true;
+      serial(async () => feed(!booking)).catch(() => {}).finally(() => { feeding = false; });
     }, 150);
     t.after(() => clearInterval(timer));
     return opened;
   };
   const launched = { max_cost_usd: 5, host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
-  const { server, entries, logged } = await paneRun(t, { storeOpen, journalOf, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer: respond, hosted: { paneWeb: () => stub } });
+  // Before the runner claims the run, one sample of every source: the pane's first model request then finds a usable
+  // cut however slow the first timer feed is, and is never refused unsent for the lack of one.
+  const ready = async (store) => {
+    await serial(() => feed(true));
+    const cut = (await store.usageSnapshots.latest(RUN, Date.now())).cut;
+    assert.ok(cut?.complete, `a complete cut before the claim: ${JSON.stringify(cut && { complete: cut.complete, sequence: cut.sequence })}`);
+    times.ready = Date.now() - times.start;
+  };
+  const { server, entries, logged } = await paneRun(t, { storeOpen, journalOf, setup: ready, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer: respond, hosted: { paneWeb: () => stub } });
   serverRef = server;
   entriesRef = entries;
-  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${logged.join("\n")}`);
-  assert.equal(edge.error, undefined, `the stand-in's asks: ${edge.error?.stack ?? ""} ${edge.error?.cause?.stack ?? ""} ${JSON.stringify(asked)}`);
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered (ms from start: ${JSON.stringify(times)}): ${logged.join("\n")}`);
+  assert.equal(edge.error, undefined, `the stand-in's asks: ${edge.error?.stack ?? ""} ${edge.error?.cause?.stack ?? ""} ${JSON.stringify(asked)} (ms from start: ${JSON.stringify(times)})`);
   assert.deepEqual(edge.before, [false], "before a sample: a millionth past the edge is refused");
   assert.deepEqual(edge.after, [false, true], `after the sample: $${row.edge} fits exactly, a millionth more does not (${JSON.stringify(asked)}; ${JSON.stringify(edge.cut)})`);
   assert.equal(edge.cut?.pane?.through, 1, `the sample proves the pane's model prefix: ${JSON.stringify(edge.cut)}`);
