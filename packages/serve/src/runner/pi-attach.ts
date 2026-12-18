@@ -49,6 +49,7 @@ import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
 import { bearerIs, boxWork, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
+import type { PaneCommon } from "./pane-drivers.js";
 import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
@@ -121,6 +122,7 @@ export const PI_PANE_EXTENSION = servePath("dist/runner/pi-pane-extension.js");
 
 export type PiAttachOptions = {
   readonly runId: string;
+  readonly claim?: PaneCommon["claim"];
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
   /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
@@ -394,7 +396,12 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
     // and its output files kept in the sandbox by keepOutput.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
+    const bridge = await startPaneBridge({
+      box, dir: opts.dir, clock, keep: keepOutput,
+      ...(opts.claim ? { claim: opts.claim } : {}),
+      ...(opts.secrets ? { secrets: opts.secrets } : {}),
+      ...(opts.github ? { github: opts.github } : {}),
+    });
     const secrets = opts.secrets;
     const shownLine = secrets ? lineMask(() => secrets.shown()) : (line: string) => line;
     stops.push(() => bridge.close());

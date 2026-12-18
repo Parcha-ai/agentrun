@@ -7,6 +7,32 @@ import { join } from "node:path";
 
 const made = (prefix) => `${prefix}_${randomBytes(12).toString("hex")}`;
 
+/** A pane with a saved connection. Replace or remove its row without notifying the running lease. */
+export async function savedPaneConnection() {
+  const { putSealedKey } = await import("../../dist/server-keys.js");
+  const { VaultLease } = await import("../../dist/onepassword/lease.js");
+  const { paneSecrets } = await import("../../dist/onepassword/pane-secrets.js");
+  const sealKey = randomBytes(32);
+  let row;
+  const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
+  const save = (token) => putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", token);
+  const token = made("ops_fake");
+  await save(token);
+  const lease = new VaultLease({ env: {}, store, sealKey });
+  const audit = [];
+  const secrets = paneSecrets({
+    agentId: "coder", tokenInBox: new AbortController().signal, settings: { get: async () => undefined },
+    lease: () => lease, carry() {}, audit: (lines) => audit.push(...lines),
+  });
+  return {
+    token, secrets, audit, readKey: store.sealedKeys.get,
+    async change(kind) {
+      if (kind === "disconnect") row = undefined;
+      if (kind === "rotation") await save(made("ops_fake"));
+    },
+  };
+}
+
 /** A real pane command over the fixture, and what the CLI should have available to write to its thread. */
 export function encodedOutput(fx) {
   const encodings = ["base64", "base64url", "hex"];

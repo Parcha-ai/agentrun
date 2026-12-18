@@ -15,6 +15,30 @@ export type PaneGrant = {
   readonly recheck: (readKey?: SealedKeys["get"]) => Promise<() => boolean>;
 };
 
+export class StaleGrant extends Error {
+  constructor() {
+    super("the 1Password connection could not be confirmed at dispatch");
+  }
+}
+
+/** Read the saved row under the claim and check the in-memory lease synchronously at process start. */
+export type GrantGuard = (readKey?: SealedKeys["get"], checkClaim?: () => Promise<void>) => Promise<() => void>;
+
+export function grantGuard(grant?: Partial<PaneGrant>): GrantGuard | undefined {
+  if (!grant?.recheck) return undefined;
+  const { recheck, audit } = grant;
+  return async (readKey, checkClaim) => {
+    const current = await recheck(readKey).catch(() => () => false);
+    if (checkClaim) await checkClaim();
+    return () => {
+      if (current()) return;
+      const error = new StaleGrant();
+      audit?.(undefined, error.message);
+      throw error;
+    };
+  };
+}
+
 export interface PaneSecrets {
   /** Present only for a host-authorized pane. Its commands ask even with no named grants. Aborted at pane end. */
   readonly tokenInBox?: AbortSignal;

@@ -23,7 +23,7 @@ import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
-import { encodedOutput, onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { encodedOutput, onePasswordFixture, savedPaneConnection } from "./fixtures/onepassword.mjs";
 
 const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
@@ -568,6 +568,31 @@ test("a default Codex pane can request a named key that happens to use the conne
   assert.equal(sent.params.env.OP_SERVICE_ACCOUNT_TOKEN, fx.values.github);
   assert.ok(!JSON.stringify(sent).includes(fx.token));
 });
+
+for (const change of ["disconnect", "rotation", "no change"]) {
+  test(`the Codex front checks the connection at handoff after ${change} during GitHub preparation`, async () => {
+    const { secrets, token, audit, change: update } = await savedPaneConnection();
+    const starts = [];
+    const run = secretRun(async ({ env }, dispatched) => {
+      starts.push(env.OP_SERVICE_ACCOUNT_TOKEN);
+      dispatched();
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    }, secrets, {
+      shown: () => [],
+      async commandEnv(env) {
+        assert.ok(secrets.shown().includes(token));
+        await update(change);
+        return env;
+      },
+    });
+    const result = await run({ argv: ["pwd"], cwd: "/tmp", timeoutMs: 10_000 });
+    const current = change === "no change";
+    assert.equal(result.exitCode, current ? 0 : 2);
+    assert.deepEqual(starts, current ? [token] : []);
+    assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
+    if (!current) assert.match(result.stdout, /1Password connection/);
+  });
+}
 
 test("the Codex front gives the sandbox only the time left after looking up named keys", async (t) => {
   const { secrets } = await paneKeys(t, GRANTS, { readMs: () => 50 });

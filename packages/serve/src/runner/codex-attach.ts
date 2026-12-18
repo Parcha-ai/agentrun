@@ -35,7 +35,7 @@ import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
 import { codexRelay, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
-import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import type { GrantGuard, PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { BridgeOperation } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
@@ -628,11 +628,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     });
     // A computer may take minutes to arrive or finish a command. Serialize dispatch and
     // acceptance of the answer with ownership changes, leaving the database free in between.
-    const longCall = async <T>(send: (signal: AbortSignal) => Promise<T>, discard?: (value: T) => Promise<void>): Promise<T> => {
+    const longCall = async <T>(send: (signal: AbortSignal) => Promise<T>, discard?: (value: T) => Promise<void>, guard?: GrantGuard): Promise<T> => {
       const cancel = new AbortController();
       let pending: Promise<T> | undefined;
       try {
-        const { answer } = await underClaim(async () => {
+        const { answer } = await underClaim(async (readKey, checkClaim) => {
+          if (guard) (await guard(readKey, checkClaim))();
           const answer = send(AbortSignal.any([endingBridge, cancel.signal]));
           pending = answer;
           answer.catch(() => undefined);
@@ -855,7 +856,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
       // A command that uses `agentrun-secret` is granted or refused, a command not refused gets the run's operator GitHub
       // token in its environment, and both streams are cut of the pane's keys and every token handed.
-      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }, onDispatch) => {
+      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }, onDispatch, guard) => {
         const { client } = await box.get(() => undefined);
         let dispatched = false;
         try {
@@ -870,7 +871,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
             );
             onDispatch();
             return answer;
-          });
+          }, undefined, guard);
           return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
         } catch (error) {
           // Losing the claim after dispatch withholds the result, but cannot undo the command.

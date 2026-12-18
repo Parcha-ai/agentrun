@@ -51,6 +51,7 @@ const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const
 /** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
 export type PtyPaneCommon = {
   readonly serverFacts: PaneCommon["serverFacts"];
+  readonly claim?: PaneCommon["claim"];
   readonly paneSlot?: PaneSlot;
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
@@ -268,7 +269,13 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       return made;
     }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
     stops.push(() => box.drop("the session stopped"));
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
+    const bridge = await startPaneBridge({
+      box, dir: opts.dir, clock,
+      ...(opts.claim ? { claim: opts.claim } : {}),
+      ...(opts.command ? { command: opts.command } : {}),
+      ...(opts.secrets ? { secrets: opts.secrets } : {}),
+      ...(opts.github ? { github: opts.github } : {}),
+    });
     stops.push(() => bridge.close());
     const { startPaneMcp } = await import("./pane-mcp.js");
     const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });

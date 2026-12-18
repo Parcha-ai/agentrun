@@ -17,6 +17,7 @@ import { parse as parseToml } from "smol-toml";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { savedPaneConnection } from "./fixtures/onepassword.mjs";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
 // Observe work starting even while other work is alive, so a receipt can wait for the next admission in the retry test.
@@ -3456,16 +3457,12 @@ async function bridgeSession(t, underClaim, makeBox, options = {}) {
   return { session, hand };
 }
 
-test("the Codex bridge withholds a grant interrupted while acquiring the box and audits the next command", { timeout: 20_000 }, async (t) => {
+async function pendingFrontCommand(t) {
   const { WebSocket } = await import("ws");
-  const { paneSecrets } = await import("../dist/onepassword/pane-secrets.js");
   const release = Promise.withResolvers();
   t.after(() => release.resolve());
-  const value = crypto.randomUUID(), starts = [], audit = [];
-  const secrets = paneSecrets({
-    agentId: "coder", tokenInBox: new AbortController().signal, settings: {},
-    lease: () => ({ paneToken: async () => ({ value }) }), carry() {}, audit: (lines) => audit.push(...lines),
-  });
+  const connection = await savedPaneConnection();
+  const starts = [];
   const client = {
     async call(method, params) {
       if (method !== "exec.run") return { ok: false };
@@ -3473,15 +3470,36 @@ test("the Codex bridge withholds a grant interrupted while acquiring the box and
       return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
     },
   };
-  const { hand } = await bridgeSession(t, (operation) => operation(), async () => {
+  const { hand } = await bridgeSession(t, (operation) => operation(connection.readKey, async () => {}), async () => {
     await release.promise;
     return { client, release: async () => {} };
-  }, { boxBinary: "/fake/codex", secrets });
+  }, { boxBinary: "/fake/codex", secrets: connection.secrets });
   const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
   t.after(() => ws.terminate());
   const got = [];
   ws.on("message", (data) => got.push(JSON.parse(data.toString())));
   await once(ws, "open");
+  return { ...connection, starts, ws, got, release };
+}
+
+for (const change of ["disconnect", "rotation", "no change"]) {
+  test(`the Codex bridge checks the front connection at handoff after ${change} during sandbox acquisition`, { timeout: 20_000 }, async (t) => {
+    const { secrets, token, starts, audit, change: update, ws, got, release } = await pendingFrontCommand(t);
+    ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"] } }));
+    await until(() => secrets.shown().includes(token), "grant before handoff");
+    await update(change);
+    release.resolve();
+    const { result } = await until(() => got.find((m) => m.id === 1), "command reply");
+    const current = change === "no change";
+    assert.equal(result.exitCode, current ? 0 : 2);
+    assert.deepEqual(starts, current ? [token] : []);
+    assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
+    if (!current) assert.match(result.stdout, /1Password connection/);
+  });
+}
+
+test("the Codex bridge withholds a grant interrupted while acquiring the box and audits the next command", { timeout: 20_000 }, async (t) => {
+  const { secrets, token: value, starts, audit, ws, got, release } = await pendingFrontCommand(t);
   const threadId = "th-1";
   ws.send(JSON.stringify({ id: 1, method: "thread/shellCommand", params: { threadId, command: "pwd" } }));
   const turnId = await until(() => secrets.shown().length && got.find((m) => m.method === "turn/started")?.params.turn.id, "grant before handoff");

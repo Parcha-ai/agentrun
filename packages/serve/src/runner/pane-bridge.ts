@@ -18,12 +18,15 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
+import { CommandOutcomeUnknown } from "./codex-front.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
-import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import { grantGuard, type GrantGuard, type PaneSecrets, StaleGrant } from "../onepassword/pane-secrets.js";
 import { byteMask, commandMask, streamMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
+import { until } from "../until.js";
 import type { CommandEnv } from "./operator-github.js";
+import type { PaneCommon } from "./pane-drivers.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -52,6 +55,8 @@ export async function boxWork<T>(box: SharedBox<CodexBox>, clock: ActivityClock,
 
 export type PaneBridgeOptions = {
   readonly box: SharedBox<CodexBox>;
+  /** Hold the saved connection stable through dispatch, releasing the claim lock before awaiting the command. */
+  readonly claim?: PaneCommon["claim"];
   /** The claim's private folder: the token's file. */
   readonly dir: string;
   /** The session's one activity clock: each operation is work on it. */
@@ -75,6 +80,32 @@ export type PaneGithub = { readonly commandEnv: CommandEnv; shown(): readonly st
 export type PaneBridge = { readonly url: string; readonly tokenFile: string; readonly env: Readonly<Record<string, string>>; close(): Promise<void> };
 
 type Operation = (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>;
+
+/** Dispatch under the claim lock. Wait for the process outside it, including cleanup if the claim was lost. */
+async function guardedExec(guard: GrantGuard, claim: PaneBridgeOptions["claim"], signal: AbortSignal, start: (active: AbortSignal) => ReturnType<typeof boxExec>) {
+  const cancel = new AbortController();
+  const active = AbortSignal.any(claim ? [signal, claim.signal, cancel.signal] : [signal, cancel.signal]);
+  let pending: ReturnType<typeof boxExec> | undefined;
+  const dispatch = async (...args: Parameters<GrantGuard>) => {
+    active.throwIfAborted();
+    const check = await guard(...args);
+    active.throwIfAborted();
+    check();
+    pending = start(active);
+    pending.catch(() => undefined);
+    return { answer: pending };
+  };
+  let sent;
+  try {
+    sent = claim ? await claim.underClaim(dispatch) : await dispatch();
+  } catch (error) {
+    if (!pending) throw error;
+    cancel.abort();
+    await pending.catch(() => undefined);
+    throw new CommandOutcomeUnknown();
+  }
+  return sent.answer;
+}
 
 export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBridge> {
   const { box, clock, keep } = opts;
@@ -123,7 +154,19 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
       const mask = commandMask(values);
       const emit = (data: Buffer, stream: "stdout" | "stderr") => output(mask(data, stream));
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, emit, active, env, () => asked?.audit?.(env)) }));
+      const guard = grantGuard(asked);
+      try {
+        // Refuse a stale grant before acquiring a sandbox. Acquisition can itself outlive the grant.
+        if (github && guard) (await until(guard(), active))();
+        return await inBox(async (client) => {
+          const start = (signal: AbortSignal) => boxExec(client, command, cwd, emit, signal, env, () => asked?.audit?.(env));
+          return { exitCode: guard ? await guardedExec(guard, opts.claim, active, start) : await start(active) };
+        });
+      } catch (error) {
+        if (!(error instanceof StaleGrant)) throw error;
+        output(Buffer.from(`${shown(error.message)}\n`));
+        return { exitCode: 2 };
+      }
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

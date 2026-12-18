@@ -14,7 +14,7 @@ import { checkGrants, grantedTo, readGrants, SECRET_GRANTS_KEY } from "../dist/o
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE, secretAsk } from "../dist/onepassword/secret-command.js";
-import { encodedOutput, onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { encodedOutput, onePasswordFixture, savedPaneConnection } from "./fixtures/onepassword.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -66,15 +66,15 @@ test("grants: each {agent, name, reference} checked in words; an agent's own gra
 });
 
 /** A bridge over a sandbox of real processes, with `secrets`. */
-async function bridged(t, secrets, wrap = (client) => client, github) {
+async function bridged(t, secrets, wrap = (client) => client, github, claim) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-private-"));
   t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const clock = activityClock();
-  const box = sharedBox(async () => ((made += 1), { client: wrap(computer.client), release: async () => undefined }), 60_000, clock);
-  const bridge = await startPaneBridge({ box, dir, clock, secrets, github });
+  const box = sharedBox(async () => ((made += 1), { client: await wrap(computer.client), release: async () => undefined }), 60_000, clock);
+  const bridge = await startPaneBridge({ box, dir, clock, secrets, github, claim });
   t.after(async () => (await bridge.close(), await box.drop("the test's end")));
   const sh = async (command) => {
     const out = [];
@@ -146,6 +146,70 @@ test("a bridge grant survives failed sandbox acquisition without auditing an und
   assert.equal((await call("/exec", body)).done.exitCode, 0);
   assert.deepEqual(starts, [{ env: { GH_TOKEN: fx.values.github, OP_SERVICE_ACCOUNT_TOKEN: fx.token }, audited: 0 }]);
   assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["GH_TOKEN", "granted"], ["OP_SERVICE_ACCOUNT_TOKEN", "granted"]]);
+});
+
+for (const wait of ["sandbox acquisition", "GitHub preparation"]) for (const change of ["disconnect", "rotation", "no change"]) {
+  test(`the pane bridge checks the connection at handoff after ${change} during ${wait}`, async (t) => {
+    const { secrets, token, audit, change: update, readKey } = await savedPaneConnection();
+    const starts = [];
+    let held = false;
+    const claim = {
+      signal: new AbortController().signal,
+      async underClaim(operation) {
+        held = true;
+        try { return await operation(readKey, async () => {}); }
+        finally { held = false; }
+      },
+    };
+    const github = wait === "GitHub preparation" ? {
+      shown: () => [],
+      async commandEnv(env) {
+        assert.ok(secrets.shown().includes(token));
+        await update(change);
+        return env;
+      },
+    } : undefined;
+    const { call, made } = await bridged(t, secrets, async (client) => {
+      assert.ok(secrets.shown().includes(token));
+      if (!github) await update(change);
+      return { ...client, call(method, params) {
+        if (method === "process.start") starts.push([held, params.env.OP_SERVICE_ACCOUNT_TOKEN]);
+        return client.call(method, params);
+      } };
+    }, github, claim);
+    const { done, output } = await call("/exec", { command: "true" });
+    const current = change === "no change";
+    assert.equal(done.exitCode, current ? 0 : 2);
+    assert.deepEqual(starts, current ? [[true, token]] : []);
+    assert.equal(made(), github && !current ? 0 : 1);
+    assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
+    if (!current) assert.match(Buffer.concat(output).toString(), /1Password connection/);
+  });
+}
+
+test("the bridge stops a command whose dispatch loses the claim and reports its uncertain outcome", { timeout: 10_000 }, async (t) => {
+  const { secrets, audit, readKey } = await savedPaneConnection();
+  const calls = [];
+  const drained = Promise.withResolvers();
+  const { call } = await bridged(t, secrets, () => ({
+    async call(method) {
+      calls.push(method);
+      if (method === "process.start") return { ok: true, value: { id: "command" } };
+      if (method === "process.read") return drained.promise;
+      if (method === "process.signal") drained.resolve({ ok: true, value: { data: "", nextOffset: 0, exited: true } });
+      return { ok: true, value: { running: false, exitCode: 0 } };
+    },
+  }), undefined, {
+    signal: new AbortController().signal,
+    async underClaim(operation) {
+      await operation(readKey, async () => {});
+      throw new Error("claim lost");
+    },
+  });
+  await assert.rejects(call("/exec", { command: "true" }), /may have run.*before retrying/);
+  assert.equal(calls.filter((method) => method === "process.start").length, 1);
+  assert.ok(calls.includes("process.signal"));
+  assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
 });
 
 test("the bridge audits only values in the dispatched environment after preparation succeeds", async (t) => {
@@ -347,13 +411,18 @@ for (const change of ["rotation", "second rotation", "lease swap", "disconnect",
     let lease = new VaultLease({ env: {}, store, sealKey, maker });
     await save(fx.token);
     const starts = [];
+    // Count the locked revision check separately from reads to resolve the named values and token.
+    const checks = [];
     const { sh } = await bridged(t, secrets, (client) => ({
       ...client,
       call(method, params) {
         if (method === "process.start") starts.push(params.env);
         return client.call(method, params);
       },
-    }));
+    }), undefined, {
+      signal: new AbortController().signal,
+      underClaim: (operation) => operation(async (name) => (checks.push(name), row), async () => {}),
+    });
     const keys = ["GH_TOKEN", "LINEAR_API_KEY"];
     const pending = sh(`agentrun-secret exec --keys ${keys.join(",")} -- true`);
     await started.promise;
@@ -369,7 +438,9 @@ for (const change of ["rotation", "second rotation", "lease swap", "disconnect",
     }
     release.resolve();
     const { code } = await pending;
-    const runs = change === "rotation" || change === "lease swap" || change === "no change";
+    // The original lease still retries once, but a different lease at handoff invalidates its result.
+    const runs = change === "rotation" || change === "no change";
+    assert.deepEqual(checks, runs || change === "lease swap" ? ["OP_SERVICE_ACCOUNT_TOKEN"] : []);
     if (runs) {
       const account = change === "no change" ? fx : next;
       assert.equal(code, 0);

@@ -4096,9 +4096,9 @@ For Codex `command/exec` and `!command`, the timeout includes the lookup. If tim
 the command never starts in the box and `command/exec` reports exit code 124. Interrupting a `!command`
 during lookup ends the turn immediately, even if the connection answers later.
 For model commands, the Codex relay's 30-second grant deadline includes waiting for an earlier sandbox write.
-The relay checks the connection again at dispatch. If the deadline passes or the connection changes, the
-command is refused with exit code 2. A disconnect or a replacement while queued keeps the command out of
-the sandbox. The timeline records a grant when the runner hands the value to the sandbox.
+An expired grant returns exit code 2. The runner checks the connection again at dispatch, after preparing
+the environment and acquiring the sandbox. A disconnect or rotation during that wait returns exit code 2
+without starting the command. The timeline records a grant when the runner hands the value to the sandbox.
 
 Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
 Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
