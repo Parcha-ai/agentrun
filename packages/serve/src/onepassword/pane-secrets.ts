@@ -130,9 +130,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         // Carry this agent's keys first so a slow read for another agent cannot delay them past startup.
         for (const slots of [own, others]) {
           if (!slots.size) continue;
-          const lease = deps.lease();
-          const got = await resolveSlots(Object.fromEntries(slots), { lease, carry: deps.carry, to: PANE_TO });
-          if (!tokenInBox) lease.maskConnectedToken(maskConnection);
+          const got = await resolveSlots(Object.fromEntries(slots), { lease: deps.lease(), carry: deps.carry, to: PANE_TO, maskConnection });
           for (const value of Object.values(got.values)) held.add(value);
           heldNames.push(...Object.keys(got.values));
           unread.push(...Object.keys(got.refused));

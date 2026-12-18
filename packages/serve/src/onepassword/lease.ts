@@ -114,12 +114,6 @@ export class VaultLease {
     if (!this.dropped && token && maskableToken(token)) mask(token);
   }
 
-  /** A named read may have opened the connection while the independent mask lookup stalled or failed. */
-  maskConnectedToken(mask: (value: string) => void): void {
-    const token = this.connection?.token;
-    if (token && maskableToken(token)) mask(token);
-  }
-
   /** Only for a pane the host opted in. Recheck the same connection as grant() at every command, even inside the
    *  reference TTL. Never forward a storage error or a value that cannot be masked in command output. */
   async paneToken(): Promise<Granted> {
@@ -142,7 +136,7 @@ export class VaultLease {
   }
 
   /** The answer for each of `refs`, by its text. One that does not parse is refused unread. */
-  async grant(refs: readonly string[]): Promise<Map<string, Granted>> {
+  async grant(refs: readonly string[], maskConnection?: (token: string) => void): Promise<Map<string, Granted>> {
     const out = new Map<string, Granted>();
     if (this.dropped) {
       for (const ref of refs) out.set(ref, { refused: "the run's claim has ended" });
@@ -161,6 +155,8 @@ export class VaultLease {
       for (const ref of known) out.set(ref, { refused: this.failed ?? NOT_CONNECTED });
       return out;
     }
+    // The pane's parallel mask lookup may have sampled an earlier account. Capture this one before any further wait.
+    if (maskConnection && maskableToken(connection.token)) maskConnection(connection.token);
     const stale = (ref: string) => {
       const one = this.held.get(ref);
       return !one || this.now() - one.at >= this.ttl;
@@ -173,6 +169,7 @@ export class VaultLease {
       // The connection as it is now: one made again while this ask waited (a token saved, a purge) is the one to read
       // with; none left, the ask is refused below with why.
       const current = this.connection;
+      if (maskConnection && current && current !== connection && maskableToken(current.token)) maskConnection(current.token);
       if (wanted.length && current) {
         this.reading = this.read(current, wanted);
         try {
