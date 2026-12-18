@@ -1143,6 +1143,20 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
+test("an operator-paid decision reports the zero run share even when the provider price is unknown", async t => {
+  const f = await fixture(t, { gateway: { omitUsage: true } });
+  const claim = await f.firstClaim();
+  const { held } = explicitCapTurn(f, claim);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  const answer = await held.child.provider.decide(ask, { decisionId: "learning", signal: t.signal, deadlineMs: 5000 });
+  assert.equal(answer.operator_paid, true);
+  assert.equal(answer.cost_usd, 0);
+  assert.equal(answer.cost_basis, "reported");
+  assert.equal(Object.values((await f.operator()).late)[0].usd, null);
+});
+
 for (const admittedBefore of [true, false]) test(`a live learning settlement returns only unused room (admittedBefore=${admittedBefore})`, async t => {
   const f = await fixture(t, { ceiling: "0.03" });
   const claim = await f.firstClaim();
