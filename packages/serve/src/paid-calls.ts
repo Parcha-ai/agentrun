@@ -86,6 +86,8 @@ const refusedOf = (error: unknown, call: string, by: string): PaidCallRefused =>
 /** The kernel cap's booking of a run's paid calls (RunTools), as a paid request uses it. */
 export type PaidBooking = {
   amend?: AmendCharge;
+  /** Register at queue entry. Only the runner's turn can supply the price callback. */
+  queuedAmend?(key: string, ready: () => Promise<Parameters<AmendCharge>[1] | undefined>): ReturnType<AmendCharge>;
   rememberCharge?(id: string, receipt: AwaitingCharge): Promise<void>;
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
@@ -100,12 +102,13 @@ export type PaidBooking = {
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
   admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
-  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
+  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly webRatedMicros?: number; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
 /** The provider can charge above its admission hold. Keep that excess on the
  *  original booking, including when a later poll settles the step. */
 export function trackOverage(paid: PaidBooking): PaidBooking {
   return {
+    ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
     amend: async (key, price) => paid.amend?.(key, price),
     rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     admit: (request) => paid.admit(request),
@@ -114,6 +117,14 @@ export function trackOverage(paid: PaidBooking): PaidBooking {
 }
 
 const ledgers = new AsyncLocalStorage<Ledger>();
+const ordinals = new WeakMap<Ledger, number>();
+export function webSlot() {
+  const ledger = ledgers.getStore();
+  if (!ledger?.paid || !ledger.call) throw new PaidRefused("Missing paid web call identity.");
+  const ordinal = ordinals.get(ledger) ?? 0;
+  ordinals.set(ledger, ordinal + 1);
+  return { call: ledger.call, ordinal, paid: ledger.paid };
+}
 
 /** What a paid call whose hold the run's ledger could not keep tells the model: `name` was not sent, and why. */
 const holdRefusal = (name: string, error: unknown): string => `${name} was not sent: its mark could not be written (${String((error as Error)?.message ?? error).slice(0, 200)})`;
@@ -136,7 +147,7 @@ export function booking<T extends ToolRegistration>(tool: T): T {
 
 /** `work` with its paid requests booked in `ledger` (a host tool call's, a workflow call node's); with none, outside any
  *  call's ledger, where a paid request is refused. */
-export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run(ledger, work) : work());
+export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run({ ...ledger }, work) : work());
 
 /** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid), as
  *  web's Pay: admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the
@@ -184,6 +195,7 @@ export const carriedLedger = (): Ledger | undefined => {
       admit: (request) => paid.admit(request),
       settle: (id, usd, options) => paid.settle(id, usd, options),
       amend: async (key, price) => paid.amend?.(key, price),
+      ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
       rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     } } : {}),
     ...(pause ? { pause } : {}),
@@ -191,6 +203,10 @@ export const carriedLedger = (): Ledger | undefined => {
     ...(refused ? { refused } : {}),
   };
 };
+
+// A channel already put this runner in front of the child. The decision
+// supplies its exact rating at that same boundary, never a second booking.
+const carriedBookings = new WeakMap<PaidBooking, { runner: object; child: PaidBooking }>();
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a
  *  paid step the runner makes for it (an MCP tool's call) books on the run's one ledger and a lost sandbox is started
@@ -202,6 +218,7 @@ export const withinCarried = (carried: unknown, run: () => unknown, own?: { over
   const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
+  if (paid && own) carriedBookings.set(paid, { runner: own, child: given.paid as PaidBooking });
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   const refused = typeof given.refused === "function" ? (given.refused as Ledger["refused"]) : undefined;
   return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
@@ -209,6 +226,7 @@ export const withinCarried = (carried: unknown, run: () => unknown, own?: { over
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
 export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.paid;
+export const paidCallId = (): string | undefined => ledgers.getStore()?.call;
 
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the
@@ -247,18 +265,7 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   try {
     admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
-    // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
-    // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
-    const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
-    if (unraised !== undefined) {
-      // Kept for the run's view (`refused`: the caller's, else the ledger's of the call it runs in, Ledger.refused): the
-      // call it went on without. Under the call's id, so a replay is the same call; a step outside any call under its ref
-      // or name.
-      if (refused) await refused(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
-      return { refused: unraised };
-    }
-    await pauseOn(error, pause);
-    return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
+    return bookingRefusal(error, call, fee, pause, raises, refused);
   }
   // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled.
   if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd) };
@@ -330,7 +337,11 @@ export async function recoverMcpCuts(tools: Pick<import("./mcp-admission.js").Mc
 export async function recoverToolBooking(options: { journal: ToolAdmissions; paid: PaidBooking; runner: RunnerLedger },
   c: Candidate, epoch: number, unsent: boolean) {
   if (c.claim_epoch >= epoch) return;
-  const { journal, paid, runner } = options;
+  const { journal, runner } = options;
+  // A carried booking has already debited this runner. Reconcile the
+  // child's original receipt directly, without wrapping its amendment twice.
+  const wrapped = carriedBookings.get(options.paid);
+  const paid = wrapped?.runner === runner ? wrapped.child : options.paid;
   if (unsent) {
     for (const id of await journal.acknowledgedUnused(c, epoch)) {
       for (const i of itemsOf(c).keys()) {
@@ -348,7 +359,8 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
       ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
         (item.route === "gateway" && e.outcome === "accepted")));
     if (!receipt) continue;
-    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
+    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0
+      : (receipt.web_settled_micros ?? receipt.actual_provider_micros!) / 1e6;
     await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
   }
 }
@@ -359,7 +371,8 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   const items = itemsOf(c);
   const portions = "items" in decision ? decision.items : [decision];
   const rated = new Map<string, number>();
-  const paid = runner.over(child, rated);
+  const wrapped = carriedBookings.get(child);
+  const paid = runner.over(wrapped?.runner === runner ? wrapped.child : child, rated);
   const open = new Map<string, string>();
   const release = async () => {
     for (const [call, id] of open) {
@@ -399,8 +412,30 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
         if (!Number.isSafeInteger(correctedRatedMicros) || correctedRatedMicros < 0) throw new Error("invalid rated correction");
         rated.set(id, correctedRatedMicros);
       }
-      await paid.settle(id, actualMicros / 1e6, { trackOverage: true });
+      // The web price is the child's charge. Its cap also sees any higher
+      // rated provider cost without changing the price in the journal.
+      const web = "carrier" in c && c.carrier === "web";
+      await paid.settle(id, actualMicros / 1e6, { trackOverage: true,
+        ...(web && correctedRatedMicros !== undefined && { webRatedMicros: correctedRatedMicros }) });
       open.delete(call);
     },
   };
+}
+
+/** A local booking rejection has the same pause and reporting policy on either web route. */
+export async function bookingRefusal(error: unknown, call: string | undefined,
+  fee: { name: string; by: string; owed?: true; ref?: string }, pause?: Ledger["pause"],
+  raises = ledgers.getStore()?.raises, refused = ledgers.getStore()?.refused) {
+  // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
+  // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
+  const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
+  if (unraised !== undefined) {
+    // Kept for the run's view (`refused`: the caller's, else the ledger's of the call it runs in, Ledger.refused): the
+    // call it went on without. Under the call's id, so a replay is the same call; a step outside any call under its ref
+    // or name.
+    if (refused) await refused(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
+    return { refused: unraised };
+  }
+  await pauseOn(error, pause);
+  return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
 }

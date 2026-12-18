@@ -285,3 +285,22 @@ test("as root, the real agy 1.5.14 bakes from its pinned archive and runs exec-o
   assert.equal(version.status, 0, version.stderr);
   assert.equal(version.stdout.trim(), "1.5.14");
 });
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), a bake's root and install hold no group or other write, and its look finds the install held", { skip: existsSync(ROOT_FILE) ? "this machine's image root file would name another root" : false }, async (t) => {
+  const { bytes, root, env } = await fixture(t);
+  const harness = probe(bytes);
+  const baked = await underUmask(0o002, () => harness.bake(root, { fetch: fetchOf(bytes).fetch, platform: PLATFORM }));
+  assert.equal(lstatSync(root).mode & 0o022, 0, `the root: ${(lstatSync(root).mode & 0o777).toString(8)}`);
+  assert.equal(lstatSync(baked.at).mode & 0o022, 0, "the install");
+  assert.deepEqual(await harness.bakedLook(env), { at: baked.at });
+});

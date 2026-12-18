@@ -14,11 +14,11 @@ import { boxImageRef } from "./box-image.js";
 import { FLY } from "./descriptors/fly.js";
 import { DEADLINE_LABEL, DEFAULT_CPUS, DEFAULT_MEMORY_MB, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { orThrow } from "./hosted/process.js";
+import { orThrow, readAvailability } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import type { ComputerSpec, Refusal } from "./provider.js";
+import type { AvailabilityContext, AvailabilityRow, ComputerSpec, Refusal } from "./provider.js";
 import { ok, type Result } from "./result.js";
 
 /** One machine as the Machines API answers it (M, "Machine properties"; fly-go Machine), as far as this host reads it. */
@@ -107,6 +107,11 @@ function machineOf(found: FlyMachine): Machine | undefined {
 		...(why ? { why } : {}),
 		...guestResources(config.guest),
 	};
+}
+
+/** A partial spec uses the create defaults, capped at the memory its shared CPUs take. */
+function guestSize(cpus = DEFAULT_CPUS, memoryMb = Math.min(DEFAULT_MEMORY_MB, MEMORY_PER_CPU_MB.most * cpus)) {
+	return { cpus, memoryMb };
 }
 
 /** What Fly says a machine was given (its guest's cpus and memory_mb), where its answer says it; none else. */
@@ -204,9 +209,7 @@ class FlyHost implements MachineHost {
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
 		if (req.boot === undefined) throw new HostError("invalid", "a Fly machine dials the server, and the request has no boot env for it");
-		// With no memory asked for, the default, or the most the CPUs take when that is less (one shared CPU: 2048 MiB).
-		const cpus = req.cpus ?? DEFAULT_CPUS;
-		const memoryMb = req.memoryMb ?? Math.min(DEFAULT_MEMORY_MB, MEMORY_PER_CPU_MB.most * cpus);
+		const { cpus, memoryMb } = guestSize(req.cpus, req.memoryMb);
 		const made = (await this.#call(
 			"POST",
 			"",
@@ -278,6 +281,7 @@ export const conformance = () => import("./conformance/fly.js");
  * whose X server and window manager start through computerd over the socket the machine dialed.
  */
 export class FlyProvider extends HostedProvider {
+	readonly available: (context: AvailabilityContext) => Promise<AvailabilityRow[]>;
 	/**
 	 * The provider contract's prepareImage (its descriptor declares it): the box image the release publishes, by its
 	 * public registry tag (box-image.ts). No call: Fly pulls config.image at each create.
@@ -291,6 +295,29 @@ export class FlyProvider extends HostedProvider {
 		if (typeof apiToken !== "string" || apiToken === "") throw new Error("options.apiToken, a Fly API token, is required: the provider reads no environment, so the caller passes it");
 		if (typeof app !== "string" || !APP.test(app)) throw new Error(`options.app is the name of the Fly app its machines live in (lowercase letters, digits and hyphens), not ${JSON.stringify(app)}`);
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
-		super(new FlyHost({ apiToken, app, fetch: fetcher }), { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
+		const host = new FlyHost({ apiToken, app, fetch: fetcher });
+		super(host, { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
+		// https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843
+		this.available = (ctx) => readAvailability(ctx, async (signal) => {
+			const { cpus, memoryGb, size } = ctx;
+			const direct = guestSize(cpus, memoryGb === undefined ? undefined : Math.ceil(memoryGb * 1024));
+			// A named size supplies both dimensions. A minimum the host cannot take as-is
+			// (for example three CPUs) rounds up to the first fitting catalog guest.
+			const shape = FLY.sizes.sandbox.types.find((s) => (size === undefined || s.name === size) &&
+				s.cpus >= (size === undefined ? direct.cpus : cpus ?? 0) && s.memoryGb >= (memoryGb ?? 0));
+			if (!shape) throw new Error("No matching machine size");
+			const guest = size === undefined && !host.check(direct).length ? direct : guestSize(shape.cpus, shape.memoryGb * 1024);
+			const type = `shared-cpu-${guest.cpus}x`;
+			const response = await fetcher(`${API_URL}/v1/platform/regions?size=${type}`, {
+				method: "GET", headers: { Authorization: `Bearer ${apiToken}` }, redirect: "error", signal,
+			});
+			if (!response.ok) throw new Error("Machine capacity check failed");
+			const { Regions }: { Regions: { code: string; capacity: number }[] } = await response.json();
+			if (!Regions.every((r) => typeof r.code === "string" && r.code && Number.isFinite(r.capacity))) throw new Error("Invalid regional capacity");
+			return [{
+				type, cpus: guest.cpus, memory_gb: guest.memoryMb / 1024, arch: "amd64",
+				regions_with_capacity: Regions.filter((r) => r.capacity > 0).map((r) => r.code),
+			}];
+		});
 	}
 }
