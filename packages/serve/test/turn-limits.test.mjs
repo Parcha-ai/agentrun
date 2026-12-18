@@ -790,3 +790,38 @@ test("the store owns the reservation queue even when its settings accessor wraps
   await owner.flush(5000);
   assert.equal((await settings.get()).settled, 80000);
 });
+
+test("the replacement claim prices a handed-off model answer once and frees the unused hold", async () => {
+  const { modelPortFor, SessionFenced } = await import("@parcha/agentrun-kernel");
+  const { claim, read, turn, store } = sharedRoom(0.1, { "a/tokens": 1 });
+  let epoch = 1;
+  const replace = store.settings.replaceIf;
+  store.settings.replaceIf = (...args) => args[3].epoch === epoch ? replace(...args) : Promise.resolve(false);
+  const sessions = memorySessionStore({ scope: "priced-handoff" });
+  const open = async () => {
+    const policy = claim(epoch);
+    const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 });
+    return modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: cap.before, ...policy });
+  };
+  const first = await open();
+  const ticket = await first.models.beforeRequest(askModel);
+  const [id] = Object.keys(read().open);
+  assert.equal(read().open[id].usd, 100_000);
+  epoch++;
+  const next = await open();
+  const budget = await claim(epoch).turnBudget();
+  const ask = holdUsd => budget.reserve({ meter: "tools", provider: "a", holdUsd });
+  assert.ok((await ask(0.01)).refuse, "the replacement ledger already counts the full hold");
+  const usage = { input: 400, output: 400, cacheRead: 0, usd: 0.04 };
+  await assert.rejects(first.models.afterRequest(usage, ticket, { end: "answered", usd: usage.usd }), SessionFenced);
+  await next.bookCut();
+  await next.bookCut();
+  assert.equal(read().epoch, epoch);
+  assert.equal(read().settled, 40_000);
+  assert.equal(read().turn.settled, 40_000);
+  assert.deepEqual(read().charges[id], { turnId: turn.turnId, micros: 40_000 });
+  turn.spentUsd = 0.04;
+  turn.ledgerCharges = { [id]: { turnId: turn.turnId, micros: 40_000 } };
+  assert.ok((await ask(0.060001)).refuse);
+  assert.ok((await ask(0.06)).id, "the next step can spend exactly the remaining room");
+});
