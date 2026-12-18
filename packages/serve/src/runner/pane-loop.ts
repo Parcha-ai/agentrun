@@ -84,6 +84,7 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { repoMintOf } from "./repo-token.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -344,6 +345,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let scratchHome: string | undefined;
           let paneSlot: PaneSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
+          // The repository's mirror keep (keepMirrors, below), which may run on behind the pane with the run's token: its own
+          // signal, cut with the claim's, and cut and waited out before the claim's holds go (finally), so it never fetches
+          // or removes a generation after the token is revoked or the disk let go.
+          const keeping = new AbortController();
+          const keepCut = () => keeping.abort(held.signal.reason);
+          held.signal.addEventListener("abort", keepCut, { once: true });
+          let mirrored: Promise<string | undefined> | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
@@ -584,24 +592,36 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // for that one repository the agent never sees; every thread is told what was found or made, or why not.
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
+            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
+            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made before the
+            // repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens its pull
+            // requests with them (repo-token.ts), on the server's side alone.
+            const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
+              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              : undefined;
+            holds.hold({ github: operatorGithub });
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
+            const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
+            if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
             const repoAccess = {
               workspace: ws.workspace,
               repo: launch.repo,
-              ...(github?.mint ? { mint: github.mint } : {}),
-              ...(github?.revoke ? { revoke: github.revoke } : {}),
+              ...(repoMint?.mint ? { mint: repoMint.mint } : {}),
+              ...(repoMint?.revoke ? { revoke: repoMint.revoke } : {}),
               hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
               ...(host.githubWeb ? { web: host.githubWeb } : {}),
             };
             // The run's repository kept as a full bare mirror at repos/<owner>/<name>.git on the workspace's disk, in
             // generations (repo-mirror.ts keepMirrors), told in the runner's log. Only where Archil runs the exec: in a
             // region with none, no mirror is kept (no computer is started for it). The pane waits for it only when its
-            // workspace has no .git yet: then the clone borrows from the newest whole generation (agent-repo.ts).
-            let mirrored: Promise<string | undefined> | undefined;
+            // workspace has no .git yet: then the clone borrows from the generation this keep fetched with the run's own token
+            // (agent-repo.ts), and from none when the keep failed.
             if (paneDisk !== undefined && archil !== undefined && !noExec && launch.repo !== undefined && mirrorKey(launch.repo) !== undefined) {
               const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
               const open = (key: string) => archilWorkspace(archil.disk, key, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
-              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: held.signal }).then(
+              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: keeping.signal }).then(
                 (kept) => (kept.said.forEach(say), kept.current),
                 (error: unknown) => (say(`no mirror kept: ${(error as Error)?.message ?? error}`), undefined),
               );
@@ -1000,14 +1020,6 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
-            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
-            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
-            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
-              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
-              : undefined;
-            holds.hold({ github: operatorGithub });
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
@@ -1240,6 +1252,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
+            // A mirror keep still under way stops now, and is waited out, before the token and the disk it uses go. A fetch cut
+            // short updates no ref; the next keep removes its half-written pack (repo-mirror.ts).
+            keeping.abort(new Error("the pane's claim is ending"));
+            held.signal.removeEventListener("abort", keepCut);
+            await mirrored?.catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
             // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
             holds.releasePassed();
