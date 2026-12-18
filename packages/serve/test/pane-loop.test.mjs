@@ -3995,3 +3995,45 @@ for (const method of ["command/exec", "thread/shellCommand"]) {
     assert.equal(dispatched, 1);
   });
 }
+
+for (const outcome of ["unavailable", "recovered", "near deadline"]) {
+  test(`a default pane retries a failed mask read without granting the connection: ${outcome}`, { timeout: 30_000 }, async (t) => {
+    const { piDriver } = await import("../dist/runner/pane-drivers.js");
+    const { lineMask } = await import("../dist/onepassword/screen-mask.js");
+    const key = "OP_SERVICE_ACCOUNT_TOKEN", value = "sample-connection-value", end = Promise.withResolvers();
+    let reads = 0, entered, started;
+    const start = t.mock.method(piDriver, "start", async () => { started = performance.now(); await end.promise; throw new Error("test complete"); });
+    const { logged } = await paneRun(t, { launched: { pane: "pi" }, storeOpen: async (options) => {
+      const store = await openSqliteStore(options);
+      const get = store.sealedKeys.get.bind(store.sealedKeys);
+      store.sealedKeys.get = async (name) => {
+        if (name !== key) return get(name);
+        if (++reads === 1) {
+          entered = performance.now();
+          if (outcome === "near deadline") await new Promise((resolve) => setTimeout(resolve, 9_900));
+        } else if (outcome === "near deadline") await end.promise;
+        if (reads === 1 || outcome === "unavailable") throw new Error("store unavailable");
+        return sealColumn(SEAL_KEY, sealedAt.sealedKey(key), value);
+      };
+      return store;
+    } });
+    try {
+      const { secrets, redact } = await until(() => start.mock.calls[0]?.arguments[0].common, "the default pane to start");
+      assert.equal(secrets.tokenInBox, undefined);
+      assert.deepEqual(await secrets.names(), []);
+      assert.match((await secrets.grant([key])).refused, /not granted/);
+      const warning = `pane ${RUN}: not read to cut from the pane's output: (the 1Password connection, to mask)`;
+      if (outcome === "near deadline") {
+        assert.ok(started - entered >= 9_990 && started - entered < 10_500);
+        assert.ok(logged.some((line) => line.includes("some masks were still loading")) || (reads === 1 && logged.includes(warning)));
+      } else {
+        assert.deepEqual(logged.filter((line) => line.includes("not read to cut")), outcome === "unavailable" ? [warning] : []);
+        if (outcome === "recovered") {
+          assert.equal(lineMask(secrets.shown)(value), "*".repeat(value.length));
+          assert.equal(redact(value), "[redacted]");
+        }
+        assert.equal(reads, 2);
+      }
+    } finally { end.resolve(); }
+  });
+}

@@ -1030,7 +1030,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // prime). An opted-in pane needs both reads to finish before the CLI can display workspace files.
             if (secrets) {
               let timer: ReturnType<typeof setTimeout> | undefined;
-              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              const deadline = performance.now() + PRIME_MS;
+              const primed = await Promise.race([secrets.prime(deadline), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
               clearTimeout(timer);
               if (launch.tokenInBox && (!primed || primed.missingGrants)) throw new ClaimRefused(PANE_PRIME_FAILED);
               if (!primed) paneLog(`some masks were still loading after ${PRIME_MS / 1000} s. Saved workspace values may be visible until their masks load.`);
