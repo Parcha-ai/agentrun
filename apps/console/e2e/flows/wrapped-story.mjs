@@ -103,10 +103,10 @@ export default {
     });
     await page.getByRole("button", { name: "See my year" }).click();
     await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 02" }).waitFor();
-    await page.getByRole("button", { name: "Your toolkit" }).click();
-    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 01" }).waitFor();
+    await page.getByRole("button", { name: "Field kit" }).click();
+    check(await page.getByText("Claude Code", { exact: true }).isVisible(), "the toolkit display name is missing");
     check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
-    await page.getByRole("button", { name: "Your work style" }).click();
+    await page.getByRole("button", { name: "Your codename" }).click();
     await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 07" }).waitFor();
     check(await page.getByText("The Daylight Double Agent.").isVisible(), "the work style was not revealed");
     await page.locator('section[aria-label*="Left and Right Arrow"]').focus();

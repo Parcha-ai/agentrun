@@ -115,8 +115,9 @@ describe("WrappedPage", () => {
     expect(v2.wrapped).toHaveBeenCalledWith(2025, expect.any(String), expect.any(AbortSignal));
     const text = document.body.textContent ?? "";
     expect(text).toContain("America/Los_Angeles");
-    expect(text).toContain("Selected source 1");
-    expect(text).toContain("Selected source 2");
+    expect(text).toContain("Claude Code");
+    expect(text).toContain("Codex");
+    expect(text).not.toContain("Selected source");
     expect(text).not.toContain("claude-agent");
     expect(text).toContain("Partly read");
     expect(text).toContain("Nothing is uploaded");
@@ -132,19 +133,20 @@ describe("WrappedPage", () => {
     await act(async () => {});
     expect(document.body.textContent).toContain("5days");
     expect(document.body.textContent).toContain("12sessions");
-    expect(document.body.textContent).toContain("Selected source 2 is missing from this recap");
+    expect(document.body.textContent).toContain("Codex is missing from this recap");
     expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 02"]')).not.toBeNull();
     expect(document.querySelector('ul[aria-label="Recorded sessions by month"]')).not.toBeNull();
     await act(async () => { button("Next").click(); });
     await act(async () => {});
     const toolkit = document.body.textContent ?? "";
     expect(toolkit).toContain("Most recorded usage");
-    expect(toolkit).toContain("Recorded toolkit 1");
+    expect(toolkit).toContain("Claude Code");
+    expect(toolkit).not.toContain("Recorded toolkit");
     expect(toolkit).not.toContain("claude-agent");
     expect(toolkit).toContain("Not recorded");
     expect(toolkit).not.toContain("impact");
     expect(toolkit).not.toContain("Cache hit rate");
-    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 01"]')).not.toBeNull();
+    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 01"]')).toBeNull();
     await act(async () => { button("Next").click(); });
     await act(async () => {});
     expect(document.body.textContent).toContain("The Daylight Double Agent.");
@@ -157,8 +159,29 @@ describe("WrappedPage", () => {
     expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 07"]')).not.toBeNull();
     await act(async () => { button("Next").click(); });
     await act(async () => {});
-    expect(document.body.textContent).toContain("Selected source 2 is missing from this recap");
+    expect(document.body.textContent).toContain("Codex is missing from this recap");
     expect(document.querySelector('img[alt="Preview of your AgentRun Unwrapped share card"]')).not.toBeNull();
+  });
+
+  it("names the toolkit with the most recorded sessions instead of its list position", async () => {
+    const summary = deriveWrappedSummary(counts) as Wrapped["summary"];
+    const mixed = {
+      ...summary,
+      metrics: {
+        ...summary.metrics,
+        harness_mix: [
+          { harness: "codex", value: 3, unit: "sessions", denominator: 12 },
+          { harness: "claude-agent", value: 9, unit: "sessions", denominator: 12 },
+          { harness: "unknown", value: 0, unit: "sessions", denominator: 12 },
+        ],
+      },
+    } as Wrapped["summary"];
+    await mount(async () => year(mixed));
+    await act(async () => { button("Field kit").click(); });
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("Most recorded usageClaude Code");
+    expect(text).toContain("Codex3 sessions");
+    expect(text).toContain("Claude Code9 sessions");
   });
 
   it("uses the summary session metric for both the story and the share payload when legacy totals differ", async () => {
@@ -179,6 +202,7 @@ describe("WrappedPage", () => {
     expect(document.body.textContent).not.toContain("409sessions");
     await act(async () => { button("Skip to share card").click(); });
     await act(async () => {});
+    expect(document.body.textContent).toContain("Redacted");
     const sessions = [...document.querySelectorAll<HTMLElement>('[role="switch"]')][1]!;
     await act(async () => { sessions.click(); });
     await act(async () => {});
@@ -188,11 +212,11 @@ describe("WrappedPage", () => {
   it("shows low activity as an observed low-data snapshot, not as a failure", async () => {
     const low = deriveWrappedSummary({ ...counts, qualifying_sessions: 2, requests: 2, tokens: null, days: [{ day: "2025-03-02", requests: 2 }], months: [{ month: "2025-03", qualifying_sessions: 2, requests: 2, active_days: 1 }], harnesses: [{ harness: "unknown", qualifying_sessions: 2 }] });
     await mount(async () => year(low as Wrapped["summary"]));
-    await act(async () => { button("Your work style").click(); });
+    await act(async () => { button("Your codename").click(); });
     expect(document.body.textContent).toContain("The New Recruit.");
     expect(document.body.textContent).toContain("2 recorded sessions");
     expect(document.body.textContent).not.toMatch(/failed|failure/i);
-    expect(button("Make it yours").disabled).toBe(true);
+    expect(button("Declassify").disabled).toBe(true);
     expect(button("Skip to share card")).toBeUndefined();
   });
 
@@ -205,7 +229,7 @@ describe("WrappedPage", () => {
 
   it("labels an unknown harness as not recorded without turning it into a zero", async () => {
     await mount();
-    await act(async () => { button("Your toolkit").click(); });
+    await act(async () => { button("Field kit").click(); });
     const unknown = [...document.querySelectorAll("li")].find((item) => item.textContent?.startsWith("Not recorded"));
     expect(unknown?.textContent).toBe("Not recorded");
   });

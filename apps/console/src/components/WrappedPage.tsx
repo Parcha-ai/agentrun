@@ -9,7 +9,7 @@ import { compact, dollars } from "@/lib/format";
 import { type Problem, problem } from "@/lib/problem";
 import { cn } from "@/lib/utils";
 import type { Wrapped } from "@/lib/v2";
-import { CACHE_CAUSE_WORDS, UNWRAPPED_COPY as copy } from "@/lib/wrappedCopy";
+import { CACHE_CAUSE_WORDS, UNWRAPPED_COPY as copy, wrappedToolName } from "@/lib/wrappedCopy";
 import type { WrappedCardRenderer, WrappedStoryCardRenderer } from "@/lib/wrappedShare";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -71,7 +71,7 @@ const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
 const monthOf = (day: string) => Number(day.slice(5, 7)) - 1;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 type CacheCause = keyof typeof CACHE_CAUSE_WORDS;
-type WrappedReadSource = { source: string; display_name?: string; name?: string; status: string };
+type WrappedReadSource = { source: string; display_name?: string; displayName?: string; name?: string; label?: string; status: string };
 
 function readProgress(error: ClientError): WrappedReadSource[] {
   const details = error.details as { sources?: unknown; coverage?: unknown } | undefined;
@@ -80,7 +80,7 @@ function readProgress(error: ClientError): WrappedReadSource[] {
     if (!entry || typeof entry !== "object") return [];
     const source = entry as Record<string, unknown>;
     return typeof source.source === "string" && typeof source.status === "string"
-      ? [{ source: source.source, ...(typeof source.display_name === "string" ? { display_name: source.display_name } : {}), ...(typeof source.name === "string" ? { name: source.name } : {}), status: source.status }]
+      ? [{ source: source.source, ...(typeof source.display_name === "string" ? { display_name: source.display_name } : {}), ...(typeof source.displayName === "string" ? { displayName: source.displayName } : {}), ...(typeof source.name === "string" ? { name: source.name } : {}), ...(typeof source.label === "string" ? { label: source.label } : {}), status: source.status }]
       : [];
   });
 }
@@ -91,7 +91,7 @@ function LoadingStart({ timezone, sources }: { timezone: string; sources: Wrappe
     <section className={card}><h3 className={heading}>{copy.timezone}</h3><p className="mt-2 break-words font-mono text-lg font-semibold">{timezone}</p></section>
     <section className={card} aria-labelledby="unwrapped-reading-sources">
       <h3 id="unwrapped-reading-sources" className={heading}>{copy.sources}</h3>
-      {sources.length ? <ul className="mt-3 grid gap-2">{sources.map((source, index) => <li key={source.source} className="flex min-w-0 items-center justify-between gap-3 border bg-background p-3"><span className="break-words font-mono text-body font-semibold">{source.display_name ?? source.name ?? copy.sourcePending(index + 1)}</span><Chip tone={source.status === "read" ? "success" : source.status === "timed_out" || source.status === "unavailable" ? "warning" : "muted"}>{copy.readStatus(source.status)}</Chip></li>)}</ul>
+      {sources.length ? <ul className="mt-3 grid gap-2">{sources.map((source) => <li key={source.source} className="flex min-w-0 items-center justify-between gap-3 border bg-background p-3"><span className="break-words font-mono text-body font-semibold">{wrappedToolName(source, "source") ?? copy.unidentifiedSource}</span><Chip tone={source.status === "read" ? "success" : source.status === "timed_out" || source.status === "unavailable" ? "warning" : "muted"}>{copy.readStatus(source.status)}</Chip></li>)}</ul>
         : <p className="mt-3 font-sans text-body text-muted-foreground" role="status">{copy.waitingForSources}</p>}
     </section>
     <section className={card}><h3 className={heading}>{copy.privacyTitle}</h3><p className="mt-2 max-w-prose font-sans text-body text-muted-foreground">{copy.privacyBody}</p></section>

@@ -14,11 +14,11 @@ export const UNWRAPPED_COPY = {
   storyView: "Story",
   detailsView: "Details",
   viewLabel: "Unwrapped view",
-  startTitle: "Start",
-  yearTitle: "Your year",
-  toolkitTitle: "Your toolkit",
-  styleTitle: "Your work style",
-  shareTitle: "Make it yours",
+  startTitle: "Open your file",
+  yearTitle: "The year in the field",
+  toolkitTitle: "Field kit",
+  styleTitle: "Your codename",
+  shareTitle: "Declassify",
   startScope: "This recap covers the selected coding agent sources on this machine. It is not a record of all your work.",
   through: "Year to date through",
   coveredThrough: "Covered through",
@@ -50,13 +50,13 @@ export const UNWRAPPED_COPY = {
   cacheDetail: "Cache hit rate",
   noPersonalDetail: "Not recorded",
   styleSnapshot: "This is a snapshot of observed use. It is not a personality assessment.",
-  evidenceTitle: "What this is based on",
+  evidenceTitle: "Sources and methods",
   lowDataTaglineTwo: "This recap still shows what was counted.",
   counted: "Counted",
   shiftBasis: "Shift basis",
   roleBasis: "Role basis",
   observedWindow: "Observed window",
-  shareIntro: "Preview the exact card before you save or share it.",
+  shareIntro: "Every agent has a file. Open yours.",
   formatLabel: "Card format",
   portrait: "Portrait",
   square: "Square",
@@ -64,6 +64,8 @@ export const UNWRAPPED_COPY = {
   includeActiveDays: "Active days",
   includeSessions: "Recorded sessions",
   includeHarnessMix: "Harness mix",
+  redacted: "Redacted",
+  included: "Included",
   previewLabel: "Share card preview",
   download: "Download PNG",
   share: "Share card",
@@ -86,8 +88,8 @@ export const UNWRAPPED_COPY = {
   nextYear: "Next year",
   reading: "Reading your year",
   waitingForSources: "Reading the selected sources on this machine. Source progress will appear here.",
-  sourcePending: (index: number) => `Selected source ${index}`,
-  recordedToolkit: (index: number) => `Recorded toolkit ${index}`,
+  unidentifiedSource: "Unidentified source",
+  unidentifiedToolkit: "Unidentified toolkit",
   readStatus: (status: string) => ({ pending: "Waiting", reading: "Reading", read: "Read", partial: "Partly read", timed_out: "Timed out", unavailable: "Unavailable", not_found: "Not found" }[status] ?? "Reading"),
   observedRange: (first: string, last: string) => `${first} to ${last}`,
   monthlyFigure: (month: string, value: string | number, unit: string) => `${month} ${value} ${unit}`,
@@ -124,6 +126,32 @@ export const UNWRAPPED_COPY = {
   secretRunsHolding: "Sessions with a key or token",
   secretRunsChecked: "Sessions checked",
 } as const;
+
+/** Names owned by the import package. Keep these aliases until the summary carries its display fields everywhere. */
+const WRAPPED_TOOL_NAMES: Record<string, string> = {
+  "claude-agent": "Claude Code",
+  "claude-code": "Claude Code",
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "pi",
+  opencode: "OpenCode",
+  "open-code": "OpenCode",
+  copilot: "Copilot CLI",
+  "copilot-cli": "Copilot CLI",
+  "github-copilot": "Copilot CLI",
+  cursor: "Cursor CLI",
+  "cursor-cli": "Cursor CLI",
+};
+
+type NamedWrappedTool = { source?: unknown; harness?: unknown; display_name?: unknown; displayName?: unknown; name?: unknown; label?: unknown };
+
+/** Prefer the package's display field, then its stable source or harness name. Never expose a raw id. */
+export function wrappedToolName(value: NamedWrappedTool, kind: "source" | "harness"): string | undefined {
+  const named = [value.display_name, value.displayName, value.name, value.label].find((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+  if (named) return named.trim();
+  const id = value[kind];
+  return typeof id === "string" ? WRAPPED_TOOL_NAMES[id.trim().toLowerCase()] : undefined;
+}
 
 const percentage = (share: number | null) => Math.round((share ?? 0) * 100);
 

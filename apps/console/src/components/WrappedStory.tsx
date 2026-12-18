@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, Chip, Segmented, Switch } from "@/components/ui";
 import { compact } from "@/lib/format";
 import type { Wrapped } from "@/lib/v2";
-import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedRoleBasisFact, wrappedShiftBasisFact, wrappedStyleWords } from "@/lib/wrappedCopy";
+import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedRoleBasisFact, wrappedShiftBasisFact, wrappedStyleWords, wrappedToolName } from "@/lib/wrappedCopy";
 import {
   downloadWrappedCard,
   renderLedWrappedCard,
@@ -33,18 +33,13 @@ const statusWords: Record<WrappedSourceStatus, string> = {
   not_found: copy.sourceNotFound,
 };
 const statusTone = (status: WrappedSourceStatus) => status === "read" ? "success" : status === "partial" ? "warning" : "muted";
-const packageDisplayName = (value: object): string | undefined => {
-  const named = value as { display_name?: unknown; displayName?: unknown; name?: unknown; label?: unknown };
-  return [named.display_name, named.displayName, named.name, named.label].find((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)?.trim();
-};
-
 function Coverage({ data }: { data: Wrapped }) {
   return (
     <ul className="mt-3 grid gap-2" aria-label={copy.sources}>
-      {data.summary.coverage.sources.map((source, index) => (
+      {data.summary.coverage.sources.map((source) => (
         <li key={source.source} className="grid min-w-0 gap-1 border bg-background p-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
           <div className="min-w-0">
-            <p className="break-words font-mono text-body font-semibold">{packageDisplayName(source) ?? copy.sourcePending(index + 1)}</p>
+            <p className="break-words font-mono text-body font-semibold">{wrappedToolName(source, "source") ?? copy.unidentifiedSource}</p>
           </div>
           <Chip tone={statusTone(source.status)}>{statusWords[source.status]}</Chip>
           <p className="break-words font-sans text-small text-muted-foreground md:col-span-2">
@@ -98,7 +93,7 @@ function StoryCardVisual({ summary, cardId, renderer }: { summary: WrappedSummar
 function MissingSources({ data }: { data: Wrapped }) {
   const missing = data.summary.coverage.sources.filter((source) => source.status === "partial" || source.status === "timed_out" || source.status === "unavailable");
   if (!missing.length) return null;
-  return <p className="border border-warning/50 bg-warning/5 p-3 font-sans text-small text-warning-text" role="status">{copy.missingSources(missing.map((source) => packageDisplayName(source) ?? copy.sourcePending(data.summary.coverage.sources.indexOf(source) + 1)))}</p>;
+  return <p className="border border-warning/50 bg-warning/5 p-3 font-sans text-small text-warning-text" role="status">{copy.missingSources(missing.map((source) => wrappedToolName(source, "source") ?? copy.unidentifiedSource))}</p>;
 }
 
 function Start({ data, onNext, onSetup, storyCards }: { data: Wrapped; onNext: () => void; onSetup: () => void; storyCards: WrappedStoryCardRenderer }) {
@@ -164,20 +159,20 @@ function Year({ data, storyCards }: { data: Wrapped; storyCards: WrappedStoryCar
   );
 }
 
-function Toolkit({ data, storyCards }: { data: Wrapped; storyCards: WrappedStoryCardRenderer }) {
+function Toolkit({ data }: { data: Wrapped }) {
   const mix = data.summary.metrics.harness_mix;
   const known = mix.filter((entry) => entry.harness !== "unknown" && entry.value !== null && entry.value > 0).sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
   const favorite = known[0];
+  // Card 01 is a cover whose tagline names lines and files. Keep this step text-only until the renderer publishes a count-safe kit card.
   return (
     <div className="grid gap-4">
       <div><h2 className="text-2xl font-semibold">{copy.toolkitTitle}</h2><p className="mt-2 font-sans text-body text-muted-foreground">{copy.toolkitIntro}</p></div>
-      <StoryCardVisual summary={data.summary as WrappedSummary} cardId="01" renderer={storyCards} />
-      {favorite && <section className={panel}><h3 className={label}>{copy.mostRecorded}</h3><p className="mt-2 break-words font-mono text-xl font-semibold">{packageDisplayName(favorite) ?? copy.recordedToolkit(1)}</p><p className="mt-1 font-sans text-small text-muted-foreground">{copy.mostRecordedNote}</p></section>}
+      {favorite && <section className={panel}><h3 className={label}>{copy.mostRecorded}</h3><p className="mt-2 break-words font-mono text-xl font-semibold">{wrappedToolName(favorite, "harness") ?? copy.unidentifiedToolkit}</p><p className="mt-1 font-sans text-small text-muted-foreground">{copy.mostRecordedNote}</p></section>}
       <section className={panel}>
         <ul className="grid gap-3" aria-label={copy.toolkitTitle}>
-          {mix.map((entry, index) => (
+          {mix.map((entry) => (
             <li key={entry.harness} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-3 border-b pb-3 last:border-0 last:pb-0">
-              <span className="break-words font-mono text-body">{entry.harness === "unknown" ? copy.notRecorded : packageDisplayName(entry) ?? copy.recordedToolkit(index + 1)}</span>
+              <span className="break-words font-mono text-body">{entry.harness === "unknown" ? copy.notRecorded : wrappedToolName(entry, "harness") ?? copy.unidentifiedToolkit}</span>
               {entry.harness !== "unknown" && <span className="font-mono text-body tabular-nums text-muted-foreground">{entry.value ?? copy.notRecorded} {entry.unit}</span>}
             </li>
           ))}
@@ -254,7 +249,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
             ["include_active_days", copy.includeActiveDays],
             ["include_sessions", copy.includeSessions],
             ["include_harness_mix", copy.includeHarnessMix],
-          ] as const).map(([key, words]) => <div key={key} className="flex items-center justify-between gap-3"><span id={`unwrapped-${key}`} className="font-sans text-body">{words}</span><Switch labelledBy={`unwrapped-${key}`} checked={choices[key] === true} onChange={flip(key)} /></div>)}
+          ] as const).map(([key, words]) => <div key={key} className="flex items-center justify-between gap-3"><span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"><span id={`unwrapped-${key}`} className="font-sans text-body">{words}</span><span className="font-sans text-small text-muted-foreground">{choices[key] === true ? copy.included : copy.redacted}</span></span><Switch labelledBy={`unwrapped-${key}`} checked={choices[key] === true} onChange={flip(key)} /></div>)}
         </fieldset>
       </section>
       <figure className={panel} aria-label={copy.previewLabel}>
@@ -289,7 +284,7 @@ export function WrappedStory({ data, go, cards = renderLedWrappedCard, storyCard
       }}>
         {step === 0 ? <Start data={data} onNext={() => move(1)} onSetup={() => go("#/agents/connect")} storyCards={storyCards} />
           : step === 1 ? <Year data={data} storyCards={storyCards} />
-            : step === 2 ? <Toolkit data={data} storyCards={storyCards} />
+            : step === 2 ? <Toolkit data={data} />
               : step === 3 ? <Style data={data} storyCards={storyCards} />
                 : <Share data={data} renderer={cards} />}
       </section>
