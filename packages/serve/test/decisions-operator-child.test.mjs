@@ -1232,6 +1232,55 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
+test("an operator decision priced at zero during learning keeps its payer in the receipt and usage", async t => {
+  const f = await fixture(t, { gateway: { cost: 0 } });
+  const claim = await f.firstClaim();
+  const id = await workflowBooking(f, claim, { after: true });
+  const { recovery, close } = await workflowStore(f, claim);
+  try {
+    const receipt = await recovery.decision(id);
+    assert.equal(receipt.cost_usd, 0);
+    assert.equal(receipt.cost_basis, "reported");
+    assert.equal(receipt.operator_paid, true);
+  } finally { await close(); }
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const { lines, total } = await runUsageOverStore(f.store, "run");
+  assert.deepEqual(lines.map(l => [l.billable, l.usd, l.charged_by]), [[false, 0, "typesafe"]]);
+  assert.equal(total.usd, 0);
+  assert.equal((await f.store.runs.get("run")).costUsd, 0);
+  const row = await f.operator();
+  assert.equal(row.spent, 0);
+  assert.deepEqual(Object.values(row.late), [{ epoch: claim.epoch, usd: 0, billable: false }]);
+});
+
+test("an operator decision refused during learning creates no zero-price evidence", async t => {
+  const f = await fixture(t, { gateway: { exhausted: ["operator-test"] } });
+  const claim = await f.firstClaim();
+  const turn = explicitCapTurn(f, claim);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  await assert.rejects(turn.decide(), { code: "payment_required" });
+  const row = await f.operator();
+  assert.equal(row.spent, 0);
+  assert.deepEqual(row.late ?? {}, {});
+});
+
+test("an unpriced operator decision before learning stays unpriced", async t => {
+  const f = await fixture(t, { gateway: { omitUsage: true } });
+  const claim = await f.firstClaim();
+  const id = await workflowBooking(f, claim);
+  const { recovery, close } = await workflowStore(f, claim);
+  try {
+    const receipt = await recovery.decision(id);
+    assert.equal(receipt.cost_usd, null);
+    await f.store.runs.update(claim, { state: "ended", costUsd: receipt.cost_usd });
+  } finally { await close(); }
+  const { lines, total } = await runUsageOverStore(f.store, "run");
+  assert.equal(total.usd, null);
+  assert.deepEqual(lines.map(l => [l.billable, l.usd, l.unpriced]), [[true, null, 1]]);
+});
+
 test("an operator-paid decision reports the zero run share even when the provider price is unknown", async t => {
   const f = await fixture(t, { gateway: { omitUsage: true } });
   const claim = await f.firstClaim();
