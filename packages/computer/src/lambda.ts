@@ -1,7 +1,7 @@
 // Lambda Cloud API v1, OpenAPI 1.10.0. See the Lambda section of the README for sources.
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { createServer, request, type Server } from "node:http";
+import { createServer, request } from "node:http";
 import { createConnection, isIP, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ProviderSecrets } from "./descriptor.js";
@@ -22,6 +22,9 @@ import { vendorSdk } from "./vendor-sdk.js";
 export interface LambdaOptions extends HostedOptions {
 	apiKey: string;
 	apiUrl?: string;
+	/** The owning runner finished draining. Close local resources and stop
+	 * waiting for a terminated machine to disappear, never skip termination. */
+	shutdown?: AbortSignal;
 	secrets?: ProviderSecrets;
 	ssh2?: Ssh2Module;
 	fetch?: typeof fetch;
@@ -32,6 +35,7 @@ export interface LambdaOptions extends HostedOptions {
 
 type Type = { name: string; price_cents_per_hour: number; specs: { vcpus: number; memory_gib: number; gpus: number } };
 type Catalog = Record<string, { instance_type: Type; regions_with_capacity_available: { name: string }[] }>;
+type Relay = { close(): void; opened: PortOpen };
 type Tag = { key: string; value: string };
 type Instance = { id: string; name: string; status: string; ip?: string; tags?: Tag[]; instance_type: Type; created_at?: string };
 type Options = LambdaOptions & { ssh2: Ssh2Module; secrets: ProviderSecrets };
@@ -177,7 +181,11 @@ class LambdaHost implements MachineHost {
 	readonly #now: () => number;
 	readonly #sleep: NonNullable<LambdaOptions["sleep"]>;
 	readonly #instances = new Map<string, { lease: string; ip: string; hostKey?: string; gpu: GpuSpec | undefined }>();
-	readonly #ports = new Map<string, Map<number, { server: Server; opened: PortOpen }>>();
+	readonly #ports = new Map<string, Map<number, Relay>>();
+	readonly #sessions = new Set<string>();
+	readonly #shutdown = () => {
+		for (const id of this.#sessions) this.#forget(id);
+	};
 	#key?: string;
 	readonly #options: Options;
 
@@ -417,18 +425,19 @@ class LambdaHost implements MachineHost {
 
 	#forget(id: string) {
 		this.#instances.delete(id);
-		for (const { server } of this.#ports.get(id)?.values() ?? []) {
-			server.close();
-			server.closeAllConnections();
-		}
+		if (this.#sessions.delete(id) && !this.#sessions.size) this.#options.shutdown?.removeEventListener("abort", this.#shutdown);
+		for (const relay of this.#ports.get(id)?.values() ?? []) relay.close();
 		this.#ports.delete(id);
 		this.#ssh.closeAll(id);
 	}
 
 	async delete(id: string, ctx: HostCall) {
 		this.#forget(id);
-		if (await this.get(id, ctx)) await this.#api("/instance-operations/terminate", ctx, { instance_ids: [id] });
-		this.#forget(id);
+		try {
+			if (await this.get(id, ctx)) await this.#api("/instance-operations/terminate", ctx, { instance_ids: [id] });
+		} finally {
+			this.#forget(id);
+		}
 	}
 
 	async session(id: string, ctx: HostCall) {
@@ -444,6 +453,10 @@ class LambdaHost implements MachineHost {
 			this.#key = pemOf(saved)!;
 		}
 		if (this.#instances.get(id) !== instance) throw new HostError("gone", "The Lambda computer changed during login");
+		const { shutdown } = this.#options;
+		if (shutdown?.aborted) throw new HostError("gone", "This Lambda host has shut down");
+		if (!this.#sessions.size) shutdown?.addEventListener("abort", this.#shutdown, { once: true });
+		this.#sessions.add(id);
 		return instance.gpu;
 	}
 
@@ -463,7 +476,7 @@ class LambdaHost implements MachineHost {
 
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
 		await this.session(id, ctx);
-		const ports = this.#ports.get(id) ?? new Map<number, { server: Server; opened: PortOpen }>();
+		const ports = this.#ports.get(id) ?? new Map<number, Relay>();
 		this.#ports.set(id, ports);
 		const existing = ports.get(port);
 		if (existing) return existing.opened;
@@ -484,9 +497,19 @@ class LambdaHost implements MachineHost {
 				req.pipe(upstream);
 			}).catch(fail);
 		});
+		// closeAllConnections excludes upgraded sockets, even a refused handshake
+		// whose peer keeps its end open. Own them until the TCP socket closes.
+		const upgrades = new Set<import("node:stream").Duplex>();
+		const close = () => {
+			server.close();
+			server.closeAllConnections();
+			for (const socket of upgrades) socket.destroy();
+		};
 		// Upgrades bypass the HTTP request handler. Authenticate before opening
 		// a channel, then leave the handshake and frames to the guest server.
 		server.on("upgrade", (req, socket, head) => {
+			upgrades.add(socket);
+			socket.once("close", () => upgrades.delete(socket));
 			socket.on("error", () => socket.destroy());
 			const refuse = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 			if (req.headers[auth.header] !== auth.value) return refuse("403 Forbidden");
@@ -512,13 +535,13 @@ class LambdaHost implements MachineHost {
 		await once(server, "listening");
 		const at = server.address();
 		if (!at || typeof at === "string" || !this.#instances.has(id) || this.#ports.get(id) !== ports || ports.has(port)) {
-			server.close();
+			close();
 			const winner = ports.get(port);
 			if (winner) return winner.opened;
 			throw new HostError("gone", "Lambda port closed");
 		}
 		const opened = { url: `http://${at.address}:${at.port}`, auth };
-		ports.set(port, { server, opened });
+		ports.set(port, { close, opened });
 		return opened;
 	}
 
@@ -529,8 +552,10 @@ class LambdaHost implements MachineHost {
 // never change the daemon selected by an x86 launch, even while waiting for SSH.
 export class LambdaProvider extends HostedProvider {
 	readonly #arm: HostedProvider;
-	constructor(private readonly machines: LambdaHost, options: HostedOptions) {
+	readonly #shutdown: AbortSignal | undefined;
+	constructor(private readonly machines: LambdaHost, options: HostedOptions & Pick<LambdaOptions, "shutdown">) {
 		super(machines, options);
+		this.#shutdown = options.shutdown;
 		const arm: MachineHost = {
 			descriptor: LAMBDA, facts: { ...machines.facts, arch: "arm64" },
 			create: machines.create.bind(machines), get: machines.get.bind(machines), list: machines.list.bind(machines),
@@ -570,6 +595,12 @@ export class LambdaProvider extends HostedProvider {
 	}
 
 	override release(...args: Parameters<HostedProvider["release"]>) {
+		// Hosted delete always checks ownership and sends the terminate request.
+		// Only the subsequent wait for two absent reads is cancellable here.
+		if (this.#shutdown && args[1] === "delete") {
+			const signal = args[2]?.signal;
+			args[2] = { ...args[2], signal: signal ? AbortSignal.any([signal, this.#shutdown]) : this.#shutdown };
+		}
 		return this.hostFor(this.machines.gpu(args[0].id)) === this.host ? super.release(...args) : this.#arm.release(...args);
 	}
 }

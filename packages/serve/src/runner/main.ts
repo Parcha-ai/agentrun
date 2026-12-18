@@ -19,7 +19,7 @@ import { mkdirSync, statSync, utimesSync, writeFileSync, writeSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type HostedDial, PROVIDERS } from "@parcha/agentrun-computer";
+import { type HostedDial, providerFor, PROVIDERS } from "@parcha/agentrun-computer";
 import { type RunnerRelay, startRunnerRelay } from "../dial-relay.js";
 import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
@@ -204,9 +204,17 @@ export { runEnv };
  *  provider loader in place of the computer package's. Under --faux (the runs' environment names the faux model, as a
  *  --faux server's and a `runner --faux` give it), --faux's computers are beside them, as the server's start check
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
-export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}) =>
+export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}) => {
+  // Per runner, including the providers made for its end-of-run cleanup. A
+  // provider created during shutdown must see the already aborted signal too.
+  const shutdown = new AbortController();
+  const load = own.load ?? providerFor;
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
-  computerDepsFrom({ env, store, sealKey, openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
+  const computers = computerDepsFrom({ env, store, sealKey, openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own,
+    load: (id, options) => load(id, { ...options, shutdown: shutdown.signal }),
+  });
+  return { ...computers, stopComputers: () => shutdown.abort() };
+};
 
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
  *  process inherited taken out (AGENTRUN_SERVE_FAUX*, the harness table: a leftover in a shell would otherwise reach a
@@ -263,7 +271,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });
-  return { createLoop, computers: computers.computerDeps, env: runs };
+  return { createLoop, computers: computers.computerDeps, stopComputers: computers.stopComputers, env: runs };
 }
 
 /** What a runner in its own process may reach on loopback, from its own environment alone, as a server takes its opt-in
@@ -283,7 +291,7 @@ export function runnerLoopback(env: NodeJS.ProcessEnv): { readonly own: readonly
 }
 
 /** A runner's loop factory with the run's computers it composed and the runs' environment: what the janitor sweeps with. */
-export type RunnerParts = { readonly createLoop: LoopFactory; readonly computers: ComputerDeps; readonly env: NodeJS.ProcessEnv };
+export type RunnerParts = { readonly stopComputers?: () => void; readonly createLoop: LoopFactory; readonly computers: ComputerDeps; readonly env: NodeJS.ProcessEnv };
 
 /** Where runner `name` writes its heartbeat in `dataDir`. */
 export const heartbeatFile = (dataDir: string, name: string): string => join(dataDir, `runner-${name.replace(/[^A-Za-z0-9._:-]/g, "_")}.alive`);
@@ -415,6 +423,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
+      ...(typeof parts !== "function" && parts.stopComputers ? { stopComputers: parts.stopComputers } : {}),
       usageEnv: env,
       createLoop,
       name,

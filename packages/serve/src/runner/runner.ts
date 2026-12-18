@@ -240,6 +240,9 @@ export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "e
 export { lostTooOftenWords } from "./lost-too-often.js";
 
 export interface RunnerOptions {
+  /** End local tunnels and vendor confirmation waits after the drain, including
+   *  claims already ending. A provider must still send its delete. */
+  stopComputers?: () => void;
   store: RunnerStore;
   createLoop: LoopFactory;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
@@ -2614,6 +2617,7 @@ export function startRunner(options: RunnerOptions): Runner {
         clearTimeout(bound);
       }
       shutdown.endDrain();
+      options.stopComputers?.();
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
       if (going.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: going.length, left: going.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
@@ -2683,6 +2687,7 @@ export function startRunner(options: RunnerOptions): Runner {
     },
     kill() {
       shutdown.kill();
+      options.stopComputers?.();
       stopTimers();
       repairs.stop();
       // A crash says nothing more: its word goes stale, as a dead runner's does.

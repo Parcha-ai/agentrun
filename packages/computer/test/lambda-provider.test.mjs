@@ -110,10 +110,10 @@ test("the GPU model selects the daemon architecture and the vendor gives a whole
 	assert.equal(provider.hostFor(gpu).facts.arch, "amd64");
 });
 
-async function sshMachine(t, mismatch = false) {
+async function sshMachine(t, mismatch = false, shutdown) {
 	const f = fakeLambda();
 	let dial;
-	const host = (await create({ ...f.options, connect: (...args) => dial(...args) })).host;
+	const host = (await create({ ...f.options, shutdown, connect: (...args) => dial(...args) })).host;
 	const { id } = await host.create(req, ctx);
 	t.after(() => host.delete(id, ctx));
 	const key = f.launches[0].user_data.match(/-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]+?-----END OPENSSH PRIVATE KEY-----/)[0].replace(/^\s+/gm, "");
@@ -523,4 +523,42 @@ test("Lambda streams the exact packed daemon bytes over one sudo SSH channel on 
 	await assert.rejects(host.upload(id, path, bytes.subarray(0, 10), ctx), /exited with 1/);
 	const provider = await create(f.options);
 	assert.equal(typeof provider.hostFor({ type: "GH200", count: 1 }).upload, "function");
+});
+
+test("delete closes the relay, its SSH connection and even a refused upgrade whose peer never closes", async (t) => {
+	const { connect } = await import("node:net");
+	const { Server } = await import("node:http");
+	const { once } = await import("node:events");
+	const { host, id, log } = await sshMachine(t);
+	const { url, auth } = await host.port(id, 8765, ctx);
+	const port = Number(new URL(url).port);
+	const response = await fetch(url, { headers: { [auth.header]: auth.value } });
+	assert.equal(await response.text(), "ok");
+	const emit = Server.prototype.emit;
+	let upgraded;
+	t.mock.method(Server.prototype, "emit", function (event, ...args) {
+		if (event === "upgrade" && args[1].localPort === port) upgraded = args[1];
+		return emit.call(this, event, ...args);
+	});
+	const peer = connect({ host: "127.0.0.1", port, allowHalfOpen: true });
+	t.after(() => peer.destroy());
+	peer.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+	assert.match(String((await once(peer, "data"))[0]), /403 Forbidden/);
+	assert.equal(log.destinations.length, 1);
+	await host.delete(id, ctx);
+	await log.closed;
+	assert.equal(upgraded.destroyed, true);
+	await assert.rejects(once(connect(port, "127.0.0.1"), "connect"), { code: "ECONNREFUSED" });
+});
+
+test("runner shutdown drops a remaining relay and SSH session without deleting a machine", async (t) => {
+	const shutdown = new AbortController();
+	const { host, id, log, f } = await sshMachine(t, false, shutdown.signal);
+	const { url, auth } = await host.port(id, 8765, ctx);
+	assert.equal(await (await fetch(url, { headers: { [auth.header]: auth.value } })).text(), "ok");
+	shutdown.abort();
+	await assert.rejects(fetch(url), /fetch failed/);
+	await log.closed;
+	assert.deepEqual(f.killed, []);
+	await assert.rejects(host.port(id, 8765, ctx), /shut down/);
 });

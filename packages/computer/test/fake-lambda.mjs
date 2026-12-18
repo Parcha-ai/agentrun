@@ -134,6 +134,7 @@ export async function listen(t, hostKey, log) {
 	return (host, port) => {
 		assert.deepEqual([host, port], ["192.0.2.7", 22]);
 		const socket = connect(server.address().port, "127.0.0.1");
+		log.closed = new Promise((resolve) => socket.once("close", resolve));
 		log.disconnect = async () => {
 			const closed = once(socket, "close");
 			socket.destroy();

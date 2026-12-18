@@ -127,3 +127,58 @@ test("computers_port is the route: the port's URL and guard as structured conten
   assert.match(listed.description, /Start the server first/);
   assert.ok(listed.description.length < 300, `a short description: ${listed.description.length} chars`);
 });
+
+// A child can commit its end while the runner still waits for its vendor's delete
+// to disappear. SIGTERM sees no active runs then, but waits for the same claim.
+test("after a held port and release, a stop cuts the vendor confirmation wait but sends the delete", { timeout: 60_000 }, async (t) => {
+  const { serve } = await import("./support.mjs");
+  const { fakeLambda } = await import("../../computer/test/fake-lambda.mjs");
+  const { stopOnSignals } = await import("../dist/stop-signals.js");
+  const f = fakeLambda();
+  const ctx = { timeoutMs: 30_000 };
+  const name = "computer-0123456789ab";
+  const deadline = new Date(f.now + 3_600_000).toISOString();
+  const seam = claimSeam(await scratch(t));
+  const polling = Promise.withResolvers();
+  let release;
+  const server = await serve(t, {
+    childRuns: {},
+    computerForClaim: async (launch, store, deps) => {
+      const provider = await deps.providers.lambda({
+        ...f.options, timeouts: { goneMs: 10_000 },
+        fetch: async (url, init) => {
+          if (f.killed.length && url.endsWith("/instances/1")) {
+            polling.resolve();
+            return Response.json({ data: { ...row, status: "terminating" } });
+          }
+          return f.options.fetch(url, init);
+        },
+      }, {});
+      const { id } = await provider.host.create({
+        gpu: { type: "H100", count: 1 }, image: "lambda-stack", name, lifetimeMs: 3_600_000, backstopAt: deadline, egress: true,
+        labels: { "agentrun.run": launch.runId, "agentrun.epoch": "1", "agentrun.agent": "trainer",
+          "agentrun.computer": "1", "agentrun.computer.name": name, "agentrun.computer.deadline": deadline },
+      }, ctx);
+      const [row] = f.instances;
+      return {
+        ...await seam.computerForClaim(launch, store),
+        port: async (port) => ({ ok: true, value: await provider.host.port(id, port, ctx) }),
+        release: () => release ??= provider.release({ id, name }, "delete"),
+      };
+    },
+  });
+  const got = await server.api("POST", "/computers/held", { kind: "desktop" });
+  assert.equal(got.status, 201, got.body.error?.message);
+  const path = `/computers/held/${got.body.id}`;
+  const opened = await server.api("POST", path + "/ports", { port: 8765 });
+  assert.equal((await fetch(opened.body.url)).status, 403);
+  assert.equal((await server.api("DELETE", path)).body.released, true);
+  await polling.promise;
+  const exit = Promise.withResolvers();
+  const stop = stopOnSignals({ close: server.stop, stopping: server.stopping, done: exit.resolve, say() {} });
+  stop("SIGTERM");
+  assert.equal(await exit.promise, 0);
+  assert.deepEqual(f.killed, ["1"]);
+  assert.equal((await release).error?.code, "aborted", "the runner stopped polling without claiming the instance was gone");
+  await assert.rejects(fetch(opened.body.url), /fetch failed/);
+});
