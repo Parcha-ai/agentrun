@@ -99,7 +99,10 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?:
       // 416: an empty file (the range starts past its end).
       if (got.status === 416) return "";
       const text = Buffer.from(got.body).toString("utf8");
-      return cut ? Buffer.from(cut(text)).subarray(0, LAYER_BYTES).toString("utf8") : text;
+      if (!cut) return text;
+      // A read that came back full may end inside a word: that word is left out before the cut, never kept in part.
+      const whole = got.body.length < 2 * LAYER_BYTES ? text : text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+      return Buffer.from(cut(whole)).subarray(0, LAYER_BYTES).toString("utf8");
     } catch (error) {
       if ((error as { status?: unknown })?.status === 404) continue;
       throw error;

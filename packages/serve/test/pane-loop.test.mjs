@@ -3237,6 +3237,20 @@ test("an open-egress pane's layer longer than the read limit is cut before it is
   for (const words of [kept[0], (await told())[0]]) assert.ok(words.includes("[redacted]") && !words.includes(held.slice(0, 8)), "cut, then trimmed");
 });
 
+// A cut that shortens the text brings more of the read into the kept window: the read's last word, which may run past
+// its end, is left out before the cut, so no part of it is kept.
+test("an open-egress pane's layer whose cut shortens it keeps no part of a word the read ends inside", { timeout: 120_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const held = (process.env.AGENTRUN_ROW_HELD_TOKEN = "row-held-0123456789abcdef0123456789");
+  t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
+  const head = `Say MARK-FIRST. ${(await import("node:crypto")).randomBytes(54_000).toString("base64")} `;
+  const text = `${head}${" ".repeat(2 * LAYER_BYTES - 8 - head.length)}${held} ${"more words ".repeat(100)}`;
+  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), text);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => e.data.workspace);
+  for (const words of [kept[0], (await told())[0]]) assert.ok(words.includes("MARK-FIRST") && !words.includes(held.slice(0, 8)), `no part kept: ${words.slice(-60)}`);
+});
+
 // A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of
 // the pane's ends it, with no CLI started.
 test("an open-egress pane whose snapshot of its layers the store refuses fails, its CLI never started", { timeout: 120_000 }, async (t) => {
