@@ -1208,8 +1208,8 @@ test("a reserved pane name (work, exec-out) makes no new pane (422), and a live 
   const reserved = (e) => e.code === "input_invalid" && e.status === 422 && e.extra.fields?.[0]?.field === "pane_name" && e.extra.fields[0].reason === "not_allowed";
   for (const name of ["work", "exec-out"]) await assert.rejects(start(name), reserved);
   assert.deepEqual(await store.runs.livePanes("a1"), [], "no run made");
-  // An earlier build's live pane named work.
-  await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
+  // An earlier build's live pane named work (its launch one a join reads).
+  await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, pane: "codex", pane_folders: true } });
   const joined = await start("work");
   assert.deepEqual([joined.id, joined.existing], ["run-w", true]);
   await assert.rejects(start("exec-out"), reserved, "another reserved name with no live pane is still refused");
