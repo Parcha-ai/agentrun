@@ -13,6 +13,7 @@ import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { paidPartsOverStore, runCostOverStore } from "../dist/store-view.js";
 import { heldJev } from "../dist/runner/held-jev.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { FAUX_ENV } from "../dist/model.js";
@@ -952,6 +953,8 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
     assert.deepEqual(usage.total, { usd: null, so_far_usd: 0, unpriced: unknown });
     assert.equal(usage.lines.reduce((sum, l) => sum + l.quantity, 0), unknown);
     assert.equal(paid.capSpentUsd(), fee.usd);
+    assert.equal((await paidPartsOverStore(f.store, "run")).tools_usd, null);
+    assert.equal((await runCostOverStore(f.store, "run", null)).tools_usd, null);
     const sample = await usageJournalSample(f.store, "run");
     assert.equal(sample.complete, false);
     assert.ok(sample.lines.every(l => l.providerMicros === null));
@@ -959,7 +962,7 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
   });
 }
 
-for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy", "pending first"]) {
+for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy", "pending first", "mixed"]) {
   test(`a priced host ranking reconciles only its pending booking (${match})`, async t => {
     const { judgeRequest } = await import("@parcha/agentrun-web/server");
     const cost = match === "zero" ? 0 : 0.000005;
@@ -981,6 +984,11 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
       await paid.admit({ ...toolStep("copy", cost), chargedBy: "typesafe", tag });
       if (match === "pending first") await paid.settle("copy", cost);
     }
+    const ordinary = match === "mixed" ? 0.25 : 0;
+    if (ordinary) {
+      await paid.admit(toolStep("other", ordinary));
+      await paid.settle("other", ordinary);
+    }
     let end = claim;
     if (match === "other epoch") {
       await f.store.release(claim);
@@ -991,13 +999,16 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
     }
     await f.store.runs.update(end, { state: "ended" });
     const usage = await runUsageOverStore(f.store, "run");
-    const pending = match !== "same" && match !== "zero";
-    assert.deepEqual(usage.total, pending ? { usd: null, so_far_usd: cost, unpriced: 1 } : { usd: cost });
-    assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending ? 2 : 1);
+    const pending = match !== "same" && match !== "zero" && !ordinary;
+    const known = ordinary + cost;
+    assert.deepEqual(usage.total, pending ? { usd: null, so_far_usd: cost, unpriced: 1 } : { usd: known });
+    assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending || ordinary ? 2 : 1);
     const sample = await usageJournalSample(f.store, "run");
     assert.equal(sample.complete, !pending);
-    assert.equal(sample.lines.reduce((sum, line) => sum + Number(line.quantity), 0), pending ? 2 : 1);
-    assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : [cost * 1e6]);
+    assert.equal(sample.lines.reduce((sum, line) => sum + Number(line.quantity), 0), pending || ordinary ? 2 : 1);
+    assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : ordinary ? [250000, 5] : [cost * 1e6]);
+    assert.equal((await paidPartsOverStore(f.store, "run")).tools_usd, pending ? null : known);
+    assert.equal((await runCostOverStore(f.store, "run", null)).tools_usd, pending ? null : known);
     assert.equal((await f.operator()).spent, cost * 1e6);
   });
 }
