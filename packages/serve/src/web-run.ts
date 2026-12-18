@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
-import { hostedJev, type Ranking } from "./jev-operator.js";
+import { hostedJev, ranking } from "./jev-operator.js";
 import { deciderFrom, destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
@@ -118,9 +118,6 @@ export function clientOf(env: NodeJS.ProcessEnv): WebClient {
 export type SearchOn = () => Promise<SearchModels | undefined>;
 /** The models of the search in flight. */
 export const searchingOn = new AsyncLocalStorage<SearchOn | undefined>();
-
-// A ranking can repeat the same input. Correlate each paid request with just the decision it sends.
-const ranking = new AsyncLocalStorage<Ranking>();
 
 const serverLog = (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`);
 
@@ -322,19 +319,22 @@ function replayBody(provider: string, path: string, body: unknown) {
 export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
-    if (tools === undefined) {
-      const binding = fee.by === "jev" ? hostedJev(env) : undefined;
-      if (binding?.route !== "operator_gateway") return paidRequest(fee, send);
-      const rank = await binding.ranking?.();
-      if (!rank) throw Object.assign(new Error("Operator Jev ranking is unavailable. Retry the request."), {
-        code: "operator_jev_unavailable", unsent: true, retryable: true,
-      });
-      return paidRequest({ ...fee, by: "typesafe", operatorRank: rank.tag }, held => ranking.run(rank, send, held));
-    }
-    if (!tools || !request || (proxy && fee.by === "firecrawl") ||
-        (fee.by === "jev" && (hostedJev(env) || handedKeyOf(env, JEV_KEY_ENV) === undefined))) {
+    const binding = fee.by === "jev" ? hostedJev(env) : undefined;
+    const operator = binding?.route === "operator_gateway";
+    if (tools === false) throw new PaidRefused("Web admission unavailable for this route.");
+    const rank = operator ? await binding.ranking?.() : undefined;
+    if (operator && !rank) throw Object.assign(new Error("Operator Jev ranking is unavailable. Retry the request."), {
+      code: "operator_jev_unavailable", unsent: true, retryable: true,
+    });
+    if (tools === undefined) return rank
+      ? paidRequest({ ...fee, by: "typesafe", operatorRank: rank.tag }, held => ranking.run(rank, send, held))
+      : paidRequest(fee, send);
+    if (!request || (proxy && fee.by === "firecrawl") ||
+        (fee.by === "jev" && !rank && (binding || handedKeyOf(env, JEV_KEY_ENV) === undefined))) {
       throw new PaidRefused("Web admission unavailable for this route.");
     }
+    // Protected dispatch owns the rated booking. Carry the same payer and handle on that step.
+    if (rank) fee = { ...fee, by: "typesafe" };
     if (fee.unpriced && !request.reportsBilled) {
       throw new PaidRefused("Unpriced web requests require a provider that reports a billed figure.");
     }
@@ -354,7 +354,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
         await tools.beforeClaim?.(...args);
         await approval.claim(signal);
       } } : tools;
-      return await dispatchTool(direct, paid, signal, action,
+      return await dispatchTool(rank ? { ...direct, operatorRank: rank.tag } : direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
         async (c, booking) => {
           admitted = true;
@@ -366,7 +366,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           }
           // Throws are uncertain. Only explicit evidence of no send frees the approval.
           if (approval) approval.sends++;
-          const sent = await send(fee.usd);
+          const sent = await (rank ? ranking.run({ ...rank, admittedBy: tools.runner }, send, fee.usd) : send(fee.usd));
           if ("unbilled" in sent) {
             if (approval) { approval.sends--; approval.blocked = true; }
             await booking.release();

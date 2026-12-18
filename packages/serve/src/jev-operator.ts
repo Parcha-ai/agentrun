@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { RunnerLedger } from "./runner/runner-ledger.js";
 import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { JEV_MODEL, jevWebDecider, type WebDecider } from "@parcha/agentrun-web";
@@ -59,6 +61,9 @@ export const OPERATOR_KEY = "AGENTRUN_JEV_OPERATOR_KEY";
 
 /** One host-issued admission tag and the only decision that may settle under it. */
 export type Ranking = { tag: string; decide: DecisionProvider["decide"] };
+
+// Only the host that won the tool admission can reuse its runner booking for this send.
+export const ranking = new AsyncLocalStorage<Ranking & { admittedBy?: RunnerLedger }>();
 
 /** The runner owns the transport. A child gets callable methods over its channel, never a key or a choice of destination.
  *  On run_gateway only the guard is operator-paid, so the child gets no general decision method on that account. */

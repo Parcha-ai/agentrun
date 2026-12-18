@@ -369,7 +369,7 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
 
 /** Project one kernel decision into the runner's rated ledger and the run's provider
  * ledger. Both are local records. Only the admission journal can authorize dispatch. */
-export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision) {
+export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision, operatorRank?: string) {
   const items = itemsOf(c);
   const portions = "items" in decision ? decision.items : [decision];
   const rated = new Map<string, number>();
@@ -390,6 +390,7 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const holdUsd = (part.reserved_provider_micros ?? 0) / 1e6;
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
+        ...(operatorRank && { tag: operatorRank }),
         holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
         // A price bounds admission. Only a receipt can turn a cut into a charge.
         pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),

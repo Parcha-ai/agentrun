@@ -5,7 +5,7 @@ import { JEV_MODEL, type Hit, type WebDecider } from "@parcha/agentrun-web";
 import { GUARD_CHARS, judgeRequest, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
-import { OPERATOR_JEV_MODELS, type HostedJev } from "../jev-operator.js";
+import { OPERATOR_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
 import { jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
@@ -25,7 +25,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
     const id = randomUUID();
-    const booking = guard ? undefined : paid;
+    const rank = currentRanking.getStore();
+    const admittedRank = rankTag !== undefined && rank?.tag === rankTag && rank.admittedBy === ledger;
+    const booking = guard || admittedRank ? undefined : paid;
     const settle = await reserve(holdUsd).catch(error => {
       if (guard && error.code === "operator_jev_ceiling") {
         if (ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
