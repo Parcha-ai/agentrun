@@ -1083,6 +1083,7 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
       };
       try { await assert.rejects(resume(next, () => {}), /lost reservation correction/); }
       finally { f.store.settings.replaceIf = replace; }
+      assert.deepEqual((await f.operator()).local, receipt.local, "a crash during recovery leaves the first claim’s evidence intact");
       await f.store.release(next);
       next = await f.store.claim("run", "third", { leaseMs: 180000 });
     }

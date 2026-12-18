@@ -56,3 +56,32 @@ test("only reservations that can still settle make the operator ceiling retryabl
   await refused(jevAllowance(store, await store.claim("run", "next"), {}, () => {}), false);
   assert.equal((await store.settings.get("runner-jev.run")).spent, 500000);
 });
+
+test("local receipts last through recovery and expire on the next claim's first allowance write", async t => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" });
+  const first = await store.claim("run", "first");
+  const reserve = jevAllowance(store, first, {}, () => {});
+  for (let i = 1; i <= 5; i++) {
+    const settle = await reserve(0.01);
+    await settle(0.02, undefined, undefined, undefined, { decisionId: "ask", entry: i, turn: i });
+  }
+  const read = () => store.settings.get("runner-jev.run");
+  assert.equal((await read()).local.length, 5);
+  await store.release(first);
+  const next = await store.claim("run", "next");
+  const book = jevAllowance(store, next, {}, () => {});
+  assert.equal((await read()).local.length, 5);
+  await book(0.01);
+  const after = await read();
+  assert.deepEqual([after.epoch, after.spent, after.local?.length ?? 0], [next.epoch, 110000, 0]);
+});
+
+test("ordinary resume reads the operator row once and requires no other store access", async () => {
+  const { recoverLocalDecisions } = await import("../dist/runner/local-decisions.js");
+  const reads = [];
+  const store = { settings: { get: async key => { reads.push(key); return { epoch: 1, spent: 10000 }; } } };
+  await recoverLocalDecisions(store, { runId: "run", epoch: 2 }, {});
+  assert.deepEqual(reads, ["runner-jev.run"]);
+});
