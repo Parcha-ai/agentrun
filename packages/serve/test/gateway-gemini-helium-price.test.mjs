@@ -8,8 +8,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { withLocalModels } from "../dist/local-models.js";
-import { MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
+import { isUnreleased, withLocalModels } from "../dist/local-models.js";
+import { pickerCandidates } from "../dist/model-form.js";
+import { MODEL_KEYS, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { freePort } from "./fixtures/ports.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
@@ -55,6 +56,15 @@ test("on Google's providers and OpenRouter's, Gemini Helium has Google's price a
     assert.deepEqual(entry.cost, price, `${provider}/${id}: Google's price`);
     assert.deepEqual(shape(entry), shape(hydrogen), `${provider}/${id}: Hydrogen's wire`);
     assert.deepEqual([entry.contextWindow, entry.maxTokens], [1_048_576, 65_536], `${provider}/${id}: Google's limits`);
+  }
+});
+
+test("Gemini Helium is priced but offered in no Model picker until its route is proved: its rows are unreleased, on every harness and key", async () => {
+  for (const [provider, id] of [["google", ID], ["google-vertex", ID], ["openrouter", `google/${ID}`]]) assert.ok(isUnreleased(provider, id), `${provider}/${id} is unreleased`);
+  const keys = Object.fromEntries(MODEL_KEYS.map((row) => [row.field, "not-a-secret"]));
+  for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
+    const offered = await pickerCandidates(keys, harness);
+    assert.deepEqual(offered.filter((ref) => ref.includes(ID)), [], `${harness}: no Helium in the picker`);
   }
 });
 

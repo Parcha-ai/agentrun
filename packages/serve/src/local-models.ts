@@ -171,7 +171,8 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  model gateway serves it, so without a price a capped run on it is refused at launch. Each is a copy of Gemini 4
  *  Hydrogen on the same provider (its wire and thinking levels), at Google's limits and price (GEMINI_HELIUM_PRICE): the
  *  list price on google and OpenRouter, Vertex's non-global price on google-vertex. A gateway id names no provider, so
- *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed.
+ *  it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. Its rows
+ *  are `unreleased` until a run on each harness has proved its route: priced, and offered in no Model picker.
  *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
@@ -185,15 +186,17 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
-  // Gemini Helium: a copy of Gemini 4 Hydrogen on the same provider. See GEMINI_HELIUM_PRICE.
-  { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false },
-  { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false },
-  { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false },
+  // Gemini Helium: a copy of Gemini 4 Hydrogen on the same provider, `unreleased` (priced, never offered) until its
+  // route is proved. See GEMINI_HELIUM_PRICE.
+  { provider: "google", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
+  { provider: "google-vertex", id: "gemini-helium", like: "gemini-4-hydrogen", name: "Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_VERTEX_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "google/gemini-helium", like: "google/gemini-4-hydrogen", name: "Google: Gemini Helium", input: ["text", "image"], contextWindow: GEMINI_HELIUM_CONTEXT, maxTokens: GEMINI_HELIUM_OUTPUT, cost: GEMINI_HELIUM_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
  *  on the model gateway, or on its provider's key) is held and booked at a price from its first request, but never
- *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet: the mark comes off when it does. */
+ *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet, or its route is not yet
+ *  proved: the mark comes off when it is offered. */
 export const isUnreleased = (provider: string, id: string): boolean => ADDED_MODELS.some((row) => row.unreleased && row.provider === provider && row.id === id);
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left

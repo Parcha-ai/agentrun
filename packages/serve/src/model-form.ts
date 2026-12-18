@@ -20,7 +20,7 @@ import { CURSOR_DEFAULT_MODEL } from "./harness-cursor.js";
 export const FEATURED: readonly { vendor: string; ids: readonly string[] }[] = Object.freeze([
   { vendor: "anthropic", ids: Object.freeze(["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"]) },
   { vendor: "openai", ids: Object.freeze(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]) },
-  { vendor: "google", ids: Object.freeze(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-argon"]) },
+  { vendor: "google", ids: Object.freeze(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon"]) },
   { vendor: "xai", ids: Object.freeze(["grok-4.7"]) },
   { vendor: "deepseek", ids: Object.freeze(["deepseek-flash", "deepseek-v4-pro"]) },
   { vendor: "particle", ids: Object.freeze(["particle-1"]) },
