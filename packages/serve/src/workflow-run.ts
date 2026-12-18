@@ -76,7 +76,10 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
       const node = nodeAt(workflow, entry.path);
-      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node "${node.label}" uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
+      if (node?.via === "tool" && !tools.includes(node.tool)) {
+        const name = node.label?.trim() ? ` "${node.label}"` : "";
+        warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node${name} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
+      }
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.
@@ -131,6 +134,20 @@ type RunOptions = {
  *  nodes that completed and the node it failed at), not a model's or a provider's. */
 export const WORKFLOW_FAILED_REASON = "workflow_failed";
 
+/** A stored file declaration can predate the producer and placeholder checks. Name only the declared file, never run input. */
+export function missingArtifact(workflow: Workflow, issue: WorkflowIssue | undefined): string | undefined {
+  if (!issue) return;
+  const node = nodeAt(workflow, issue.path);
+  if (node?.node !== "artifact" || node.type === "markdown" || node.type === "report" || typeof node.path !== "string") return;
+  // A missing requires key on the same node also has this code.
+  if (issue.code === "STATE_PATH_UNPRODUCED" && issue.message.includes("is not produced by any earlier shell call")) {
+    return `No earlier shell call declares "${node.path}". Add it to the producing call's produces list.`;
+  }
+  if (issue.code === "NODE_FIELD_INVALID" && issue.message.includes("holds a placeholder")) {
+    return `The artifact's path "${node.path}" holds a placeholder, which is never filled in. Name the fixed file an earlier shell call produces.`;
+  }
+}
+
 /** The two refusals `startWorkflowRevision` makes before any task: no task, so no journal for `workflowCarry` to read. */
 const BEFORE_ANY_TASK = new Set(["TOOL_NOT_REGISTERED", "INPUT_NOT_TAKEN"]);
 
@@ -150,7 +167,7 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
   if (unregistered.length) return refuse("TOOL_NOT_REGISTERED", `the workflow uses ${unregistered.length} tool(s) this host does not register`);
   // A run takes the document as it was stored: a reserved name a save now refuses is a warning here (reservedNamesNote).
   const fits = validateWorkflow(workflow, { executeCode: false, input, reservedNames: "warn" });
-  if (!fits.ok) return refuse("INPUT_NOT_TAKEN", `the workflow does not take this input: ${fits.issues[0]?.code ?? "invalid"} at ${fits.issues[0]?.path || "its root"}`);
+  if (!fits.ok) return refuse("INPUT_NOT_TAKEN", missingArtifact(workflow, fits.issues[0]) ?? `the workflow does not take this input: ${fits.issues[0]?.code ?? "invalid"} at ${fits.issues[0]?.path || "its root"}`);
   const request = { key: run.runId, workflow, input, bind: { agent: run.agentId, revision: run.revision.id } };
   return (await options.workflows.start(options.harness, request, options.context, { background: true })).wait(options.context);
 }
@@ -206,6 +223,24 @@ async function sessionDoc(storage: WorkflowStorage, kind: string, key: string, c
   return (await storage.document(record.id, "current", context))?.value as Record<string, unknown> | undefined;
 }
 
+async function terminalTask(storage: WorkflowStorage, runId: string, context: Context) {
+  let ended: { status?: string; result?: { status?: string; output?: unknown; state?: { report_markdown?: unknown }; escalation?: { executionPath?: unknown; kind?: unknown; label?: unknown; summary?: unknown } } } | undefined;
+  const task = (await sessionDoc(storage, "agentrun.task", runId, context))?.task;
+  if (typeof task === "number") {
+    const record = await storage.task(task as never, context);
+    const taskState = record?.state as { status?: string; outcome?: typeof ended } | undefined;
+    if (taskState?.status === "terminal") ended = taskState.outcome;
+  }
+  return ended;
+}
+
+/** The terminal writer's prose can lie outside output.path. Read only its field, including for older runs.
+ *  The caller checks the pinned revision for a writer before reading and cuts the text like any other answer. */
+export async function workflowReport(storage: WorkflowStorage, runId: string, context: Context): Promise<string | null> {
+  const ended = await terminalTask(storage, runId, context);
+  return ended?.status === "completed" && ended.result?.status === "complete" ? text(ended.result.state?.report_markdown) : null;
+}
+
 /** A node's state in a run: the DSL's, and `stopped` for a node an ended run interrupted. */
 export type RunNodeState = NodeState | "stopped";
 
@@ -259,16 +294,10 @@ export async function readWorkflowRun(run: Pick<WorkflowRunStart, "runId" | "sto
   const graph = workflowGraph(run.revision.body.workflow);
   // The run's task holds how it ended, and the driver's journal holds each node's frame: the task is read before the
   // journal, so a task found terminal means the journal read after it is final.
-  let ended: { status?: string; result?: { status?: string; output?: unknown; escalation?: { executionPath?: unknown; kind?: unknown; label?: unknown; summary?: unknown } } } | undefined;
   const { storage } = run;
   const context = options.context;
   if (!storage || !context) throw new WorkflowRunUnread("reading a workflow run needs its journal in the store and a context");
-  const task = (await sessionDoc(storage, "agentrun.task", run.runId, context))?.task;
-  if (typeof task === "number") {
-    const record = await storage.task(task as never, context);
-    const taskState = record?.state as { status?: string; outcome?: typeof ended } | undefined;
-    if (taskState?.status === "terminal") ended = taskState.outcome;
-  }
+  const ended = await terminalTask(storage, run.runId, context);
   const state = (await sessionDoc(storage, "agentrun.driver", run.runId, context))?.state as { schema?: unknown; pin?: object } | null | undefined;
   // A completed task holds the run's result (complete or escalated); an aborted one was cancelled; any other failed.
   const result = ended?.status === "completed" ? ended.result : undefined;

@@ -102,6 +102,124 @@ test("one assessment and one RPC bind the entire ordered group, including identi
   assert.deepEqual([assessed.length, sent.length, receipts.length], [1, 1, 2]);
 });
 
+async function protectedBatch(t, capUsd = 1) {
+  const f = await setup(t, "batch", true);
+  const { store, clock } = f;
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { protectedLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { run_id: runId, turn_id: turnId, claim_epoch: epoch } = key;
+  const claim = { runId, runner: "runner", epoch, until: clock.now + 60000 };
+  const launch = { features: { tool_admission_v1: true, turn_budget_v1: true, live_usage_v1: true }, turnRates: { "*": 1 }, maxCostUsd: capUsd };
+  const usage = store.usageSnapshots;
+  for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const sample = { runId, turnId, claimEpoch: epoch, source, revision: i + 1, observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [] };
+    assert.equal(i < 3 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const h = await openToolSession(store, runId, epoch);
+  t.after(h.close);
+  const writer = await h.sessions.open(TOOL_SESSION);
+  const child = await runCap({ ...turnAdmission(launch, store, claim), sessions: h.sessions, capUsd: () => capUsd,
+    now: () => clock.now, modelOf: () => undefined }).tools(writer);
+  const runner = protectedLedger(store, claim, launch);
+  const snapshot = async () => {
+    await writer.sync();
+    await runner.flush(5000);
+    return store.settings.get(runnerLedgerKey(runId));
+  };
+  return { ...f, child, invoke: f.open({ ...f.bridge, paid: child, runner }), paid: runner.over(child), writer, snapshot };
+}
+
+const falStep = (id, call) => ({ id, call, name: "sample/render", chargedBy: "fal", basis: "catalog", holdUsd: 0.01, pending: true });
+
+for (const count of [1, 2]) test(`a protected MCP batch excludes a competing batch before its one RPC (members=${count})`, async t => {
+  const { invoke, assessed, sent, snapshot, paid } = await protectedBatch(t);
+  const one = { requests: batch.requests.slice(0, 1) };
+  const group = { requests: batch.requests.slice(0, count) };
+  let during, competing;
+  const result = await invoke(group, { sending: async () => {
+    during = await snapshot();
+    competing = await invoke(one, { callId: "competing" });
+  } });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  const ids = assessed[0].items.map((_, i) => assessed[0].decision_id + ":" + i);
+  assert.deepEqual(Object.keys(during.open).sort(), ids);
+  assert.equal(competing.isError, true);
+  assert.match(competing.content[0].text, /still unknown/);
+  assert.deepEqual([assessed.length, sent.length], [2, 1]);
+  assert.deepEqual(sent[0].arguments, group);
+  const after = await snapshot();
+  assert.deepEqual(after.open, {});
+  assert.equal(after.settled, count * 20000);
+  assert.equal((await invoke(one, { callId: "after" })).isError, undefined);
+  assert.equal(sent.length, 2);
+  if (count === 1) return;
+  // A newly opened step with a previous member's id has no sibling privileges.
+  await paid.admit(falStep(ids[0], "model-call"));
+  await assert.rejects(paid.admit(falStep(ids[1], "model-call")), /still unknown/);
+  await paid.settle(ids[0], 0, { givenBack: true });
+});
+
+test("an independent fal receipt blocks an MCP batch even under the same call name", async t => {
+  const { paid, invoke, sent, snapshot } = await protectedBatch(t);
+  await paid.admit(falStep("earlier", "model-call"));
+  await paid.rememberCharge("earlier", { key: "submitted" });
+  assert.match((await invoke()).content[0].text, /still unknown/);
+  assert.equal(sent.length, 0);
+  assert.equal((await snapshot()).open.earlier.receipt.key, "submitted");
+  // Even an id captured before a receipt arrived cannot pass it at binding.
+  const { batchMembers } = await import("../dist/runner/paid-receipts.js");
+  await assert.rejects(batchMembers.run(new Set(["earlier"]), () => paid.admit(falStep("next", "model-call"))), /still unknown/);
+});
+
+test("the second rated member still needs room and the first is returned without a reusable exemption", async t => {
+  const { invoke, assessed, sent, snapshot, writer, paid } = await protectedBatch(t, 0.03);
+  const result = await invoke();
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /spend_cap_reached.*holds \$0\.02.*\$0\.03 cap/);
+  assert.equal(sent.length, 0);
+  const row = await snapshot();
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  const turns = (await writer.read()).filter(e => e.kind === "runner.turn");
+  assert.deepEqual(turns.map(e => [e.data.usd, e.data.givenBack]), [[0, true]]);
+  const id = assessed[0].decision_id;
+  await paid.admit(falStep(id + ":0", "model-call"));
+  await assert.rejects(paid.admit(falStep(id + ":1", "model-call")), /still unknown/);
+  await paid.settle(id + ":0", 0, { givenBack: true });
+});
+
+for (const failures of [0, 1, 2]) test(`a refused MCP batch attempts every give-back in order (failures=${failures})`, async t => {
+  const { child, paid, invoke, assessed, sent, snapshot, writer } = await protectedBatch(t);
+  const settle = child.settle.bind(child);
+  const returned = [];
+  t.mock.method(child, "settle", async (...args) => {
+    returned.push(args);
+    if (returned.length <= failures) throw new Error("give-back failure " + returned.length);
+    return settle(...args);
+  });
+  const reply = await invoke(batch, { sending: async () => "denied" });
+  assert.equal(sent.length, 0);
+  assert.match(reply.content[0].text, failures ? /give-back failure 1/ : /not approved/);
+  const id = assessed[0].decision_id;
+  assert.deepEqual(returned, [0, 1].map(i => [id + ":" + i, 0, { givenBack: true }]));
+  const row = await snapshot();
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  const { sessionSpendOf } = await import("../../run-adapters/dist/runner.js");
+  const records = await writer.read();
+  assert.equal(sessionSpendOf(records).spentUsd, failures * 0.01);
+  const turns = records.filter(e => e.kind === "runner.turn");
+  assert.deepEqual(turns.map(e => [e.data.turn, e.data.usd, e.data.givenBack]),
+    records.filter(e => e.kind === "runner.request").slice(failures).map(e => [e.data.turn, 0, true]));
+  const next = paid.admit(falStep("later", "other"));
+  if (failures) await assert.rejects(next, /still unknown/);
+  else {
+    await next;
+    await paid.settle("later", 0, { givenBack: true });
+  }
+});
+
 test("positive shortfall refuses the whole batch before consuming approval", async t => {
   const { invoke, assessed, sent } = await setup(t, "batch_short");
   let approvals = 0;

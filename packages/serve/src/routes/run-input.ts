@@ -1,3 +1,4 @@
+import { missingArtifact } from "../workflow-run.js";
 import type { Revision } from "../agent-rows.js";
 import type { AgentEntry, agentRevision } from "../agents-store.js";
 import type { InputIssue } from "../errors.js";
@@ -33,7 +34,7 @@ export function workflowInputIssues(validateWorkflow: typeof import("@parcha/age
     // reports schema paths, never the input's data), so it is said as it is, and the field carries that path (#1926).
     const said = !i.path && i.code === "INPUT_INVALID" && i.message ? i.message.replace(/^input:\s*/, "") : `${i.code}${i.path ? ` at ${i.path}` : ""}`;
     const at = i.path || /^(#\/\S*?):\s/.exec(said)?.[1];
-    return { field: `input${at ? ` at ${at}` : ""}`, reason: "invalid", message: `the workflow does not take this input: ${said}` };
+    return { field: `input${at ? ` at ${at}` : ""}`, reason: "invalid", message: missingArtifact(revision.body.workflow, i) ?? `the workflow does not take this input: ${said}` };
   });
 }
 

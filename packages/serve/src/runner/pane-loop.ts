@@ -890,11 +890,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
-            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price, delivery) => (await openTools()).amend?.(key, price, delivery);
             panePaid = {
               ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
+              amend: (key, price, delivery) => reports ? reports.collect(() => amend(key, price, delivery)) : amend(key, price, delivery),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -1080,8 +1080,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
               }
             }
+            // Every pane's CLI is told its layers cut of every value the runner holds (the run's model key, the claim's tool
+            // keys, each key granted to the agent once read), an open pane's snapshot as much as a listed pane's read.
+            const cutLayers = (from: { workspace?: string; agent?: string }) => ({
+              ...(from.workspace !== undefined ? { workspace: redact(from.workspace) } : {}),
+              ...(from.agent !== undefined ? { agent: redact(from.agent) } : {}),
+            });
             const read = layersRead === undefined ? undefined : await layersRead;
-            let layers = read?.layers;
+            let layers = read && cutLayers(read.layers);
             if (openPane && keptLayers === undefined) {
               // An open pane's start keeps its layers for good, so it keeps them whole or not at all: a layer that could not
               // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
@@ -1109,7 +1115,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               // the journal cuts what the run's redactor carries, so this claim is told what every later one will be. A pane
               // with no workspace disk at its start keeps none, so a disk made later is never read for it either.
               // Cut of every value the runner holds (the run's model key, the claim's tool keys), not only what the run carries.
-              await append(PANE_LAYERS, JSON.parse(JSON.stringify({ workspace: read?.layers.workspace && redact(read.layers.workspace), agent: read?.layers.agent && redact(read.layers.agent) })));
+              await append(PANE_LAYERS, layers ?? {});
               layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
             }
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
