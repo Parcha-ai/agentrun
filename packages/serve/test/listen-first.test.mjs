@@ -173,6 +173,27 @@ test("after a standby takes over, a held read keeps its place until its answer e
   assert.equal(answers[2].body.error.retryable, true);
 });
 
+test("a held request whose target is no URL (GET //[) goes to the server's handler at the takeover, as the requests held beside it do: it never ends the start", async (t) => {
+  const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
+  const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 20_000, max: 10, release: 1 } });
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  standBy(server);
+  // fetch sends no such target: each request is written to a socket of its own, held before the next is sent.
+  const answers = [];
+  for (const target of ["//[", "/v2/agents", "//[", "/v2/runs"]) {
+    const held = new Promise((resolve) => server.once("request", () => resolve()));
+    const socket = connect(port, "127.0.0.1");
+    answers.push(new Promise((resolve, reject) => { let text = ""; socket.on("data", (chunk) => (text += chunk)).on("end", () => resolve(text.split("\r\n")[0])).on("error", reject); }));
+    socket.write(`GET ${target} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n`);
+    await held;
+  }
+  takeOver(server, (req, res) => { res.writeHead(req.url === "//[" ? 400 : 200); res.end(); }, () => {});
+  assert.deepEqual(await Promise.all(answers), ["HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK"]);
+});
+
 test("a server on every address is reached from another machine at this machine's IPv4 addresses: not loopback, link-local, IPv6 or a container bridge, not in a container, not on one address", async () => {
   const { elsewhereOf } = await import("../dist/listen-first.js");
   const interfaces = {

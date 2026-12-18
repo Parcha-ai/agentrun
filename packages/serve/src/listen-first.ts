@@ -106,9 +106,13 @@ export type Hold = { readonly ms: number; readonly max: number; readonly release
 // answered together, are never refused for each other.
 /** Whether a released request keeps its place among the `release` answered at a time until its response closes: a read
  *  load shedding counts against its caller (load-shed.ts: a GET or HEAD, not the timeline's event stream or long poll).
- *  Any other request lets the next one go as soon as it is handed over, since nothing counts it in flight. */
-const counted = (req: IncomingMessage): boolean =>
-  (req.method === "GET" || req.method === "HEAD") && !acceptsEventStream(req) && !(Number(new URL(req.url ?? "/", "http://x").searchParams.get("wait_ms") ?? 0) > 0);
+ *  Any other request lets the next one go as soon as it is handed over, since nothing counts it in flight: one whose
+ *  target is no URL (`//[`, which node's parser takes) too, as the server's handler refuses it at once. */
+const counted = (req: IncomingMessage): boolean => {
+  if ((req.method !== "GET" && req.method !== "HEAD") || acceptsEventStream(req)) return false;
+  const target = URL.parse(req.url ?? "/", "http://x");
+  return target !== null && !(Number(target.searchParams.get("wait_ms") ?? 0) > 0);
+};
 /** How long a request held past its bound is asked to wait before it is sent again (Retry-After, s). */
 export const HANDOFF_RETRY_S = 1;
 /** A request (or a WebSocket asked for) a standby holds, and the timer that answers it at its bound. */

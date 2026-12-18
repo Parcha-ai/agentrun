@@ -215,6 +215,25 @@ test("a new server whose schema awaits a migration fails its start before it sta
   assert.equal((await health(old.port)).body.status, "ok", "the old server still serves the store");
 });
 
+test("a new server whose schema check waits behind a table lock fails its start within the check's bound, never standing by, and the old server keeps the store", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
+  const d = await deployment(t, {});
+  const old = await d.start("old");
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  const locker = await pgClient();
+  let stuck;
+  try {
+    await locker.query(`BEGIN; LOCK TABLE ${d.schema}.schema_migrations IN ACCESS EXCLUSIVE MODE`);
+    stuck = await d.start("stuck", { AGENTRUN_MIGRATE: "off" });
+    await until("the new server's end", () => stuck.child.exitCode !== null, 45_000);
+  } finally {
+    await locker.end();
+  }
+  assert.notEqual(stuck.child.exitCode, 0, stuck.err.join("\n"));
+  assert.ok(stuck.said(/the standby's check of the schema/), stuck.err.join("\n"));
+  assert.ok(!stuck.said(/standing by/), "it never stood by, so it never answered ready");
+  assert.equal((await health(old.port)).body.status, "ok", "the old server still serves the store");
+});
+
 test("AGENTRUN_HANDOFF's settings: off unless set to 1, each bound a duration, and a takeover bound longer than a whole drain", () => {
   assert.equal(handoffSettingsOf({}), undefined);
   assert.equal(handoffSettingsOf({ AGENTRUN_HANDOFF: "0" }), undefined);

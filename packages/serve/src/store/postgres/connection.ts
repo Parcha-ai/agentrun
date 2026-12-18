@@ -449,7 +449,8 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
     const session: OwnerSession = { client, pid: Number(self.pid), startedAt: String(self.started) };
     if ((await ask("SELECT pg_try_advisory_lock(hashtext($1), hashtext('owner')) AS held", "the owner lock's ask")).rows[0].held === true) return session;
     try {
-      await handoff.readyCheck?.(client);
+      // Bounded, as it reads tables another session may have locked: past its bound the start fails, and the owner serves on.
+      if (handoff.readyCheck) await answered(handoff.readyCheck(client), OWNER_ASK_MS, "the standby's check of the schema");
     } catch (error) {
       refused = error;
       throw error;
