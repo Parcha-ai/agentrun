@@ -283,6 +283,7 @@ for (const [what, submit, price] of [["a priced job's lost answer (503)", "lost-
     assert.equal(line.on_model_key, true);
     assert.equal(line.key_metered_unknown_calls, 1, "one call with no known cost, metered by the key");
     assert.equal(line.usd, 0, "it adds $0 to the tool debit");
+    assert.equal(line.basis, "unpriced", "its only call was marked: no figure of its own, so no basis");
     agreed(run, 2 * REQUEST_USD, "its model's two requests, and $0 for the job");
     timelineSays(run, { known: 2 * REQUEST_USD, keyed: 1 }, "marked only");
     assert.equal(run.runRead.tools_usd, 0, "never in tools_usd: the key's");
@@ -324,6 +325,7 @@ test("switch on: a mixed line keeps its known dollars beside the marked call", a
   assert.equal(run.mark.turns.length, 1, "only the lost one is marked");
   assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
   near(run.lines[0].usd, 0.42, "the known subtotal");
+  assert.equal(run.lines[0].basis, "estimate", "control: its stated job gives the line a figure, never unpriced; the marked call's turn was never reported");
   assert.equal(run.lines[0].key_metered_unknown_calls, 1);
   agreed(run, 3 * REQUEST_USD + 0.42, "3 model requests and the stated job");
   timelineSays(run, { known: 3 * REQUEST_USD + 0.42, keyed: 1 }, "mixed: the known subtotal beside the unresolved call");
