@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { rmSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -9,8 +10,7 @@ import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
 // Closing the control pipe asks the watcher to kill the group. Wait for both the CLI
 // and any remaining writers before removing its home, even on a timed-out test.
-async function waitForExit(app) {
-  const signal = AbortSignal.timeout(5_000);
+async function waitForExit(app, signal) {
   if (app.exitCode === null && app.signalCode === null) await once(app, "exit", { signal });
   for (let poll = 1; ; poll++) {
     try {
@@ -30,16 +30,20 @@ async function waitForExit(app) {
   }
 }
 
+export async function removeCodexHome(app, home, signal = AbortSignal.timeout(5_000)) {
+  if (app?.pid) await waitForExit(app, signal);
+  rmSync(home, { recursive: true, force: true });
+}
+
 export async function startCodex(t, command, args) {
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
   let app;
   t.after(async () => {
     for (const pipe of app?.stdio ?? []) pipe.destroy();
-    if (app?.pid) await waitForExit(app);
-    rmSync(home, { recursive: true, force: true });
+    await removeCodexHome(app, home);
   });
   // No turn runs, so the provider is never called: nothing listens on its port.
   writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
