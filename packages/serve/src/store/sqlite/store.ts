@@ -4015,7 +4015,7 @@ class SqliteStore implements Store, LeaseStore {
       this.#keepLanding(key);
     }, this.where, landing, {
       browserEnded: () => this.#sampleReleased(claim.runId),
-      endPrice: (tx, patch) => this.#priceEnd(tx, claim.runId, patch, true),
+      endPrice: (tx, patch, jobEnd) => this.#priceEnd(tx, claim.runId, patch, true, jobEnd),
     });
     this.#journals.set(key, journal);
     return journal;
@@ -4043,8 +4043,9 @@ class SqliteStore implements Store, LeaseStore {
 
   // Reconcile against the journal in the same transaction that writes the run
   // and learning ledger. Most runs have no host decisions and need no journal scan.
-  async #priceEnd(tx: Tx, runId: string, patch: RunPatch, ending = false): Promise<RunPatch> {
-    if (!isFinalRunState(patch.state)) return patch;
+  async #priceEnd(tx: Tx, runId: string, patch: RunPatch, ending = false, jobEnd = false): Promise<RunPatch> {
+    const final = isFinalRunState(patch.state);
+    if (!final && !jobEnd) return patch;
     const key = jevAllowanceKey(runId);
     const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
     if (!row) return patch;
@@ -4059,7 +4060,7 @@ class SqliteStore implements Store, LeaseStore {
         await tx.run("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?", json(allowance), this.#now(), key);
       }
     }
-    if (patch.costUsd == null || !allowance.decisions) return patch;
+    if (!final || patch.costUsd == null || !allowance.decisions) return patch;
     const reader = new SqliteStore(snapshotOf(this.#db, tx), this.#now, this.#knows, this.origin);
     const { operatorExtra } = await import("../../run-usage.js");
     const extra = await operatorExtra(reader, runId, undefined, allowance.decisions);

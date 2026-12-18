@@ -275,7 +275,10 @@ function watchCalls(executor: SqliteExecutor, calls: { failed: boolean }): Sqlit
   };
 }
 
-type EndPrice = (tx: Tx, patch: RunPatch) => Promise<RunPatch>;
+type EndPrice = (tx: Tx, patch: RunPatch, jobEnd: boolean) => Promise<RunPatch>;
+
+const endsJob = (write: StorageWrite) => write.type === "entry" &&
+  Number(write.value.conversationId) === ROOT_CONVERSATION && write.value.kind === "agentrun.end-of-run.job";
 
 /** pi-durable's Storage for one run in the one store. */
 export class RunStorage implements Journal {
@@ -459,7 +462,10 @@ export class RunStorage implements Journal {
     // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
     // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
     // the run's state, its outbox rows, a person's answer) stays durable.
-    const lazy = staged === undefined && this.#takes.size === 0;
+    // A root job end becomes visible before learning starts. Serialize it with
+    // admission and settlement, even when there is no staged run patch.
+    const jobBatch = batches.findIndex(batch => batch.some(endsJob));
+    const lazy = jobBatch < 0 && staged === undefined && this.#takes.size === 0;
     // The journal's next seq as this commit leaves it (read and moved on in its transaction).
     let landedSeq: number | undefined;
     // Queued at once, with nothing awaited before it (a fresh journal reads its namespace inside the transaction), so a
@@ -476,7 +482,7 @@ export class RunStorage implements Journal {
       // Sent together, then awaited in this order (on Postgres one round trip with the BEGIN before them, its pipeline
       // running them in order): the row's lock, the journal's key lock, the fence, the namespace, and the first batch's
       // checks. Every decision is still made from its own read's answer before any write of the commit is sent.
-      const rowLock = ahead(staged?.run?.state !== undefined ? this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update") : tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId));
+      const rowLock = ahead(jobBatch >= 0 || staged?.run?.state !== undefined ? this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update") : tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId));
       // The journal's ids and seqs are read and moved on by one commit of the run at a time (the run's journal key, never
       // its row, so a renew stays free): two commits in flight never take one seq.
       const keyLock = ahead(this.#dialect.lockKey(tx, `journal:${this.#runId}`));
@@ -564,9 +570,11 @@ export class RunStorage implements Journal {
         // The run patch's fenced UPDATE (0 rows: Fenced), then its rows (store/sqlite/run-patch.ts, as runs.update writes
         // them), then the takes.
         const now = this.#now();
-        if (patching && (staged?.run !== undefined || (staged?.also ?? []).length > 0)) {
-          const patch = staged?.run ?? {};
-          const priced = this.#endPrice ? await this.#endPrice(tx, patch) : patch;
+        // A refused batch and all batches after it have no seq and cannot freeze a bill.
+        const jobEnd = jobBatch >= 0 && jobBatch < seqs.length;
+        const patch = patching && (staged?.run !== undefined || (staged?.also ?? []).length > 0) ? staged?.run ?? {} : undefined;
+        const priced = this.#endPrice && (patch || jobEnd) ? await this.#endPrice(tx, patch ?? {}, jobEnd) : patch;
+        if (patch && priced) {
           await applyRunPatch(tx, { runId: this.#runId, epoch: this.#epoch }, priced, staged?.also ?? [], now, this.#dialect);
         }
         for (const commandId of taking) {

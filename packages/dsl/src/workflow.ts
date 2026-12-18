@@ -406,6 +406,7 @@ export type WorkflowDeps = {
     provider_request_id?: string | null;
     /** How `cost_usd` was reached: reported by the provider, estimated by the host, or unknown (null). */
     cost_basis?: CostBasis;
+    operator_paid?: true;
     /** The provider that answered, by id. */
     provider?: string;
     /** The images the request carried, by digest (never the bytes), as the host loaded them. */
@@ -2223,6 +2224,7 @@ async function decide<T>(
       ...(refused.length ? { refused } : {}),
       ...(isRecord(source) ? { confidence_source: { ...source } } : {}),
       ...(result?.cost_basis ? { cost_basis: result.cost_basis } : {}),
+      ...(result?.operator_paid && { operator_paid: true }),
       ...(providerOf(result) ? { provider: providerOf(result) } : {}),
       ...(evidenceOf(result) ? { evidence: evidenceOf(result) } : {}),
       ...(images ? { images: imagesOf(result) } : {}),
@@ -2251,6 +2253,7 @@ async function decide<T>(
     // A request cut to fit that failed carries the state it was sent: the recorder sizes the request by it, not by the state asked.
     const sentState = sentOf(undefined, error);
     const spent: JudgeResult | undefined = charge !== undefined || sentState ? { answers: {}, ...(charge !== undefined ? { cost_usd: charge } : {}),
+      ...(error instanceof DecisionProviderError && error.operatorPaid && { operator_paid: true, provider: error.operatorPaid }),
       ...((error as DecisionProviderError).costBasis !== undefined ? { cost_basis: (error as DecisionProviderError).costBasis } : {}),
       ...(sentState ? { state_sent: sentState } : {}) } : undefined;
     // The status is read before the caller reacts: a request that fails on its own is `failed`, even when

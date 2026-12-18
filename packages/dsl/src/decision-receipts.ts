@@ -104,6 +104,8 @@ export type DecisionReceipt = {
   evidence?: DecisionEvidence[];
   /** How `cost_usd` was reached (reported by the provider, estimated by the host, unknown), when the judge said. */
   cost_basis?: CostBasis;
+  /** The operator paid. A zero here is the run's share only. */
+  operator_paid?: true;
   /** The images the request carried, by digest; absent when it carried none. */
   images?: DecisionImageDigest[];
   /** The state the judge saw, as its provider sent it (with any value it cut, cut): the value itself, or, past

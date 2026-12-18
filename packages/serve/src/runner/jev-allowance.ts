@@ -83,11 +83,14 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       const late = async (answer: Decision) => {
         if (await store.settings.settleLateDecision(claim.runId, id, claim.epoch, answer)) {
           log(`event=operator_jev_late run_id=${claim.runId} epoch=${claim.epoch} payer=operator cost_usd=${answer.usd ?? "unknown"}`);
+          return true;
         }
       };
       for (let tries = 0; tries < 8; tries++) {
         const prior = await store.settings.get(key) as JevAllowanceRow | undefined;
-        if (decision && prior && prior.epoch > claim.epoch) return late(decision);
+        // The job end leaves the learning claim live. A lost compare-and-set
+        // retries here and sees the marker even if the epoch did not change.
+        if (decision && prior && (prior.epoch > claim.epoch || prior.pending?.[id]?.frozen)) return late(decision);
         if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
           throw new Error("Operator Jev spend is unavailable");
         }
@@ -123,7 +126,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       throw new Error("Operator Jev booking is busy");
     });
-    queue = turn.catch(() => {});
+    queue = turn.then(() => {}, () => {});
     return turn;
   };
   return async (usd: number) => {
@@ -141,7 +144,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(id, reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId } : undefined);
+      return change(id, reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId } : undefined);
     };
   };
 }

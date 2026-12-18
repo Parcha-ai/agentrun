@@ -96,6 +96,8 @@ export interface DecisionOutcome {
   usage: { input_tokens: number; output_tokens: number } | null;
   cost_usd: number | null;
   cost_basis: CostBasis;
+  /** The operator paid. cost_usd is the run's share only. */
+  operator_paid?: true;
   provider_request_id: string | null;
   /** The state the provider sent and the values it cut, when it cut any to fit its model's context; absent when it sent
    *  the state as asked. The decision's receipt records this state. */
@@ -117,6 +119,7 @@ export class DecisionProviderError extends Error {
   /** What a request that was or may have been billed is booked at (`outcome_unknown`, `invalid_response`), with how it was
    *  reached; null when unknown. */
   readonly costUsd?: number | null;
+  readonly operatorPaid?: string;
   readonly costBasis?: CostBasis;
   /** True when the provider knows the request was never sent (a check before it, cut by the deadline or a cancel):
    *  judgeFromProviders keeps its code under a node's timeoutMs, where any other cut is taken for a request that may
@@ -125,12 +128,13 @@ export class DecisionProviderError extends Error {
   /** The state the request held as the provider prepared it, when it cut values to fit (DecisionOutcome.state_sent): the
    *  failed decision's receipt records it. */
   readonly stateSent?: DecisionStateSent;
-  constructor(readonly code: DecisionProviderErrorCode, message: string, details: { status?: number; attempts?: number; refId?: string; costUsd?: number | null; costBasis?: CostBasis; unsent?: boolean; stateSent?: DecisionStateSent; cause?: unknown } = {}) {
+  constructor(readonly code: DecisionProviderErrorCode, message: string, details: { status?: number; attempts?: number; refId?: string; operatorPaid?: string; costUsd?: number | null; costBasis?: CostBasis; unsent?: boolean; stateSent?: DecisionStateSent; cause?: unknown } = {}) {
     super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
     this.name = "DecisionProviderError";
     this.attempts = details.attempts ?? 0;
     if (details.status !== undefined) this.status = details.status;
     if (details.refId !== undefined) this.refId = details.refId;
+    if (details.operatorPaid) this.operatorPaid = details.operatorPaid;
     if (details.costUsd !== undefined) this.costUsd = details.costUsd;
     if (details.costBasis !== undefined) this.costBasis = details.costBasis;
     if (details.unsent === true) this.unsent = true;
@@ -247,10 +251,11 @@ export function judgeFromProvider(provider: DecisionProvider, options: JudgeFrom
     catch (error) {
       // The provider answered, so the request was paid for: the rejection carries its cost, or null when it reported none.
       const cost = typeof outcome.cost_usd === "number" && Number.isFinite(outcome.cost_usd) ? outcome.cost_usd : null;
-      throw new DecisionProviderError("invalid_response", `${provider.id} answered with ${(error as Error).message.replace(/^System One /, "")}`, { costUsd: cost, costBasis: cost === null ? "unknown" : outcome.cost_basis, ...(outcome.state_sent ? { stateSent: outcome.state_sent } : {}) });
+      throw new DecisionProviderError("invalid_response", `${provider.id} answered with ${(error as Error).message.replace(/^System One /, "")}`, { costUsd: cost, operatorPaid: outcome.operator_paid ? provider.id : undefined, costBasis: cost === null ? "unknown" : outcome.cost_basis, ...(outcome.state_sent ? { stateSent: outcome.state_sent } : {}) });
     }
     const result: JudgeResult = {
       answers, model: outcome.model, usage: outcome.usage, cost_usd: outcome.cost_usd, cost_basis: outcome.cost_basis,
+      ...(outcome.operator_paid && { operator_paid: true }),
       // Every provider's evidence, a third party's too, through the one sanitizer (evidence.ts).
       evidence: evidenceOf(outcome.evidence), provider_request_id: outcome.provider_request_id, confidence_source,
       ...(digests ? { images: digests } : {}), ...(outcome.state_sent ? { state_sent: outcome.state_sent } : {}),
@@ -283,7 +288,7 @@ export function judgeFromProviders(options: { providers: Readonly<Record<string,
     } catch (error) {
       if (cut.signal.aborted && error instanceof DecisionProviderError && !cutBeforeSending.has(error) && error.unsent !== true && (error.code === "aborted" || error.code === "timeout")) {
         throw new DecisionProviderError("outcome_unknown", `${id}: cut by the node's timeoutMs (${node} ms) after it may have been sent`, {
-          attempts: error.attempts, ...(error.costUsd !== undefined ? { costUsd: error.costUsd } : {}), ...(error.costBasis !== undefined ? { costBasis: error.costBasis } : {}),
+          attempts: error.attempts, operatorPaid: error.operatorPaid, ...(error.costUsd !== undefined ? { costUsd: error.costUsd } : {}), ...(error.costBasis !== undefined ? { costBasis: error.costBasis } : {}),
           ...(error.stateSent !== undefined ? { stateSent: error.stateSent } : {}), cause: error });
       }
       throw error;

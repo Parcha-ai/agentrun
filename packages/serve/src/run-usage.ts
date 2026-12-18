@@ -339,7 +339,7 @@ type Group = { meter: UsageMeter; name: string | null; provider?: string | null;
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
-export type DecisionReceiptLike = { model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
+export type DecisionReceiptLike = { operator_paid?: true; model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
 
 /** Two bookings as one: their requests, tokens and figures summed; their cost parts kept for the join. */
 function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"]; stopped: { requests: number; usd: number } } {
@@ -475,9 +475,13 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const decisionTokens = new Map<string, { input: number; output: number }>();
   // The host of the deployment each model request's gateway said served it, by its turn (its booking's `servedHost`).
   const servedHosts = new Map<string, unknown>();
+  const zeroCost = new Set<string>();
   for (const e of entries) {
     const host = e.kind === RUNNER_RECORDS.turn ? (e.data as { servedHost?: unknown } | undefined)?.servedHost : undefined;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
+    const cost = e.data as { usd?: unknown; bookedUsd?: unknown } | null;
+    if (receipts.size && e.kind === RUNNER_RECORDS.turn && cost?.usd === 0 &&
+        (cost.bookedUsd === undefined || cost.bookedUsd === 0)) zeroCost.add(turnOf(e));
   }
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.request) continue;
@@ -497,6 +501,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       }
       // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model.
       groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) } : { meter: "tokens", name: null, provider: null, at: at(e) });
+      // A child receipt may label a zero run share. It cannot waive a charge.
+      if (receipt?.provider === "jev" && receipt.operator_paid === true && zeroCost.has(turnOf(e))) {
+        const group = groups.get(turnOf(e))!;
+        group.at = { ...group.at, billable: false };
+        group.chargedBy = { provider: "typesafe", fallback: false };
+      }
       if (receipt?.cost_basis === "reported") reported.add(turnOf(e));
       else if (receipt?.cost_basis === "estimate") estimated.add(turnOf(e));
       const usage = (receipt?.usage ?? undefined) as { input_tokens?: unknown; output_tokens?: unknown } | undefined;

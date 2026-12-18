@@ -29,6 +29,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       if (guard && error.code === "operator_jev_ceiling") throw error;
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
+    let result: T;
+    let operatorPaid = false;
     let actual: number | null = 0;
     let admitted = false;
     let ledgerId: string | undefined;
@@ -41,9 +43,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       signal.throwIfAborted();
       actual = null;
       sent = true;
-      const result = await invoke();
+      result = await invoke();
       actual = cost(result);
-      return result;
     } catch (error) {
       if (admitted && error instanceof Error) {
         failure = error as DecisionProviderError;
@@ -55,9 +56,12 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     } finally {
       try {
         try {
-          if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
+          operatorPaid = await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag) === true;
+          if (operatorPaid && failure) Object.assign(failure, { costUsd: 0, costBasis: "reported", operatorPaid: "jev" });
         } finally {
-          await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag);
+          // Only this booking can be released. Keep the host's actual on
+          // the operator allowance even when the run owes nothing.
+          if (admitted) await booking?.settle(id, operatorPaid ? 0 : actual, operatorPaid || actual === 0 ? { givenBack: true } : {});
         }
       } catch (error) {
         if (guard || !sent) throw error;
@@ -66,6 +70,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
         throw new DecisionProviderError("outcome_unknown", "The operator decision was sent but its settlement could not be confirmed.", { costUsd: actual });
       }
     }
+    // The child journals the run's share, never a second provider charge.
+    return operatorPaid ? { ...result, cost_usd: 0, cost_basis: "reported", operator_paid: true } : result;
   }
   const combined = (signal: AbortSignal, deadline = AbortSignal.timeout(30_000)) =>
     AbortSignal.any([...(stop ? [stop] : []), signal, deadline]);
