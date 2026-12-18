@@ -20,3 +20,16 @@ for (const [name, { given = {}, request, reading: room, expect }] of Object.entr
   const { note, ...expected } = expect;
   assert.equal(JSON.stringify(actual), JSON.stringify(expected));
 });
+
+test("extending a deadline requires both a fresh usage cut and a fresh room reading", () => {
+  const { request, reading, given: { persisted } } = cases.stale_valid_until_never_extends;
+  const observedAt = Date.parse(context.as_of), now = Date.parse(reading.valid_until);
+  const previous = { revision: persisted.room_revision, sequence: persisted.usage_sequence,
+    at: observedAt + 1000 * persisted.deadline_seconds };
+  const decide = (cutUntil, roomUntil) => gpuDecision(request, { ...reading, valid_until: new Date(roomUntil).toISOString() },
+    { now, observedAt, sequence: request.usage_sequence, complete: true, validUntil: cutUntil, previous });
+  const unchanged = { action: "keep", changed: false, at: previous.at };
+  assert.deepEqual(decide(now, now + 1), unchanged, "usage cut expired");
+  assert.deepEqual(decide(now + 1, now), unchanged, "room reading expired");
+  assert.deepEqual(decide(now + 1, now + 1), { action: "keep", changed: true, at: observedAt + 788000 });
+});
