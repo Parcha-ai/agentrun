@@ -23,6 +23,9 @@ export interface UsageTimeLine {
   readonly resource?: "vcpu" | "memory" | "gpu" | "disk";
   readonly gpuType?: string | null;
   readonly unheldQuantity?: string | null;
+  readonly unexpected_variant?: true;
+  readonly delivery_key?: string;
+  readonly admitted_hold_micros?: number;
   readonly openComputers?: number;
   readonly absorbed?: "create_race";
 }
@@ -83,6 +86,9 @@ export type UsageCutLine = Readonly<Pick<RunUsageLine,
   readonly turnId: string;
   readonly quantity: string | null;
   readonly unheldQuantity?: string | null;
+  readonly unexpected_variant?: true;
+  readonly delivery_key?: string;
+  readonly admitted_hold_micros?: number;
   readonly providerMicros: number | null;
 };
 
@@ -238,6 +244,17 @@ async function requireSaved(tx: Tx, runId: string, sequence?: number): Promise<S
   return value;
 }
 
+// Cleanup may still owe the provider a release when usage evidence is missing.
+// The launch supplies identity only. It cannot authorize another charge.
+export async function releaseIdentity(tx: Tx, runId: string) {
+  const latest = await saved(tx, runId);
+  if (latest) return latest.head;
+  const launch = await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  const turnId = launch && JSON.parse(launch.body)?.turn_id;
+  if (typeof turnId !== "string" || !turnId) throw new UsageCutUnavailable(runId);
+  return { turnId, sequence: -1, turnBudgetV1: false };
+}
+
 export async function readUsageHead(tx: Tx, runId: string): Promise<UsageHead | undefined> {
   const value = await saved(tx, runId);
   if (value) return value.head;
@@ -298,11 +315,18 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  // Retain the last priced observations on a gap, but expose new unexpected
+  // deliveries even when their price is unknown.
+  const extra = keep && sample.source === "compute_time"
+    ? lines.filter(l => l.unexpected_variant && !keep.lines.some(old => identity(old) === identity(l))) : [];
+  // A measured delivery without its admission amount still counts in full.
+  // Publish the new lines, but withhold finality until the hold is proven.
+  const missingHold = sample.source === "compute_time" && lines.some(l => l.unexpected_variant && l.admitted_hold_micros === undefined);
   const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
-    revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
+    revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete && !missingHold,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(journalThrough && { journalThrough }),
@@ -310,7 +334,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     ...(ledgerCharges?.length && { ledgerCharges }),
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.
     ...(keep && sample.source === "journal" && { falCostUnknown: lines.some(missingFalCost) }),
-    lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
+    lines: keep ? [...keep.lines, ...extra] : lines, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
 

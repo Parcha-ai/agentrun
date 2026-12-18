@@ -279,5 +279,9 @@ export async function serveWithRunner(options: import("../server.js").ServeOptio
   // Once: a second call (a SIGTERM and a SIGINT both) is the first one's promise, so the runner's store is never closed
   // under a run still finishing.
   let closing: Promise<void> | undefined;
-  return { serve, close: () => (closing ??= Promise.all([beside.close(), serve.close()]).then(() => undefined)) };
+  async function close() {
+    const drain = beside.close();
+    await Promise.all([drain, serve.close(drain)]);
+  }
+  return { serve, close: () => (closing ??= close()) };
 }

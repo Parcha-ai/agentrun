@@ -7,6 +7,7 @@ import { browserSessionsOf } from "./browser-sessions.js";
 import { attemptTags, type AttemptTag } from "./run-usage.js";
 import { unheldBrowserTag } from "./cap.js";
 import { COMPUTE_UNITS, computeRate, resourcesOf, SECONDS_PER_MONTH, unmetered } from "./compute-cost.js";
+import type { Resource } from "./store/balance-control.js";
 import type { ComputeHold } from "./store/time-evidence.js";
 import type { ComputerIntervalRow, RunAttemptRow } from "./store/store.js";
 import type { UsageTimeLine, UsageTimeSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
@@ -46,15 +47,15 @@ function text(n: bigint | null) {
 }
 
 function groups() {
-  type Sum = { group: Group; quantity: bigint | null; unheld: bigint | null; cost: bigint | null; open: number };
+  type Sum = { group: Group; exception?: Resource; quantity: bigint | null; unheld: bigint | null; cost: bigint | null; open: number };
   const sums = new Map<string, Sum>();
   let complete = true;
   return {
     gap() { complete = false; },
-    add(group: Group, quantity: bigint | null, cost: bigint | null, unheld: bigint | null = 0n, open = false) {
+    add(group: Group, quantity: bigint | null, cost: bigint | null, unheld: bigint | null = 0n, open = false, exception?: Resource) {
       const id = createHash("sha256").update(JSON.stringify([group.turnId, group.attempt, group.provider,
-        group.unit, group.resource, group.gpuType, group.absorbed])).digest("hex");
-      const sum: Sum = sums.get(id) ?? { group, quantity: 0n, unheld: 0n, cost: 0n, open: 0 };
+        group.unit, group.resource, group.gpuType, group.absorbed, ...(exception ? [exception.id, exception.startedAt] : [])])).digest("hex");
+      const sum: Sum = sums.get(id) ?? { group, exception, quantity: 0n, unheld: 0n, cost: 0n, open: 0 };
       if (cost === null || (quantity === null && !unmetered(group.provider))) complete = false;
       sum.quantity = sum.quantity === null || quantity === null ? null : sum.quantity + quantity;
       sum.unheld = sum.unheld === null || unheld === null ? null : sum.unheld + unheld;
@@ -64,10 +65,12 @@ function groups() {
     },
     result(): Evidence {
       const lines: UsageTimeLine[] = [];
-      for (const [sourceLineId, { group, quantity, unheld, cost, open }] of sums) {
+      for (const [sourceLineId, { group, exception, quantity, unheld, cost, open }] of sums) {
         const providerMicros = cost === null ? null : Number(round(cost * 1_000_000n, scale * scale));
         if (providerMicros !== null && !Number.isSafeInteger(providerMicros)) throw new Error("Time charge exceeds range.");
         lines.push({ ...group, sourceLineId, quantity: text(quantity), providerMicros,
+          ...(exception && { unexpected_variant: true, admitted_hold_micros: exception.admitted_hold_micros,
+            delivery_key: createHash("sha256").update(JSON.stringify([exception.provider, exception.id, exception.startedAt])).digest("hex") }),
           basis: providerMicros === null ? "unpriced" : "estimate",
           ...(group.resource ? { unheldQuantity: text(unheld), openComputers: open } : {}) });
       }
@@ -76,7 +79,7 @@ function groups() {
   };
 }
 
-type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: number | null };
+type ComputeHistory = History & { exceptions?: readonly Resource[]; holds: readonly ComputeHold[]; activeEpoch: number | null };
 
 // Meter stretches, not ledger settlements, delimit custody. Keep the same
 // lifetime allocation across attempts as the final usage read. Never extend
@@ -107,6 +110,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
   if (history.holds.some(h => !rows.some(r => h.provider === r.provider && h.providerId === r.providerId))) sums.gap();
   for (const row of rows) {
     const end = row.endedAt ?? history.through;
+    const exception = history.exceptions?.find(r => r.provider === row.provider && r.id === row.providerId);
+    if (exception && (!row.gpuType?.trim() || !row.gpuCount)) sums.gap();
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
     const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
@@ -142,7 +147,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
           const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
           const cost = (quantity === 0n && row.endedAt !== null) || unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
           sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
-            quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
+            quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1),
+            resource === "gpu" ? exception : undefined);
         }
       }
     }

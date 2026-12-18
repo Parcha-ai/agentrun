@@ -6,15 +6,17 @@ import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
 import { storeNow } from "./fence.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
+import { closedGpu, unrecordedGpu, warnUnexpectedGpu } from "./gpu-deadlines.js";
 import { commitReceipt, reserveReceipt, turnScope, type MutationKey, type MutationResult } from "./mutation-receipt.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
 import { type Command, TurnConflict } from "./store.js";
-import { advanceUsageControl, readUsageCut, readUsageHead, type PinnedUsageCut } from "./usage-snapshots.js";
+import { advanceUsageControl, readUsageCut, readUsageHead, releaseIdentity, type PinnedUsageCut } from "./usage-snapshots.js";
 
 export type Resource = {
   provider: string; kind: string; id: string; startedAt: number;
-  closedAt?: number; elapsedMs?: number;
+  pendingAlias?: { variants: string[]; count: number; hold?: number };
+  closedAt?: number; elapsedMs?: number; unexpected_variant?: true; admitted_hold_micros?: number;
 };
 type Start = { startedAt: number; processId: string; tick: number };
 export type ReleaseRecord = Start & {
@@ -69,12 +71,22 @@ export const browserKey = (runId: string, tag: string) =>
   "usage-browser." + createHash("sha256").update(JSON.stringify([runId, tag])).digest("hex");
 
 async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
+  // Read the fallback first. An interval inserted between the reads must
+  // win over the fallback without leaving a gap in which neither is seen.
+  const created = await unrecordedGpu(tx, runId);
   const resources = await tx.all<{ provider: string; provider_id: string; kind: string; started_at: number; gpu_type: string | null }>(
     "SELECT provider, provider_id, kind, started_at, gpu_type FROM computer_intervals WHERE run_id = ? AND ended_at IS NULL", runId);
+  // A late create may need a second local release. Keep each generation on
+  // its original command even when the runner takes both commands together.
+  const pending = pause.release_id.startsWith("local:") ? await tx.all<{ body: string }>(
+    `SELECT body FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId) : [];
+  const others = pending.map(row => JSON.parse(row.body) as ReleaseRecord).filter(p => p.release_id !== pause.release_id);
   const add = (resource: Resource) => {
+    if (others.some(p => p.resources.some(r => sameResource(resource, r)))) return;
     if (!pause.resources.some(r => sameResource(resource, r))) pause.resources.push(resource);
   };
   for (const r of resources) add({ provider: r.provider, kind: r.gpu_type ?? r.kind, id: r.provider_id, startedAt: Number(r.started_at) });
+  if (created && !resources.some(r => r.provider === created.provider && r.provider_id === created.id)) add(created);
   const tags = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key LIKE 'usage-browser.%'
     AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
   for (const { key, value } of tags) {
@@ -95,8 +107,37 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
   }
 }
 
-export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider &&
-  a.kind === b.kind && a.id === b.id && a.startedAt === b.startedAt;
+// A GPU's kind is its provider class. The fallback and the eventual
+// computer interval share the provider's primary key but can differ in
+// class spelling and timestamp. Other handles still need their generation.
+const gpu = (kind: string) => !!kind && !["browser", "sandbox", "desktop", "phone"].includes(kind);
+export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider && a.id === b.id &&
+  ((gpu(a.kind) && gpu(b.kind)) || (a.kind === b.kind && a.startedAt === b.startedAt));
+
+/** Under the run lock, recover the original start and any proof that
+ * arrived before the delayed interval write, including finished commands. */
+export async function priorGpuRelease(tx: Tx, interval: {
+  runId: string; provider: string; providerId: string; gpuType: string | null; gpuCount: number | null;
+}) {
+  const releases = await tx.all<Row>(
+    "SELECT id, body FROM commands WHERE run_id = ? AND kind IN ('resource_release','balance_pause') ORDER BY id DESC", interval.runId);
+  for (const row of releases) {
+    const record: ReleaseRecord = JSON.parse(row.body);
+    const match = record.resources?.find(r => gpu(r.kind) && r.provider === interval.provider && r.id === interval.providerId);
+    if (!match) continue;
+    const alias = match.pendingAlias;
+    if (alias) {
+      if (interval.gpuCount !== alias.count || !alias.variants.includes(interval.gpuType?.trim().toLowerCase() ?? "")) {
+        match.unexpected_variant = true;
+        if (alias.hold !== undefined) match.admitted_hold_micros = alias.hold;
+        warnUnexpectedGpu(alias.hold);
+      }
+      delete match.pendingAlias;
+      await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), row.id);
+    }
+    return match;
+  }
+}
 
 // An end can refuse the control, but its cleanup still owns everything opened
 // before the claim was released. Leave the disposition to the end transaction.
@@ -136,22 +177,42 @@ export function unfinished(d: Tx["dialect"]) {
 
 /** Caller holds the run update lock and verifies the deadline generation
  * and claim in this same transaction. Only signalRelease after commit. */
-export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }) {
+export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }, onlyNew = false,
+  unexpected?: { provider: string; id: string; hold?: number }) {
   const { runId, turnId, releaseId, ...start } = input;
   const release_id = "local:" + releaseId;
   if (await tx.get(`SELECT id FROM commands WHERE run_id = ? AND kind = 'resource_release'
     AND ${tx.dialect.jsonText(readableJson(tx.dialect, "body"), ["release_id"])} = ?`, runId, release_id)) return;
-  const run = await tx.get<{ runner: string | null }>(`SELECT runner FROM runs WHERE id = ? AND purged_at IS NULL
-    AND state IN ('queued','running','parked')`, runId);
-  if (!run || (await readUsageHead(tx, runId))?.turnId !== turnId) throw new TurnConflict();
+  const run = await tx.get<{ runner: string | null }>("SELECT runner FROM runs WHERE id = ? AND purged_at IS NULL", runId);
+  if (!run || (await releaseIdentity(tx, runId)).turnId !== turnId) throw new TurnConflict();
   const release: ReleaseRecord = { ...start, release_id, turn_id: turnId, resources: [] };
   await capture(tx, runId, release);
+  if (unexpected) {
+    const mark = (record: ReleaseRecord) => {
+      const target = record.resources.find(r => r.kind !== "browser" && r.provider === unexpected.provider && r.id === unexpected.id);
+      if (!target) return false;
+      target.unexpected_variant = true;
+      if (unexpected.hold !== undefined) target.admitted_hold_micros = unexpected.hold;
+      return true;
+    };
+    // A simultaneous stop may already own this handle. Keep its original
+    // cleanup command and add the evidence there, without issuing another delete.
+    if (!mark(release)) {
+      const owners = await tx.all<Row>(`SELECT id, body FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId);
+      for (const owner of owners) {
+        const record: ReleaseRecord = JSON.parse(owner.body);
+        if (mark(record)) await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), owner.id);
+      }
+    }
+  }
+  if (onlyNew && !release.resources.length) return;
   if (!run.runner) {
-    await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
+    await tx.run("UPDATE runs SET state = 'parked' WHERE id = ? AND ended_at IS NULL", runId);
     release.finished = !release.resources.length;
   }
   await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, 'resource_release', ?, ?, ?)",
     runId, JSON.stringify(release), start.startedAt, run.runner ? null : start.startedAt);
+  return true;
 }
 
 export function balanceControls(db: StoreConnection, now: () => number, wake: (runId: string, what: "queued" | "written") => void,
@@ -212,6 +273,7 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         pause.finished = row.taken_at !== null && pause.resources.every(r => r.closedAt !== undefined);
         if (!proof && !pause.finished) return false;
         await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(pause), row.id);
+        if (proof && proof.kind !== "browser") await closedGpu(tx, runId, proof.provider, proof.id);
         return true;
       }, { full: true });
       if (changed) await sample(runId);

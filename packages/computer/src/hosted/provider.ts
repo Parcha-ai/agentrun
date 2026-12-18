@@ -1706,7 +1706,9 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
+		const failure = this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
+		if (!gone.ok && !failure.ok) Object.defineProperty(failure.error, "cleanupPendingId", { value: ref.id });
+		return failure;
 	}
 
 	/**

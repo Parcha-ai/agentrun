@@ -23,7 +23,9 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
-import { balanceControls, captureFinalReleases, parkBalance, unfinished, type ReleaseRecord } from "../balance-control.js";
+import { balanceControls, captureFinalReleases, parkBalance, priorGpuRelease, unfinished, type ReleaseRecord } from "../balance-control.js";
+import { closedGpu, gpuDeadlines, gpuClaimGate, unrecordedGpu } from "../gpu-deadlines.js";
+import { gpuAliasesOf } from "../../gpu-room.js";
 import { BalancePauseActive, hasActiveBalanceStop } from "../balance-stop.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
@@ -277,7 +279,8 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
       AND NOT ${pin.sql}` : ""}))))
-  AND ((NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind = 'resource_release' AND ${unfinished(d)})
+  AND ((${gpuClaimGate(d, n)}
+    AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind = 'resource_release' AND ${unfinished(d)})
     AND NOT EXISTS (
     SELECT 1 FROM commands p WHERE p.run_id = runs.id AND p.kind = 'balance_pause' AND p.refused IS NULL
       AND p.id = (SELECT MAX(id) FROM commands WHERE run_id = runs.id AND kind = 'balance_pause' AND refused IS NULL)
@@ -286,7 +289,7 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
         AND ${d.jsonText(readableJson(d, "r.body"), ["turn_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["turn_id"])}
         AND ${d.jsonText(readableJson(d, "r.body"), ["pause_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["pause_id"])})))
     OR EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind IN ('stop','cancel') AND taken_at IS NULL))`,
-    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? []), ...n.params],
   };
 };
 /** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
@@ -1093,13 +1096,18 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
-  if (await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
+  const openGpu = await tx.get<{ body: string }>(`SELECT l.body FROM computer_intervals i JOIN run_launch l ON l.run_id = i.run_id
+    WHERE i.run_id = ? AND i.ended_at IS NULL AND (i.gpu_type IS NOT NULL OR i.gpu_count > 0) LIMIT 1`, runId);
+  const features = openGpu && JSON.parse(openGpu.body)?.features;
+  if ((features?.turn_budget_v1 === true && features.live_usage_v1 === true) || await unrecordedGpu(tx, runId) ||
+      await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
     throw new StoreConstraint("The run still has pending provider releases.");
   }
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await dropTimeEvidence(tx, runId);
   await tx.run(`DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
+  await tx.run("DELETE FROM settings WHERE key = ?", "gpu-deadline." + runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
@@ -1168,6 +1176,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly triggers: Triggers;
   readonly runs: Runs;
   readonly balance: Store["balance"];
+  readonly gpuDeadlines: Store["gpuDeadlines"];
   readonly usageSnapshots: Store["usageSnapshots"];
   readonly mcp: Mcp;
   readonly live: Live;
@@ -1895,6 +1904,7 @@ class SqliteStore implements Store, LeaseStore {
       await tx.run("UPDATE triggers SET last_run_id = ?, failures_in_a_row = 0, updated_at = ? WHERE id = ?", last, at, triggerId);
     };
 
+    this.gpuDeadlines = gpuDeadlines(db, now);
     this.usageSnapshots = usageSnapshots(db);
     this.balance = balanceControls(db, now, (runId, what) => wakeCommands(this.where, { runId, what }),
       runId => this.#sampleReleased(runId));
@@ -3278,10 +3288,26 @@ class SqliteStore implements Store, LeaseStore {
     this.computerIntervals = {
       custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
-        await db.write([{
-          sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, provider_id) DO NOTHING",
-          params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
-        }]);
+        const sql = `INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus,
+          memory_mb, disk_gb, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (provider, provider_id) DO NOTHING`;
+        const fields = [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb];
+        if (row.gpuType === null && !row.gpuCount) {
+          await db.write([{ sql, params: [...fields, row.startedAt, null] }]);
+          return;
+        }
+        await db.transaction(async tx => {
+          await d.lockRow(tx, "runs", "id", row.runId, "update");
+          const prior = await priorGpuRelease(tx, row);
+          await tx.run(sql, ...fields, prior?.startedAt ?? row.startedAt, prior?.closedAt ?? null);
+          if (prior?.closedAt !== undefined) await requireTimeSample(tx, d, row.runId, "compute_time", now());
+        }, { full: true });
+        // Match a substitution as soon as its interval commits, before the
+        // first poll. The watcher takes the command and run locks in order.
+        if (gpuAliasesOf(row.provider)?.length) {
+          const { gpuDelivered } = await import("../../gpu-deadline.js");
+          await gpuDelivered(this.where, row.runId);
+        }
       },
       kept: async (provider, providerId) => {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
@@ -3299,7 +3325,10 @@ class SqliteStore implements Store, LeaseStore {
             r.provider === provider && r.id === providerId && r.startedAt === Number(row.started_at)))) return;
           const closed = await tx.get<{ run_id: string }>(`UPDATE computer_intervals SET ended_at = ?
             WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id`, at, provider, providerId);
-          if (closed) await requireTimeSample(tx, d, closed.run_id, "compute_time", now());
+          if (closed) {
+            await closedGpu(tx, closed.run_id, provider, providerId);
+            await requireTimeSample(tx, d, closed.run_id, "compute_time", now());
+          }
           return closed;
         }, { full: true });
         if (ended) await this.#sampleReleased(ended.run_id);
@@ -3773,6 +3802,9 @@ class SqliteStore implements Store, LeaseStore {
       // Postgres 0043): that runner held its claim until this epoch moved, so its last write is in. Rewritten here, in the
       // claim that fences it, before any journal of the new epoch reads a key. A store with none reads no row.
       if (rows.length > 0) {
+        // A replacement quote grants exactly one claim. A later GPU start has its own check.
+        await tx.run(`DELETE FROM settings WHERE key IN (${rows.map(() => "?")}) AND ${tx.dialect.jsonText("value", ["state"])} = 'ready'`,
+          ...rows.map(row => "gpu-deadline." + row.id));
         const left = await tx.all<{ run_id: string; id: number; key_value: string; record: string }>(
           `SELECT run_id, id, key_value, record FROM ${PI_TABLE.documents} WHERE run_id IN (${rows.map(() => "?").join(", ")}) AND family = 1 AND kind IN (${EFFECT_KEY_KINDS.map(() => "?").join(", ")}) AND key_value LIKE ? ESCAPE '!'`,
           ...rows.map((row) => row.id), ...EFFECT_KEY_KINDS, "%\\u0000%",

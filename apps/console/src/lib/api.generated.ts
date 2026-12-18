@@ -4002,6 +4002,9 @@ export interface operations {
         resource?: "vcpu" | "memory" | "gpu" | "disk";
         gpu_type?: string | null;
         unheld_quantity?: string | null;
+        unexpected_variant?: true;
+        delivery_key?: string;
+        admitted_hold_micros?: number;
         on_model_key?: true;
         absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
         not_metered_calls?: number;
