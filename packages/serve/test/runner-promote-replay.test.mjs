@@ -344,6 +344,18 @@ test("a check with no input it takes, where one run it could be checked on keeps
   assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
 });
 
+// A run with an uploaded file is never an input, so its unread egress is never waited on: with no other input it takes,
+// the check is decided on this claim.
+test("a check whose only unread-egress run came with an uploaded file, and no other input fits, is decided instead of waiting", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, dir } = await world(t, { prior: 2, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.files', json('[\"file-1\"]')) WHERE run_id = ?", "prior-0");
+  await db.close();
+  assert.equal((await start("run-1", "What is six times seven")).metrics?.path, "agent");
+  assert.deepEqual((await promotionsOf(server.learning, "agent-1")).map((one) => one.decided), ["hold"], "decided on this claim, not left undecided");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+});
+
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
   const { server, gw, logs, start, replaysEnded } = await world(t);
   const first = await start("run-1", "What is six times seven");
