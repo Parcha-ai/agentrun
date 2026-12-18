@@ -907,6 +907,7 @@ for (const [why, provider, allowance, entries, room, rate] of [
     });
   const paid = ledger.over(undefined);
   await assert.rejects(paid.admit(jevStep("above", room + 0.000001)), { name: "CapRefusal" });
+  assert.equal(reads, 1);
   await paid.admit(jevStep("fits", room));
   assert.equal(reads, 2, "one journal snapshot per admission");
   assert.equal(await ledger.spentUsd(), room, "the host does not book the child's charge again");
@@ -1124,8 +1125,131 @@ for (const path of ["redirect", "amend", "recover"]) test("provider reserves fol
     }
     await owner.settleTurn(id, 0.05, "parallel", path === "recover");
   }
+  await owner.flush(5000);
+  const { by = {}, settled } = await run.f.ledger();
+  assert.equal(by.parallel, 100000);
+  assert.equal(by.other ?? 0, 0);
+  assert.ok(Object.values(by).every(micros => micros >= 0));
+  assert.equal(Object.values(by).reduce((a, b) => a + b, 0), settled);
   assert.equal(await owner.spentUsd(), 0.1);
   const paid = owner.over(undefined);
   await assert.rejects(paid.admit(jevStep("above", 0.600001)), { name: "CapRefusal" });
   await paid.admit(jevStep("fits", 0.6));
+});
+
+test("a routed token mirror consumes only the serving provider's allowance", async t => {
+  const { usageLinesOf } = await import("../dist/run-usage.js");
+  const { journalBookings } = await import("../dist/runner/runner-ledger.js");
+  const run = await protectedRun(t, providerLimits("azure", 0.4), { "*": 1, "azure/tokens": 2 });
+  const owner = run.owner();
+  const { id } = await owner.reserveTurn({ meter: "tokens", provider: "openai", routed: true, holdUsd: 0.1 });
+  await owner.settleTurn(id, 0.1, "azure");
+  await owner.flush(5000);
+  const ledgerCharges = [];
+  const model = { provider: "agent-model", modelId: "gpt-5-mini" };
+  const entries = [
+    { id: "1", conversationId: 1, kind: "agentrun.session.key", data: { key: "harness", conversation: 7 } },
+    { id: "2", conversationId: 7, kind: "runner.request", data: { turn: 1, model: model.modelId, ledgerId: id } },
+    { id: "3", conversationId: 7, kind: "runner.turn", data: { turn: 1, usd: 0.1, bookedUsd: 0.1, tableUsd: 0.1,
+      usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 }, rule: "answered", servedHost: "demo.openai.azure.com" } },
+  ];
+  const { lines } = usageLinesOf(entries, { model }, undefined, undefined, [], entries,
+    { ledgerCharges, boundaries: [{ turnId: "one", afterEpoch: 0 }] });
+  const [line] = lines.filter(l => l.meter === "tokens");
+  assert.notEqual(line.provider, "azure");
+  assert.equal(line.charged_by, "azure");
+  assert.deepEqual(ledgerCharges.map(c => [c.id, c.provider, c.meter]), [[id, "azure", "tokens"]]);
+  const proof = await journalBookings(run.f.store, "run", ledgerCharges);
+  const sample = sampleOf(run, 7, [{ ...line, sourceLineId: "token", turnId: "one", providerMicros: Math.round(line.usd * 1e6) }]);
+  assert.equal(await run.usage.recordSource({ ...sample, ...proof }), "stored");
+  const budget = await run.runs.turnBudget(run.claim);
+  assert.equal(budget.spentUsd, 0.2);
+  assert.deepEqual([...(budget.journalBy ?? [])], []);
+  const paid = owner.over(undefined);
+  await assert.rejects(paid.admit(jevStep("above", 0.600001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", 0.6));
+});
+
+test("a routed reservation keeps provider totals balanced through lower and higher amendments", async t => {
+  const run = await protectedRun(t, providerLimits("parallel", 0.4), { "*": 2 });
+  const owner = run.owner();
+  const { id } = await owner.reserveTurn({ meter: "tokens", provider: "other", routed: true, holdUsd: 0.15 });
+  async function balanced(amount) {
+    await owner.flush(5000);
+    const { settled, by = {} } = await run.f.ledger();
+    assert.equal(settled, amount);
+    assert.equal(by.parallel, settled);
+    assert.equal(by.other ?? 0, 0);
+    assert.ok(Object.values(by).every(micros => micros >= 0));
+    assert.equal(Object.values(by).reduce((a, b) => a + b, 0), settled);
+  }
+  await owner.settleTurn(id, 0.15, "parallel", false, true);
+  await balanced(300000);
+  await owner.amendSettled(id, 0.05);
+  await balanced(100000);
+  await owner.amendSettled(id, 0.12);
+  await balanced(100000);
+});
+
+for (const withBeside of [true, false]) test("an unrelated journal id never covers a protected booking, beside: " + withBeside, async t => {
+  const { journalBookings } = await import("../dist/runner/runner-ledger.js");
+  const limits = providerLimits("parallel", 0.5);
+  const run = await protectedRun(t, limits);
+  let budgets = 0, reads = 0, hostId;
+  const turn = () => { budgets++; return run.runs.turnBudget(run.claim); };
+  const beside = async () => { reads++; return 0.3; };
+  const ledger = runnerLedger(run.f.store, run.claim, 1, undefined, () => 1, turn, limits, withBeside ? beside : undefined);
+  const child = { async admit(request) { hostId = request.ledgerId; } };
+  await ledger.over(child).admit({ ...toolStep("lookup", 0.3), chargedBy: "parallel" });
+  assert.ok(hostId && hostId !== "unrelated");
+  const proof = await journalBookings(run.f.store, "run", [
+    { entry: 10, id: "unrelated", turnId: "one", provider: "parallel", providerMicros: 300000 },
+  ]);
+  assert.equal(await run.usage.recordSource({ ...sampleOf(run, 7, [parallelLine(350000)]), ...proof }), "stored");
+  const paid = ledger.over(undefined);
+  // The journal counts 35 cents, the host still holds 30 and only 5 more
+  // are proved child-only. The provider keeps 15 of its 50 cents in reserve.
+  await assert.rejects(paid.admit(jevStep("above", 0.200001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", 0.2));
+  assert.deepEqual([budgets, reads], [3, 0]);
+});
+
+test("partial provider figures cannot admit an unpriced decision or hold the MCP guard", async t => {
+  const { guardResult } = await import("../dist/result-guard.js");
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  let priced = false, reads = 0, decisions = 0, guards = 0;
+  const ledger = runnerLedger(f.store, claim, 1, undefined, undefined, undefined,
+    providerLimits("openai", 0.5), async by => {
+      reads++;
+      const entries = journalCharge("openai", 0.5);
+      entries.push({ conversationId: 3, kind: "runner.request", data: { turn: 1, charged_by: "parallel" } });
+      if (priced) entries.push({ conversationId: 3, kind: "runner.turn", data: { turn: 1, usd: 0.1, bookedUsd: 0.1 } });
+      const cost = besideHostSpend(entries, new Set(), undefined, by);
+      assert.equal(cost, priced ? 0.6 : null);
+      if (by) assert.equal(by.get("openai"), 500000);
+      return cost;
+    });
+  const binding = { ...hostedJev(f.env),
+    provider: { id: "jev", async decide() { decisions++; return { cost_usd: 0.000001 }; } },
+    async guard() { guards++; return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } }; },
+  };
+  const held = heldJev(binding, f.store, claim, f.env, ledger, () => {}, async () => true);
+  const decide = () => held.child.provider.decide(ask, { decisionId: "ask", signal: t.signal, deadlineMs: 5000 });
+  await assert.rejects(decide(), error => {
+    assert.equal(error.name, "CapRefusal");
+    assert.equal(error.forGood, false);
+    assert.equal(error.retryable, undefined);
+    assert.match(error.message, /the run has unpriced work/);
+    return true;
+  });
+  assert.deepEqual([reads, decisions, (await f.operator()).spent, await f.customer()], [1, 0, 0, 0]);
+  const answer = await guardResult({ surface: "mcp", tool: "mcp:example/list", text: "List", runId: "run", agentId: "agent" },
+    { mode: "gate", decider: held.host });
+  assert.equal(answer.action, "deliver");
+  assert.deepEqual([reads, guards], [1, 1]);
+  priced = true;
+  await decide();
+  assert.deepEqual([reads, decisions], [2, 1]);
 });
