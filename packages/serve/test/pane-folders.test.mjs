@@ -305,26 +305,29 @@ test("an Archil pane folder's delete removes its sync.json beside it, never anot
   assert.deepEqual([stored.linkObjects, stored.meta.links, stored.entries.map((one) => [one.path, one.type])], [[], {}, [["latest", "file"]]]);
 });
 
-test("a symlinked wt/<agent> is never followed: DELETE is 424 and the janitor passes it by, the folders it points at untouched and the name not taken", async (t) => {
-  const { store, data } = await agentOne(t);
-  await startPane(store, "run-x");
-  await endRun(store, "run-x");
-  const outside = join(data, "outside");
-  await mkdir(join(outside, "feat-x"), { recursive: true });
-  await writeFile(join(outside, "feat-x", "keep.txt"), "k");
-  await mkdir(join(outside, "orphan"), { recursive: true });
-  const old = new Date(T0 - 30 * DAY);
-  await utimes(join(outside, "feat-x"), old, old);
-  await utimes(join(outside, "orphan"), old, old);
-  await mkdir(join(data, "disk", "wt"), { recursive: true });
-  await symlink(outside, join(data, "disk", "wt", agentDirName("agent-1")));
-  await assert.rejects(deleteAgentPane({ store, env: ENV, folders: localPaneFolders(data) }, "agent-1", "feat-x"), (e) => e.code === "upstream_failed" && e.status === 424);
-  const log = [];
-  assert.deepEqual(await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY, log: (line) => log.push(line) }), []);
-  assert.deepEqual([existsSync(join(outside, "feat-x", "keep.txt")), existsSync(join(outside, "orphan"))], [true, true], "nothing it points at is removed");
-  assert.deepEqual(await store.runs.removingPanes("agent-1"), [], "the name is not taken");
-  assert.match(log.join("\n"), /link/);
-});
+for (const linked of ["wt/<agent>", "wt"]) {
+  test(`a symlinked ${linked} is never followed: DELETE is 424 and the janitor passes it by, the folders it points at untouched and the name not taken`, async (t) => {
+    const { store, data } = await agentOne(t);
+    await startPane(store, "run-x");
+    await endRun(store, "run-x");
+    const outside = join(data, "outside");
+    const dir = linked === "wt" ? join(outside, agentDirName("agent-1")) : outside;
+    const old = new Date(T0 - 30 * DAY);
+    for (const name of ["feat-x", "orphan"]) {
+      await mkdir(join(dir, name), { recursive: true });
+      await utimes(join(dir, name), old, old);
+    }
+    await writeFile(join(dir, "feat-x", "keep.txt"), "k");
+    const at = linked === "wt" ? join(data, "disk", "wt") : join(data, "disk", "wt", agentDirName("agent-1"));
+    await mkdir(join(at, ".."), { recursive: true });
+    await symlink(outside, at);
+    await assert.rejects(deleteAgentPane({ store, env: ENV, folders: localPaneFolders(data) }, "agent-1", "feat-x"), (e) => e.code === "upstream_failed" && e.status === 424);
+    const log = [];
+    assert.deepEqual(await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY, log: (line) => log.push(line) }), []);
+    assert.deepEqual([existsSync(join(dir, "feat-x", "keep.txt")), existsSync(join(dir, "orphan")), await store.runs.removingPanes("agent-1")], [true, true, []], "nothing it points at is removed, and the name is not taken");
+    assert.match(log.join("\n"), /link/);
+  });
+}
 
 test("the janitor removes a sync.json left beside no folder whose pane has ended or is gone once it is old, and leaves one whose pane is live or whose sandbox is still being let go", async (t) => {
   const { store, data, root } = await agentOne(t);
@@ -543,6 +546,22 @@ test("a tombstone whose removal is cut short keeps its remover's marker to the l
   assert.deepEqual([await readdir(root), await store.runs.removingPanes("agent-1")], [[], []]);
 });
 
+test("a sync.json renamed and not removed (the disk failed) is removed by the delete asked again, as by the janitor: its token holds nothing and it names a run no pane is now", async (t) => {
+  const { store, root, env, folders } = await endedFeatX(t);
+  await writeFile(join(root, "feat-x.sync.json"), JSON.stringify({ modes: {}, links: {}, run_id: "run-x" }));
+  const mine = await folders("agent-1");
+  const remove = mine.remove.bind(mine);
+  let failed = false;
+  mine.remove = async (path, options) => {
+    if (!failed && (failed = path.startsWith("feat-x.sync.json.removing-"))) throw new Error("the disk failed");
+    return remove(path, options);
+  };
+  await assert.rejects(deleteAgentPane({ store, env, folders: async () => mine }, "agent-1", "feat-x"), (e) => e.status === 424 && /the disk failed/.test(e.message));
+  assert.ok((await readdir(root)).some((one) => one.startsWith("feat-x.sync.json.removing-")));
+  await deleteAgentPane({ store, env, folders: async () => mine }, "agent-1", "feat-x");
+  assert.deepEqual([await readdir(root), await store.runs.removingPanes("agent-1")], [[], []]);
+});
+
 test("a rename whose outcome is not known (it moved the folder, its answer was lost) keeps the name taken and its hold until stale: a start of the name is refused, the janitor waits, then finishes the tombstone by its own token", async (t) => {
   const { store, disk, folders, start, deps } = await archilFeatX(t, { region: undefined, noExec: false });
   const exec = disk.exec.bind(disk);
@@ -608,9 +627,13 @@ test("the janitor removes a tombstone that holds its remover's marker, which no 
     await writeFile(join(root, name, marker), name === forged ? "a user's file" : markerText(marker.slice(".removing-".length)));
   }
   await store.settings.putIfAbsent("pane.remover.feat-y.agent-1", { token: heldToken, at: Date.now() });
+  // sync.json tombstones (files, no marker): one naming a run no pane is now goes; one naming a pane's run stays.
+  await startPane(store, "run-v", "feat-v");
+  const [goneMeta, paneMeta] = [tomb("feat-u.sync.json", T0), tomb("feat-v.sync.json", T0)];
+  for (const [name, runId] of [[goneMeta, "run-gone"], [paneMeta, "run-v"]]) await writeFile(join(root, name), JSON.stringify({ modes: {}, links: {}, run_id: runId }));
   const swept = await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY });
-  assert.deepEqual(swept, [`agent-1/${orphan}`]);
-  assert.deepEqual((await readdir(root)).sort(), [held, young, forged].sort());
+  assert.deepEqual(swept.sort(), [`agent-1/${goneMeta}`, `agent-1/${orphan}`].sort());
+  assert.deepEqual((await readdir(root)).sort(), [held, young, forged, paneMeta].sort());
 });
 
 /** Agent-1's folders work (w.txt) and exec-out (e.txt), names an earlier build made; `pane` starts one, `end` ends it. */
@@ -687,23 +710,6 @@ test("a removal whose first rename fails puts the name back: its hold dropped, i
   assert.notEqual(await folders.stat("feat-x/a.txt"), undefined, "nothing of the folder removed");
   await start();
   assert.deepEqual((await store.runs.livePanes("agent-1")).map((one) => one.runId), ["run-x2"]);
-});
-
-test("a symlinked wt is never followed either: DELETE is 424 and the janitor passes it by, what it points at untouched", async (t) => {
-  const { store, data } = await agentOne(t);
-  await startPane(store, "run-x");
-  await endRun(store, "run-x");
-  const outside = join(data, "outside");
-  await mkdir(join(outside, agentDirName("agent-1"), "feat-x"), { recursive: true });
-  await writeFile(join(outside, agentDirName("agent-1"), "feat-x", "keep.txt"), "k");
-  const old = new Date(T0 - 30 * DAY);
-  await utimes(join(outside, agentDirName("agent-1"), "feat-x"), old, old);
-  await mkdir(join(data, "disk"), { recursive: true });
-  await symlink(outside, join(data, "disk", "wt"));
-  await assert.rejects(deleteAgentPane({ store, env: ENV, folders: localPaneFolders(data) }, "agent-1", "feat-x"), (e) => e.code === "upstream_failed" && e.status === 424);
-  assert.deepEqual(await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 30 * DAY }), []);
-  assert.ok(existsSync(join(outside, agentDirName("agent-1"), "feat-x", "keep.txt")));
-  assert.deepEqual(await store.runs.removingPanes("agent-1"), []);
 });
 
 test("a pane an earlier build named work keeps its sync.json where the disk's helper put it (beside its parent, sync.json): its delete removes that, and the name started again reads no link", async (t) => {
