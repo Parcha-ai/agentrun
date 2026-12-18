@@ -78,11 +78,17 @@ function bodyOf(raw: Item) {
 }
 
 function rowsOf(body: Item, batch: boolean) {
-  const lists = Object.values(body).filter(Array.isArray);
-  if (!batch) return lists.length ? undefined : [body];
-  if (Object.hasOwn(body, "request_id") || lists.length !== 1) return;
-  const rows = lists[0]!;
-  return rows.every(object) ? rows : undefined;
+  // A single result may include empty media or log lists. Keep the entire
+  // entry for the result checks, but never select among competing job lists.
+  const lists = Object.entries(body).filter((entry): entry is [string, unknown[]] => Array.isArray(entry[1]));
+  if (!batch) return lists.every(([name, value]) =>
+    (name === "media" || name === "logs") && value.length === 0) ? [body] : undefined;
+  if (Object.hasOwn(body, "request_id") || lists.length !== 1 ||
+      (body.submission_replayed !== undefined && body.submission_replayed !== false)) return;
+  const [name, rows] = lists[0]!;
+  if ((name !== "jobs" && name !== "results") || !rows.every(object)) return;
+  if (body.endpoint_id !== undefined && rows.some(row => row.endpoint_id !== body.endpoint_id)) return;
+  return rows;
 }
 
 export function submitted(raw: Item, server: string, target: string, tool: string, args: Item, indices?: number[]) {

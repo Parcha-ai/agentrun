@@ -4186,3 +4186,59 @@ for (const reuse of [false, true]) test("a later fal binding " + (reuse ? "refus
   assert.deepEqual(await f.read(1), reuse ? undefined : { ...finished, request_id: id });
   assert.equal(f.polls.length, reuse ? 1 : 2);
 });
+
+for (const [where, detail] of [
+  ["envelope replay", { submission_replayed: true }],
+  ["envelope endpoint", { endpoint_id: "foreign" }],
+  ["member replay", { submission_replayed: true }],
+  ["member endpoint", { endpoint_id: "foreign" }],
+]) {
+  const envelope = where.startsWith("envelope") ? detail : {};
+  const member = where.startsWith("member") ? detail : {};
+  test("a fal binding refuses contradictory " + where + " on submission", () => {
+    const request = { endpoint_id: whisper, request_id: jobId, index: 0, status: "submitted" };
+    const response = asText({ ...envelope, results: [{ ...request, ...member }] });
+    assert.equal(submitted(response, "images", "pin", "submit_jobs", { requests: [unknownJob] }, [1]), undefined);
+  });
+  test("a fal companion refuses contradictory " + where + " on collection", async t => {
+    const f = await receiptFixture(t, { method: "wait_for_jobs" });
+    await f.submit();
+    f.answer(asText({ ...envelope, jobs: [{ ...finished, ...member }] }));
+    assert.equal(await f.read(), undefined);
+    assert.equal(f.polls.length, 1);
+    assert.equal(f.child.heldUsd(), 3);
+    assert.deepEqual(await readdir(f.mcp.work), []);
+  });
+}
+
+test("a fal companion preserves empty result metadata without accepting another job list", async t => {
+  const f = await receiptFixture(t);
+  await f.submit();
+  for (const fields of [{ media: [] }, { logs: [] }, { media: [], logs: [] }]) {
+    const full = { ...finished, ...fields };
+    f.answer(asText(full));
+    assert.deepEqual(await f.read(), full);
+  }
+  const foreign = { ...finished, request_id: receiptId(2) };
+  for (const fields of [{ media: [foreign] }, { logs: [foreign] }, { results: [foreign] }, { jobs: [] }]) {
+    f.answer(asText({ ...finished, ...fields }));
+    assert.equal(await f.read(), undefined);
+  }
+  assert.equal(f.polls.length, 7);
+  assert.equal(f.child.heldUsd(), 3);
+  assert.deepEqual(await readdir(f.mcp.work), []);
+});
+
+test("a fal companion accepts a matching envelope only around a single job list", async t => {
+  const header = { endpoint_id: whisper, submission_replayed: false };
+  const row = { ...header, request_id: jobId, index: 0, status: "submitted" };
+  const jobs = submitted(asText({ ...header, results: [row] }), "images", "pin", "submit_jobs", { requests: [unknownJob] }, [1]);
+  assert.equal(jobs.get(jobId).index, 1);
+  const f = await receiptFixture(t, { method: "wait_for_jobs" });
+  await f.submit();
+  f.answer(asText({ ...header, jobs: [finished] }));
+  assert.deepEqual(await f.read(), finished);
+  f.answer(asText({ ...header, media: [finished] }));
+  assert.equal(await f.read(), undefined);
+  assert.equal(f.polls.length, 2);
+});
