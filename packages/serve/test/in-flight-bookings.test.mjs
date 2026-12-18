@@ -6,7 +6,9 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
-import { listRuns, readRun } from "../dist/store-reads/runs.js";
+import { readAheadOf } from "../dist/read-ahead.js";
+import { journalSubmissions } from "../dist/runner/journal-reader.js";
+import { listRuns, readRun, readRunReads } from "../dist/store-reads/runs.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
@@ -33,6 +35,20 @@ async function working(t) {
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    async checkReadAhead() {
+      const ahead = readAheadOf(store);
+      try {
+        await readRunReads(ahead.store, id, context, "whole");
+        ahead.freeze();
+        // Both the list projection and the view's whole journal must hit the same scan.
+        assert.equal((await readRun(ahead.store, id, context, "whole")).costUsd ?? null, null);
+        const submissions = await journalSubmissions(ahead.store.readJournal(id), context);
+        assert.equal(submissions.at(-1).reason, "aborted");
+        assert.deepEqual(ahead.misses, []);
+      } finally {
+        await ahead.release();
+      }
+    },
     async startTurn() {
       const user = entry(1, "pi.user", {});
       user.value.model = [{ role: "user", content: "Continue.", timestamp: 0 }];
@@ -96,6 +112,7 @@ test("a cut request is unpriced from the abort until its booking arrives", async
   await run.request(2);
   await run.check(0.25);
   await abort();
+  await run.checkReadAhead();
   await run.check(null, 0.25);
   await run.book(2, 0.125);
   await run.check(0.375);
