@@ -1,6 +1,7 @@
 import type { BoundTimer } from "./runner/loop.js";
 import type { RunnerStore } from "./runner/store-port.js";
 import { StoreLaunchMissing, type Store } from "./store/store.js";
+import { unheldBrowserTag } from "./cap.js";
 import type { ReleaseRecord } from "./store/balance-control.js";
 import type { TimeSource } from "./store/usage-snapshots.js";
 
@@ -21,6 +22,17 @@ async function enabled(store: Reader, runId: string) {
   }
 }
 
+export async function browserEnds(store: Store, runId: string) {
+  const ends = new Map<string, number | undefined>();
+  for (const command of await store.commands(runId, 0)) {
+    if (command.kind !== "balance_pause" && command.kind !== "resource_release") continue;
+    for (const r of (command.body as ReleaseRecord).resources ?? []) {
+      if (r.kind === "browser" && !unheldBrowserTag(r.id) && ends.get(r.id) === undefined) ends.set(r.id, r.closedAt);
+    }
+  }
+  return ends;
+}
+
 /** Browser custody and charge records live only on the root. A broken read
  * must leave the last evidence alone, never replace it with an empty list. */
 export async function browserEntries(store: Store, runId: string) {
@@ -28,13 +40,7 @@ export async function browserEntries(store: Store, runId: string) {
   // A journal end can mean only that deletion was requested. During
   // balance cleanup use the provider proof, including after a runner crash.
   if (!entries.length) return entries;
-  const ends = new Map<string, number | undefined>();
-  for (const command of await store.commands(runId, 0)) {
-    if (command.kind !== "balance_pause" && command.kind !== "resource_release") continue;
-    for (const r of (command.body as ReleaseRecord).resources ?? []) {
-      if (r.kind === "browser" && ends.get(r.id) === undefined) ends.set(r.id, r.closedAt);
-    }
-  }
+  const ends = await browserEnds(store, runId);
   if (!ends.size) return entries;
   const kind = "agentrun.browser_session_ended";
   // Keep the first journal end's session evidence. Only the billing

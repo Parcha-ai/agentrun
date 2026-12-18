@@ -58,6 +58,8 @@ import { rateOfLimits } from "./run-limits.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
+import { browserResiduals, residualLines, residualWords } from "./browser-residual.js";
+import { browserEnds } from "./usage-sampler.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import { PANE_SESSION } from "./runner/pane-session.js";
@@ -300,7 +302,7 @@ export function attemptTags(rows: readonly RunAttemptRow[], boundaries?: readonl
       const row = entryRow(id);
       if (stopped && !row?.fundingDrain) return tagOf(row);
       const tag = redoneOf(row);
-      return stopped && !tag.billable ? { ...tag, absorbed: "funding_drain" } : tag;
+      return row?.fundingDrain && !tag.billable ? { ...tag, absorbed: "funding_drain" } : tag;
     },
     atTime: (ms) => tagOf(lastClaimed(ms) ?? before),
     spans: (from, to) => {
@@ -624,7 +626,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // Even beside a reserved unknown, priced siblings still prove their own overlap.
       const billed = group.at.billable && !group.absorbed
         ? (words.upper_bound ? null : words.usd) ?? (options.unknowns ? words.so_far_usd ?? null : null) : null;
-      options.prefixes?.include(requests, provider ?? undefined, billed, group.meter);
+      // A funding drain counts against the cap but never against the customer's bill.
+      const measured = group.absorbed === "funding_drain" && !words.upper_bound ? words.usd : billed;
+      options.prefixes?.include(requests, provider ?? undefined, measured, group.meter);
       // Only matching settled turns can overlap, up to the amount billed on this line.
       if (options.ledgerCharges && billed !== null) {
         const ids = new Map<string, string>();
@@ -827,7 +831,7 @@ function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked
  *  turn), each with its end read from the whole journal (`all`). The run's end lets its browsers go inside the learning
  *  turn's range (reflectRanges runs to the run's end), so an end read from `job` alone would be missing for a session
  *  released there. A session the learning turn opened is not the job's, as its cost is not. */
-function jobSessions(job: readonly EntryLike[], all: readonly EntryLike[], attempts: readonly RunAttemptRow[] = []): RunBrowserSession[] {
+export function jobSessions(job: readonly EntryLike[], all: readonly EntryLike[], attempts: readonly RunAttemptRow[] = []): RunBrowserSession[] {
   const ends = new Map(browserSessionsOf(all).map((one) => [one.tag, one]));
   // A session is the attempt's whose claim first wrote of it (its open, else its first charge).
   const tags = attemptTags(attempts);
@@ -855,21 +859,21 @@ const stoppedBooking = (e: EntryLike) => e.kind === RUNNER_RECORDS.turn && (e.da
  *  run never held (its tag, cap.ts unheldBrowserTag), or, of an ended run (`ended`), a paid call with no figure
  *  (unpricedPaidCalls). Most runs hold none, so their readers skip the line rule below. */
 export function holdsAbsorbed(entries: readonly EntryLike[], ended = false): boolean {
-  return entries.some(stoppedBooking) ||
+  return entries.some(e => stoppedBooking(e) || (e.kind === RUNNER_RECORDS.turn && (e.data as { cut?: boolean })?.cut)) ||
     entries.some((e) => (e.kind === BROWSER_CHARGED || e.kind === RUNNER_RECORDS.request) && unheldBrowserTag((e.data as { tag?: unknown } | undefined)?.tag)) || (ended && unpricedPaidCalls(entries).size > 0);
 }
 
 /** `entries` less the paid-tools session's requests and bookings that usageLinesOf puts on an `absorbed` line: a browser
  *  charge under an unheld tag, and, of an ended run (`ended`), each paid call with no figure (unpricedPaidCalls); so
  *  bookedSpend over them counts every paid charge but those. */
-export function withoutAbsorbed(entries: readonly EntryLike[], ended = false, pendingReports?: Set<string>): EntryLike[] {
+export function withoutAbsorbed(entries: readonly EntryLike[], ended = false, pendingReports?: Set<string>, keep?: "priced"): EntryLike[] {
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(paid?.conversation ?? Number.NaN);
   const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
   const absorbed = ended ? unpricedPaidCalls(entries, pendingReports) : new Set<string>();
   // Live reports are still owed a price. Keep them in the caller's spend.
   if (pendingReports) for (const call of pendingReports) absorbed.delete(call);
-  for (const e of entries) {
+  if (keep !== "priced") for (const e of entries) {
     const d = (e.data ?? {}) as { tool?: unknown; tag?: unknown };
     if (e.kind === RUNNER_RECORDS.request && Number(e.conversationId) === paidConv && d.tool === "browser" && unheldBrowserTag(d.tag)) absorbed.add(turnOf(e));
   }
@@ -1012,6 +1016,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   const records = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
   await usageReports(store, runId, records.entries as readonly EntryLike[]);
   await operatorDecisions(store, runId);
+  if (launch?.features?.turn_budget_v1) await store.commands(runId, 0);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
   if (store.computerIntervals) await store.computerIntervals.forRun(runId);
@@ -1200,7 +1205,14 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
-  return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), browser_sends: lines === null ? null : { count: sends.count, refused: sends.refused }, computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
+  const browser_sessions = jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts);
+  const ends = ended && !boundaries && launch?.features?.turn_budget_v1 ? await browserEnds(snapshot, runId) : new Map<string, number | undefined>();
+  const extra = browserResiduals(entries, browser_sessions, ends);
+  for (const session of browser_sessions) if (ends.has(session.tag) && session.provider_record_status !== "no_session") {
+    const end = ends.get(session.tag);
+    session.ended_at = end === undefined ? null : new Date(end).toISOString();
+  }
+  return { run_id: runId, ended_at: ended, currency: "USD", total: residualWords(total, extra.parts), lines: residualLines(lines, extra.parts), browser_sessions, browser_sends: lines === null ? null : { count: sends.count, refused: sends.refused }, computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
 }
 
 /** A CLI run whose model answered with no request booked (unbookedCli: its model requests went past its proxy) as its
@@ -1462,7 +1474,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       if (!attributed && boundaries.length > 1) complete = false;
       const turnId = attributed ?? head.initialTurnId;
       const providerMicros = line.upper_bound || line.usd === null ? null : actualMicros(line.usd);
-      if (billable && providerMicros === null) complete = false;
+      if ((billable || absorbed === "funding_drain") && providerMicros === null) complete = false;
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
       // An unknown report and a priced call to the same provider are
       // separate lines, so the known amount stays visible.

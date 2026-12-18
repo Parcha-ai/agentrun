@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { SessionFenced } from "@parcha/agentrun-kernel";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
@@ -151,7 +151,7 @@ async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, spe
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100,
-    ...(balance && { features: { turn_budget_v1: true, live_usage_v1: true }, turn_id: "first",
+    ...(balance && { turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true }, turn_id: "first",
       host_scope: { source: "example", kind: "session", id: "one", version: "1" } }) } });
   const providerOf = providerTo(origin);
   const make = createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions);
@@ -260,8 +260,8 @@ const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATIO
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
 
-for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-pause", "request-release", "request-person", "uninterrupted"]) test("workflow funding during " + phase, async t => {
-  let interrupted = false;
+for (const phase of ["spec", "start", "ready-open", "ready-pause", "ready-release", "request-pause", "request-release", "request-person", "uninterrupted"]) test("workflow funding during " + phase, async t => {
+  let interrupted = false, stoppedSetup = false;
   const { runUsageOverStore, usageJournalSample } = await import("../dist/run-usage.js");
   const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
   const { turnScope } = await import("../dist/store/mutation-receipt.js");
@@ -271,6 +271,14 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-p
   if (inFlight) origin.hold("first.1");
   const arrived = inFlight && origin.arrived("first.1");
   const gate = () => { reached.resolve(); return proceed.promise; };
+  if (phase === "ready-open") {
+    const open = Harness.open;
+    t.mock.method(Harness, "open", async function (...args) {
+      const harness = await open.apply(this, args);
+      await gate();
+      return harness;
+    }, { times: 1 });
+  }
   const options = { workflowsOf(host) {
     const extension = createWorkflowExtension(host);
     return { ...extension, async start(...args) {
@@ -279,7 +287,7 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-p
     } };
   } };
   const { server } = await worldWith(t, origin, twoNodes(), options, build => async (...args) => {
-    if (phase.startsWith("ready-") && !interrupted) {
+    if (phase.startsWith("ready-") && !stoppedSetup) {
       const spec = await build(...args);
       return { ...spec, async harnessReady() {
         await gate();
@@ -322,6 +330,8 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-p
       proceed.resolve();
       await rowWhen(server, pausedRow, "park before sending anything more");
       assert.deepEqual(Object.values(origin.counts), [inFlight ? 1 : 0, 0, 0]);
+      stoppedSetup = true;
+      if (phase === "ready-open") assert.equal(interrupted, false, "an aborted open never reaches harnessReady");
       if (inFlight) origin.release("first.1");
       else if (phase === "spec" || phase.startsWith("ready-")) {
         const root = await server.readJournal(runId).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT);
@@ -354,6 +364,7 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-p
     const sample = await usageJournalSample(server, runId);
     assert.equal(sample.complete, true);
     assert.equal(ratedTurn({ ...sample, turnId, unmatched: [] }).runMicros, 105400);
+    assert.deepEqual(Object.values(sample.journalThrough ?? {}), [{ through: 4, rated: 105400 }]);
   }
 });
 

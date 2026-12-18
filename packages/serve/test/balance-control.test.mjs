@@ -4,7 +4,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { asOwner, serve } from "./support.mjs";
 import { agentWithRevision } from "./store-helpers.mjs";
-import { evidence } from "./turn-evidence.mjs";
+import { fundedResume, pauseForBalance, requiredId } from "../dist/balance.js";
+import { releasePending } from "../dist/balance-release.js";
+import { STEADY_LEASE, fauxLoops, stores, until } from "./runner-support.mjs";
+import { evidence, publishModelCost } from "./turn-evidence.mjs";
 
 const scope = { source: "sample", kind: "session", id: "one", version: "1" };
 const id = "run-1";
@@ -23,7 +26,7 @@ async function setup(t, releaseResource = async () => undefined, observedThrough
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Count." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
-    host_scope: scope, turn_id: "first", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "first", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   await evidence(store, id, 21, observedThrough);
   const pause = (stop_id = "stop", headers) => api("POST", path + "/pause", { ...turn, stop_id }, headers);
@@ -31,16 +34,19 @@ async function setup(t, releaseResource = async () => undefined, observedThrough
   return { api, store, pause, resume, host, server };
 }
 
+async function claimed(t) {
+  const fixture = await setup(t);
+  return { ...fixture, claim: await fixture.store.claim(id, "runner", { leaseMs: 30000 }) };
+}
+
 test("only verified host controls mutate the run", async t => {
   const { pause, resume, store, host, server } = await setup(t);
   const made = await asOwner(server)("POST", "/settings/api-keys", { name: "faux" });
   assert.equal(made.status, 201);
-  const scoped = { ...key, authorization: `Bearer ${made.body.api_key}` };
-  assert.equal((await pause("s", scoped)).status, 403);
-  assert.equal((await resume("p", scoped)).status, 403);
-  const delegated = { ...key, "agentrun-caller": "person" };
-  assert.equal((await pause("s", delegated)).status, 403);
-  assert.equal((await resume("p", delegated)).status, 403);
+  for (const headers of [{ ...key, authorization: `Bearer ${made.body.api_key}` }, { ...key, "agentrun-caller": "person" }]) {
+    assert.equal((await pause("s", headers)).status, 403);
+    assert.equal((await resume("p", headers)).status, 403);
+  }
   for (const reason of ["unknown", "scope_mismatch"]) {
     host.verifyBalanceStop = async () => ({ ok: false, reason });
     const result = await pause();
@@ -128,11 +134,9 @@ test("a newer stop or cancellation racing verification wins", async t => {
 });
 
 async function crashFixture(features) {
-  const { stores } = await import("./runner-support.mjs");
-  const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
   const { turnScope } = await import("../dist/store/mutation-receipt.js");
   const { server: store, runners: [reaper], clock } = await stores();
-  const body = { host_scope: scope, turn_id: "first", features: { live_usage_v1: true, turn_budget_v1: true } };
+  const body = { host_scope: scope, turn_id: "first", turn_rates: { "*": 1 }, features: { live_usage_v1: true, turn_budget_v1: true } };
   if (features) {
     await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
     await evidence(store, id, 5);
@@ -153,7 +157,6 @@ async function crashFixture(features) {
 
 test("a third lost runner during a balance stop still ends the turn without opening a loop", async t => {
   const { startRunner } = await import("../dist/runner/runner.js");
-  const { fauxLoops, until, STEADY_LEASE } = await import("./runner-support.mjs");
   const { store, reaper, clock, pause, recover, resume } = await crashFixture(true);
   for (const name of ["first", "second", "third"]) {
     if (name !== "first") clock.skewMs += 60001;
@@ -175,7 +178,7 @@ test("a third lost runner during a balance stop still ends the turn without open
   assert.equal(loops.loops.length, 0);
 });
 
-for (const mode of ["drain with balance pause", "pause between requests", "drain without features",
+for (const mode of ["drain with balance pause", "drain with unpriced tool", "unpriced drain", "pause between requests", "drain without features",
   "crash with balance pause", "crash without stop", "crash without features"]) {
   test("attempt billing after " + mode, async t => {
     const { usageJournalSample, runUsageOverStore } = await import("../dist/run-usage.js");
@@ -192,7 +195,7 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
       ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
     const request = async (journal, turn, cut) => [
       await entry(journal, "runner.request", { turn, model: "m", heldUsd: 1 }),
-      await entry(journal, "runner.turn", { turn, usd: 1, bookedUsd: 1, ...(cut && { cut: true }) }),
+      await entry(journal, "runner.turn", { turn, ...(cut && mode === "unpriced drain" ? { usd: null } : { usd: 1, bookedUsd: 1 }), ...(cut && { cut: true }) }),
     ];
     await commitWrites(original, [
       { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
@@ -210,14 +213,34 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
     }
     const next = await store.claim(runId, "two", { leaseMs: 60000 });
     const journal = store.journal(next);
-    await commitWrites(journal, await request(journal, 2, false), BACKGROUND_CONTEXT);
+    const { knownLinesOverStore, runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+    const retry = await request(journal, 2, false);
+    const paid = mode === "drain with unpriced tool" && await journal.mintId();
+    if (paid) retry.push({ type: "conversation", value: { id: paid } },
+      await entry(journal, "agentrun.session.key", { key: "paid-tools", conversation: paid }, 1),
+      await entry(journal, "runner.request", { turn: 1, model: "paid:search", paid: true, heldUsd: 0.5 }, paid),
+      await entry(journal, "runner.turn", { turn: 1, usd: null, cut: true }, paid));
+    await commitWrites(journal, retry, BACKGROUND_CONTEXT);
     await store.runs.update(next, { state: "ended", costUsd: 2 });
+    if (paid) return assert.deepEqual(await knownLinesOverStore(store, runId), { usd: 2, billable_usd: 1 });
     const usage = await runUsageOverStore(store, runId);
     assert.equal(usage.lines.filter(l => l.billable).reduce((sum, l) => sum + l.usd, 0), interrupted ? 1 : 2);
+    if (mode === "unpriced drain") {
+      assert.equal((await usageJournalSample(store, runId)).complete, false);
+      assert.equal(usage.infra_usd, null);
+      return;
+    }
     assert.equal(usage.infra_usd, interrupted ? 1 : 0);
     if (protectedRun) {
       const sample = await usageJournalSample(store, runId);
       assert.equal(sample.lines.every(l => l.turnId === "first"), true);
+      if (mode === "drain with balance pause") {
+        const { ratedTurn } = await import("../dist/turn-budget.js");
+        assert.equal(ratedTurn({ ...sample, turnId: "first" }).runMicros, 2000000);
+        assert.equal(sample.lines.find(l => !l.billable).absorbed, "funding_drain");
+        const { all, absorbed_usd } = await runCostOverStore(store, runId, 2);
+        assert.equal(billableOfRead(all.usd, all.usd, absorbed_usd).billable_usd, 1);
+      }
       assert.equal(sample.lines.filter(l => l.billable).reduce((sum, l) => sum + l.providerMicros, 0),
         interrupted ? 1000000 : 2000000);
     }
@@ -244,8 +267,7 @@ test("an independent park with a release and no drain starts a fresh turn", asyn
 });
 
 test("funding clears only the balance park, leaving independent budget and session intact", async t => {
-  const { api, store, pause, resume } = await setup(t);
-  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { api, store, pause, resume, claim } = await claimed(t);
   const journal = store.journal(claim);
   const marker = await journal.mintId();
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
@@ -293,7 +315,6 @@ test("the server starts release on receipt, with no funded resume until closure"
   assert.equal(pending.body.error.code, "release_pending");
   assert.equal(pending.body.error.retryable, true);
   assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
-  const { releasePending } = await import("../dist/balance-release.js");
   await releasePending(store, async () => ({ resource, billingStoppedAt: Date.now() }));
   assert.equal((await resume(pauseId)).status, 200);
   assert.equal((await store.usageSnapshots.head(id)).sequence, 22);
@@ -305,7 +326,6 @@ test("resume requires the computer observation to cover provider closure even wi
   await store.computerIntervals.opened({ runId: id, provider: "sample", providerId: "unit", startedAt: now - 2000,
     kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
   const stop = await pause();
-  const { releasePending } = await import("../dist/balance-release.js");
   await releasePending(store, async ({ resource }) => ({ resource, billingStoppedAt: now }));
   assert.equal(await store.usageSnapshots.pendingTime(id, "compute_time"), undefined);
   const result = await resume(stop.body.pause_id);
@@ -316,8 +336,7 @@ test("resume requires the computer observation to cover provider closure even wi
 });
 
 test("a resume for a different pause cannot clear the active stop in run reads", async t => {
-  const { api, store, pause } = await setup(t);
-  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { api, store, pause, claim } = await claimed(t);
   const { pause_id } = (await pause()).body;
   const unrelated = await store.command(id, { kind: "balance_resume", body: { pause_id: "other", turn_id: "first" } });
   await store.take(claim, unrelated.id);
@@ -329,8 +348,7 @@ test("a resume for a different pause cannot clear the active stop in run reads",
 });
 
 test("a queued steer at end preserves a concurrent stop and its live receipt", async t => {
-  const { store, pause, resume, host } = await setup(t);
-  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { store, pause, resume, host, claim } = await claimed(t);
   await store.command(id, { kind: "steer", body: { text: "later" } });
   const both = Promise.withResolvers();
   let seen = 0;
@@ -349,16 +367,14 @@ test("a queued steer at end preserves a concurrent stop and its live receipt", a
 });
 
 test("a stop refused by a final commit cannot replay as active", async t => {
-  const { store, pause } = await setup(t);
-  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { store, pause, claim } = await claimed(t);
   assert.equal((await pause()).status, 202);
   await store.runs.update(claim, { state: "ended", summary: "Done." });
   assert.equal((await pause()).status, 409);
 });
 
 for (const cancel of [false, true]) test(`a browser opened after a stop is captured at ${cancel ? "cancel" : "end"}`, async t => {
-  const { store, pause } = await setup(t);
-  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { store, pause, claim } = await claimed(t);
   assert.equal((await pause()).status, 202);
   const journal = store.journal(claim);
   const startedAt = Date.now();
@@ -370,7 +386,6 @@ for (const cancel of [false, true]) test(`a browser opened after a stop is captu
   if (cancel) await store.command(id, { kind: "cancel" });
   await store.runs.update(claim, { state: "ended", summary: "Done." });
   const resource = { kind: "browser", id: "late", provider: "sample", startedAt };
-  const { releasePending } = await import("../dist/balance-release.js");
   await releasePending(store);
   assert.deepEqual((await store.balance.pending()).flatMap(r => r.pause.resources), [resource]);
   await releasePending(store, async () => ({ resource, billingStoppedAt: Date.now() }));
@@ -424,7 +439,6 @@ test("the Run schema describes the optional pause ID for trusted reads", async t
 
 test("balance identifiers count Unicode characters and reject unpaired surrogates", async t => {
   const { pause, store } = await setup(t);
-  const { requiredId } = await import("../dist/balance.js");
   const face = "\u{1f642}";
   for (const value of [face.repeat(512), "a".repeat(511) + face]) {
     assert.equal(requiredId(value, "pause_id"), value);
@@ -480,6 +494,14 @@ for (const order of ["reopen first", "resume first", "overlap", "queued steer", 
   assert.equal(attempts.filter(Boolean).length, 1);
 });
 
+async function certifyEnd(store, revision) {
+  const { epoch, endedAt } = await store.runs.get(id);
+  assert.equal(await store.usageSnapshots.recordSource({ runId: id, turnId: "first", claimEpoch: epoch,
+    source: "journal", revision, observedThrough: "2100-01-01T00:00:00.000Z", complete: true,
+    lines: [], unmatched: [] }), "stored");
+  return { completed: epoch + "." + endedAt, endedAt };
+}
+
 test("a certified follow-up waits for funding without restarting the completed turn", async t => {
   const { api, store, pause, resume, host } = await setup(t);
   const pauseId = (await pause()).body.pause_id;
@@ -487,11 +509,7 @@ test("a certified follow-up waits for funding without restarting the completed t
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   // Completion wins just before the runner takes the stop.
   await store.runs.update(claim, { state: "ended", summary: "Complete." });
-  const { epoch, endedAt } = await store.runs.get(id);
-  const completed = epoch + "." + endedAt;
-  assert.equal(await store.usageSnapshots.recordSource({ runId: id, turnId: "first", claimEpoch: epoch,
-    source: "journal", revision: 22, observedThrough: "2100-01-01T00:00:00.000Z", complete: true,
-    lines: [], unmatched: [] }), "stored");
+  const { completed, endedAt } = await certifyEnd(store, 22);
   const follow = () => api("POST", path + "/messages", { ...turn, expect_mode: "follow_up",
     follow_up_after: completed, content: "Another." }, { "idempotency-key": "another" });
   const blocked = await follow();
@@ -510,7 +528,6 @@ test("a certified follow-up waits for funding without restarting the completed t
   assert.equal((await api("GET", path)).body.pause_id, undefined);
   const take = () => store.claim(id, "next", { leaseMs: 30000 });
   assert.equal(await take(), null);
-  const { publishModelCost } = await import("./turn-evidence.mjs");
   await publishModelCost(store, id, null);
   const unknown = await follow();
   assert.equal(unknown.status, 409);
@@ -530,12 +547,8 @@ for (const next of [9, 10]) test("a new turn can start balance revisions at " + 
   assert.equal((await resume(prior.body.pause_id)).status, 200);
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   await store.runs.update(claim, { state: "ended", summary: "Done." });
-  const { epoch, endedAt } = await store.runs.get(id);
-  assert.equal(await store.usageSnapshots.recordSource({ runId: id, turnId: "first", claimEpoch: epoch,
-    source: "journal", revision: 23, observedThrough: "2100-01-01T00:00:00.000Z", complete: true,
-    lines: [], unmatched: [] }), "stored");
   const result = await api("POST", path + "/messages", { ...turn, expect_mode: "follow_up",
-    follow_up_after: epoch + "." + endedAt, content: "Again." }, { "idempotency-key": "follow" });
+    follow_up_after: (await certifyEnd(store, 23)).completed, content: "Again." }, { "idempotency-key": "follow" });
   assert.equal(result.status, 202, JSON.stringify(result.body));
   const expected_turn_id = result.body.turn_budget.turn_id;
   host.verifyBalanceStop = async () => ({ ok: true, revision: next });

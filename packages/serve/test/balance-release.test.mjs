@@ -4,8 +4,12 @@ import { raw } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startRunner } from "../dist/runner/runner.js";
-import { pauseForBalance } from "../dist/balance.js";
 import { fauxLoops, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { balanceError, fundedResume, pauseForBalance } from "../dist/balance.js";
+import { releasePending, releaseStart, releaseStats, signalRelease } from "../dist/balance-release.js";
+import { browserEntries, sampleTime } from "../dist/usage-sampler.js";
+import { withEnv } from "./support.mjs";
+import { turnScope } from "../dist/store/mutation-receipt.js";
 
 const runId = "held";
 const request = { runId, turnId: "first", stopId: "empty" };
@@ -14,19 +18,21 @@ async function createRun(store, live) {
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     title: "Hold", input: { content: "Continue." }, place: { mode: "runner" },
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
-    turn_id: "first", features: { turn_budget_v1: true, ...(live ? { live_usage_v1: true } : {}) },
+    turn_id: "first", turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...(live ? { live_usage_v1: true } : {}) },
   } });
 }
 
-async function setup(store, now, live = false) {
+async function setup(live = false, time) {
+  const fixture = await stores({ time });
+  const { server: store, now } = fixture;
   await createRun(store, live);
   await store.computerIntervals.opened({ runId, provider: "sample", providerId: "gpu", startedAt: now(),
     kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
+  return fixture;
 }
 
 test("the runner drains after commit, leaving the generation billable until confirmed", async t => {
-  const { server, runners: [store], now } = await stores();
-  await setup(server, now);
+  const { server, runners: [store], now } = await setup();
   const { createLoop, loops } = fauxLoops({ turnMs: 60000 });
   const runner = startRunner({ store, createLoop, name: "runner", pollMs: 10, ...STEADY_LEASE });
   t.after(() => runner.close());
@@ -43,19 +49,16 @@ test("the runner drains after commit, leaving the generation billable until conf
 for (const proven of [true, false]) test("an expired claim, missing proof and stale generation survive restart and cancellation " +
   (proven ? "with a stopped meter" : "without meter proof"), async t => {
   // An unpriced final sample would keep its retry marker by design.
-  const { withEnv } = await import("./support.mjs");
   withEnv(t, {
     AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0001",
     AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_SAMPLE: "0.00002",
     AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384",
     AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36",
   });
-  const { releasePending, releaseStats } = await import("../dist/balance-release.js");
   let wall = Date.now(), tick = 0;
   const now = () => wall;
   const clock = { now, monotonic: () => tick, processId: "first" };
-  const { server, file, runners: [other] } = await stores({ time: now });
-  await setup(server, now, true);
+  const { server, file, runners: [other] } = await setup(true, now);
   const claim = await server.claim(runId, "failed", { leaseMs: 60000 });
   // A provider release establishes the interval end. Only the meter can
   // establish which part of its lifetime the claim held before it expired.
@@ -101,10 +104,7 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
 });
 
-for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
-  const { withEnv } = await import("./support.mjs");
-  const { releasePending } = await import("../dist/balance-release.js");
-  const { sampleTime } = await import("../dist/usage-sampler.js");
+for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker", "charged", "delayed open", "old open", "unknown", "pending", "late"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
   const env = { AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36" };
   withEnv(t, env);
   const start = Date.now();
@@ -117,7 +117,8 @@ for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
     { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
-      data: { provider: "sample", opened_at: evidence === "delayed marker" ? start + 1000 : start, tag: "browser" } } }], BACKGROUND_CONTEXT);
+      data: { provider: "sample", price: { usdPerHour: evidence === "unknown" ? null : 0.36, minimumS: 0 }, tag: "browser",
+        opened_at: ["delayed marker", "delayed open"].includes(evidence) ? start + 1000 : start, ...(evidence !== "old open" && { meter_started_at: start }) } } }], BACKGROUND_CONTEXT);
   wall += 1000;
   const stop = await pauseForBalance(server, host, request, clock);
   assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "browser");
@@ -130,9 +131,35 @@ for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]
         ...(evidence === "delayed marker" && i === 0 && { started_at: new Date(start).toISOString() }),
         ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
   }
+  const billing = ["charged", "delayed open", "old open", "unknown", "pending", "late"].includes(evidence);
+  const charge = async (turn, seconds, usd) => {
+    const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+    await commitWrites(journal, [...(turn === 1 ? [{ type: "conversation", value: { id: 9 } },
+      await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: 9 })] : []),
+      await entry(1, "agentrun.browser_charged", { tool: "browser", charged_by: "sample", tag: "browser", seconds, usd, final: true, at: new Date(wall).toISOString() }),
+      await entry(9, "runner.request", { turn, model: "paid:browser", tool: "browser", tag: "browser", paid: true, charged_by: "sample" }),
+      await entry(9, "runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" })], BACKGROUND_CONTEXT);
+  };
+  if (billing && evidence !== "unknown") await charge(1, 2, 0.0002);
   const repeated = typeof evidence === "number" || evidence === "delayed marker";
   wall = start + (repeated ? 8000 : 5000);
-  await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
+  if (evidence !== "pending") await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
+  if (billing) {
+    const { runUsageOverStore } = await import("../dist/run-usage.js");
+    const { runCostOverStore, billableOfRead } = await import("../dist/store-view.js");
+    if (evidence === "late") await charge(2, 3, 0.0003);
+    const booked = evidence === "late" ? 0.0005 : evidence === "unknown" ? 0 : 0.0002;
+    const expected = ["pending", "unknown", "old open"].includes(evidence) ? null : 0.0005;
+    await server.runs.update(claim, { state: "ended", costUsd: booked });
+    const usage = await runUsageOverStore(server, runId);
+    assert.deepEqual(usage.lines.map(l => [l.quantity, l.usd]), [[["pending", "old open"].includes(evidence) ? null : 5, expected]]);
+    assert.equal(usage.total.usd, expected);
+    assert.equal(usage.browser_sessions[0].ended_at, evidence === "pending" ? null : new Date(wall).toISOString());
+    const { all, tools_usd, absorbed_usd } = await runCostOverStore(server, runId, booked);
+    assert.deepEqual([all.usd, tools_usd, billableOfRead(all.usd, all.usd, absorbed_usd).billable_usd], [expected, expected, expected]);
+    assert.deepEqual(await runUsageOverStore(server, runId), usage);
+    return;
+  }
   wall += 1000;
   await sampleTime(server, runId, now, env);
   const { cut, missing } = await server.usageSnapshots.latest(runId, wall);
@@ -142,7 +169,6 @@ for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]
 });
 
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {
-  const { releaseStats } = await import("../dist/balance-release.js");
   const trials = Array.from({ length: 100 }, (_, i) => ({ finished: true, resources: [{ elapsedMs: 0 }, { elapsedMs: i + 1 }] }));
   assert.equal(releaseStats(trials.slice(0, 60)).p99Ms, 60);
   assert.deepEqual(releaseStats([...trials.reverse(), { resources: [{}] }]),
@@ -151,9 +177,7 @@ test("parallel release uses the last confirmation and nearest rank over complete
 
 test("a local deadline interrupts and releases without creating a funding control", async t => {
   const { enqueueRelease } = await import("../dist/store/balance-control.js");
-  const { releaseStart, signalRelease, releasePending } = await import("../dist/balance-release.js");
-  const { server, file, runners: [store], now } = await stores();
-  await setup(server, now);
+  const { server, file, runners: [store], now } = await setup();
   const { createLoop, loops } = fauxLoops({ turnMs: 60000 });
   const runner = startRunner({ store, createLoop, name: "deadline", pollMs: 10, ...STEADY_LEASE });
   t.after(() => runner.close());
@@ -182,8 +206,7 @@ test("a local deadline interrupts and releases without creating a funding contro
 });
 
 for (const live of [false, true]) test(`browser custody with ${live ? "legacy hints" : "no live sampling"}`, async () => {
-  const { server, file, now } = await stores();
-  await setup(server, now, live);
+  const { server, file, now } = await setup(live);
   const claim = await server.claim(runId, "runner", { leaseMs: 60000 });
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
@@ -196,14 +219,13 @@ for (const live of [false, true]) test(`browser custody with ${live ? "legacy hi
   }
   const stop = await pauseForBalance(server, host, request);
   assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "legacy");
-  await (await import("../dist/balance-release.js")).releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: now() }));
+  await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: now() }));
   await server.release(claim, { state: "running" });
   assert.deepEqual(await server.balance.pending(), []);
 });
 
 test("superseding stops keep the first clock and reject impossible closure times", async () => {
-  const { server, now } = await stores();
-  await setup(server, now);
+  const { server, now } = await setup();
   const clock = { now, monotonic: () => 1, processId: "first" };
   const first = await pauseForBalance(server, host, request, clock);
   const next = await pauseForBalance(server, { verifyBalanceStop: async () => ({ ok: true, revision: 2 }) },
@@ -216,8 +238,7 @@ test("superseding stops keep the first clock and reject impossible closure times
 });
 
 test("a pending release does not swallow another interval end", async () => {
-  const { server, now } = await stores();
-  await setup(server, now);
+  const { server, now } = await setup();
   const stop = await pauseForBalance(server, host, request);
   await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt: stop.resources[0].startedAt,
     kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: null, gpuCount: null, diskGb: null });
@@ -227,8 +248,7 @@ test("a pending release does not swallow another interval end", async () => {
 });
 
 test("a legacy browser hint without a journal handle warns and leaves the stop active", async t => {
-  const { server, now } = await stores();
-  await setup(server, now);
+  const { server, now } = await setup();
   await server.settings.put("usage-browser.missing", { runId });
   const warn = t.mock.method(console, "warn", () => {});
   assert.ok((await pauseForBalance(server, host, request)).pause_id);
@@ -236,7 +256,6 @@ test("a legacy browser hint without a journal handle warns and leaves the stop a
 });
 
 test("provider confirmation replaces duplicate browser deletion requests with one billing end", async () => {
-  const { browserEntries } = await import("../dist/usage-sampler.js");
   const kind = "agentrun.browser_session_ended";
   const ends = [5000, 6000].map(at => ({ kind, data: { tag: "one", ended_at: new Date(at).toISOString() } }));
   const entries = await browserEntries({
@@ -265,7 +284,6 @@ test("a computer deleted before the runner parks still needs provider confirmati
   await server.runs.update(cancelling, { state: "stopped", outcome: "cancelled" });
   const purge = () => server.runs.purge(runId, { meters: null, spend: { usd: 0 } });
   await assert.rejects(purge(), /pending provider releases/);
-  const { releasePending } = await import("../dist/balance-release.js");
   const billingStoppedAt = now();
   await releasePending(server, async () => ({ resource, billingStoppedAt }));
   assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, billingStoppedAt);
@@ -274,8 +292,6 @@ test("a computer deleted before the runner parks still needs provider confirmati
 
 for (const parked of [true, false]) test("expired claim recovery preserves " +
   (parked ? "an independent wait" : "the running state after funding"), async () => {
-  const { fundedResume } = await import("../dist/balance.js");
-  const { turnScope } = await import("../dist/store/mutation-receipt.js");
   const { evidence } = await import("./turn-evidence.mjs");
   let now = Date.now();
   const { server, runners: [other] } = await stores({ time: () => now });
@@ -298,11 +314,9 @@ for (const parked of [true, false]) test("expired claim recovery preserves " +
 });
 
 test("a restart with a clock rollback leaves release pending without recording a latency", async () => {
-  const { releasePending, releaseStats } = await import("../dist/balance-release.js");
   let wall = Date.now();
   const now = () => wall;
-  const { server, runners: [other] } = await stores({ time: now });
-  await setup(server, now);
+  const { server, runners: [other] } = await setup(false, now);
   wall += 2000;
   await pauseForBalance(server, host, request, { now, monotonic: () => 0, processId: "one" });
   wall -= 1000;
@@ -316,15 +330,11 @@ test("a restart with a clock rollback leaves release pending without recording a
 });
 
 for (const delay of [0, 4000]) test(`a funded resume waits for the released computer sample even after ${delay}ms`, async t => {
-  const { balanceError, fundedResume } = await import("../dist/balance.js");
-  const { turnScope } = await import("../dist/store/mutation-receipt.js");
-  const { withEnv } = await import("./support.mjs");
   withEnv(t, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0001",
     AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_SAMPLE: "0.00002", AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384" });
   let wall = Date.now() - 5000;
   const now = () => wall;
-  const { server, runners: [other] } = await stores({ time: now });
-  await setup(server, now, true);
+  const { server, runners: [other] } = await setup(true, now);
   const usage = server.usageSnapshots;
   wall += 500;
   for (const [i, source] of ["gateway", "tools", "journal"].entries()) {
