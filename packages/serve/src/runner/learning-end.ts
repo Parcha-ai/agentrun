@@ -311,8 +311,9 @@ export type RoomReads = {
    *  names no booking it counted, so the room takes none off its journal read. */
   readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | BookingsRead | null>;
 };
-/** A figure read beside the journal with the bookings it counted (`ids`, each a `ledgerId`, from the same read). */
-export type BookingsRead = { readonly usd: number; readonly ids: ReadonlySet<string> };
+/** A figure read beside the journal with the bookings it counted (`ids`, each a `ledgerId` with what the read holds of
+ *  it in micros, from the same read). */
+export type BookingsRead = { readonly usd: number; readonly ids: ReadonlyMap<string, number> };
 type TurnCut = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
 
 /** The room reads of an in-process claim: its turn's counter as its admissions read it (turn-limits.ts turnAdmission),
@@ -425,7 +426,10 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
         // The bookings the two runner reads counted, each from its own read: named only when both name theirs, so a read
         // that can't name its bookings leaves every request in the journal read (counted twice at worst, never in neither).
         if (typeof ownRead === "number" || typeof settledRead === "number") return usd;
-        return { usd, ids: new Set([...ownRead.ids, ...settledRead.ids]) };
+        // A booking both read (held at the first, settled by the second) counts at the larger of the two.
+        const ids = new Map(ownRead.ids);
+        for (const [id, held] of settledRead.ids) ids.set(id, Math.max(held, ids.get(id) ?? 0));
+        return { usd, ids };
       },
     },
     hand: (openHolds) => {
@@ -476,7 +480,7 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
     // A request whose booking the holds read named as counted (held or settled on the runner's ledger, until the cut
     // counts it by that booking) is that read's: never counted here too. A read that names none takes none off.
-    const own = typeof holds === "number" || holds === null ? all : withoutRunnerBookings(all, holds.ids);
+    const own = typeof holds === "number" || holds === null ? all : withoutRunnerBookings(all, holds.ids, rateOf);
     const counted = earlier ? own.filter((entry) => !inReflect(earlier, Number(entry.id))) : own;
     const booked = bookedCapSpend(counted, rateOf);
     if (booked === null) return 0;

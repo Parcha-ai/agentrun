@@ -434,22 +434,30 @@ export function endedStretchSpend(entries: readonly EntryLike[], through: number
   return all === null || rest === null ? null : Math.max(0, all - rest);
 }
 
-/** `entries` less the requests whose booking the runner's ledger said it counted (`counted`, the `ledgerId` of each, as
- *  its held and settled reads returned them, runner-ledger.ts LedgerRead), and their charges, so a reader beside that
- *  ledger counts each once. A request it didn't name (one booked after its read, or no booking) stays: counted here, at
- *  worst twice, never in neither. Never a hold-only one (`hold`): a later claim's ledger gives an open one back
- *  (runner-ledger.ts load), so it stays counted here, twice while its claim keeps it. A number two requests share keeps
- *  both. */
-export function withoutRunnerBookings(entries: readonly EntryLike[], counted: ReadonlySet<string>): readonly EntryLike[] {
+/** `entries` less the requests whose booking the runner's ledger counted (`counted`: the `ledgerId` of each, with what
+ *  its held and settled reads held of it in micros, runner-ledger.ts LedgerRead), and their charges, so a reader beside
+ *  that ledger counts each once. Dropped only when the ledger counted at least the journal's figure; otherwise counted on
+ *  both sides at worst. Per request: what its own records book here (at `rateOf`, as bookedCapSpend, rounded to micros as
+ *  the ledger books) must be known and no more than its counted micros, so equal drops; one settled above its hold since
+ *  the ledger's read stays whole, as does one of unknown cost. A request it didn't name (one booked after its read, or no
+ *  booking) stays too. Never a hold-only one (`hold`): a later claim's ledger gives an open one back (runner-ledger.ts
+ *  load), so it stays counted here, twice while its claim keeps it. A number two requests share keeps both. */
+export function withoutRunnerBookings(entries: readonly EntryLike[], counted: ReadonlyMap<string, number>, rateOf?: RateOf): readonly EntryLike[] {
   const requests = new Map<string, number>();
-  const booked = new Set<string>();
+  const booked = new Map<string, number>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     requests.set(turnOf(entry), (requests.get(turnOf(entry)) ?? 0) + 1);
     const data = entry.data as { ledgerId?: unknown; hold?: unknown } | undefined;
-    if (typeof data?.ledgerId === "string" && counted.has(data.ledgerId) && data.hold !== true) booked.add(turnOf(entry));
+    if (typeof data?.ledgerId === "string" && counted.has(data.ledgerId) && data.hold !== true) booked.set(turnOf(entry), counted.get(data.ledgerId)!);
   }
-  const out = new Set([...booked].filter((key) => requests.get(key) === 1));
+  const own = new Map<string, EntryLike[]>();
+  for (const entry of entries) if (booked.has(turnOf(entry))) own.set(turnOf(entry), [...(own.get(turnOf(entry)) ?? []), entry]);
+  const out = new Set([...booked].filter(([key, held]) => {
+    if (requests.get(key) !== 1) return false;
+    const here = bookedCapSpend(own.get(key) ?? [], rateOf);
+    return here !== null && Math.round(here * 1e6) <= held;
+  }).map(([key]) => key));
   return out.size ? entries.filter((entry) => !out.has(turnOf(entry))) : entries;
 }
 

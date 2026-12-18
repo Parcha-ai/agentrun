@@ -195,8 +195,9 @@ export async function committedReports(settings: Store["settings"] | undefined, 
 }
 
 /** A read of a runner's ledger with the bookings it counted: `usd`, as the read's own figure says it, and `ids`, the
- *  booking (`ledgerId`) of each step that figure holds, from the same read of the same row. */
-export type LedgerRead = { readonly usd: number; readonly ids: ReadonlySet<string> };
+ *  booking (`ledgerId`) of each step that figure holds with what it holds of it, in the ledger's own micros (host
+ *  dollars at the step's rate, rounded once as it books them), from the same read of the same row. */
+export type LedgerRead = { readonly usd: number; readonly ids: ReadonlyMap<string, number> };
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
@@ -397,7 +398,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     await queue;
     await writes;
     const at = row ?? (await load());
-    return { usd: (spentOf(at) - at.settled) / 1e6, ids: new Set(Object.values(at.open).flatMap((step) => (step.ledgerId ? [step.ledgerId] : []))) };
+    const ids = new Map<string, number>();
+    for (const step of Object.values(at.open)) if (step.ledgerId) ids.set(step.ledgerId, (ids.get(step.ledgerId) ?? 0) + step.usd);
+    return { usd: (spentOf(at) - at.settled) / 1e6, ids };
   };
   // A held Jev decision may use the shared pool and TypeSafe's allowance, never the part
   // of another provider's allowance that provider has yet to draw. Rates are already applied.
@@ -427,7 +430,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // `own` is then that turn's settled. A row on another turn names none: `own` there is reset or inherited, never
     // those charges, so the journal keeps their requests (counted twice at worst, never in neither).
     const sameTurn = at.turn?.id === turn.turnId;
-    const ids = new Set(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || (sameTurn && charge.turnId === turn.turnId)).map(([id]) => id));
+    const ids = new Map(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || (sameTurn && charge.turnId === turn.turnId)).map(([id, charge]) => [id, charge.micros] as const));
     return { usd: Math.max(0, own - credit) / 1e6, ids };
   };
 

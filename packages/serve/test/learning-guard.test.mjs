@@ -775,6 +775,89 @@ test("a ledger whose row is on an earlier turn names none of its charges, even o
   assert.equal(await guardRoomOf(store, "run-1", undefined, journal, reads.roomReads), 1000 - 300);
 });
 
+test("a paid call settled above its hold after the ledger's reads, before the journal's, counts at what it settled beside its hold, never at its hold alone; one the ledger counted in full is taken off once, to the micro", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  const ids = [];
+  const paid = ledger.over({ admit: async (request) => (ids.push(request.ledgerId), { booked: true }), settle: async () => {} });
+  await paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 300, basis: "list price" });
+  const journal = [{ id: 302, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, tool: "web_fetch", charged_by: "parallel", heldUsd: 300, ledgerId: ids[0] } }];
+  const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
+  reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  // The ledger's reads see it held at $300; it settles at $450 before the journal is read.
+  const late = { ...reads.roomReads, openHoldsUsd: async (turn) => {
+    const read = await reads.roomReads.openHoldsUsd(turn);
+    await paid.settle("call-1", 450);
+    journal.push({ id: 303, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 450 } });
+    return read;
+  } };
+  const { store } = storeOf();
+  // Its $450 in the journal stays whole beside the $300 the ledger read: never $1000 - $300, the $150 counted in neither.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, late), 1000 - 300 - 450);
+  // Read again, the ledger's settled read counts it at $450, as the journal does: taken off once.
+  const settled = await ledger.settledSinceCutRead(budget);
+  assert.deepEqual([...settled.ids], [[ids[0], 450_000_000]]);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, reads.roomReads), 1000 - 450);
+  // A figure the journal sums a float hair past the ledger's micros (0.1 + 0.2) is the same micros: taken off once.
+  await paid.admit({ id: "call-2", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 0.3, basis: "list price" });
+  await paid.settle("call-2", 0.3);
+  journal.push(
+    { id: 304, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 2, tool: "web_fetch", charged_by: "parallel", heldUsd: 0.3, ledgerId: ids[1] } },
+    { id: 305, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 2, usd: 0.1 + 0.2 } });
+  assert.ok(Math.abs(await guardRoomOf(store, "run-1", undefined, journal, reads.roomReads) - (1000 - 450 - 0.3)) < 1e-9);
+});
+
+test("the ledger's reads take a call off the journal only by what they counted of it, call by call: below its hold once, above or unknown kept, never netted against another call's hold", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const { store } = storeOf();
+  const request = (n, ledgerId, heldUsd) => ({ id: 300 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: n, tool: "web_fetch", charged_by: "parallel", heldUsd, ledgerId } });
+  const answer = (n, usd) => ({ id: 301 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: n, usd } });
+  const ledgerOf = async (runId, rateOf) => {
+    await queued(rows, runId);
+    const ledger = runnerLedger(rows, await rows.claim(runId, "runner-1", { leaseMs: 60_000 }), undefined, () => {}, rateOf, async () => budget);
+    const ids = [];
+    const paid = ledger.over({ admit: async (request) => (ids.push(request.ledgerId), { booked: true }), settle: async () => {} });
+    const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
+    reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+    return { ids, paid, reads };
+  };
+  // Two calls the ledger's reads see held, $400 and $100; before the journal is read, the first answers at $100 and the
+  // second at $250. The first is taken off ($100 within the $400 counted); the second stays whole ($250 past its $100):
+  // never both taken off because $350 is within the $500 held between them.
+  const netted = await ledgerOf("run-1");
+  await netted.paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 400, basis: "list price" });
+  await netted.paid.admit({ id: "call-2", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 100, basis: "list price" });
+  const journal = [request(1, netted.ids[0], 400), request(2, netted.ids[1], 100)];
+  const late = { ...netted.reads.roomReads, openHoldsUsd: async (turn) => {
+    const read = await netted.reads.roomReads.openHoldsUsd(turn);
+    journal.push(answer(1, 100), answer(2, 250));
+    return read;
+  } };
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, late), 1000 - 500 - 250);
+  // A call the ledger settled whose journal figure is unknown is kept, so its unknown leaves no room; known, it is taken off.
+  const unknown = await ledgerOf("run-2");
+  await unknown.paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 300, basis: "list price" });
+  await unknown.paid.settle("call-1", 300);
+  assert.equal(await guardRoomOf(store, "run-2", undefined, [request(1, unknown.ids[0]), answer(1, null)], unknown.reads.roomReads), 0);
+  assert.equal(await guardRoomOf(store, "run-2", undefined, [request(1, unknown.ids[0]), answer(1, 300)], unknown.reads.roomReads), 1000 - 300);
+  // On a run with rates, both sides are the host's dollars at the provider's rate: $300 at 0.5 is $150 on each, taken off
+  // once (never the provider's $300 against the ledger's $150).
+  const rateOf = (provider) => (provider === "parallel" ? 0.5 : 1);
+  const rated = await ledgerOf("run-3", rateOf);
+  await rated.paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 300, basis: "list price" });
+  await rated.paid.settle("call-1", 300);
+  assert.equal(await guardRoomOf(store, "run-3", rateOf, [request(1, rated.ids[0], 300), answer(1, 300)], rated.reads.roomReads), 1000 - 150);
+});
+
 test("a hold-only step booked through the runner's ledger stays counted from the journal: twice while its claim keeps it, and once a later claim's ledger gives it back, never in neither", async () => {
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { processRoomReads } = await import("../dist/runner/learning-end.js");
