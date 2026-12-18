@@ -20,6 +20,9 @@ import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
+import { claimMetering } from "../dist/runner/mcp-run.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
@@ -76,7 +79,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs, turnBudget, capped, runnerCapUsd } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -117,7 +120,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     }
     await inner.append(records);
   } };
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(writer);
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined, ...(absorbs ? { absorbs } : {}), ...(turnBudget ? { turnBudget } : {}) }).tools(writer);
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
@@ -125,7 +128,8 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
   const paid = {
     amend: tools.amend,
     rememberCharge: tools.rememberCharge,
-    admit: (request) => (admits.push(request), tools.admit(request)),
+    // `heldAt`: the claim's ledger answers each admission at that hold, as one whose share of the room was that would.
+    admit: (request) => (admits.push(request), heldAt === undefined ? tools.admit(request) : tools.admit(request).then((a) => ({ ...a, heldUsd: heldAt }))),
     settle: (id, usd, options) => {
       settles.push(id);
       const left = refused.get(id) ?? (typeof settleRefusals === "function" ? settleRefusals(options) : settleRefusals);
@@ -136,6 +140,16 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
       return tools.settle(id, usd, options);
     },
   };
+  // `runnerCapUsd`: the claim's runner ledger over the run's (runner-ledger.ts), as a claim holds a step first at its own
+  // cap, then the run's.
+  let booking = paid;
+  let runner;
+  if (runnerCapUsd !== undefined) {
+    const { store: served } = await storeOn(t);
+    await queued(served, "jobs");
+    runner = runnerLedger(served, await served.claim("jobs", "runner", { leaseMs: 60_000 }), runnerCapUsd);
+    booking = runner.over(paid);
+  }
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
@@ -146,7 +160,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
-    capped: capUsd !== null,
+    capped: capped ?? capUsd !== null,
     now,
     ...(verifiedUnits ? { falVerifiedUnits: verifiedUnits } : {}),
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
@@ -171,7 +185,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
   const call = (tool, args, sending) => {
     const callId = `c${(calls += 1)}`;
     const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
-    return ledger ? bookedIn({ call: callId, paid }, send) : send();
+    return ledger ? bookedIn({ call: callId, paid: booking }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
   const turns = async () => (await records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
@@ -179,7 +193,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), runnerSpent: async () => runner?.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -2706,4 +2720,269 @@ for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${bat
   assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
   assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
+});
+
+// ---- A job with no price of its own (no quote, or held at an estimate of its settings) is charged within the hold it
+// actually had, in provider dollars: its billed units at its rate up to and including that hold; above it nothing is
+// booked, the job stays unknown at its hold and a line is logged. A cost fal states is booked as stated. Its receipt keeps
+// that hold through a reload, never as a charged ceiling; one written before receipts kept it is booked at fal's word.
+
+/** fal's whisper at $0.01 a compute second (300 units: its $3 hold); every other endpoint as PRICES. */
+const heldPricing = (args) => {
+  const [price, unit] = args.endpoint_id === unknownJob.endpoint_id ? [0.01, "compute seconds"] : PRICES[args.endpoint_id];
+  return asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: price, unit, currency: "USD" }], next_cursor: null, has_more: false });
+};
+const overHoldLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_unpriced_over_hold")) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
+const heldEntry = (id, units, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id, result: { text: "x" }, billable_units: units, ...extra });
+const chargesOf = async (run) => (await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+const receiptsOf = async (run) => (await run.records()).filter((r) => r.kind === "runner.turn" && r.data.awaitingCharge).map((r) => r.data.awaitingCharge);
+/** A successor process over `run`'s records, each receipt's hold taken off when `old`: one written before receipts kept it. */
+async function reclaimHeld(t, run, ends, { old = false, capUsd = 8 } = {}) {
+  const store = memorySessionStore();
+  const rows = (await run.records()).map((r) => {
+    if (!old || !r.data?.awaitingCharge) return r;
+    const { limitUsd: _hold, ...receipt } = r.data.awaitingCharge;
+    return { ...r, data: { ...r.data, awaitingCharge: receipt } };
+  });
+  await (await store.open(cap.TOOL_SESSION)).append(rows);
+  return setup(t, { store, runId: "jobs", capUsd, pricing: heldPricing, run: () => assert.fail("resubmitted"), ends });
+}
+
+// [units fal bills, what is booked (null: nothing, the job stays unknown at its $3 hold)].
+const HELD_ROWS = [[999999, null], [90, 0.9], [300, 3], [300.0001, null]];
+
+for (const [units, booked] of HELD_ROWS) {
+  test(`MCP, unpriced, held $3, its step open on this claim: ${units} units ${booked === null ? "book nothing, unknown at its hold, logged" : `book $${booked}`}, once`, async (t) => {
+    const lines = overHoldLines(t);
+    const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", units)) });
+    await run.call("submit_job", unknownJob);
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await run.turns(), [booked], "the step settled at the units' charge, or unknown");
+    if (booked === null) assert.deepEqual((await receiptsOf(run)).map((r) => [r.unitUsd, r.limitUsd, r.unitLimit, r.ceilingUsd]), [[0.01, 3, undefined, undefined]], "its receipt keeps the hold it had, no unit bound, no ceiling");
+    assert.deepEqual(await chargesOf(run), [], "a later wait on the same claim books nothing more");
+    near(run.spent(), booked ?? 3, "what the run spent");
+    assert.deepEqual(lines, booked === null ? ["event=fal_unpriced_over_hold run=jobs route=mcp", "event=fal_unpriced_over_hold run=jobs route=mcp"] : []);
+  });
+
+  test(`MCP, unpriced, held $3, its claim lost after submit: ${units} units on a later claim ${booked === null ? "book nothing, unknown at its hold" : `book $${booked}`}, once across claims`, async (t) => {
+    const lines = overHoldLines(t);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const ends = () => waitedReply(heldEntry("job-1", units));
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    const third = await reclaimHeld(t, next, ends);
+    await third.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(third)).map((r) => [r.unitUsd, r.limitUsd, r.unitLimit, r.ceilingUsd]), [[0.01, 3, undefined, undefined]], "the receipt keeps its hold through each reload");
+    assert.deepEqual(await third.turns(), [null], "the turn stays unknown: the hold was never its charge");
+    assert.deepEqual(await chargesOf(third), booked === null ? [] : [booked]);
+    for (const run of [next, third]) near(run.spent(), booked ?? 3, "what the run spent");
+    assert.equal(lines.length, booked === null ? 2 : 0);
+  });
+}
+
+test("MCP, unpriced in a reduced room (the cap has $1 left): its receipt keeps $1, the hold it had; units to $1 book it, one micro-dollar more books nothing", async (t) => {
+  const lines = overHoldLines(t);
+  for (const [units, booked] of [[100, 1], [100.0001, null]]) {
+    const ends = () => waitedReply(heldEntry("job-1", units));
+    const open = await setup(t, { runId: "jobs", capUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends });
+    await open.call("submit_job", unknownJob);
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [booked], `${units} units, this claim`);
+    near(open.spent(), 1, `${units} units, this claim: $1 either way`);
+    const first = await setup(t, { runId: "jobs", capUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const next = await reclaimHeld(t, first, ends, { capUsd: 1 });
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [1], "held $1, not the $3 asked");
+    assert.deepEqual(await chargesOf(next), booked === null ? [] : [booked], `${units} units, a later claim`);
+  }
+  assert.equal(lines.length, 2);
+});
+
+test("MCP, unpriced, capped with an actual share of $0: its receipt keeps $0, so any billed unit books nothing, logged; no cap is not that", async (t) => {
+  const lines = overHoldLines(t);
+  const run = await setup(t, { runId: "jobs", capUsd: 8, heldAt: 0, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 1)) });
+  await run.call("submit_job", unknownJob);
+  await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(await run.turns(), [null], "one billed unit is above a $0 hold");
+  assert.deepEqual((await receiptsOf(run)).map((r) => r.limitUsd), [0], "a $0 hold, not none");
+  assert.deepEqual(lines, ["event=fal_unpriced_over_hold run=jobs route=mcp"]);
+});
+
+test("MCP, a batch's unpriced jobs are each charged within their own share of the room: $3.00 and $0.01, on this claim and a later one", async (t) => {
+  const lines = overHoldLines(t);
+  for (const later of [false, true]) {
+    for (const [units, booked] of [[1, 0.01], [1.0001, null]]) {
+      const ends = ({ request_ids }) => waitedReply(...request_ids.map((id) => ({ ...heldEntry(id, id === "batch-1" ? 999999 : units), index: Number(id.slice(6)) })));
+      const first = await setup(t, { runId: "jobs", capUsd: 3.04, pricing: heldPricing, run: submittedBatch, ends });
+      await first.call("submit_jobs", { requests: [smallJob, unknownJob, unknownJob] });
+      assert.deepEqual(first.admits.filter((a) => !a.hold).map((a) => a.holdUsd), [0.03, 3, 0.01], "the shares sharesOf gave");
+      const run = later ? await reclaimHeld(t, first, ends, { capUsd: 3.04 }) : first;
+      await run.call("wait_for_jobs", { request_ids: ["batch-1", "batch-2"] });
+      // This claim: the two unpriced steps settled by the wait (the priced one stays open); a later one: their reports.
+      const booking = later ? await chargesOf(run) : await run.turns();
+      assert.deepEqual(booking, later ? (booked === null ? [] : [booked]) : [null, booked], `${later ? "later" : "same"} claim, ${units} units on a $0.01 share`);
+      assert.deepEqual((await receiptsOf(run)).map((r) => r.limitUsd).sort(), later || booked === null ? [0.01, 3] : [3], "each receipt keeps its own share");
+    }
+  }
+  assert.equal(lines.length, 2 * 2 + 2, "the $3.00 share's 999999 units on each run, and the $0.01 share's one micro-dollar more on each claim");
+});
+
+test("MCP, a job held at an estimate of its settings ($0.70, its longest 10 s) is charged within it: 10 s book $0.70, one micro-dollar more or 999999 s book nothing", async (t) => {
+  const lines = overHoldLines(t);
+  const worstFor = async () => ({ seconds: { seconds: 10, from: "duration" }, outputs: { n: 4, from: "num_images" } });
+  const job = { endpoint_id: KLING, input: { duration: "long" } };
+  for (const [units, booked] of [[10, 0.7], [10.00002, null], [999999, null], [5, 0.35]]) {
+    const ends = () => waitedReply({ ...heldEntry("job-1", units), endpoint_id: KLING });
+    const open = await setup(t, { runId: "jobs", capUsd: 8, worstFor, run: () => submittedReply("job-1", KLING), ends });
+    await open.call("submit_job", job);
+    near(open.admits[0].holdUsd, 0.7, "held at its estimate");
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [booked], `${units} s, this claim`);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, worstFor, run: () => submittedReply("job-1", KLING) });
+    await first.call("submit_job", job);
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [0.7], "its receipt keeps its estimate as the hold it had");
+    assert.deepEqual(await chargesOf(next), booked === null ? [] : [booked], `${units} s, a later claim`);
+  }
+  assert.equal(lines.length, 4);
+});
+
+test("MCP, unpriced: a cost fal states is booked as stated beside 999999 units, $0 and above the hold included, on this claim and a later one", async (t) => {
+  const lines = overHoldLines(t);
+  for (const cost of [0.5, 0, 4.2]) {
+    const ends = () => waitedReply(heldEntry("job-1", 999999, { result: { text: "x", usage: { cost } } }));
+    const open = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends });
+    await open.call("submit_job", unknownJob);
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [cost], `cost ${cost}, this claim`);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await chargesOf(next), [cost], `cost ${cost}, a later claim`);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, unpriced: a receipt written before receipts kept the job's hold is booked at fal's word, as before", async (t) => {
+  const lines = overHoldLines(t);
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+  await first.call("submit_job", unknownJob);
+  const next = await reclaimHeld(t, first, () => waitedReply(heldEntry("job-1", 999999)), { old: true });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [undefined]);
+  assert.deepEqual(await chargesOf(next), [9999.99], "no hold on its receipt: its units at its rate, unbounded");
+  assert.deepEqual(lines, []);
+});
+
+// A run's metering as its spec builder gives the claim's MCP (claimMetering), by its launch.
+const cappedFor = (launch) => claimMetering({ env: {} }, undefined, launch).capped;
+// A turn guard of $5 (turn_budget_v1, no cap figure of the run's own), nothing spent before.
+const GUARD5 = async () => ({ guardUsd: 5, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+
+test("MCP, unpriced, a turn guard of $5 and no cap figure: each job is held up to $3 in the guard's room and books its units within that hold, so three $2.50 jobs never pass $5", async (t) => {
+  const lines = overHoldLines(t);
+  let n = 0;
+  const run = await setup(t, { runId: "jobs", capUsd: null, capped: cappedFor({ features: { turn_budget_v1: true } }), turnBudget: GUARD5, pricing: heldPricing,
+    run: () => submittedReply(`job-${(n += 1)}`, unknownJob.endpoint_id), ends: ({ request_ids }) => waitedReply(...request_ids.map((id) => heldEntry(id, 250))) });
+  for (const id of ["job-1", "job-2"]) {
+    const result = await run.call("submit_job", unknownJob);
+    assert.equal(result.isError, undefined, textOf(result));
+    await run.call("wait_for_jobs", { request_ids: [id] });
+  }
+  assert.deepEqual(run.admits.map((a) => [a.holdUsd, a.least?.usd]), [[3, 0.01], [3, 0.01]], "each asked $3, at least $0.01, as on a run with a cap figure");
+  assert.deepEqual(await run.turns(), [2.5, 2.5], "each booked at its 250 units, within its hold (the second held the $2.50 the guard had left)");
+  const third = await run.call("submit_job", unknownJob);
+  assert.equal(third.isError, true, "the third is refused: the guard has no room");
+  assert.equal(run.received("submit_job"), 2, "the third never reached fal");
+  near(run.spent(), 5, "never past the $5 guard");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, unpriced, what claimMetering gives each launch: a guard or a cap figure is capped, neither is not; a run with no guard is unchanged, holding nothing and booking at fal's word", async (t) => {
+  assert.equal(cappedFor({ features: { turn_budget_v1: true } }), true, "a turn guard");
+  assert.equal(cappedFor({ features: { turn_budget_v1: true }, maxCostUsd: 8 }), true, "a guard and a cap figure");
+  assert.equal(cappedFor({ maxCostUsd: 8 }), true, "a cap figure");
+  assert.equal(cappedFor({}), false, "neither");
+  const open = await setup(t, { runId: "jobs", capUsd: null, capped: cappedFor({}), pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 999999)) });
+  await open.call("submit_job", unknownJob);
+  await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(open.admits.map((a) => a.holdUsd), [0], "no guard: nothing held");
+  assert.deepEqual(await open.turns(), [9999.99], "no guard: booked at fal's word");
+  const capped = await setup(t, { runId: "jobs", capUsd: 8, capped: cappedFor({ maxCostUsd: 8 }), pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 250)) });
+  await capped.call("submit_job", unknownJob);
+  await capped.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual([capped.admits.map((a) => a.holdUsd), await capped.turns()], [[3], [2.5]], "a cap figure: held $3, booked its units, as before");
+});
+
+test("MCP, unpriced, the claim's runner ledger with $1 of room under a run's $8 cap: the job is held at the runner's $1, its receipt too, so 200 units ($2) stay unknown and 100 units ($1) book", async (t) => {
+  for (const [units, booked] of [[200, null], [100, 1]]) {
+    const lines = overHoldLines(t);
+    const run = await setup(t, { runId: "jobs", capUsd: 8, runnerCapUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", units)) });
+    await run.call("submit_job", unknownJob);
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await run.turns(), [booked], `${units} units: within the $1 the runner held, or unknown`);
+    if (booked === null) assert.deepEqual((await receiptsOf(run)).map((r) => r.limitUsd), [1], "its receipt keeps the runner's $1, not the run's $3");
+    const spent = await run.runnerSpent();
+    assert.ok(spent <= 1 + 1e-9, `${units} units: the runner's ledger stays within its $1 cap: ${spent}`);
+    assert.equal(lines.length, booked === null ? 1 : 0, `${units} units: ${JSON.stringify(lines)}`);
+  }
+});
+
+test("MCP submit_jobs, unpriced, the claim's runner ledger with $1 of room under a run's $8 cap: each job's share comes out of the runner's $1, its receipt keeps that share, and a report past it stays unknown", async (t) => {
+  for (const past of [true, false]) {
+    const lines = overHoldLines(t);
+    let limits;
+    const run = await setup(t, { runId: "jobs", capUsd: 8, runnerCapUsd: 1, pricing: heldPricing, run: submittedBatch, ends: ({ request_ids }) => waitedReply(...request_ids.map((id, at) => heldEntry(id, Math.round(limits[at] * 100) + (past ? 1 : 0)))) });
+    await run.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+    // A batch job is left open at its submit: its receipt rides its pending record until its wait settles it.
+    limits = (await run.records()).filter((r) => r.kind === "runner.pending" && r.data.awaitingCharge).map((r) => r.data.awaitingCharge.limitUsd);
+    assert.equal(limits.length, 2, "both jobs held, each with its receipt");
+    assert.ok(limits.every((usd) => usd > 0 && usd < 3) && limits.reduce((a, b) => a + b, 0) <= 1 + 1e-9, `the shares come out of the runner's $1, not the run's $3 each: ${limits}`);
+    await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+    assert.deepEqual(await run.turns(), past ? [null, null] : limits, past ? "a cent past each share: unknown" : "each at its share: booked");
+    const spent = await run.runnerSpent();
+    assert.ok(spent <= 1 + 1e-9, `the runner's ledger stays within its $1 cap: ${spent}`);
+    assert.equal(lines.length, past ? 2 : 0, JSON.stringify(lines));
+  }
+});
+
+test("MCP, unpriced, on a capped run whose host absorbs fal: no hold bounds its report, 999999 units book at fal's word, as on a run with no cap", async (t) => {
+  const lines = overHoldLines(t);
+  const run = await setup(t, { runId: "jobs", capUsd: 8, absorbs: () => true, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 999999)) });
+  await run.call("submit_job", unknownJob);
+  await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(await run.turns(), [9999.99], "booked at fal's word");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP on a run with no cap holds nothing, so nothing bounds a job's report: a settings estimate's 20 s and a batch's 999999 units book at fal's word", async (t) => {
+  const lines = overHoldLines(t);
+  const worstFor = async () => ({ seconds: { seconds: 10, from: "duration" }, outputs: { n: 4, from: "num_images" } });
+  const job = { endpoint_id: KLING, input: { duration: "long" } };
+  const ends = () => waitedReply({ ...heldEntry("job-1", 20), endpoint_id: KLING });
+  const open = await setup(t, { runId: "jobs", capUsd: null, worstFor, run: () => submittedReply("job-1", KLING), ends });
+  await open.call("submit_job", job);
+  await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(await open.turns(), [1.4], "20 s at $0.07, this claim");
+  const first = await setup(t, { runId: "jobs", capUsd: null, worstFor, run: () => submittedReply("job-1", KLING) });
+  await first.call("submit_job", job);
+  const next = await reclaimHeld(t, first, ends, { capUsd: null });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [undefined], "no hold on its receipt");
+  assert.deepEqual(await chargesOf(next), [1.4], "20 s at $0.07, a later claim");
+  const batch = await setup(t, { runId: "jobs", capUsd: null, pricing: heldPricing, run: submittedBatch,
+    ends: ({ request_ids }) => waitedReply(...request_ids.map((id) => ({ ...heldEntry(id, 999999), index: Number(id.slice(6)) }))) });
+  await batch.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+  await batch.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  assert.deepEqual(await batch.turns(), [9999.99, 9999.99], "each at its units, unbounded");
+  assert.deepEqual(lines, []);
 });

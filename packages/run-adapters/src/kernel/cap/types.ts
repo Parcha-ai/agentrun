@@ -125,6 +125,10 @@ export interface Admission {
   /** A paid call the cap held below its price (ToolCapRequest.least: what it had left): that hold, the most its sender
    *  may send for. Absent when it was held at its price, and on a run with no cap (which holds nothing). */
   readonly fitUsd?: number;
+  /** On a run with no cap, which holds nothing: its `heldUsd` ($0) is no hold the cap made. Also on a step whose provider
+   *  the host absorbs (RunCapOptions.absorbs), kept out of the cap: its `heldUsd` (its fee) is no bound the cap set. Absent
+   *  under a cap otherwise, a step it held at $0 included. */
+  readonly uncapped?: true;
   readonly outputTokensMax?: number;
   readonly thinkingBudget?: number;
   stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number): number;

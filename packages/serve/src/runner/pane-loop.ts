@@ -33,6 +33,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { absorbedProviders } from "../prices.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -813,7 +814,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            // A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap, as on every other run:
+            // its step is held at its fee but never asked of the rule, and its admission bounds nothing (Admission.uncapped).
+            // Read from the host's environment, the runner's word (host.env), never this process's own.
+            const absorbed = absorbedProviders(host.env);
+            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, absorbs: (provider) => absorbed.has(provider) });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
@@ -909,13 +914,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
+                  // Who charges for it (the rule's word: its model's provider), written on its request as every loop's is, so a
+                  // provider the server absorbs is told apart from the run's spend at every later admission.
+                  const chargedBy = answer && "chargedBy" in answer && typeof answer.chargedBy === "string" ? answer.chargedBy : undefined;
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}), ...(chargedBy !== undefined ? { charged_by: chargedBy } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);

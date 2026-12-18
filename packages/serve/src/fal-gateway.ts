@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, heldJobCost, logUnpricedOverHold, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -921,6 +921,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return unpriced ? stated || null : stated ?? settleUsd;
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes; gate?: FalGateRefusal };
+  // What the cap actually held for a job with no price of its own (no quote, or held at an estimate of its settings,
+  // never at an estimated length): its receipt carries it, and its report is booked within it (heldJobCost). None on a
+  // run with no cap, which holds nothing: its report is booked at fal's word, as before.
+  let held: number | undefined;
   try {
     const stepped = await paidStep(
       trackOverage(ledger.paid),
@@ -935,7 +939,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           // An estimated job on fal's own queue, charged its estimate: its receipt lowers it once, to the cost fal reports or
           // its billed units priced within its limits (ReceiptLimits), never above it (ceilingUsd).
           if (estimatedLength && deps.route === "direct" && charge !== null && charge > 0) return { key: falChargeKey(model, id, step), ceilingUsd: charge, ...receiptRates(estimatedLength, unitUsd) };
-          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(estimatedLength, unitUsd) };
+          if (charge === null) return { key: falChargeKey(model, id, step), ...receiptRates(estimatedLength, unitUsd), ...(held === undefined ? {} : { limitUsd: held }) };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
           // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
@@ -947,7 +951,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       },
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
-      async () => {
+      async (_heldUsd: number, admittedUsd?: number) => {
+        held = unpriced && !estimatedLength ? admittedUsd : undefined;
         if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", 1);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
         const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
@@ -1205,8 +1210,12 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // else the length its output states at the rate it was held at (its LengthBook); else its billed units priced within
   // them, lower its charge; nothing else does. Read before any fractional-units
   // judgment, which a priced receipt's evidence alone takes.
+  // A receipt naming only the hold its job actually had is a job's with no price of its own: its billed units at its rate
+  // up to and including that hold, above it none (heldJobCost). One naming neither (written before receipts kept that
+  // hold) is booked at fal's word.
   const report = (unitUsd?: number, _receipt?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => {
-    if (limits) return estimatedEntryCost({ status: "completed", result, billable_units }, unitUsd, limits, (why) => logEstimateKept(deps.runId, deps.route ?? "gateway", why));
+    if (limits?.unitLimit !== undefined) return estimatedEntryCost({ status: "completed", result, billable_units }, unitUsd, limits, (why) => logEstimateKept(deps.runId, deps.route ?? "gateway", why));
+    if (ceilingUsd === undefined && limits?.limitUsd !== undefined) return heldJobCost(result, billable_units, unitUsd, limits.limitUsd, () => logUnpricedOverHold(deps.runId, deps.route ?? "gateway")) ?? undefined;
     if (ceilingUsd === undefined) return reportedFalCost(result, billable_units, unitUsd);
     const judged = fractionalFalCost(model, fraction, ceilingUsd, evidence);
     if (judged && "kept" in judged) logFalFractionKept(deps.runId, deps.route ?? "gateway", judged.kept);
