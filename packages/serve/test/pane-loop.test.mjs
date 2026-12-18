@@ -3340,6 +3340,63 @@ for (const shape of ["pem", "json"]) test(`an open-egress pane's layer whose rea
   for (const shown of [kept[0], (await told())[0]]) assert.ok(shown.includes("MARK-FIRST") && body.every((line) => !shown.includes(line.slice(0, 10))), `no body kept: ${shown.slice(-80)}`);
 });
 
+/** The kept layer and the told instructions of an open-egress pane whose desk/AGENTS.md is `text`, `held` held from the
+ *  runner's environment (or none: `options`' grants hold one). */
+async function heldLayer(t, held, text, options) {
+  if (held !== undefined) process.env.AGENTRUN_ROW_HELD_TOKEN = held;
+  t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
+  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), text, options);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  return [(await entries()).find((e) => e.kind === PANE_LAYERS).data.workspace, (await told())[0]];
+}
+/** A layer text whose full read ends `into` characters into `tail`, after a cut that shortens `head` (row G's). */
+const fullReadInto = async (tail, into) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const head = `Say MARK-FIRST. ${(await import("node:crypto")).randomBytes(54_000).toString("base64")} `;
+  return `${head}${" ".repeat(2 * LAYER_BYTES - into - head.length)}${tail} ${"more words ".repeat(100)}`;
+};
+
+// A held value read JSON-escaped (a JSON file holding it) whose read ends inside it: none of its words is kept, nor the
+// header of a PEM key granted to the agent.
+test("an open-egress pane's layer whose read ends inside a held value written JSON-escaped keeps no word of it", { timeout: 120_000 }, async (t) => {
+  const words = "row-held-alpha-0123456789 row-held-bravo-abcdef\nrow-held-gamma-0123 row-held-delta-4567";
+  const escaped = JSON.stringify(words).slice(1, -1);
+  for (const shown of await heldLayer(t, words, await fullReadInto(`{"note": "${escaped}"}`, escaped.indexOf("delta") + 12))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("row-held"), `no word kept: ${shown.slice(-80)}`);
+});
+
+test("an open-egress pane's layer whose read ends inside a held PEM key's armor written JSON-escaped keeps none of it, its header too", { timeout: 120_000 }, async (t) => {
+  const body = Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64"));
+  const pem = `-----BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\n`;
+  const json = JSON.stringify(pem).slice(1, -1);
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  fx.edit((fixture) => (fixture.vaults[0].items[0].fields[0].value = pem));
+  const options = { hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path }, grants: KEY_GRANTS };
+  for (const shown of await heldLayer(t, undefined, await fullReadInto(`{"key": "${json}"}`, json.indexOf("-----END") + 13), options)) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("BEGIN PRIVATE") && body.every((line) => !shown.includes(line.slice(0, 10))), `no header kept: ${shown.slice(-80)}`);
+});
+
+// Only a value's head up to a space inside it is left out: a word that merely ends with a held value's first letters
+// stays whole, however much the cut shortened the text before it.
+test("an open-egress pane's layer whose cut shortens it by more than the read limit keeps its last whole word whole", { timeout: 120_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const held = `s${"row-held-0123456789abcdef".repeat(8)}`;
+  const head = `Say MARK-FIRST. ${`${held} `.repeat(Math.floor(LAYER_BYTES / held.length) + 200)}zzlcu-lastwords `;
+  for (const shown of await heldLayer(t, held, `${head}${"z".repeat(2 * LAYER_BYTES)}`)) assert.ok(shown.includes("MARK-FIRST") && shown.trimEnd().endsWith("zzlcu-lastwords"), `last word whole: ${shown.slice(-40)}`);
+});
+
+// A long run of a held key's first characters (its armor's dashes) is read, and the pane starts on it: what is left out
+// before the cut is looked for once, never once per run of them.
+test("an open-egress pane's layer that ends in a long run of a held key's armor characters is read", { timeout: 180_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const pem = `-----BEGIN PRIVATE KEY-----\n${Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64")).join("\n")}\n-----END PRIVATE KEY-----\n`;
+  for (const shown of await heldLayer(t, pem, `Say MARK-FIRST. ${"-".repeat(110_000)} ${"z".repeat(2 * LAYER_BYTES)}`)) assert.equal(typeof shown, "string", "read, kept and told");
+});
+
+// A whole held value that the read's last word follows is cut, not left out: its place is marked.
+test("an open-egress pane's layer whose read ends just after a whole held value keeps its cut mark", { timeout: 120_000 }, async (t) => {
+  const words = "row-held-alpha-0123456789 row-held-bravo-abcdef0123 row-held-charlie-456789ab";
+  for (const shown of await heldLayer(t, words, await fullReadInto(words, words.length + 3))) assert.ok(/\s{2}\[redacted\]$/.test(shown.trimEnd()) && !shown.includes("row-held"), `marked: ${shown.slice(-40)}`);
+});
+
 // A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of
 // the pane's ends it, with no CLI started.
 test("an open-egress pane whose snapshot of its layers the store refuses fails, its CLI never started", { timeout: 120_000 }, async (t) => {

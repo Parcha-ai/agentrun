@@ -93,12 +93,13 @@ export const LAYER_BYTES = 64 * 1024;
 /** A cut that can list the values it cuts (runner/redact.ts Redact `offered`). */
 type LayerCut = ((text: string) => string) & { readonly offered?: () => readonly string[] };
 
-/** `text` without a tail that is the head of one of `values`. The cut finds a value of one line only whole, so a read
- *  that ends inside one (after a space in it) leaves out the words before that space too. */
+/** `text` without a tail that is the head of one of `values`, as written or JSON-escaped, up to a space inside it. The
+ *  cut finds a value of one line only whole, so a read that ends inside one leaves out the words before that space too.
+ *  A whole value is left for the cut. */
 function withoutHeldHead(text: string, values: readonly string[]): string {
-  for (const value of values) {
-    for (let n = Math.min(value.length, text.length); n > 0; n--) {
-      if (value.charCodeAt(n - 1) === text.charCodeAt(text.length - 1) && text.endsWith(value.slice(0, n))) return withoutHeldHead(text.slice(0, -n), values);
+  for (const value of values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)])) {
+    for (let n = Math.min(value.length - 1, text.length); n > 0; n--) {
+      if (/\s/.test(value[n]!) && value.charCodeAt(n - 1) === text.charCodeAt(text.length - 1) && text.endsWith(value.slice(0, n))) return text.slice(0, -n);
     }
   }
   return text;
