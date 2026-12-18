@@ -866,6 +866,65 @@ test("an opted-in pane requires both its connection mask and all named masks", a
   assert.deepEqual(await secrets.prime(), { held: [], unread: ["GH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"], missingGrants: true });
 });
 
+for (const agent of ["triage", "other"]) test(`an opted-in pane masks the rotated connection used to prime a named grant for ${agent}`, async (t) => {
+  const settings = Promise.withResolvers();
+  const { secrets, fx, carried, audit } = await paneKeys(t, [], [], {
+    tokenInBox: new AbortController().signal, seesOtherAgents: true,
+    lease: () => lease, settings: { get: () => settings.promise },
+  });
+  const next = onePasswordFixture(await scratch(t));
+  const { store, sealKey } = savedConnection(fx);
+  let maskedAtRead = false;
+  const lease = new VaultLease({ store, sealKey, env: {}, maker: (token) => {
+    maskedAtRead = token === next.token && carried.includes(token);
+    return fakeMaker(next.path)(token);
+  } });
+  const priming = secrets.prime();
+  await new Promise(setImmediate);
+  assert.ok(carried.includes(fx.token));
+  const replacement = sealColumn(sealKey, sealedAt.sealedKey("OP_SERVICE_ACCOUNT_TOKEN"), next.token);
+  store.sealedKeys.get = async () => replacement;
+  settings.resolve({ grants: [{ ...GRANTS[0], agent }] });
+  assert.deepEqual((await priming).unread, []);
+  const values = [fx.token, next.token, next.values.github];
+  const line = lineMask(secrets.shown)(JSON.stringify({ text: values.join(" ") }));
+  assert.ok(JSON.parse(line).text === values.map((value) => "*".repeat(value.length)).join(" "), "the first line masks both connections and the named value");
+  assert.ok(values.every((value) => carried.includes(value)), "the run masks the same values before the first command");
+  assert.ok(maskedAtRead, "the account is masked even if it rotates again while the read is in flight");
+  assert.deepEqual(audit, []);
+});
+
+test("an opted-in pane masks the replacement account picked after a queued named read", { timeout: 5_000 }, async (t) => {
+  const { secrets, fx, carried, audit } = await paneKeys(t, [GRANTS[0]], [], {
+    tokenInBox: new AbortController().signal, lease: () => lease,
+  });
+  const next = onePasswordFixture(await scratch(t));
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  let maskedAtRead = false;
+  const lease = new VaultLease({ env, maker: async (token) => {
+    if (token === fx.token) {
+      reading.resolve();
+      await resume.promise;
+      return fakeMaker(fx.path)(token);
+    }
+    maskedAtRead = [fx.token, next.token].every((value) => carried.includes(value) && secrets.shown().includes(value));
+    return fakeMaker(next.path)(token);
+  } });
+  const prior = lease.grant([GRANTS[0].reference]);
+  await reading.promise;
+  const priming = secrets.prime();
+  await new Promise(setImmediate);
+  assert.ok(carried.includes(fx.token));
+  env.OP_SERVICE_ACCOUNT_TOKEN = next.token;
+  await lease.paneToken();
+  resume.resolve();
+  await prior;
+  assert.deepEqual((await priming).unread, []);
+  assert.ok(maskedAtRead && carried.includes(next.values.github));
+  assert.deepEqual(audit, []);
+});
+
 test("an opted-in pane masks a saved key on its first line while the connection lookup is stalled", async (t) => {
   const pending = Promise.withResolvers();
   const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
@@ -878,7 +937,7 @@ test("an opted-in pane masks a saved key on its first line while the connection 
   assert.equal(lookup.mock.callCount(), 1);
   const line = lineMask(secrets.shown)(JSON.stringify({ text: fx.values.github }));
   assert.equal(JSON.parse(line).text, "*".repeat(fx.values.github.length));
-  assert.ok(carried.includes(fx.values.github) && !carried.includes(fx.token));
+  assert.ok(carried.includes(fx.values.github) && carried.includes(fx.token), "the named lookup already used this connection");
   pending.resolve({ value: fx.token });
   assert.deepEqual((await priming).unread, []);
   assert.ok(carried.includes(fx.token));
