@@ -13,7 +13,7 @@ import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
-import { paidPartsOverStore, runCostOverStore } from "../dist/store-view.js";
+import { billableOfRead, paidPartsOverStore, runCostOverStore } from "../dist/store-view.js";
 import { heldJev } from "../dist/runner/held-jev.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { FAUX_ENV } from "../dist/model.js";
@@ -962,29 +962,30 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
   });
 }
 
-for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy", "pending first", "mixed"]) {
+for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy", "pending first", "mixed", "absorbed", "absorbed mixed", "absorbed settled mixed"]) {
   test(`a priced host ranking reconciles only its pending booking (${match})`, async t => {
     const { judgeRequest } = await import("@parcha/agentrun-web/server");
-    const cost = match === "zero" ? 0 : 0.000005;
-    const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, tools: ["web_search"], gateway: { cost } });
+    const absorbed = match.startsWith("absorbed");
+    const cost = absorbed ? 0.0002 : match === "zero" ? 0 : 0.000005;
+    const f = await fixture(t, { absorbed, live: true, turnRoom: 1_000_000_000, tools: ["web_search"], gateway: { cost } });
     const claim = await f.firstClaim();
     const turn = decisionTurn(f, claim);
     const rank = await turn.held.child.ranking();
     const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
     t.after(close);
     const tag = match === "other tag" ? (await turn.held.child.ranking()).tag : rank.tag;
-    if (match !== "other epoch") await paid.admit({ ...toolStep("rank", 0.000005), chargedBy: "typesafe", tag });
+    if (match !== "other epoch") await paid.admit({ ...toolStep("rank", absorbed ? cost : 0.000005), chargedBy: "typesafe", tag });
     const request = judgeRequest("https://example.test", "find it", ["one"]);
     await rank.decide(request, { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
     await turn.ledger.flush(5000);
     assert.equal(f.gw.requests.length, 1);
     // A copied tag cannot use the same host settlement twice.
-    if (match === "settled copy") await paid.settle("rank", cost);
+    if (match === "settled copy" || match === "absorbed settled mixed") await paid.settle("rank", cost);
     if (match === "copy" || match === "settled copy" || match === "pending first") {
       await paid.admit({ ...toolStep("copy", cost), chargedBy: "typesafe", tag });
       if (match === "pending first") await paid.settle("copy", cost);
     }
-    const ordinary = match === "mixed" ? 0.25 : 0;
+    const ordinary = match.endsWith("mixed") ? absorbed ? 0.0003 : 0.25 : 0;
     if (ordinary) {
       await paid.admit(toolStep("other", ordinary));
       await paid.settle("other", ordinary);
@@ -999,21 +1000,31 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
     }
     await f.store.runs.update(end, { state: "ended" });
     const usage = await runUsageOverStore(f.store, "run");
-    const pending = match !== "same" && match !== "zero" && !ordinary;
-    const known = ordinary + cost;
+    const pending = match !== "same" && match !== "zero" && !ordinary && !absorbed;
+    const known = Math.round((ordinary + cost) * 1e6) / 1e6;
     assert.deepEqual(usage.total, pending ? { usd: null, so_far_usd: cost, unpriced: 1 } : { usd: known });
     assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending || ordinary ? 2 : 1);
     const sample = await usageJournalSample(f.store, "run");
     assert.equal(sample.complete, !pending);
     assert.equal(sample.lines.reduce((sum, line) => sum + Number(line.quantity), 0), pending || ordinary ? 2 : 1);
-    assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : ordinary ? [250000, 5] : [cost * 1e6]);
-    assert.equal((await paidPartsOverStore(f.store, "run")).tools_usd, pending ? null : known);
-    assert.equal((await runCostOverStore(f.store, "run", null)).tools_usd, pending ? null : known);
+    assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : ordinary ? [ordinary * 1e6, cost * 1e6].sort() : [cost * 1e6]);
+    const parts = await paidPartsOverStore(f.store, "run");
+    const read = await runCostOverStore(f.store, "run", null, undefined, absorbed);
+    if (absorbed) {
+      assert.deepEqual(usage.lines.filter(l => l.charged_by === "typesafe").map(l => [l.billable, l.usd]), [[false, cost]]);
+      assert.equal(usage.infra_usd, cost);
+      const expected = { usd: known, billable_usd: ordinary };
+      assert.deepEqual([parts.absorbed_usd, read.absorbed_usd, billableOfRead(known, known, read.absorbed_usd)], [cost, cost, expected]);
+      if (match !== "absorbed settled mixed") assert.deepEqual(read.known_lines, expected);
+    }
+    const tools = pending ? null : absorbed ? ordinary : known;
+    assert.equal(parts.tools_usd, tools);
+    assert.equal(read.tools_usd, tools);
     assert.equal((await f.operator()).spent, cost * 1e6);
   });
 }
 
-for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry"]) {
+for (const arm of ["lost", "protected", "interrupted correction", "stale", "completed", "zero", "unknown", "ordinary", "other epoch", "other decision", "other ticket", "contradictory", "unrelated receipt", "different completed entry", "high hold", "low hold", "no crash", "different price"]) {
   test(`local Jev recovery across runner claims — ${arm}`, async t => {
     const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
     const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
@@ -1022,22 +1033,30 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
     const mixed = arm === "contradictory";
     const sibling = arm === "unrelated receipt" || arm === "different completed entry";
-    const protectedTurn = sibling || mixed || arm === "protected" || arm === "interrupted correction";
-    const f = await fixture(t, { turnRoom: sibling ? 20000 : protectedTurn ? 10000 : undefined,
-      gateway: arm === "unknown" ? { omitUsage: true } : { cost: arm === "zero" ? 0 : 0.03 } });
+    const journaled = ["high hold", "low hold", "no crash", "different price"].includes(arm);
+    const held = arm === "low hold" ? 25 : 10000;
+    const protectedTurn = journaled || sibling || mixed || arm === "protected" || arm === "interrupted correction";
+    const f = await fixture(t, { turnRoom: journaled ? 15000 : sibling ? 20000 : protectedTurn ? 10000 : undefined,
+      gateway: arm === "unknown" ? { omitUsage: true } : { cost: journaled ? 0.003 : arm === "zero" ? 0 : 0.03 } });
     const first = await f.firstClaim();
     const launch = readLaunchBody((await f.store.runs.launch("run")).body);
     const open = async claim => {
       const session = await openToolSession(f.store, "run", claim.epoch, claim.runner);
+      const limits = turnAdmission(launch, f.store, claim);
+      if (journaled && arm !== "no crash" && claim === first) {
+        // Lose the reservation write after the ordinary journal answer lands.
+        const budget = await limits.turnBudget();
+        limits.turnBudget = async () => ({ ...budget, reserve: async ask => ({ ...await budget.reserve(ask), settle: async () => {} }) });
+      }
       const cap = runCap({ sessions: session.sessions, modelOf: () => undefined, capUsd: () => protectedTurn ? 1000 : 0.04,
-        hostDecisionCharger: "typesafe", ...turnAdmission(launch, f.store, claim) });
+        hostDecisionCharger: "typesafe", ...limits });
       const writer = await session.sessions.open(DECISION_SESSION);
       return { ...session, writer, decisions: () => cap.decisions(writer, { flush: () => f.store.flush() }) };
     };
     const original = await open(first);
     const decisions = await original.decisions();
     const model = { id: "jev", api: "openrouter", chargedBy: "typesafe", price: { input: 1, output: 0 }, outputCeiling: null };
-    const admission = id => decisions.admit({ kind: "decision", id, model, inputTokens: 10000 });
+    const admission = id => decisions.admit({ kind: "decision", id, model, inputTokens: held });
     if (arm === "ordinary") await admission("ask");
     else {
       const { child: { provider } } = heldJev(hostedJev(f.env), f.store, first, f.env, "journal", () => {}, async () => true);
@@ -1053,11 +1072,13 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         await original.writer.sync();
       }
     }
+    const price = arm === "different price" ? 0.005 : 0.003;
+    if (journaled) await decisions.settle("ask", { end: "charged", usd: price });
     if (arm === "completed") await decisions.settle("ask", { end: "charged", usd: 0.02 });
     if (arm === "other decision") await admission("same-hold");
     const records = await original.writer.read();
     const request = records.find(r => r.kind === "runner.request").data;
-    assert.equal(request.heldUsd, 0.01);
+    assert.equal(request.heldUsd, held / 1e6);
     assert.equal(!!request.ledgerId, protectedTurn);
     await original.close();
     const receipt = await f.operator();
@@ -1079,6 +1100,14 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
     const resume = (claim, body) => createDispatchLoop({ recoveryStore: f.store, launchOf: () => f.store.runs.launch("run"),
       resolve: () => () => ({ start: async () => { await body(); return { state: "interrupted" }; } }),
     })({ signal: t.signal, redact: heldRedactor(x => x) }).start(claim);
+    if (journaled && arm !== "no crash") {
+      await f.store.flush();
+      assert.equal((await f.ledger()).open[request.ledgerId].usd, held, "release and flush leave the hold");
+      const reopened = await open(next);
+      try { assert.equal((await reopened.decisions()).spentUsd(), price); }
+      finally { await reopened.close(); }
+      assert.equal((await f.ledger()).open[request.ledgerId].usd, held, "reopening the journal leaves the hold");
+    }
     if (arm === "stale") {
       await f.store.release(next);
       const stale = next;
@@ -1105,7 +1134,25 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         const before = await current.writer.read();
         if (pass) assert.deepEqual(before, once);
         if (!recovered && !pass) assert.deepEqual(before, records);
-        if (sibling) {
+        if (journaled) {
+          assert.deepEqual(before, records);
+          assert.deepEqual(before.filter(r => r.kind === "runner.turn").map(r => [r.data.usd, r.data.recoveredEntry]), [[price, undefined]]);
+          const id = request.ledgerId;
+          if (arm === "different price") assert.equal((await f.ledger()).open[id].usd, held);
+          else {
+            const budget = await turnAdmission(launch, f.store, next).turnBudget();
+            const take = holdUsd => budget.reserve({ meter: "tools", holdUsd });
+            const extra = await take(0.012001);
+            const ledger = await f.ledger();
+            assert.equal(ledger.charges[id].micros, 3000);
+            assert.equal(ledger.settled, 3000);
+            assert.equal(ledger.open[id], undefined);
+            assert.equal(extra.code, "spend_cap_reached");
+            const step = await take(arm === "high hold" ? 0.008 : 0.012);
+            assert.ok(step.id);
+            await step.settle(0);
+          }
+        } else if (sibling) {
           const [one, two] = receipt.local;
           const ledger = await f.ledger();
           assert.equal(ledger.charges[one.ledgerId].micros, 30000);
@@ -1144,6 +1191,10 @@ for (const arm of ["lost", "protected", "interrupted correction", "stale", "comp
         }
         once = await current.writer.read();
       } finally { await current.close(); }
+      if (journaled && !pass) {
+        await f.store.release(next);
+        next = await f.store.claim("run", "third", { leaseMs: 180000 });
+      }
     });
     assert.equal(f.gw.requests.length, arm === "ordinary" ? 0 : sibling ? 2 : 1);
     assert.equal((await f.operator())?.decisions, undefined);
