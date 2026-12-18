@@ -19695,7 +19695,7 @@
                               "length",
                               "count"
                             ],
-                            "description": "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A video model whose length no input is known to set is not listed."
+                            "description": "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A direct listing also offers a video model by length when fal's OpenAPI names its duration for per-second pricing. Each listing reads up to 6 uncached schemas. Models awaiting a rule can appear on a later listing."
                           },
                           "category": {
                             "type": "string",
@@ -19745,7 +19745,7 @@
                     },
                     "note": {
                       "type": "string",
-                      "description": "Why no model, or only the operator's, is offered: operator prices that do not read or a catalog fal did not answer on the gateway, or no route to fal."
+                      "description": "On a direct listing, some video models could not be checked. Repeat the same query and cursor to check that page again. Otherwise, a problem with the catalog, operator prices or route."
                     }
                   }
                 }
