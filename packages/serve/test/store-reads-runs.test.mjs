@@ -164,9 +164,9 @@ test("an unpriced tool keeps the stopped turn's model bookings in usage even whe
   assert.equal(total, 0.375);
 });
 
-test("a working run still reads answer spend and a failed run keeps its end cost", async t => {
+test("a working run reads booked spend and a failed run keeps its end cost", async t => {
   const live = await stoppedBooking(t, { state: "running" });
-  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.cost.usd, live.total], [0, 0, 0, 0]);
+  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.cost.usd, live.total], [0.375, 0.375, 0.375, 0.375]);
   const failed = await stoppedBooking(t, { state: "failed", stored: 0.5 });
   assert.deepEqual([failed.listed.costUsd, failed.read.costUsd, failed.total], [0.5, 0.5, 0.5]);
 });

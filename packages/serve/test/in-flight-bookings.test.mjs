@@ -31,11 +31,11 @@ async function working(t) {
     async request(turn) {
       await append([entry(2, "runner.request", { turn, model: "example", heldUsd: 0.5 })]);
     },
-    async book(turn, usd) {
+    async book(turn, usd, bookedUsd = usd) {
       const providerIds = { "request-id": String(turn) };
       await append([
         entry(2, "runner.response", { turn, providerIds }),
-        entry(2, "runner.turn", { turn, usd, bookedUsd: usd, providerIds, rule: "answered" }),
+        entry(2, "runner.turn", { turn, usd, bookedUsd, providerIds, rule: "answered" }),
       ]);
     },
     async answer(turn, total) {
@@ -79,6 +79,17 @@ test("a booking of unknown price keeps the known subtotal while the turn runs", 
   await run.request(2);
   await run.book(2, null);
   await run.check(null, 0.25);
+  // The total is still unknown. The next usage read must pick up the new subtotal.
+  await run.request(3);
+  await run.book(3, 0.125);
+  await run.check(null, 0.375);
+});
+
+test("a hold booked for the cap is not a price for an answer without one", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, null, 0.5);
+  await run.check(null, 0);
 });
 
 test("a hold alone adds no spend and a real zero price stays zero", async t => {
