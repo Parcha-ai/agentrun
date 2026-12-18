@@ -1046,8 +1046,11 @@ for (const split of [true, false]) test(`a matching bound assigns a host-only de
   assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
 });
 
-for (const { name, workerMs, tags = [], learner = "measured", legacy, unknownMemory, free, short, expect } of [
+for (const { name, workerMs, duration = 1_000, tags = [], learner = "measured", legacy, unknownMemory, free, short, expect } of [
   { name: "learning only", expect: 0.25 },
+  { name: "zero duration", workerMs: 0, duration: 0, expect: 0.25 },
+  { name: "zero duration with unknown memory", workerMs: 0, duration: 0, unknownMemory: true },
+  { name: "zero duration with recorded time", workerMs: 1, duration: 0 },
   { name: "covered pair", workerMs: 1_000, tags: ["vcpu", "memory"], expect: 0.375 },
   { name: "unbooked", workerMs: 0 },
   { name: "partial", workerMs: 999, tags: ["vcpu", "memory"] },
@@ -1074,7 +1077,7 @@ for (const { name, workerMs, tags = [], learner = "measured", legacy, unknownMem
     const measure = async (providerId, ms, memoryMb, provider = "e2b") => {
       await store.computerIntervals.opened({ runId: claim.runId, provider, providerId, kind: "sandbox",
         gpuType: null, gpuCount: null, cpus: 2, memoryMb, diskGb: null, startedAt: T0 });
-      await store.computerIntervals.ended(provider, providerId, T0 + 1_000);
+      await store.computerIntervals.ended(provider, providerId, T0 + (providerId === "worker" ? duration : 1_000));
       if (ms) await store.computerIntervals.booked(provider, providerId, ms);
     };
     if (workerMs !== undefined) await measure("worker", workerMs, unknownMemory ? null : 1024, free ? "docker" : "e2b");

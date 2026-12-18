@@ -773,6 +773,8 @@ export function computeCovered(entries: readonly EntryLike[], rows: readonly Com
     if (end === null || row.bookedMs < end - row.startedAt) return false;
     return resourcesOf(row).every(resource => {
       if (resource.perSecond === null) return false;
+      // The meter writes no booking for a computer closed in the millisecond it opened.
+      if (end === row.startedAt && row.bookedMs === 0) return true;
       const spans = windows.get(`compute:${row.provider}:${row.providerId}\u0000${computeTag(resource)}`);
       if (!spans) return false;
       let through = row.startedAt;
