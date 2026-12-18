@@ -4,6 +4,7 @@ import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
 import { abortOnClose } from "../http-reply.js";
+import { openRunStatus } from "../runs-over-store.js";
 import { type Runs, StoreLaunchMissing } from "../store/store.js";
 import { ID, isObject } from "../validate.js";
 import { WORKSPACE, WORKSPACE_HEADER } from "../workspace-scope.js";
@@ -17,6 +18,8 @@ interface AttachUpgradeDeps {
   readonly stopping: Pick<AbortController, "signal">;
   readonly closing: boolean;
   bearer(header: string | undefined, req: IncomingMessage): boolean;
+  /** Whether the request's bearer is a server token (AGENTRUN_TOKENS), not a console key or session. */
+  serverToken(req: IncomingMessage): boolean;
   authFailed(route: string, reason: string): void;
   workspaceRequired(req: IncomingMessage): boolean;
   canNameWorkspace(req: IncomingMessage): boolean;
@@ -58,6 +61,12 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
           if (!(await paneInWorkspace(deps.runs, workspace, runId, cli))) return deny("403 Forbidden");
           if (signal.aborted) return void socket.destroy();
         }
+        // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (openRunStatus).
+        if (!deps.serverToken(req)) {
+          const refused = await openRunStatus(deps.runs, runId);
+          if (refused) return deny(refused);
+          if (signal.aborted) return void socket.destroy();
+        }
         const handover = await pane(runId, cli, signal);
         if (!handover) return deny("404 Not Found");
         if (socket.destroyed || deps.closing) return void socket.destroy();
@@ -67,11 +76,11 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
       return;
     },
 
-    machineUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string) {
+    machineUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, mode?: "embedded") {
       return attach.upgrade(req, socket, head, (status, words, headers) => {
         if (status.startsWith("401")) authFailed(raw, "attach_token");
         denyAttach(socket, status, words, headers);
-      });
+      }, mode);
     },
   };
 }

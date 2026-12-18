@@ -119,6 +119,7 @@ type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToo
 // Only a live original can still consume an allow. This hint prevents a
 // concurrent duplicate from retiring it. The database alone grants dispatch.
 const owners = new Set<string>();
+export const ownsDispatch = (id: string) => owners.has(id);
 
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;
@@ -229,13 +230,14 @@ export function permanentDeliveryFailure(error: unknown) {
 // Strict preflight can select just the calls whose proof is required. An
 // unacknowledged sequence blocks its successors, never a sibling's receipt.
 async function attemptOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
-  callIds?: readonly string[] | "mcp", rejected?: ReadonlySet<string>) {
+  callIds?: readonly string[] | "mcp" | "web", rejected?: ReadonlySet<string>) {
   const failures = new Map<string, unknown>();
   for (const event of await journal.pending(key)) {
     if (failures.has(event.call_id) || rejected?.has(event.call_id)) continue;
-    if (callIds === "mcp" ? !event.call_id.startsWith("mcp-") : callIds && !callIds.includes(event.call_id)) continue;
+    if (typeof callIds === "string" ? !event.call_id.startsWith(callIds + "-") : callIds && !callIds.includes(event.call_id)) continue;
     try {
-      const ack = await host.toolOutcome(event, signal);
+      const { web_settled_micros: _local, ...receipt } = event;
+      const ack = await host.toolOutcome(receipt, signal);
       if (ack?.call_id !== event.call_id || ack.sequence !== event.sequence) {
         throw Object.assign(new Error("tool outcome acknowledgment mismatch"), { retryable: false });
       }
@@ -269,7 +271,7 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: Pick<To
 // Final delivery must preserve the sender's reply or original failure.
 // The host deduplicates by the original call and sequence on redelivery.
 export async function flushToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
-  log: (line: string) => void = console.warn, callIds?: readonly string[] | "mcp", rejected?: ReadonlySet<string>) {
+  log: (line: string) => void = console.warn, callIds?: readonly string[] | "mcp" | "web", rejected?: ReadonlySet<string>) {
   let failures: Map<string, unknown> | undefined;
   try {
     failures = await attemptOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds, rejected);

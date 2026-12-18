@@ -54,7 +54,9 @@
 // left. Not said, said wrong or a throw is not swept.
 import type { Context } from "@earendil-works/chord/context";
 import type { HostTool } from "@parcha/agentrun-kernel";
-import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, withoutOps } from "@parcha/agentrun-kernel/kernel";
+import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, WASM_RUN_TOOL, withoutOps } from "@parcha/agentrun-kernel/kernel";
+import { enableFalVoices } from "./fal-voices.js";
+import { deviceOffer } from "./kind-skills.js";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, MountCheck, Processes, ReadBackOptions } from "./attach.js";
@@ -82,6 +84,7 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
  * - desktop: the computer's tools; the folder is attached only when its provider mounts it (`check` given) and its
  *   hello offers files and exec, whatever its agent's exec;
  * - phone: the computer's tools; never attached;
+ * - embedded: the Wasm tool only, no folder mount or script computer;
  * - browser: what the run's browser tool drives it by (its CDP URL through its provider); no tools of the registry's,
  *   never attached.
  * `hello`: what a desktop or a phone said it is when the claim connected it; its groups say which of the computer's
@@ -92,6 +95,7 @@ export type RunComputer =
   | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check?: MountCheck; readonly lazy?: LazySandbox }
   | ({ readonly kind: "desktop"; readonly computer: AttachableComputer; readonly hello: HelloResult; readonly check?: MountCheck } & AgentComputer)
   | ({ readonly kind: "phone"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult } & AgentComputer)
+  | { readonly kind: "embedded"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult }
   | { readonly kind: "browser"; readonly browser: ClaimBrowser };
 
 /** A sandbox the claim made nothing of yet (computer-for-claim.ts lazyLaunch): made at the run's first call of it that
@@ -153,6 +157,8 @@ export async function attachedIn(workspace: Workspace, claimed: RunComputer | un
     cut.release();
   }
 }
+
+const COMPUTER_BINDINGS: ReadonlySet<string> = new Set([...COMPUTER_TOOLS, WASM_RUN_TOOL]);
 
 /** Whether a computer's tool is bound for a script's nested calls alone (deferred: never listed to the model) under
  *  `surface`: computer_op always (a script's `computer` reaches the computer's other ops through it); under "code",
@@ -321,9 +327,34 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
  *  (meta-tools.ts ownDiskLine): computer.files.write answers the script nothing. */
 export type ScriptComputer = { readonly card: Card; readonly exec?: false; readonly opsRefused?: readonly string[]; readonly apart?: true };
 
-/** A desktop's or a phone's port, over its surface, the kind whose tools the run gets, its groups, and its computer as a
- *  script gets it bound; none for any other computer. Its shell gets the run's bash policy (`shell`). */
-async function portsOf(computer: RunComputer | undefined, mounted: boolean, replaced: boolean, shell: ShellPolicy): Promise<{ readonly ports: Pick<Hands, "computer">; readonly kinds: readonly CapabilityKind[]; readonly groups: readonly string[]; readonly script?: ScriptComputer }> {
+/** Bind the tools the computer offers. Embedded devices get the program port. Only a desktop or phone
+ *  supplies a script computer, with its shell subject to the run's bash policy. */
+async function portsOf(computer: RunComputer | undefined, mounted: boolean, replaced: boolean, shell: ShellPolicy, voiceWorkspace?: Workspace): Promise<{ readonly ports: Pick<Hands, "computer">; readonly kinds: readonly CapabilityKind[]; readonly groups: readonly string[]; readonly script?: ScriptComputer }> {
+  if (computer?.kind === "embedded") {
+    const voices = voiceWorkspace && deviceOffer(computer).voice ? enableFalVoices(voiceWorkspace) : undefined;
+    // Only a plain name. Give the device neither file access nor a path,
+    // and read one byte over the WAV limit so a larger input can never become a valid truncated one.
+    const readVoice = async (file: string, signal?: AbortSignal): Promise<Uint8Array> => {
+      if (!voiceWorkspace || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.wav$/.test(file)) throw new Error("Expected a WAV input");
+      signal?.throwIfAborted();
+      // A run can take a direct upload or one under input_files. Refuse an ambiguous name.
+      const paths = [`inputs/${file}`, `inputs/input_files/${file}`];
+      const entries = await Promise.all(paths.map((path) => voiceWorkspace.stat(path)));
+      const generated = voices?.read(file);
+      if (generated) {
+        if (entries.some(Boolean)) throw new Error("Ambiguous voice file");
+        return generated;
+      }
+      const index = entries.findIndex((entry) => entry?.kind === "file");
+      if (index < 0 || entries.filter(Boolean).length !== 1) throw new Error("Expected one WAV input");
+      signal?.throwIfAborted();
+      const bytes = await voiceWorkspace.read(paths[index]!, { offset: 0, length: 66_001 });
+      signal?.throwIfAborted();
+      return bytes;
+    };
+    const surface = createSurface(computer.computer.client, computer.hello, voiceWorkspace ? { readVoice } : {});
+    return { ports: { computer: portOf(surface) }, kinds: [computer.kind], groups: surface.card.groups };
+  }
   if (computer?.kind !== "desktop" && computer?.kind !== "phone") return { ports: {}, kinds: [], groups: [] };
   // A desktop that mounts the run's folder starts its shell's programs there, as bash does, not in the computer's home.
   const surface = createSurface(computer.computer.client, computer.hello, mounted ? { cwd: COMPUTER_ROOT } : {});
@@ -475,15 +506,16 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
+  // Mode 1's filing goes to the run's folder here, never through the computer's mount of it. Filing makes no sandbox:
+  // the run's folder itself until one is made (lazyAttached's `following`).
+  const filed = options.mode === 2 ? (lazy ? agentsShut(lazy.following, options.skills) : tooled) : agentsShut(workspace, options.skills);
   // The computer's own shell (a script's computer.shell and computer.processes) gets the policy's environment and prelude
   // too.
-  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude, ...perCommand });
+  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude, ...perCommand }, folderless ? undefined : filed);
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
     workspace: tooled,
-    // Mode 1's filing goes to the run's folder here, never through the computer's mount of it. Filing makes no sandbox:
-    // the run's folder itself until one is made (lazyAttached's `following`).
-    filed: options.mode === 2 ? (lazy ? agentsShut(lazy.following, options.skills) : tooled) : agentsShut(workspace, options.skills),
+    filed,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
     hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
@@ -494,7 +526,9 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     cwd,
     names,
     executors: { read: executor(read), write: executor(tools.write!), edit: executor(tools.edit!), ...(shell === "none" ? {} : { bash: executor(tools.bash!) }) },
-    ...((computer?.kind === "desktop" || computer?.kind === "phone") && computer.surface ? { surface: computer.surface } : {}),
+    // A paired device has just the Wasm action. The harness lists it directly only when no host Code Mode is available.
+    ...(computer?.kind === "embedded" ? { surface: "code" as const }
+      : (computer?.kind === "desktop" || computer?.kind === "phone") && computer.surface ? { surface: computer.surface } : {}),
     ...(script ? { computer: script } : {}),
     ...((computer?.kind === "desktop" || computer?.kind === "phone") && mounted === undefined ? { apart: computer.kind } : {}),
     ending: cut.release,
@@ -555,7 +589,6 @@ const writesOnComputer = (name: string, args: unknown): boolean => name === COMP
 export function bindTools(run: RunHands, registry: RunRegistry, names: readonly string[], options: { readonly results?: ToolResults; readonly runImages?: import("../run-images.js").RunImages | undefined; readonly writes?: boolean; readonly opsRefused?: readonly string[] } = {}): HostTool[] {
   const defs = new Map(registry.list().map((def) => [def.name, def] as const));
   const works = [...new Set(run.names.flatMap((name) => [name, realOf(name)]))];
-  const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);
   return names.flatMap((name): HostTool[] => {
     const listed = defs.get(name);
     if (!listed) return [];
@@ -565,7 +598,7 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
       description: def.description,
       inputSchema: def.parameters as Record<string, unknown>,
       replay: def.replaySafe ? "safe" : "never",
-      ...(brought.has(name) && scriptsOnly(name, run.surface) ? { deferred: true as const } : {}),
+      ...(COMPUTER_BINDINGS.has(name) && scriptsOnly(name, run.surface) ? { deferred: true as const } : {}),
       async call(args, { callId, signal, model, output }) {
         let given: PiAnswer;
         try {
@@ -608,12 +641,9 @@ export type RunTools = {
   /** Every absolute name of the run's folder its file tools take (runHands' names: cwd, its path here, each alias): its
    *  gate holds a filed folder by each (tool-gate.ts filedRefusal). */
   readonly names: readonly string[];
-  /** The tools the claimed computer brings by its kind, as its groups offer them: a desktop's or a phone's
-   *  (computer_observe, computer_act, computer_screenshot, computer_op, computer_request_handoff), by the kernel
-   *  registry's own list. None with no computer, for a sandbox, or for a browser (its own binding lists its tools). An
-   *  agent names its computer, never these tools (definition.tools refuses them), so a run binds them beside what it was
-   *  granted (withKindTools). computer_op, and under its setting's surface "code" the step tools, are bound for scripts
-   *  alone (scriptsOnly). */
+  /** Tools added at claim time from the computer's groups (withKindTools). A desktop or phone brings its
+   *  surface tools. A programmable device brings computer_wasm_run for Code Mode. A browser has a separate
+   *  binding. A sandbox or a run without a computer adds none. */
   readonly kindTools: readonly string[];
   /** A desktop's or a phone's computer as a codemode script gets it bound: the run's spec hands it to the session's
    *  codemode (adapter-loop.ts AdapterRunSpec.computer). None for any other computer. */
@@ -656,9 +686,11 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
 export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const grep = grepOn(options.mode, options.noExec, options.agentless);
-  const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors });
-  const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);
-  const kindTools = registry.list().map((def) => def.name).filter((name) => brought.has(name));
+  const registry = createRegistry({
+    maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors,
+    ...(computer?.kind === "embedded" && { wasm: deviceOffer(computer) }),
+  });
+  const kindTools = registry.list().map((def) => def.name).filter((name) => COMPUTER_BINDINGS.has(name));
   return {
     workspace: run.workspace,
     filed: run.filed,

@@ -1140,7 +1140,7 @@ for (const cap of [0.05, undefined]) test("later computer time remains outside t
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     title: "Cost", input: { content: "Start." }, place: { mode: "runner" }, max_cost_usd: cap,
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
-    features: { live_usage_v1: true, turn_budget_v1: true },
+    turn_rates: { "*": 1 }, features: { live_usage_v1: true, turn_budget_v1: true },
   } });
   const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
   const start = clock.now;
@@ -1328,7 +1328,10 @@ test("missing disk size on a standalone computer matters only with a configured 
   }
 });
 
-for (const failures of [[3], [4], [3, 5]]) test("an empty run retries failed final time writes " + failures.join(", "), async t => {
+// When only the first opening observation precedes the end, compute must retry on its own.
+for (const [beforeEnd, failures] of [[2, [3]], [2, [4]], [2, [3, 5]], [1, [3]]]) test(
+  beforeEnd === 1 ? "an empty run retries compute alone when the browser observation covers the end"
+    : "an empty run retries failed final time writes " + failures.join(", "), async t => {
   const { until } = await import("./runner-support.mjs");
   const { watchReleasedTime } = await import("../dist/usage-sampler.js");
   const { liveUsageOverStore } = await import("../dist/run-usage.js");
@@ -1340,7 +1343,7 @@ for (const failures of [[3], [4], [3, 5]]) test("an empty run retries failed fin
     const n = ++writes;
     if (failures.includes(n)) throw new Error("time write failed");
     const result = await save(...args);
-    if (n === 2) clock.advance(10); // Both opening observations precede the end.
+    if (n === beforeEnd) clock.advance(10);
     return result;
   };
   const runner = startRunner({ store, createLoop: assert.fail, clock, now: clock.now, ...STEADY_LEASE, name: "finish" });

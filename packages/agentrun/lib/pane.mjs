@@ -6,13 +6,17 @@
 import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
-import { basename } from "node:path";
-import { fundsLine } from "./follow.mjs";
+import { basename, resolve } from "node:path";
+import { fundsLine, printable } from "./follow.mjs";
+import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** An agent's id as the server takes one: a copy of packages/serve/src/validate.ts's ID (a letter or digit, then up to
+ *  127 letters, digits, dots, underscores and dashes). Run ids keep ID. */
+export const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** How long the run's session may take to come up: the run's claim, or its wake from parked. */
 export const READY_MS = 10 * 60_000;
 /** How often the session's handshake is tried while it comes up, and how often the run itself is read meanwhile (its
@@ -65,10 +69,10 @@ export function githubRepo(remote) {
   return `${named[1]}/${named[2]}`;
 }
 
-/** The id an agent made for `repo` takes: the repo's name in the letters an id takes both here (--agent) and on the
- *  server (a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
+/** The id an agent made for `repo` takes: the repo's name in the letters an agent's id takes both here (--agent) and on
+ *  the server (AGENT_ID: a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
 export function agentIdOf(repo, taken) {
-  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
+  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
   for (let n = 1; ; n++) {
     const id = n === 1 ? stem : `${stem}-${n}`;
     if (!taken.has(id)) return id;
@@ -110,7 +114,8 @@ export async function call(cli, target, io, method, path, value, { signal } = {}
       const answer = parsed(bytes);
       // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
       const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
-      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
+      // `json`: the body was JSON, a server's own answer, not a proxy's page (noRoute).
+      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}`, json: answer !== undefined };
       return 1;
     },
   };
@@ -125,7 +130,8 @@ async function agentsOf(cli, target, io) {
   let cursor;
   for (let pages = 0; pages < 1000; pages++) {
     const listed = await call(cli, target, io, "GET", `/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-    if (listed.refused) throw cli.fail(1, `The agents were not listed: ${listed.refused.code}: ${listed.refused.message}`);
+    // The server's words printable; a token refused (401, 403) exits as every command's does (4).
+    if (listed.refused) throw cli.fail(refusalExit(listed.refused.status), `The agents were not listed: ${printable(listed.refused.code)}: ${printable(listed.refused.message)}`);
     all.push(...(Array.isArray(listed.answer?.agents) ? listed.answer.agents : []));
     cursor = listed.answer?.next_cursor;
     if (typeof cursor !== "string" || !cursor) break;
@@ -142,8 +148,15 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
  *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
  *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
- *  again, which may now hold the repo's agent, before the next is tried. */
-export async function repoAgent({ cli, target, io, repo, name, harness, fallback }) {
+ *  again, which may now hold the repo's agent, before the next is tried. `pane`, the pane the start asks for (--pane):
+ *  a name other than main is checked against the server before an agent is made (namedPaneCheck), so a start the server
+ *  refuses leaves no agent bound to the repo. The panes route reads an agent that is there: the CLI's default agent, else
+ *  any listed. A server with none listed is read for the new agent's id, which tells an older server (no such route)
+ *  apart; a current one answers that read with a 404 of its own, which says nothing of its panes, and no other route
+ *  says how many an agent may have: the start is refused, no agent made. So is a start whose read is refused otherwise. */
+export async function repoAgent({ cli, target, io, repo, name, harness, fallback, pane }) {
+  const say = `agentrun ${name}`;
+  let checked = false;
   for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
     const agents = await agentsOf(cli, target, io);
     const [bound, ...others] = boundTo(agents, repo);
@@ -153,6 +166,14 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
+    if (!checked) {
+      const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && AGENT_ID.test(agent.agent_id))?.agent_id;
+      const refused = await namedPaneCheck({ cli, target, io, say, agent: listed ?? id, name: pane });
+      // The server's own 404 for the new id (no such agent yet): nothing read. Any other refusal is said as it is.
+      if (refused && !listed && refused.status === 404 && refused.code === "not_found") throw cli.fail(1, `${say}: --pane ${pane}: named panes need an existing agent: run once without --pane, or pass --agent.`);
+      if (refused) throw paneReadFailed({ cli, say, name: pane, refused });
+      checked = true;
+    }
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
     const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
     const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
@@ -168,15 +189,96 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
 }
 
+/** The agent bound to `repo` here (the first made of those bound to it), or undefined: none is made. */
+export async function boundAgent({ cli, target, io, repo }) {
+  return boundTo(await agentsOf(cli, target, io), repo)[0]?.agent_id;
+}
+
+/** A pane's name as the server takes it (serve's pane-names.ts PANE_NAME): 1 to 32 lowercase letters, digits and dashes,
+ *  starting with a letter or a digit. `main` names a pane started with none while no other was live. */
+export const PANE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const PANE_MAIN = "main";
+
+/** `flag NAME` refused, in words, when NAME is no pane name the server takes; else undefined. */
+export const paneNameRefusal = (flag, name) =>
+  PANE_NAME.test(name) ? undefined : `${flag} ${name}: a pane's name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit.`;
+
+/** A pane command's --pane checked with its other flags, before any request: the refusal's words, or undefined. */
+export const paneFlagRefusal = (say, values) =>
+  values.pane === undefined ? undefined : values.run !== undefined ? `${say} takes --pane NAME (a pane by its name) or --run RUN_ID (one already started), not both.` : paneNameRefusal("--pane", values.pane);
+
+/** What a start's body adds for --pane: the pane's name, which the server joins or makes. */
+export const paneNamed = (values) => (values.pane !== undefined ? { pane_name: values.pane } : {});
+
+/** `word` as a shell reads it back: as it is when it holds nothing a shell acts on, else in single quotes. */
+const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** The server a command named (--base-url, --data), as flags that name it again from any folder: --data as the absolute
+ *  path it resolved to (cli.mjs targetOf resolves it so). Never a token, which no flag carries. As cli.mjs's targetFlags. */
+export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(name === "data" ? resolve(values[name]) : values[name])}`] : [])).join("");
+
+/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags), with the
+ *  --effort it was given (never one it read elsewhere, as Codex's own config): by the pane's name when it was given one
+ *  (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the default), so the command reaches
+ *  the same pane from any folder, and the --max-cost-usd given, so a pane started again by it once this one ended has
+ *  the same cap and effort), else by its run (whose cap is its own). */
+export const againCommand = (say, values, runId, agent = values.agent) => {
+  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
+  if (values.pane === undefined) return `${say} --run ${runId}${effort}${targetFlags(values)}`;
+  const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
+  return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
+};
+
+/** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
+ *  whose body is not JSON (a proxy's page) or is serve's router's "no route". A JSON 404 otherwise is the server's own
+ *  answer about an agent or a pane it does not have. */
+export const noRoute = (refused) =>
+  refused.status === 405 || refused.status === 501 || (refused.status === 404 && (refused.json !== true || /^no route /.test(String(refused.message))));
+
+/** The panes of `agent` (GET /agents/{agent_id}/panes): `{ panes, max }` (`max` null for no maximum), `{ unsupported }`
+ *  when the server has no such route (noRoute), or `{ refused }`. */
+export async function panesOf({ cli, target, io, agent }) {
+  const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}/panes`);
+  if (read.refused) return noRoute(read.refused) ? { unsupported: true } : { refused: read.refused };
+  const panes = Array.isArray(read.answer?.panes) ? read.answer.panes.filter((one) => one !== null && typeof one === "object") : [];
+  return { panes, max: Number.isInteger(read.answer?.max_panes) ? read.answer.max_panes : null };
+}
+
+/** Before a start of the pane named `name` of `agent`: a name other than main is refused when the server has named panes
+ *  off, said by `say`. Off: it lists no panes (an older server), or holds an agent to one live pane (`max_panes` 1), where
+ *  every pane mounts the agent's one folder; an older server takes no pane name at all, so it is told to start without
+ *  one, never with main. Any other refusal of the read is returned (call's `refused`), else undefined: the start, after
+ *  it, says its own. */
+async function namedPaneCheck({ cli, target, io, say, agent, name }) {
+  if (name === undefined || name === PANE_MAIN) return undefined;
+  const read = await panesOf({ cli, target, io, agent });
+  if (read.unsupported) throw cli.fail(1, `${say}: --pane ${name}: this server lists no panes, so it has no named panes. Start without --pane for the agent's one pane.`);
+  if (read.max === 1) throw cli.fail(1, `${say}: --pane ${name}: named panes are off on this server: it holds an agent to one live pane (max_panes 1). Start without --pane (or with --pane main) for the agent's one pane.`);
+  return read.refused;
+}
+
+/** The failure of a start of the pane `name` whose panes read (namedPaneCheck) was refused other than as a server with
+ *  named panes off says: the server's words, printable, exit 4 for a token refused (401, 403), else 1; `missing`, said
+ *  after them when the server has no such agent (not_found), as the start would. */
+const paneReadFailed = ({ cli, say, name, refused, missing }) => {
+  const words = `${printable(refused.code)}: ${printable(refused.message)}`;
+  const next = missing && refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+  return cli.fail(refusalExit(refused.status), `${say}: --pane ${name}: the server's panes were not read: ${words}${next}`);
+};
+
 /** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
 /** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
- *  with the agent's live pane (one pane an agent), which this CLI joins. A refused start fails the command with the
- *  server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the command:
- *  "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+ *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
+ *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
+ *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
+ *  with the server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the
+ *  command: "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
 export async function startPane({ cli, target, io, say, agent, body, missing }) {
+  const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
+  if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;

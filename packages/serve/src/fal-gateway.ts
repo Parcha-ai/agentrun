@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -59,6 +59,8 @@ import { carriedLedger, GIVEN_BACK, paidLedger, paidStep, trackOverage, unbooked
 import { gatewayBase } from "./provider.js";
 import { forModel } from "./result.js";
 import { bare, MEDIA_DIR, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
+import { isObject } from "./validate.js";
+import { falVoicesFor } from "./workspace/fal-voices.js";
 import type { Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
@@ -473,6 +475,12 @@ async function keptOutput(work: Workspace, named: string, extension: string): Pr
   const stats = await Promise.all(others.map((path) => work.stat(path)));
   const at = stats.findIndex((stat) => stat?.kind === "file");
   return at < 0 ? undefined : { path: others[at]!, before: stats[at]! };
+}
+
+/** filesOf also finds metadata links. Only an explicit audio result on fal storage can feed a voice. */
+function voiceOutput(result: unknown, url: string): boolean {
+  return !!onFalMedia(url) && isObject(result) &&
+    [result.audio, result.audio_file].some((file) => isObject(file) && file.url === url);
 }
 
 /** The extension an output is saved under: its declared type's (under any name web_save knows it by, audio/x-flac as
@@ -1007,6 +1015,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   const id = requestOf(submitted.text);
   if (id === undefined) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
+  if (deps.route === "gateway") falVoicesFor(deps.work)?.submitted(model, id);
   if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
   // bound): the quote is read again for its units alone, and only once its result states the units fal billed (collect).
@@ -1246,7 +1255,17 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
         continue;
       }
       await deps.checkDelivery?.();
-      const saved = await webSave({ url: file.url, path: `${named}.${extension}` }, deps.work, { ...(deps.guard ?? {}), ...(deps.checkDelivery ? { beforeWrite: deps.checkDelivery } : {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}), bySignature: SAVED_EXTENSIONS });
+      // Kept files, direct jobs, redirects and arbitrary public links supply no device voice.
+      const voices = deps.route === "gateway" && voiceOutput(result, file.url) ? falVoicesFor(deps.work) : undefined;
+      const name = `${stem}-${n + 1}.${extension}`;
+      const saved = await webSave({ url: file.url, path: `${MEDIA_DIR}/${name}` }, deps.work, {
+        ...deps.guard, ...(deps.checkDelivery ? { beforeWrite: deps.checkDelivery } : {}),
+        ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}),
+        bySignature: SAVED_EXTENSIONS,
+        ...(voices ? { onSaved: (url, type, bytes) => {
+          if (url === file.url && type === "audio/wav" && !deps.signal?.aborted) voices.saved(model, id, `${stem}-${n + 1}.wav`, bytes);
+        } } : {}),
+      });
       if (saved.ok && saved.overruled) deps.log?.(`fal output ${n + 1} of request ${id} saved as ${saved.content_type} by its bytes: fal declared ${clip(file.content_type ?? "none", 80)}, the path said ${saved.overruled.path}, its host said ${clip(saved.overruled.host, 80)}`);
       if (saved.ok) files.push({ path: saved.path, bytes: saved.bytes, content_type: clip(saved.content_type, TYPE_SHOWN_MAX), ...(saved.duration_s === undefined ? {} : { duration_s: saved.duration_s }), url: clip(saved.url, URL_SHOWN_MAX) });
       else unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), ...("refused" in saved ? { refused: clip(saved.refused, WORDS_SHOWN_MAX) } : { error: clip(saved.error, WORDS_SHOWN_MAX) }) });

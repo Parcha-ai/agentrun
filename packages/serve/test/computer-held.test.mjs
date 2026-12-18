@@ -32,7 +32,7 @@ const { keptChord } = await import("../dist/timeline/computer.js");
 const { callRecordOf, MAX_KEPT_NAME, MAX_RECORDED_CALLS, MAX_TARGET_NAME, recordedClient, recordingCalls, shownName, unrecorded } = await import("../dist/computer-calls.js");
 const { entriesOf } = await import("../dist/computer-commands.js");
 const { CapSpent, journalHeld, startWithinCap } = await import("../dist/runner/held-run.js");
-const { runChannelCall } = await import("../dist/runner/computer-channel.js");
+const { channelCallOf, runChannelCall } = await import("../dist/runner/computer-channel.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
@@ -803,6 +803,15 @@ test("hold and hold_minutes on a run's create: a boolean, a whole number of minu
     const issue = holdOf({ hold: true }, kind);
     assert.deepEqual([issue.field, issue.reason], ["hold", "not_an_option"], kind);
   }
+});
+
+test("the device protocol includes wasm.run but the generic HTTP and runner channels refuse it", async () => {
+  assert.ok(PROTOCOL_METHODS.includes("wasm.run"));
+  const body = { method: "wasm.run", params: {} };
+  const error = await heldRoute("callRunComputer", "run-1", body, {}, FAST).catch(error => error);
+  assert.deepEqual([error.status, error.extra?.fields?.map(issue => [issue.field, issue.reason])], [422, [["method", "not_an_option"]]]);
+  assert.ok(channelCallOf({ body: { method: body.method, params: "{}" } }).refused);
+  assert.deepEqual(channelCallOf({ body: { method: "hello", params: "{}" } }), { method: "hello", params: {} });
 });
 
 test("the protocol's methods are the spec's, and a call row names one with its params as an object's JSON text and answers no park", async () => {

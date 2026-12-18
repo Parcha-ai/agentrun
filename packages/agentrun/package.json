@@ -46,6 +46,7 @@
       "/agents/{agent_id}/archive",
       "/agents/{agent_id}/current",
       "/agents/{agent_id}/package",
+      "/agents/{agent_id}/panes",
       "/agents/{agent_id}/revisions",
       "/agents/{agent_id}/runs",
       "/capabilities",

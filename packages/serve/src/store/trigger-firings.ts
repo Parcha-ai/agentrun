@@ -1,5 +1,5 @@
 import { pendingDeliveryFor, startable, undelivered } from "./trigger-firing-state.js";
-import { type Firing, FiringMoved, type MessageFiring, type NewFiring } from "./store.js";
+import { type DeviceAdmission, type Firing, FiringMoved, type MessageFiring, type NewFiring } from "./store.js";
 import type { Tx } from "./sqlite/connection.js";
 
 export const RUN_DELETED = "its run was deleted";
@@ -32,6 +32,15 @@ export function recordStartedFiring(tx: Tx, firing: Firing, runId: string, at: n
   );
 }
 
+// A private cursor, never part of the source the API shows. The trigger lock serializes its
+// reads and writes with activation changes, duplicate detection and the due queue in both stores.
+export const deviceKey = (id: string) => "trigger.device.v1." + id;
+type DeviceCursor = { activation: string; reading?: DeviceAdmission["reading"] };
+export async function deviceCursor(db: Pick<Tx, "get">, id: string): Promise<DeviceCursor | undefined> {
+  const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", deviceKey(id));
+  return row && JSON.parse(row.value);
+}
+
 type StartCheck = { readonly kind: "local" } | { readonly kind: "host"; readonly admittedAt: number };
 
 /** The caller holds the trigger lock. A host request checked in its window can commit after the deadline. */
@@ -40,7 +49,17 @@ export async function startRecordedFiring(tx: Tx, { triggerId, key }: Pick<Firin
   const params = check.kind === "local" ? [] : [check.admittedAt];
   const row = await tx.get<{ attrs: unknown }>(`SELECT attrs FROM trigger_firings WHERE trigger_id = ? AND key = ? AND ${filter}`, triggerId, key, ...params);
   if (!row) return false;
-  await linkConversation(tx, triggerId, key, row.attrs, runId, at);
+  const attrs = typeof row.attrs === "string" ? JSON.parse(row.attrs) : row.attrs;
+  if (attrs?._activation !== undefined) {
+    if (attrs._activation !== (await deviceCursor(tx, triggerId))?.activation) return false;
+    // Hold the source and any action device through commit. Revocation updates these rows.
+    const devices = new Set<string>([attrs.computer]);
+    if (attrs._output) devices.add(attrs._output);
+    for (const id of [...devices].sort()) {
+      if (!await tx.get(`SELECT id FROM paired_computers WHERE id = ? AND revoked_at IS NULL${tx.dialect.claimOneLock}`, id)) return false;
+    }
+  }
+  await linkConversation(tx, triggerId, key, attrs, runId, at);
   return (await tx.runCounted(
     `UPDATE trigger_firings SET status = 'started', run_id = ?, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, reason = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND ${filter}`,
     runId, triggerId, key, ...params,

@@ -4,8 +4,10 @@
 // (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
 import { type MeterFigures, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
-import type { JournalReadOptions, PurgeKept, Store } from "../store/store.js";
-import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
+import { isStopCandidate } from "../store/run-life.js";
+import type { EntryLike } from "../timeline/index.js";
+import { type JournalReadOptions, type PurgeKept, stoppedByPerson, type Store } from "../store/store.js";
+import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, runCostOf } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
 import { isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, withPaidCosts } from "./journal.js";
@@ -39,15 +41,31 @@ export async function spentOverStore(store: Store, runId: string, context: Conte
  *  running run's view reads its journal once. Any read serves it: no figure it sums is in a call's input. */
 export type SpendJournal = JournalReadOptions | "whole";
 
+// The list and single read already have the row and kind. A standalone read
+// (including the figures kept on purge) needs the kind only for a stopped turn.
+async function idleTurn(store: Store, runId: string): Promise<boolean> {
+  const run = await store.runs.get(runId);
+  if (!run || !isStopCandidate(run)) return false;
+  return stoppedByPerson(run, (await store.agents.revision(run.revisionId))?.kind ?? "agentic");
+}
+
+/** A person's stop leaves the conversation open. The booking can have landed
+ *  even when the loop never wrote the answer that live spend reads. */
+export function idleBooking(entries: readonly EntryLike[], model: BookedSpend, idle: boolean): RunCost | undefined {
+  return idle && model.requests > 0 ? runCostOf(entries) : undefined;
+}
+
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one
  *  read of its journal (`journal`: SpendJournal); `basis` undefined while it booked no model request. */
-export async function spendOverStore(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
+export async function spendOverStore(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL, idle?: boolean): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
   const entries = await runEntries(store, runId, context, journal === "whole" ? undefined : journal);
   if (!entries.length) {
     const kept = await purgeKept(store, runId);
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
   const model = bookedSpend(entries, "model");
+  const cost = idleBooking(entries, model, idle ?? await idleTurn(store, runId));
+  if (cost) return { usd: cost.atMost ? null : cost.usd, basis: costBasisOf(model) };
   return { usd: await spentOnce(store, runId, entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
@@ -125,8 +143,11 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
   const figures = await meterFiguresFromYielding(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
-  if (!costIsBooked(raw, isCliRecord(raw))) return figures;
   const model = bookedSpend(raw, "model");
+  // A stopped turn keeps its booked model spend even when a tool makes the total unknown.
+  if (!costIsBooked(raw, isCliRecord(raw))) {
+    if (!model.requests || !(await idleTurn(store, runId))) return figures;
+  }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
   // /usage says no "at most": a request booked at its hold (`bounded`) is no spend there, so its meter is unknown, as for
   // a request of no known cost, and its known dollars are the exact charges alone.

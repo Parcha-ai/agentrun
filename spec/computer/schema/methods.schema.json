@@ -112,6 +112,7 @@
         "android",
         "browser",
         "desktop",
+        "embedded",
         "ios",
         "linux"
       ],
@@ -122,6 +123,7 @@
       "title": "ComputerOs",
       "enum": [
         "android",
+        "esp-idf",
         "ios",
         "linux",
         "macos",
@@ -765,6 +767,24 @@
           ],
           "title": "deadline.extend"
         },
+        "wasm.run": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "$ref": "#/definitions/WasmRunParams",
+              "title": "params"
+            },
+            "result": {
+              "$ref": "#/definitions/WasmRunResult",
+              "title": "result"
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "title": "wasm.run"
+        },
         "mount.sync": {
           "type": "object",
           "properties": {
@@ -819,7 +839,8 @@
         "tar.push.end",
         "tar.push.write",
         "ui.act",
-        "ui.observe"
+        "ui.observe",
+        "wasm.run"
       ]
     },
     "DeadlineExtendParams": {
@@ -1337,6 +1358,7 @@
         "apps.install",
         "cdp",
         "downloads",
+        "events",
         "exec",
         "files",
         "input.keys",
@@ -1345,7 +1367,8 @@
         "processes",
         "screen",
         "stream",
-        "ui"
+        "ui",
+        "wasm"
       ],
       "type": "string"
     },
@@ -3744,6 +3767,140 @@
       "required": [
         "bounds",
         "id"
+      ]
+    },
+    "WasmEffect": {
+      "title": "WasmEffect",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "clip",
+            "display",
+            "frame",
+            "led",
+            "pan",
+            "wait"
+          ],
+          "type": "string",
+          "title": "kind"
+        },
+        "value": {
+          "type": "number",
+          "title": "value"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ]
+    },
+    "WasmRunParams": {
+      "title": "WasmRunParams",
+      "type": "object",
+      "properties": {
+        "module": {
+          "description": "A WebAssembly 1.0 module in standard base64, up to MAX_WASM_MODULE_BYTES decoded.",
+          "type": "string",
+          "title": "module"
+        },
+        "tool": {
+          "description": "The guest tool's name as shown on the device and its receipt. Requires wasm.named.",
+          "type": "string",
+          "title": "tool"
+        },
+        "event": {
+          "description": "The device event whose microphone snapshot this invocation may read. Requires wasm.mic_event.",
+          "type": "string",
+          "title": "event"
+        }
+      },
+      "required": [
+        "module"
+      ],
+      "additionalProperties": false
+    },
+    "WasmRunResult": {
+      "title": "WasmRunResult",
+      "type": "object",
+      "properties": {
+        "moduleSha256": {
+          "description": "SHA-256 of the uploaded module, in lowercase hexadecimal.",
+          "type": "string",
+          "title": "moduleSha256"
+        },
+        "elapsedMs": {
+          "description": "Time from upload through receipt of the device response.",
+          "type": "number",
+          "title": "elapsedMs"
+        },
+        "runtimeUs": {
+          "description": "Time spent loading and executing the module, measured in the device firmware.",
+          "type": "number",
+          "title": "runtimeUs"
+        },
+        "tool": {
+          "description": "The guest tool name confirmed by the device, or wasm.run for an unnamed module.",
+          "type": "string",
+          "title": "tool"
+        },
+        "sequence": {
+          "description": "The position of this call in the device's current boot session.",
+          "type": "number",
+          "title": "sequence"
+        },
+        "moduleBytes": {
+          "description": "Number of bytes hashed and handed to the device runtime.",
+          "type": "number",
+          "title": "moduleBytes"
+        },
+        "screenRendered": {
+          "description": "The device rendered the receipt on its display.",
+          "const": true,
+          "type": "boolean",
+          "title": "screenRendered"
+        },
+        "outcome": {
+          "enum": [
+            "completed",
+            "rejected"
+          ],
+          "type": "string",
+          "title": "outcome"
+        },
+        "result": {
+          "type": "number",
+          "title": "result"
+        },
+        "reason": {
+          "type": "string",
+          "title": "reason"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WasmEffect"
+          },
+          "title": "effects"
+        },
+        "effectsApplied": {
+          "description": "Whether device firmware applied the effects to its hardware.",
+          "type": "boolean",
+          "title": "effectsApplied"
+        },
+        "simulated": {
+          "description": "Set by the surface only when hello advertises wasm.simulated. Hardware effects must be false.",
+          "const": true,
+          "type": "boolean",
+          "title": "simulated"
+        }
+      },
+      "required": [
+        "effects",
+        "effectsApplied",
+        "elapsedMs",
+        "moduleSha256",
+        "outcome"
       ]
     },
     "WindowManagerFact": {

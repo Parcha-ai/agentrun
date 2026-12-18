@@ -230,6 +230,10 @@ export function agentPackage(input: ExportInput): AgentPackage {
     const triggerName = String(view.name);
     let source = isObject(view.source) ? { ...view.source } : {};
     const kind = String(source.kind);
+    if (kind === "device") {
+      remade.push({ kind: "trigger", name: triggerName, reason: "Pair a device on the target and recreate this trigger there." });
+      continue;
+    }
     // A one-shot schedule whose time has passed fired here (or was missed): an apply refuses a time in the past.
     if (kind === "schedule" && typeof source.at === "string" && Date.parse(source.at) <= input.now) {
       remade.push({ kind: "trigger", name: triggerName, reason: `It fired once, at ${source.at}, which has passed: give it a new time on the target.` });

@@ -478,6 +478,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     const hold = [...calls.values()].find((c) => c.cid === open.conversationId)?.hold;
     const data = {
       tag: open.tag, opened_at: Date.now(), conversation: open.conversationId, provider, held_usd: hold ? hold.usd : null,
+      ...(open.createdAt !== undefined && { meter_started_at: Date.parse(open.createdAt) }),
       price: { usdPerHour: rate, minimumS: price.minimumS },
     };
     await open.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: BROWSER_SESSION_OPEN, data })));
