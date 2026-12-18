@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { type EntryId, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { COMMAND_KINDS, type CommandSink, endedReason, sendCommand } from "./commands.js";
 import { COMPUTER_CALL } from "../computer-channel.js";
@@ -1504,10 +1504,34 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
-  // A runner ending a failed loop or retrying a stop reads the whole booking without cutting
-  // requests. A stalled read leaves this end's cost unknown.
-  const readEndCost = async (claim: Claim): Promise<EndCost> =>
-    (await within(bookedOf(claim, false), END_PATCH_MS)).made ?? costUnread;
+  // The runner can commit a lower tool price before its journal amendment lands.
+  // Replay those reports under either usage mode. Only a live stop retry also
+  // settles pending receipts that have no report.
+  const applyToolReports = async (claim: Claim, path: "failure" | "retry") => {
+    const context = path === "failure" ? withAbortSignal(AbortSignal.timeout(END_PATCH_MS), BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+    const journal = store.journal(claim);
+    const tools = await newestRootEntryOf(journal, [KINDS.sessionKey], context,
+      entry => (entry.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
+    if (!tools) return;
+    const launch = path === "retry" ? await store.runs.launch?.(claim.runId).catch(error => {
+      if (!(error instanceof StoreLaunchMissing)) throw error;
+      return undefined;
+    }) : undefined;
+    const pending = drainReportsFor(readLaunchBody(launch?.body)?.features);
+    const { committedReports } = await import("./runner-ledger.js");
+    const reports = await committedReports(store.settings, claim.runId);
+    if (pending || reports.length) await bookToolReceipts(journal, context, () => store.flush(), reports, { pending });
+  };
+
+  // A stop retry already applied the reports before its optional model cut.
+  // A failed loop must apply them inside the same deadline as the cost read.
+  const readEndCost = async (claim: Claim, path: "failure" | "retry"): Promise<EndCost> => {
+    const read = async () => {
+      if (path === "failure") await applyToolReports(claim, path);
+      return bookedOf(claim, false);
+    };
+    return (await within(read(), END_PATCH_MS)).made ?? costUnread;
+  };
 
   const sampleClaim = (claim: Claim, liveUsage: boolean) => {
     if (!liveUsage || !store.usageSnapshots) return;
@@ -1532,22 +1556,10 @@ export function startRunner(options: RunnerOptions): Runner {
       const landed = () => (only.landed = true);
       let cost: EndCost;
       try {
-        // An unstarted claim (including an expired learning child) has no tool
-        // receipts. Only read a launch when the root names a paid session.
-        const tools = await newestRootEntryOf(store.journal(claim), [KINDS.sessionKey], BACKGROUND_CONTEXT,
-          entry => (entry.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
-        const launch = tools && await store.runs.launch?.(claim.runId).catch(error => {
-          if (!(error instanceof StoreLaunchMissing)) throw error;
-          return undefined;
-        });
-        const receipts = drainReportsFor(readLaunchBody(launch?.body)?.features);
-        if (receipts) {
-          const { committedReports } = await import("./runner-ledger.js");
-          await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(), await committedReports(store.settings, claim.runId));
-        }
+        await applyToolReports(claim, "retry");
         // Only overdue learning runs also cut model requests. An ordinary
         // stop reads the resulting cost without cutting the other sessions.
-        cost = booked ? await bookedOf(claim) : await readEndCost(claim);
+        cost = booked ? await bookedOf(claim) : await readEndCost(claim, "retry");
       } catch (error) {
         if (isFenced(error)) throw error;
         // An unreadable receipt is a refused end. Count it on the same
@@ -1753,7 +1765,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (threw && end.state === "failed") {
         // A loop that failed with no end written: a person's stop waiting now is the run's end (stopped, its row taken),
         // never refused as a failed run's; else the run ends failed with why. Either way its end is in the journal.
-        const cost = await readEndCost(claim);
+        const cost = await readEndCost(claim, "failure");
         // Delivery is sealed. Include a stop or cancel that arrived during the booking read.
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
         const platform = end.error.code === PLATFORM_ENDED;
@@ -1869,7 +1881,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
-      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim))) await releaseStopped(claim, stop);
+      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim, "failure"))) await releaseStopped(claim, stop);
       return;
     }
     if (woke) {
