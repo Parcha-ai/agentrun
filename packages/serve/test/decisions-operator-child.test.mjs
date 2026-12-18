@@ -924,7 +924,10 @@ for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survi
   const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
   await store.runs.create({ id: "other", agentId: "agent", revisionId: "rev" });
   const other = await store.claim("other", "runner");
-  await decisionTurn({ ...f, store }, other, 1).decide();
+  const otherLedger = runnerLedger(store, other, 1);
+  const otherJev = heldJev(hostedJev(f.env), store, other, f.env, otherLedger, () => {}, async () => true);
+  await otherJev.child.provider.decide(ask, { decisionId: "other", signal: t.signal, deadlineMs: 5000 });
+  await otherLedger.flush(5000);
   assert.equal((await store.settings.get(runnerLedgerKey("other"))).settled, 10_000);
   const next = await store.claim("run", "recovery");
   assert.ok(next.epoch > claim.epoch);
