@@ -334,6 +334,7 @@ function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: nu
   };
 }
 
+type OperatorOverlap = { rankTags: Map<number, Set<string>>; pending: Set<RunUsageLine> };
 type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
@@ -389,7 +390,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; overlap?: OperatorOverlap; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -514,10 +515,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     const group = groups.get(turnOf(e));
     // A lost claim can leave a paid request whose host decision never ran.
-    if (options.absorbedRanks && epoch !== undefined && operator?.unpricedRanks && group?.absorbed === "cut_unpriced" &&
+    if (options.overlap && epoch !== undefined && operator?.unpricedRanks && (group?.absorbed === "cut_unpriced" || group?.pendingReport) &&
         group.name === "typesafe" && typeof d.tag === "string") {
-      const tags = options.absorbedRanks.get(epoch) ?? new Set<string>();
-      options.absorbedRanks.set(epoch, tags.add(d.tag));
+      const tags = options.overlap.rankTags.get(epoch) ?? new Set<string>();
+      options.overlap.rankTags.set(epoch, tags.add(d.tag));
     }
     if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
         (group.provider === "jev" && named(d.model)?.startsWith("decision:")))) {
@@ -659,7 +660,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const calls = batches.get(batchKey) ?? new Set<string>();
       if (pendingReports?.size && group.at.billable) batches.set(batchKey, calls);
       const pending = options.boundaries && group.pendingReport ? { pendingReport: true } : {};
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      const line: RunUsageLine = { meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) };
+      if (group.pendingReport) options.overlap?.pending.add(line);
+      lines.push(line);
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -982,7 +985,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 /** The host settles every operator decision. An ordinary workflow also records its tokens and a
  *  ranking records a paid call. Keep those details and supply only the missing calls from the
  *  same attempt's host total. Only priced, billable settlements carry booking evidence. */
-function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { absorbedRanks: ReadonlyMap<number, ReadonlySet<string>> }, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
+function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & OperatorOverlap, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
   const charges: LedgerCharge[] = [];
@@ -1002,16 +1005,17 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
     }
     const key = attemptKey(tag);
     const group = groups.get(key) ?? { tag, missing: 0, balance: 0, unpriced: 0 };
-    const ranks = booked.absorbedRanks.get(Number(epoch));
+    const ranks = booked.rankTags.get(Number(epoch));
     const matched = new Set(cost.unpricedRanks?.filter(tag => ranks?.has(tag)));
-    const absorbed = Math.min(cost.unpriced ?? 0, matched.size);
-    group.missing += cost.calls - absorbed;
+    const overlap = Math.min(cost.unpriced ?? 0, matched.size);
+    group.missing += cost.calls - overlap;
     group.balance += cost.usd ?? cost.so_far_usd ?? 0;
-    group.unpriced += (cost.unpriced ?? 0) - absorbed;
+    group.unpriced += (cost.unpriced ?? 0) - overlap;
     groups.set(key, group);
   }
   for (const line of booked.lines) {
-    if (line.charged_by !== "typesafe" || line.absorbed) continue;
+    // Pending reports overlap host decisions only by rank tag. Their quantity cannot cancel an unrelated call.
+    if (line.charged_by !== "typesafe" || line.absorbed || booked.pending.has(line)) continue;
     const group = groups.get(attemptKey(line));
     if (!group) continue;
     if (line.meter === "tools") group.tools = line;
@@ -1067,8 +1071,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
-  const absorbedRanks = new Map<number, Set<string>>();
-  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator, absorbedRanks }) };
+  const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
+  const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator, overlap }) };
   if (prefixes) prefixes.write(entries, journalThrough!);
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
   if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
