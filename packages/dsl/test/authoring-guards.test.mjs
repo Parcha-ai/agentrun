@@ -102,3 +102,28 @@ test('a child can escalate before reading its output after a code patch', async 
   assert.equal(result.ok, true);
   assert.match(result.warnings[0], /at \/root\/steps\/0\/workflow: .*reply/);
 });
+
+test('a nested escalation skips the enclosing output check after a code patch', async () => {
+  const invoke = (label, workflow) => ({ node: 'workflow', label, workflow, input: { topic: 'stop' }, out: 'Answer', as: 'result' });
+  const gate = flow({ node: 'escalate', label: 'review', kind: 'review', stage: 'check', summary: 'Review.',
+    when: { predicate: 'field_equals', path: 'topic', value: 'stop' } });
+  const child = flow(
+    { node: 'code', label: 'prepare', code: 's => ({ copy: s.topic })' },
+    invoke('gate', gate),
+  );
+  child.output.path = 'reply';
+  const doc = flow(invoke('sub', child));
+  doc.output.path = 'result';
+  assert.equal((await runWorkflow(doc, { topic: 'fruit' }, {})).status, 'escalated');
+  const result = check(doc);
+  assert.equal(result.ok, true);
+  assert.match(result.warnings[0], /at \/root\/steps\/0\/workflow: .*reply.*escalates/);
+
+  // A sibling that can escalate cannot excuse a missing output in this child.
+  child.root.steps[1] = invoke('ordinary', flow({ node: 'code', label: 'copy', code: 's => ({ copy: s.topic })' }));
+  doc.root.steps.unshift({ ...invoke('other', gate), as: 'otherResult' });
+  const broken = check(doc);
+  assert.equal(broken.ok, false);
+  assert.equal(broken.issues[0].path, '/root/steps/1/workflow');
+  assert.match(broken.issues[0].message, /reply/);
+});

@@ -701,7 +701,12 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
 
 // A stored document is checked before the run has supplied input keys or host patches.
 // That pass must not reject a possible host result or a state key supplied by a slice seed.
-function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undefined, authoring: boolean): ReturnType<typeof validateWorkflow> {
+function checkDocument(
+  workflow: Workflow,
+  opts: ValidateWorkflowOptions | undefined,
+  authoring: boolean,
+  onEscalation?: () => void,
+): ReturnType<typeof validateWorkflow> {
   const bounded = workflowDocumentError(workflow);
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
@@ -775,6 +780,7 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
   const probedSubtrees = new Map<string, unknown[]>();
   const producedFiles = new Set<string>();
   let mayEscalate = false;
+  let childMayEscalate = false;
   // Keys written by a code node whose source uses spread syntax: a spread of probed state
   // enumerates to {} under the tolerant proxy, so required-field checks over such shapes would
   // false-positive — they stand down instead.
@@ -1301,7 +1307,12 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
           if (containsReportNode(child.root, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
           // The invocation fixes the child's input keys even while authoring the parent.
-          const validated = checkDocument(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) }, authoring);
+          const validated = checkDocument(child, {
+            executeCode: opts?.executeCode,
+            inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}),
+            ...(opts?.tools ? { tools: opts.tools } : {}),
+            ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}),
+          }, authoring, () => { childMayEscalate = true; });
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
           // The child's findings that warn (past a map or a loop in it, or against derived keys) are the parent's too, at their
           // place in the parent, as its errors are. Its cost advice is the parent's own walk's (workflowWarnings visits a
@@ -1390,6 +1401,9 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
   };
   walk(workflow?.root, "root", "/root");
   checkTerminalRendering(workflow, routeBodies, pointerKey, fail);
+  // An invoked workflow propagates its escalation before any caller reads its output.
+  const canSkipOutput = mayEscalate || childMayEscalate;
+  if (canSkipOutput) onEscalation?.();
   // An escalation ends a run before its output is read, so a workflow that may escalate is not held to what every path
   // writes: a route branch that escalates never writes the key its siblings do. Its output path still names an input key
   // or a key some node writes. A workflow whose nodes write no key at all can only end by escalating (a gate): it stands down.
@@ -1397,7 +1411,7 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
     const head = workflow.output.path.split(".")[0];
     if (reachability.unknowable) {
       if (authoring && !reached(head) && !written.has(head)) {
-        if (mayEscalate) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that each run produces this field unless it escalates.`));
+        if (canSkipOutput) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that each run produces this field unless it escalates.`));
         else if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
         else unreached("STATE_PATH_UNPRODUCED", "", `output: no step writes "${head}". Save a result under that name or change the output path.`);
       }
