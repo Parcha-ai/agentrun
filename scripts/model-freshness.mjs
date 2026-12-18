@@ -22,6 +22,7 @@
 //   GH_TOKEN=... node scripts/model-freshness.mjs --catalog <file> --issue --run-url <the run's URL>
 // The report prices the gateway's models with serve's own lookup, so it needs serve built (packages/serve/dist).
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,23 +60,23 @@ export function readCatalog(data) {
   const { latest, ids } = data ?? {};
   if (typeof latest !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(latest)) throw new Error('the latest catalog names no version');
   if (!ids || typeof ids !== 'object' || Array.isArray(ids)) throw new Error('the latest catalog lists no ids');
-  const out = {};
+  const out = Object.create(null);
   for (const [provider, list] of Object.entries(ids)) {
     if (!Array.isArray(list) || !list.every(id => typeof id === 'string')) throw new Error(`the latest catalog's ${provider} ids are not a list of ids`);
     out[provider] = [...list].sort();
   }
-  return { latest, ids: out };
+  return { latest, ids: { ...out } };
 }
 
 /** Per provider, the ids `later` lists and `pinned` does not (`added`) and the other way (`removed`): only providers with either. */
 export function diffCatalogs(pinned, later) {
-  const out = {};
+  const out = Object.create(null);
   for (const provider of [...new Set([...Object.keys(pinned), ...Object.keys(later)])].sort()) {
-    const was = new Set(pinned[provider] ?? []), now = new Set(later[provider] ?? []);
+    const was = new Set(Object.hasOwn(pinned, provider) ? pinned[provider] : []), now = new Set(Object.hasOwn(later, provider) ? later[provider] : []);
     const added = [...now].filter(id => !was.has(id)).sort(), removed = [...was].filter(id => !now.has(id)).sort();
     if (added.length || removed.length) out[provider] = { added, removed };
   }
-  return out;
+  return { ...out };
 }
 
 /** A vendor's models that are not chat models (an embedding, speech, transcription, image, video or moderation model):
@@ -188,11 +189,11 @@ export function unreviewedImportRefusal(env) {
 /** The script a container runs: the catalog's models, as JSON on stdout, and nothing else. */
 const READ_IN_CONTAINER = `const m = await import('/catalog/node_modules/${PI_AI}/${ALL}'); process.stdout.write(JSON.stringify(m.builtinModels().getModels().map(({ provider, id, type }) => ({ provider, id, type }))));`;
 
-/** docker's arguments to read the catalog installed in `dir` in `image`: no network, no home folder of this machine's, no
- *  capability, a read-only root, the install mounted read-only, as nobody. */
-export function isolatedReadArgs(dir, image) {
+/** docker's arguments to read the catalog installed in `dir` in `image`, as the container `name`: no network, no home
+ *  folder of this machine's, no capability, a read-only root, the install mounted read-only, as nobody. */
+export function isolatedReadArgs(dir, image, name) {
   return [
-    'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    'run', '--rm', '--name', name, '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     '--user', '65534:65534', '--memory', '1g', '--pids-limit', '256', '--tmpfs', '/tmp', '--env', 'HOME=/tmp', '--workdir', '/tmp',
     '--mount', `type=bind,src=${dir},dst=/catalog,readonly`, '--entrypoint', 'node', image, '--input-type=module', '-e', READ_IN_CONTAINER,
   ];
@@ -233,13 +234,18 @@ function isolatedCatalog(against) {
     throw new Error(`it is code nobody here has reviewed, so it is read only in a Docker container with no network, and Docker is not available here (${docker.error?.message ?? (String(docker.stderr).trim().split('\n')[0] || `status ${docker.status}`)}). Start Docker, or pass --catalog <file>, a workflow run's latest-catalog artifact (gh run download <run> --name latest-catalog)`);
   }
   const { latest, dir } = installLatest(against);
+  // Named, so it is removed by name below: the timeout stops the docker client, and the daemon would keep running a
+  // container whose client died.
+  const name = `model-freshness-${randomBytes(6).toString('hex')}`;
   try {
     chmodSync(dir, 0o755); // mkdtemp's 0700 would keep nobody out
     const image = `node:${process.versions.node.split('.')[0]}-slim`;
-    const read = spawnSync('docker', isolatedReadArgs(dir, image), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300_000, stdio: ['ignore', 'pipe', 'inherit'] });
+    const read = spawnSync('docker', isolatedReadArgs(dir, image, name), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300_000, stdio: ['ignore', 'pipe', 'inherit'] });
     if (read.status !== 0) throw new Error(`the container that reads it failed (${read.error?.message ?? `status ${read.status}`})`);
     return { latest, ids: catalogIds(modelsOf(JSON.parse(read.stdout))) };
   } finally {
+    // Gone already after a clean exit (--rm); force-removed, still running, after a timeout or a failed client.
+    spawnSync('docker', ['rm', '--force', name], { stdio: 'ignore', timeout: 60_000 });
     rmSync(dir, { recursive: true, force: true });
   }
 }

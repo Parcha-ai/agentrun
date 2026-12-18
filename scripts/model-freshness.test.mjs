@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -130,9 +130,10 @@ test('--catalog-out off GitHub Actions refuses before it installs or imports any
 });
 
 test('the container that reads the catalog has no network, no home folder of this machine\'s, no capability and a read-only root', () => {
-  const args = isolatedReadArgs('/tmp/model-freshness-abc', 'node:24-slim');
+  const args = isolatedReadArgs('/tmp/model-freshness-abc', 'node:24-slim', 'model-freshness-0a1b2c');
   const after = flag => args[args.indexOf(flag) + 1];
   assert.equal(args[0], 'run');
+  assert.equal(after('--name'), 'model-freshness-0a1b2c');
   assert.equal(after('--network'), 'none');
   assert.ok(args.includes('--read-only') && args.includes('--rm'));
   assert.equal(after('--cap-drop'), 'ALL');
@@ -151,5 +152,32 @@ test('the models a container lists are { provider, id, type } of strings, or ref
   assert.throws(() => modelsOf([null]), /model 0 is not/);
   const ids = catalogIds(modelsOf([{ provider: '__proto__', id: 'x' }, { provider: 'xai', id: 'grok-4.8' }]));
   assert.deepEqual(Object.keys(ids).sort(), ['__proto__', 'xai']);
-  assert.deepEqual(readCatalog({ latest: '1.0.0', ids }).ids.xai, ['grok-4.8']);
+  const read = readCatalog({ latest: '1.0.0', ids });
+  assert.deepEqual(Object.keys(read.ids).sort(), ['__proto__', 'xai']);
+  assert.equal(Object.getPrototypeOf(read.ids), Object.prototype);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(read.ids, '__proto__')?.value, ['x']);
+  const diff = diffCatalogs({}, read.ids);
+  assert.deepEqual(Object.keys(diff).sort(), ['__proto__', 'xai']);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(diff, '__proto__')?.value, { added: ['x'], removed: [] });
+});
+
+test('a container whose docker client fails is force-removed by the name it was started under', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mf-rm-'));
+  try {
+    const log = join(dir, 'docker.log');
+    // A docker whose run fails, as a client that died or timed out does, and an npm whose install does nothing.
+    writeFileSync(join(dir, 'docker'), `#!/bin/sh\necho "$*" >> '${log}'\ncase "$1" in version) echo 29.0.0;; run) exit 1;; esac\n`);
+    chmodSync(join(dir, 'docker'), 0o755);
+    writeFileSync(join(dir, 'npm-cli.js'), 'process.exit(0);\n');
+    const env = { PATH: `${dir}:${process.env.PATH}`, HOME: process.env.HOME ?? '', npm_execpath: join(dir, 'npm-cli.js') };
+    const run = spawnSync(process.execPath, [SCRIPT, '--against', '9.9.9'], { encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /the container that reads it failed/);
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    const name = /--name (model-freshness-[0-9a-f]{12})/.exec(calls.find(call => call.startsWith('run ')))?.[1];
+    assert.ok(name, calls.join('\n'));
+    assert.equal(calls.at(-1), `rm --force ${name}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
