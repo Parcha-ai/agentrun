@@ -878,7 +878,11 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // beside it only where the two agree (the same unknown, the same bound); a bound its end stored is said so
   // (cost_upper_bound), the bound the list and the column read too.
   const bookedWords = booked ? costWordsOf([booked]) : undefined;
-  const words = !booked ? (imported ? { usd: costOfRun(run.runRow) } : costWordsOfView(run.rows, stored, decisions)) : !said ? bookedWords! : stored !== null && stored !== undefined ? { usd: stored } : storedAtMost !== null ? { ...(bookedWords!.upper_bound ? bookedWords : {}), usd: storedAtMost, upper_bound: true as const } : bookedWords!;
+  // The end's bound stays fixed. Its exact subtotal and unpriced count follow
+  // the same receipt check as the tool lines, even when that check failed.
+  const words = storedAtMost !== null && run.checked && bookedWords
+    ? { ...bookedWords, usd: storedAtMost, upper_bound: true as const }
+    : !booked ? (imported ? { usd: costOfRun(run.runRow) } : costWordsOfView(run.rows, stored, decisions)) : !said ? bookedWords! : stored !== null && stored !== undefined ? { usd: stored } : storedAtMost !== null ? { ...(bookedWords!.upper_bound ? bookedWords : {}), usd: storedAtMost, upper_bound: true as const } : bookedWords!;
   const usd = words.usd;
   // A run whose end stored its cost unknown and whose booking this read finds no request in, its cost unknown with
   // nothing else to say why (no charge counted unpriced, no bound): the booking could not be read. Said in `unknown`,
@@ -1122,7 +1126,7 @@ function bookingTotal(entries: readonly EntryLike[]): RunCost {
  *  Recheck on a later view too: the row can have healed while the journal has
  *  stayed at the original price. */
 function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly EntryLike[]): StoreRun["checkCost"] {
-  if (!cost || row.endedAt === null || row.costAtMostUsd !== null) return;
+  if (!cost || row.endedAt === null) return;
   // A stored total can match the journal because both still include the
   // ceiling. In that case the checked projection supersedes both figures.
   const storedCeiling = cost.usd !== null && row.costUsd === cost.usd;
