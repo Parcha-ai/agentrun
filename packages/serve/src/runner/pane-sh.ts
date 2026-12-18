@@ -65,7 +65,7 @@ export async function runInBox(command: string, env: NodeJS.ProcessEnv, write: (
     }
     take(pending + decoder.decode());
     if (last?.failed !== undefined) {
-      warn(`agentrun: the sandbox did not run the command: ${last.failed}\n`);
+      warn(`agentrun: ${last.failed}\n`);
       return 126;
     }
     const code = last?.done?.exitCode;

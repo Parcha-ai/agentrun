@@ -686,6 +686,41 @@ test("a claimed pane refuses saved Codex service account access before handover"
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined);
 });
 
+for (const pane of ["pi", "claude"]) {
+  test(`an opted-in ${pane} pane refuses startup when the saved connection mask cannot be read`, { timeout: 30_000 }, async (t) => {
+    const { piDriver, claudeDriver } = await import("../dist/runner/pane-drivers.js");
+    const start = t.mock.method(pane === "pi" ? piDriver : claudeDriver, "start", async () => { throw new Error("unexpected pane start"); });
+    const key = "OP_SERVICE_ACCOUNT_TOKEN";
+    let failed = false;
+    const { server, requests } = await paneRun(t, {
+      launched: { pane, onepassword: { token_in_box: true } },
+      hosted: { paneClaude: { binary: "unused" } },
+      setup: (store) => putSealedKey(store, SEAL_KEY, key, "sample-connection-value"),
+      storeOpen: async (options) => {
+        const store = await openSqliteStore(options);
+        const get = store.sealedKeys.get.bind(store.sealedKeys);
+        store.sealedKeys.get = async (name) => {
+          if (name === key && !failed) {
+            failed = true;
+            throw new Error("store unavailable");
+          }
+          return get(name);
+        };
+        return store;
+      },
+    });
+    await until(async () => (await server.runs.get(RUN)).state === "failed", "the startup refusal");
+    assert.ok(failed);
+    assert.equal(start.mock.callCount(), 0);
+    const { error } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(error.code, "run_failed");
+    assert.equal(error.retryable, true);
+    assert.match(error.message, /1Password.*try again/i);
+    assert.deepEqual(requests, []);
+    assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, pane), undefined);
+  });
+}
+
 for (const failure of ["miss the priming deadline", "cannot be read"]) {
   test(`an opted-in pane whose grants ${failure} refuses startup before the CLI runs`, { timeout: 45_000 }, async (t) => {
     const { piDriver } = await import("../dist/runner/pane-drivers.js");

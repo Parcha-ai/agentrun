@@ -55,8 +55,8 @@ export interface PaneSecrets {
    *  start: a command of an earlier claim or run may have saved one in the agent's workspace, which outlives both, where
    *  a plain read would show it. With `seesOtherAgents`, every grant's value, whichever agent's. Each is carried into the run's redactor and cut from the pane's views; none is given to
    *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
-   *  rejects: what it could not read is named in `unread`. A missing connection alone refuses commands. Missing
-   *  named masks also prevent an opted-in pane from starting. */
+   *  rejects: what it could not read is named in `unread`. An opted-in pane needs every named mask and the
+   *  connection mask before it can display workspace files. */
   prime(deadline?: number): Promise<{ held: string[]; unread: string[]; missingGrants?: boolean }>;
 }
 
@@ -144,8 +144,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         primeNamed().catch(() => unread.push("(the grants could not be read)")),
         primeConnection().catch(() => { if (!tokenInBox) unread.push("(the 1Password connection, to mask)"); }),
       ]);
-      const missingGrants = unread.length > 0;
       if (tokenInBox) (token && "value" in token ? heldNames : unread).push(TOKEN_ENV);
+      const missingGrants = unread.length > 0;
       return { held: heldNames.sort(), unread: unread.sort(), ...(tokenInBox && missingGrants ? { missingGrants } : {}) };
     },
     async names() {

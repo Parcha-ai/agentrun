@@ -275,6 +275,35 @@ test("the bridge stops a command whose dispatch loses the claim and reports its 
   assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
 });
 
+for (const access of ["opted in", "named only"]) {
+  test(`Claude's shell prefix preserves an uncertain dispatch outcome: ${access}`, async (t) => {
+    const opted = access === "opted in";
+    const { secrets } = await paneKeys(t, GRANTS, [], opted ? { tokenInBox: new AbortController().signal } : {});
+    let starts = 0;
+    const { env } = await bridged(t, secrets, () => ({
+      async call(method) {
+        if (method === "process.start") {
+          starts++;
+          return { ok: true, value: { id: "command" } };
+        }
+        return { ok: true, value: { data: "", nextOffset: 0, exited: true, running: false, exitCode: 0 } };
+      },
+    }), undefined, {
+      signal: new AbortController().signal,
+      async underClaim(operation) {
+        await operation();
+        throw new Error("claim lost");
+      },
+    });
+    const warnings = [];
+    const code = await runInBox(opted ? "true" : "agentrun-secret exec --keys GH_TOKEN -- true", env, () => {}, (line) => warnings.push(line), new AbortController().signal);
+    assert.equal(starts, 1);
+    assert.equal(code, 126);
+    assert.match(warnings.join(""), /may have run.*before retrying/i);
+    assert.doesNotMatch(warnings.join(""), /did not run|claim lost/);
+  });
+}
+
 test("the bridge audits only values in the dispatched environment after preparation succeeds", async (t) => {
   const { secrets, audit } = await paneKeys(t, GRANTS, [], { tokenInBox: new AbortController().signal });
   const replacement = randomBytes(16).toString("hex");
@@ -783,10 +812,10 @@ test("the owner's grants: saved and read whole through the API, 422 in words for
   assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
 });
 
-test("an opted-in pane distinguishes an unavailable connection from a missing named mask", async (t) => {
+test("an opted-in pane requires both its connection mask and all named masks", async (t) => {
   const lease = new VaultLease({ env: {}, store: { sealedKeys: { get: async () => undefined } } });
   const { secrets, rows } = await paneKeys(t, [], [], { tokenInBox: new AbortController().signal, lease: () => lease });
-  assert.deepEqual(await secrets.prime(), { held: [], unread: ["OP_SERVICE_ACCOUNT_TOKEN"] });
+  assert.deepEqual(await secrets.prime(), { held: [], unread: ["OP_SERVICE_ACCOUNT_TOKEN"], missingGrants: true });
   rows.set(SECRET_GRANTS_KEY, { grants: [GRANTS[0]] });
   assert.deepEqual(await secrets.prime(), { held: [], unread: ["GH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"], missingGrants: true });
 });

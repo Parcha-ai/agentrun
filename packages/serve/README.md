@@ -4103,6 +4103,8 @@ A non-pane start, an inline agent or a shell policy is incompatible with this op
 the same access. To change access, stop the live pane and start a new one. An attach or a wake continues
 the existing pane with its original setting.
 
+If the runner cannot mask the connection or a named grant at startup, the opted-in pane fails before the CLI
+starts. You can retry the run after restoring access.
 The launch stores only the opt-in. Each command gets the current `OP_SERVICE_ACCOUNT_TOKEN` in its environment
 (runner environment first, then the sealed setting). A missing or unreadable connection refuses the command.
 AgentRun masks the token, records grants by name and keeps it out of arguments, files, Git configuration and the
