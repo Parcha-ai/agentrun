@@ -997,6 +997,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
   const charges: LedgerCharge[] = [];
+  let absorbedInKnownLines: number | null = 0;
   const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; unpriced: number; tools?: RunUsageLine }>();
   const byEpoch = new Map(attempts.map(row => [row.epoch, row.attempt]));
   for (const [epoch, cost] of Object.entries(decisions)) {
@@ -1016,6 +1017,12 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
     const ranks = booked.absorbedRanks.get(Number(epoch));
     const matched = new Set(cost.unpricedRanks?.filter(tag => ranks?.has(tag)));
     const absorbed = Math.min(cost.unpriced ?? 0, matched.size);
+    // Known lines exclude only the rankings matched to cut_unpriced calls. A claim
+    // can also have priced decisions, including ones already in the journal.
+    if (!cost.billable && absorbedInKnownLines !== null) {
+      if (cost.usd === null && (!absorbed || absorbed !== cost.unpriced)) absorbedInKnownLines = null;
+      else absorbedInKnownLines += cost.usd ?? cost.so_far_usd ?? 0;
+    }
     group.missing += cost.calls - absorbed;
     group.balance += cost.usd ?? cost.so_far_usd ?? 0;
     group.unpriced += (cost.unpriced ?? 0) - absorbed;
@@ -1048,7 +1055,8 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
         quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
     }
   }
-  return { charges, known: Math.round(known * 1e12) / 1e12, unpriced: unknown };
+  return { charges, known: Math.round(known * 1e12) / 1e12, unpriced: unknown,
+    absorbedInKnownLines: absorbedInKnownLines === null ? null : Math.round(absorbedInKnownLines * 1e12) / 1e12 };
 }
 
 /** The part of the host's decision total absent from the journal. Match the same attempts,

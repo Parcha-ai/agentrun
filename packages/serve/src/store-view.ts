@@ -1019,7 +1019,7 @@ export async function knownLinesOverStore(store: Store, runId: string): Promise<
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   const absorbed = absorbedUsdOf(billed, attempts, true, "cut_unpriced", launch);
   if (absorbed === null) return undefined;
-  const customer = billableUsdOf(known.usd, await absorbedWithOperator(store, runId, 0));
+  const customer = billableUsdOf(known.usd, extra ? extra.absorbedInKnownLines : 0);
   if (customer === null) return undefined;
   return { usd: Math.round((known.usd + absorbed) * 1e12) / 1e12, billable_usd: customer };
 }
