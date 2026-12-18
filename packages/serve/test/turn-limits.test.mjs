@@ -1002,14 +1002,15 @@ for (const outstanding of [false, true]) test("the key checks previous spend and
   assert.equal(outstanding ? Object.values(read().open)[0].usd : read().settled, 5_000);
 });
 
-test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation", async () => {
-  const { claim, read } = sharedRoom(1, { "*": 2 });
-  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 1,
-    modelKeyUsd: () => 0.075, modelOf: () => model });
+for (const capUsd of [1, 0.18]) test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation, cap " + capUsd, async () => {
+  const { claim, read } = sharedRoom(capUsd, { "*": 2 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => capUsd,
+    modelKeyUsd: () => 0.075, keyGrows: () => capUsd === 0.18, modelOf: () => model });
   const result = await cap.before({ ...askModel, outputTokensLeast: 1 });
   assert.equal(result.outputTokensMax, 500);
   assert.equal(result.holdUsd, 0.075);
   assert.equal(read().open[result.reservation.id].usd, 150_000);
+  assert.equal(result.capCut?.raiseToUsd, capUsd === 0.18 ? 0.35 : undefined);
 });
 
 test("gateway requests reserve the most expensive possible serving deployment until settlement", async () => {

@@ -688,11 +688,21 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
+test("a protected pane reopened without rates reports a failed start before any model request", async t => {
+  const { server, requests } = await paneRun(t, { launched: {
+    host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true },
+  } });
+  await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports the missing rate card");
+  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.match(view.error?.message, /no usable usage cut/);
+  assert.equal(requests.length, 0);
+});
+
 /** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
  *  once its first model request is refused, and how many requests reached the model. */
 async function guardedRefusal(t, spentUsd, launched = {}) {
   const { requests, logged } = await paneRun(t, {
-    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...launched },
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true }, ...launched },
     storeOpen: async options => {
       const store = await openSqliteStore(options);
       store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });

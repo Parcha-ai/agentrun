@@ -275,8 +275,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const keySpent = isFigure(request.spentUsd) ? Math.max(0, request.spentUsd - absorbedUsd - offKeySpent) : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: request.keySpentUsd ?? keySpent, heldUsd: keyHeld } : undefined;
     const capLeft = room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0);
-    // Share sizing is in turn dollars. The independent key check below
-    // prices the request, its previous spend and every flight in key dollars.
+    // Size the share in turn dollars. The key check prices requests, spend and flights in key dollars.
     const keyRate = key && options.keyRateOf?.(provider);
     const toTurn = keyRate ? (rate ?? 1) / keyRate : 1;
     const unspent = Math.min(capLeft, key ? (key.capUsd - key.spentUsd) * toTurn : Infinity);
@@ -301,9 +300,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
         const keyRequest = keyRate ? { ...sized, rate: keyRate } : sized;
         const limited = key ? keyJudged(keyRequest, capped, key, options.keyGrows?.() === true && spentUsd !== null && heldUsd !== null ? { capUsd, spentUsd, heldUsd } : undefined) : capped;
-        // A shorter key-limited output still reserves at the turn price.
+        // Reprice the shorter hold at the turn rate and keep the cap's cost of sending the original ask.
         const judged = keyRate && limited !== capped && limited.outputTokensMax !== undefined
-          ? capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd, spentUsd, heldUsd, ...within })
+          ? { ...capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd, spentUsd, heldUsd, ...within }), uncutUsd: capped.uncutUsd }
           : limited;
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
         // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
@@ -336,8 +335,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };
-        // A fixed decision fee already is the provider amount. Dividing the
-        // rated product back out can add a micro to the shared reservation.
+        // Use the exact provider fee for a fixed decision. Undoing the rate can add a micro to the reservation.
         if (turn && modelRate && request.feeUsd && request.model.startsWith(DECISION_KEY) &&
             judged.heldUsd === request.feeUsd * modelRate) provided.holdUsd = request.feeUsd;
         // What it is booked at if it ends with no usage reported: its input and at most the base ceiling's output, never

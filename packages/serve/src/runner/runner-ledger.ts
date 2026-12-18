@@ -147,8 +147,7 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   for (const [id, charge] of Object.entries(charges)) {
     const billed = ledgerCharges?.[id];
     if (billed?.turnId !== charge.turnId) continue;
-    // A stale prefix may still name the old price after a correction.
-    // Credit only the overlap and keep the id until the journal agrees.
+    // A stale prefix earns only its overlap. Retain the id until the journal agrees with the corrected price.
     if (charge.amendRate !== undefined && (!charge.corrected || billed.micros !== charge.micros)) pendingReceipt = true;
     const credit = Math.min(charge.micros, billed.micros);
     run += credit;
@@ -246,9 +245,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-// Renewal replaces the Claim object. A store's channels share one queue
-// through the whole epoch, including a parent admission across renewal.
-// Completed claims must not keep a store or its journal alive.
+// Share the epoch queue across claim renewals, even during parent admission. Weak references let completed stores go.
 type Owner = RunnerLedger & TurnReservations;
 type LedgerStore = Pick<Store, "runs" | "settings" | "commands">;
 const owners = new WeakMap<LedgerStore, Map<string, WeakRef<Owner>>>();
@@ -322,8 +319,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (!landed) {
       // Changed since this claim read it: a write of this claim's that landed though its answer was lost is this claim's
       // to write over; a later claim's is not.
-      // A same-epoch writer can also be a second channel. Never overwrite
-      // a different protected ledger after losing the compare-and-set.
+      // A second channel may write in the same epoch. Never overwrite its ledger after a failed compare-and-set.
       if (turnBudget) throw new Error("The turn reservation changed. Read the current ledger before retrying.");
       const now = (await store.settings.get(key)) as Row | undefined;
       if (now === undefined || typeof now.epoch !== "number" || now.epoch !== claim.epoch || !(await store.settings.replaceIf(key, now, value, claim))) throw new Error("the runner's ledger of this run was written by another claim");
@@ -431,9 +427,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
     const channel = meter ?? (request.tool === "compute" || request.tool === "browser" ? request.tool : "tools");
     const rate = rateOf?.(request.chargedBy, channel);
-    // The gateway names the serving deployment only in its response. Cover
-    // every possible token rate while open, retaining the primary for a
-    // priced answer with no deployment header.
+    // Reserve the maximum until the gateway replies. A price without a deployment header uses the primary rate.
     const holdRate = routed && channel === "tokens" && rateOf && rate !== undefined
       ? Math.max(rate, ...SERVED_PROVIDERS.map(by => rateOf(by, channel))) : rate;
     const counted = (usd: number): number => (holdRate === undefined ? usd : usd * holdRate);
@@ -484,20 +478,17 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           }
         }
         const open = spentOf(at) - at.settled - Math.min(openCredit, measured - settledCredit);
-        // Unknowns backed by a kept reservation are in the turn's held
-        // amount and in our own tally. Only these bookings overlap.
+        // Only unknowns backed by kept reservations overlap the held amount and our tally.
         let reserved = 0;
         for (const [id, amount] of Object.entries(turn?.reservationOverlap ?? {})) {
           const charge = at.charges?.[id];
           if (charge && charge.turnId === turn?.turnId) reserved += Math.min(amount, charge.micros);
         }
-        // The projection includes both the known retries and the missing
-        // answer. Remove their duplicate from our tally, never from holds.
+        // Deduct projected retries and missing answers from our tally once. Keep the holds intact.
         const settled = measured + own - settledCredit - Math.min(reserved, own - settledCredit);
         const spent = settled + open + heldElsewhere;
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
-        // No known upper bound. Keep the remaining room exclusively, even
-        // across a raise or a reclaim, without making the hold a price.
+        // An unpriced request owns all room across raises and reclaims. The hold never sets its price.
         if (Object.values(at.open).some(step => step.unpriced) || (unpriced && room <= 0))
           throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: no room for another step while a request is unpriced.`);
         if (unpriced) bookedMicros = room;
@@ -576,11 +567,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a settle (${String((error as Error)?.message ?? error).slice(0, 200)})`));
   });
 
-  // Only reservations minted here can be returned by the kernel. A parent
-  // booking already owns its hold and is settled separately by over().
+  // The kernel can return only its own reservations. A parent booking settles its hold separately in over().
   const kernel = new Map<string, Meter>();
-  // Accept the echo once, only during this exact child admission. An id
-  // from another session or an earlier claim grants no spending room.
+  // Accept one echo within this child admission. Other sessions and earlier claims cannot grant room.
   const owner = {};
   return {
     async reserveTurn(ask) {
@@ -632,8 +621,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const carried = recovered ? (row ?? await load()).open[id] : undefined;
       const meter = kernel.get(id) ?? (carried?.unpriced ? carried.meter : undefined);
       if (!meter) {
-        // A replacement writer recorded the answer. Replace just the hold
-        // that load counted for this kernel reservation, once, under this claim.
+        // Under this claim, replace only the kernel hold inherited by load, once the replacement records its answer.
         if (!recovered || usd === null || !Number.isFinite(usd) || usd < 0) return;
         return inTurn(async () => {
           const at = row ?? await load();
