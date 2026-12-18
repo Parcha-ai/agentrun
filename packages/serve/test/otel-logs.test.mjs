@@ -404,3 +404,44 @@ test("a runner's gauge and its renew keeper's start are records under a deploy's
     "the gauge's runner, runs held, memory and loop delay",
   );
 });
+
+test("watch: a line's record counts as taken once an export that carried it succeeded; a failed export, or a record never exported, is not taken, though flush answers true; each watch is its own, and a stopped one is let go", async () => {
+  const { otlpLogs } = await import("../dist/otel/logs.js");
+  let answer = 0;
+  const exporter = { export: (records, done) => setImmediate(() => done({ code: answer })), shutdown: async () => {} };
+  const env = { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:1/v1/logs" };
+  const shipper = await otlpLogs(env, { exporter, log: () => {} }, {});
+  assert.ok(shipper);
+  const note = "agentrun-serve runner: a note";
+  const first = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(first.taken(), true);
+  // One begun while the first still watches, its words' export failing: what the first saw before it began is not its.
+  answer = 1;
+  const beside = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(beside.taken(), false);
+  beside.stop();
+  answer = 0;
+  first.stop();
+  // The same words again, from a later close: its record's export fails, and the first's success is not its own.
+  answer = 1;
+  const again = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(again.taken(), false);
+  again.stop();
+  // A stopped watch is let go: a later export of its words does not reach it.
+  answer = 0;
+  const stopped = shipper.watch(note);
+  stopped.stop();
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(stopped.taken(), false);
+  const never = shipper.watch("agentrun-serve runner: a note never shipped");
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(never.taken(), false);
+  never.stop();
+});

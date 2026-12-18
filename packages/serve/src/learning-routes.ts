@@ -412,10 +412,11 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // Each cut of the host's secrets (printable), then as every served text is (`shown`: no loopback address).
     problems: (problems ?? []).map((problem) => printable(problem, secrets)).map(({ rule, path, detail }) => ({ rule: shown.text(rule) as typeof rule, ...(path === undefined ? {} : { path: shown.text(path) }), detail: shown.text(detail) })),
     // The compile turn's record (learn/compile.ts): the workflow it wrote and each attempt with what the checks refused,
-    // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided); null when
+    // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided), and what became
+    // of its answer's re-pick (`repick`, learn/compile.ts DraftRepick) when one was asked; null when
     // the run compiled nothing. A draft that never passed is never silent: its errors are `draft_errors`. Each text cut of
     // the host's secrets.
-    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}) } : null,
+    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}), ...(learning.compiled.repick ? { repick: learning.compiled.repick } : {}) } : null,
     draft_errors: (learning.draft_errors ?? []).map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)),
     // What became of the compile the run's end could ask (learning.ts LearningCompile); null when it could ask none. Its
     // workflow cut as every name is, its words as every text.

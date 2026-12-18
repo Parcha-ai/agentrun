@@ -182,6 +182,17 @@ export class PaneUnprepared extends Error {
   }
 }
 
+/** A pane's CLI whose start failed before it returned its session (PaneDriver.start: its jail's probe, its spawn, its
+ *  initialize): the run never reached its model, so it ends failed as what the run needs before its harness starts
+ *  (failure-of.ts: setup), never as an error of the CLI's or its model's. Its message is the start's own; `cause` is what
+ *  the start threw. */
+export class PaneUnstarted extends Error {
+  override name = "PaneUnstarted";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
 /** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
  *  memory-pressure.ts memoryEnder): its loop throws this once its processes are gone, and the run ends failed in these
  *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */

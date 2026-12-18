@@ -351,6 +351,20 @@ export function monidClient(options: MonidOptions) {
     /** One page of monid's listing (GET /v1/endpoints): `items`, and `cursor` for the next page when there is one. */
     endpoints: async (cursor: string | undefined, signal?: AbortSignal) => answer(await read("GET", `/v1/endpoints?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, undefined, signal)),
     inspect: async (args: { provider: string; endpoint: string }, signal?: AbortSignal) => answer(await read("POST", "/v1/inspect", args, signal)),
+    /** A usage probe can execute at maxCost zero. Only a terminal receipt for that exact run
+     * can supply its missing charge. Retry the read alone, within the caller's deadline. */
+    async receiptCost(runId: string, signal: AbortSignal) {
+      const path = `/v1/runs/${encodeURIComponent(runId)}`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await sleep(150, signal);
+        if (signal.aborted) break;
+        const res = await call("GET", path, undefined, signal, Math.min(requestMs, 600));
+        if (res.status !== 200 || res.body.runId !== runId || !TERMINAL.includes(String(res.body.status))) continue;
+        const cost = costOf(res.body);
+        if (cost && cost.currency === "USD" && Number.isFinite(cost.value) && cost.value >= 0) return cost;
+      }
+      return undefined;
+    },
     /** One run, `maxCost` its most in USD when given: monid refuses a run whose estimate is above it, unrun and
      *  uncharged (400 MAX_COST_EXCEEDED), naming the estimate (estimateOf); so maxCost 0 reads the estimate of a run
      *  that is not free, and runs one monid estimates at $0. It is sent in whole micro-dollars (monid takes at most 6

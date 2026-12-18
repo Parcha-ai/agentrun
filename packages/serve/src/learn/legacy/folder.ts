@@ -35,7 +35,7 @@ export const DIFFS_DIR = `${HOST_DIR}/diffs`;
 export const AUDITS_FILE = "audits.jsonl";
 /** The most changes the snapshot's log keeps, newest first; `log_more` says older exist. */
 export const LOG_KEEP = 200;
-/** A file main holds over this is no learned file: a workflow's file is at most 16 KB (check.ts CAPS.file). */
+/** A file main holds over this is no learned file: a workflow's file is at most 48 KB (check.ts CAPS.file). */
 export const FILE_CAP = 1 << 20;
 /** A diff's file whose patch is larger than this is withheld as too large (learning.sh PATCH_CAP). */
 export const PATCH_CAP = 64 * 1024;
