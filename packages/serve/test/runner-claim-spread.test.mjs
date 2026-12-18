@@ -8,8 +8,9 @@
 // longer the more it holds (wakeWait), so runs go to the runner with the most room, and equal runners split them evenly.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as drain } from "node:timers/promises";
 import { pollWait, startRunner, wakeWait } from "../dist/runner/runner.js";
-import { fauxLoops, observed, queue, recorder, release, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { fauxLoops, observed, queue, recorder, release, sleep, STEADY_LEASE, stores } from "./runner-support.mjs";
 
 /** A seeded uniform [0, 1) (mulberry32), so each model below runs the same schedule every time. */
 function seeded(seed) {
@@ -93,37 +94,70 @@ test("pollWait is random around pollMs, longer under load; wakeWait grows with l
 
 const TIMING = { ...STEADY_LEASE, pollMs: 60_000, commandPollMs: 20 };
 
-test("on a wake, the runner holding fewer runs claims, even when a busier one reaches the store first", { timeout: 60_000 }, async () => {
+test("on a wake the runner with room claims first despite its longer path to the store", { timeout: 60_000 }, async (t) => {
   const opened = await stores({ runners: 2 });
   const record = recorder();
   const claimed = [];
-  const onEvent = (event) => event.type === "claimed" && claimed.push({ runId: event.claim.runId, runner: event.claim.runner });
-  // Runner A answers at once; runner B's every claim reaches the store 30 ms later (a longer path to the database).
-  const slow = observed(opened.runners[1], record);
-  const late = { ...slow, runs: { ...slow.runs, claimMany: async (...args) => (await sleep(30), slow.runs.claimMany(...args)) } };
-  // A's runs last; B's end at once, so B is idle again before each next run.
-  const long = fauxLoops({ turns: 10_000, turnMs: 50 });
-  const short = fauxLoops({ turns: 1, turnMs: 5 });
-  const a = startRunner({ store: observed(opened.runners[0], record), createLoop: long.createLoop, name: "runner-a", loops: 4, onEvent, random: () => 0, ...TIMING });
-  let b;
+  const held = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  let race;
+  const onEvent = (event) => {
+    if (event.type === "claimed") {
+      claimed.push({ runId: event.claim.runId, runner: event.claim.runner });
+      if (claimed.length === 3) held.resolve();
+    }
+    if (race && event.type === "released" && event.runId === race.id) race.released.resolve();
+  };
+  // The first polls establish the runners' loads. On each wake B must
+  // reach the real store before A, despite a further 30 ms on B's path.
+  const port = (raw, slow) => {
+    const store = observed(raw, record);
+    const claimMany = store.runs.claimMany;
+    store.runs.claimMany = async (...args) => {
+      const round = race;
+      if (slow && round) await sleep(30);
+      round?.arrivals.push(args[0]);
+      const claims = await claimMany(...args);
+      if (!round && slow) ready.resolve();
+      if (round && !slow) round.polled.resolve();
+      return claims;
+    };
+    return store;
+  };
+  const long = fauxLoops({ turns: 1_000, turnMs: 1_000 });
+  const short = fauxLoops({ turns: 0 });
+  const options = { loops: 4, onEvent, random: () => 0, ...TIMING };
+  let a, b;
   try {
-    // A holds 3 of its 4 loops.
     for (const id of ["held-1", "held-2", "held-3"]) await queue(opened.server, id);
-    await until(() => claimed.length === 3, "runner A holding three runs");
-    b = startRunner({ store: late, createLoop: short.createLoop, name: "runner-b", loops: 4, onEvent, random: () => 0, ...TIMING });
-    await sleep(200);
-    for (let k = 1; k <= 3; k++) {
-      await queue(opened.server, `run-${k}`);
-      await until(() => claimed.some((c) => c.runId === `run-${k}`), `run-${k} claimed`);
-      if (claimed.find((c) => c.runId === `run-${k}`).runner === "runner-a") continue;
-      // B's run ended and released, so B holds nothing again; and A's poll for this wake (150 ms on) has gone.
-      await until(() => record.ops.includes(`release run-${k}`), `run-${k} released`);
-      await sleep(300);
+    const clock = t.mock.timers;
+    clock.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    a = startRunner({ store: port(opened.runners[0], false), createLoop: long.createLoop, name: "runner-a", ...options });
+    await held.promise;
+    b = startRunner({ store: port(opened.runners[1], true), createLoop: short.createLoop, name: "runner-b", ...options });
+    await ready.promise;
+    await drain();
+    for (const id of ["run-1", "run-2", "run-3"]) {
+      race = { id, arrivals: [], released: Promise.withResolvers(), polled: Promise.withResolvers() };
+      await queue(opened.server, id);
+      // Let B's immediate wake arm its delay before advancing past it.
+      clock.tick(1);
+      await drain();
+      clock.tick(30);
+      await drain();
+      assert.deepEqual(race.arrivals, ["runner-b"]);
+      await race.released.promise;
+      // A's wake at 150 ms still runs. Finish that poll before queuing again.
+      clock.tick(150);
+      await race.polled.promise;
+      await drain();
+      assert.deepEqual(race.arrivals, ["runner-b", "runner-a"]);
     }
     assert.deepEqual(claimed.filter((c) => c.runId.startsWith("run-")).map((c) => c.runner), ["runner-b", "runner-b", "runner-b"]);
   } finally {
+    t.mock.timers.reset();
     await b?.close();
-    await a.close();
+    await a?.close();
     await release(opened);
   }
 });
