@@ -82,6 +82,60 @@ for (const change of ["disconnect", "rotation", "claim end"]) {
   });
 }
 
+/** Change the saved connection and let the lease observe it, even when the token text stays the same. */
+function savedLease() {
+  const sealKey = randomBytes(32);
+  let row;
+  const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
+  const lease = new VaultLease({ store, sealKey, env: {}, maker: async () => assert.fail("no vault request") });
+  return {
+    lease,
+    async save(value = randomBytes(24).toString("hex")) {
+      await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", value);
+      assert.deepEqual(await lease.paneToken(), { value });
+      return { value, generation: lease.connectionGeneration };
+    },
+    async disconnect() {
+      row = undefined;
+      assert.deepEqual(await lease.paneToken(), { refused: NOT_CONNECTED });
+    },
+  };
+}
+
+test("a pane handoff refuses a different token at the current lease generation", async () => {
+  const { lease, save } = savedLease();
+  const { generation, value } = await save();
+  assert.equal((await lease.connectionCheck(generation, value))(), true);
+  assert.equal((await lease.connectionCheck(generation, value + "x"))(), false);
+});
+
+for (const reconnect of [false, true]) {
+  test(`a pane handoff refuses the old generation when the same token is saved again${reconnect ? " after a disconnect" : ""}`, async () => {
+    const { lease, save, disconnect } = savedLease();
+    const { generation, value } = await save();
+    const prepared = await lease.connectionCheck(generation, value);
+    if (reconnect) await disconnect();
+    const next = await save(value);
+    assert.notEqual(next.generation, generation);
+    assert.equal(prepared(), false, "a check prepared before the new save is stale");
+    assert.equal((await lease.connectionCheck(generation, value))(), false);
+    assert.equal((await lease.connectionCheck(next.generation, value))(), true);
+  });
+}
+
+test("a pane lease treats rotation as a direct replacement and reconnection as a fresh start", async () => {
+  const { lease, save, disconnect } = savedLease();
+  const first = await save();
+  const rotated = await save();
+  assert.equal(lease.directlyReplaces(first.generation), true);
+  await disconnect();
+  const disconnected = lease.connectionGeneration;
+  await save();
+  assert.equal(lease.directlyReplaces(disconnected), false);
+  assert.equal(lease.directlyReplaces(rotated.generation), false);
+  assert.equal(lease.directlyReplaces(first.generation), false);
+});
+
 /** A lease over the fixture with the runner's own token, its clock `clock.at`, and a count of the SDK's reads. */
 async function leaseOver(t, { env, edit } = {}) {
   const fx = onePasswordFixture(await scratch(t));

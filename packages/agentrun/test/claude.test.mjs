@@ -51,7 +51,7 @@ test("agentrun claude's pane: in a GitHub checkout the repo's one agent (whichev
   const bound = await projectServer(t, TOKEN, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "pi", repo: "acme/widget" } }] });
   const one = await of(bound.base, [], env, git);
   assert.equal(one.code, 0, one.said);
-  assert.deepEqual(one.pane, { runId: "run-7", hello: { pty: "new" } });
+  assert.deepEqual(one.pane, { runId: "run-7", agent: "widget", hello: { pty: "new" } });
   assert.deepEqual(bound.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
   assert.deepEqual(bound.seen.runs, [{ agent: "widget", body: { input: { content: "Claude Code · acme/widget" }, pane: "claude" } }]);
   assert.match(one.said, /agentrun claude: agent widget, bound to acme\/widget\n/);
@@ -68,7 +68,7 @@ test("agentrun claude's pane: in a GitHub checkout the repo's one agent (whichev
   const live = await projectServer(t, TOKEN, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });
   const joined = await of(live.base, ["-c"], env, git);
   assert.equal(joined.code, 0, joined.said);
-  assert.deepEqual(joined.pane, { runId: "run-7", hello: { pty: "last" } });
+  assert.deepEqual(joined.pane, { runId: "run-7", agent: "widget", hello: { pty: "last" } });
   assert.match(joined.said, /agentrun claude: joining run run-7, the agent's live Claude Code\n/);
 
   // --run: no request.
@@ -95,10 +95,10 @@ test("coming back: the plain command that joins the agent's live pane, or --run,
   const live = await projectServer(t, TOKEN, { agents: [{ agent_id: "claude", definition: { id: "claude" } }], existing: true });
   const back = await of(live.base, []);
   assert.equal(back.code, 0, back.said);
-  assert.deepEqual(back.pane, { runId: "run-7", hello: { pty: "last" } }, "the plain command, joining: the conversation left");
-  assert.deepEqual((await of(live.base, ["--new"])).pane, { runId: "run-7", hello: { pty: "new" } });
+  assert.deepEqual(back.pane, { runId: "run-7", agent: "claude", hello: { pty: "last" } }, "the plain command, joining: the conversation left");
+  assert.deepEqual((await of(live.base, ["--new"])).pane, { runId: "run-7", agent: "claude", hello: { pty: "new" } });
   const fresh = await projectServer(t, TOKEN, { agents: [{ agent_id: "claude", definition: { id: "claude" } }] });
-  assert.deepEqual((await of(fresh.base, [])).pane, { runId: "run-7", hello: { pty: "new" } }, "a pane started now: a new conversation");
+  assert.deepEqual((await of(fresh.base, [])).pane, { runId: "run-7", agent: "claude", hello: { pty: "new" } }, "a pane started now: a new conversation");
 });
 
 test("agentrun claude --new refuses -c and resume, before any request", { timeout: 60_000 }, async () => {
