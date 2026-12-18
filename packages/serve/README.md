@@ -3156,7 +3156,10 @@ is used in its place.
   alone, read-only, and takes no price. On the gateway and on a server's own `FAL_KEY` alike it is a short featured order, then fal's public catalog of image, video and audio models
   (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
   marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
-  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed.
+  On a server's own fal key, the listing checks up to six uncached video schemas per page for a duration field.
+  If a check fails or more models await a check, the response includes a `note`. Repeat the same query and cursor
+  to retry that page, even if it was empty. The `next_cursor` continues to the next catalog page. Each job
   is priced at fal's list price for its input when it is made, so no price is shown. On the gateway, while the operator
   sets `AGENT_FAL_PRICES`, a model it names carries its price of one job and its other models follow on a first page; a
   list that does not read offers none and says why, and a catalog fal does not answer leaves the operator's models alone.

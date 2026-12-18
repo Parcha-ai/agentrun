@@ -19,7 +19,7 @@ const MAC = ["ui", "screen", "input.pointer", "input.keys", "apps", "exec", "fil
 const handsWith = (ports) => ({ ...localHands().hands, ...ports });
 
 test("the computer's tools follow the host tools, as its groups offer them: computer_op where an op past the step tools is offered; no computer_script", () => {
-  assert.deepEqual(CAPABILITY_KINDS, ["desktop", "phone"], "a browser is no kind of the registry's");
+  assert.deepEqual(CAPABILITY_KINDS, ["desktop", "phone", "embedded"], "a browser is no kind of the registry's");
   const mac = createRegistry({ maxExecS: 600, shell: "local", kinds: ["desktop"], groups: MAC, executors: injected });
   assert.deepEqual(mac.list().map((def) => def.name), [...LOCAL, "computer_observe", "computer_act", "computer_screenshot", COMPUTER_OP_TOOL, HANDOFF]);
   // An executor the host still hands for computer_script is never listed: no computer has it.
@@ -125,4 +125,37 @@ test("the generated schemas are what model APIs take: inline, closed, no draft-0
   for (const schema of Object.values(COMPUTER_TOOL_SCHEMAS)) assert.deepEqual([schema.type, schema.additionalProperties], ["object", false]);
   assert.deepEqual(COMPUTER_TOOL_SCHEMAS.computer_act.required, ["steps"]);
   assert.ok(!("computer_script" in COMPUTER_TOOL_SCHEMAS), "no computer_script schema");
+});
+
+test("only an embedded device offering wasm gets the device call, gated and never replayed", async () => {
+  const registry = (kind, groups) => createRegistry({ maxExecS: 600, shell: "none", kinds: [kind], groups, executors: injected });
+  const embedded = registry("embedded", ["wasm"]);
+  const tool = "computer_wasm_run";
+  const def = embedded.get(tool);
+  assert.deepEqual(embedded.list().map((entry) => entry.name), ["read", "write", "edit", tool]);
+  assert.equal(def.gateName, "host:embedded/computer_wasm_run");
+  assert.equal(def.settingsKey, "embedded");
+  assert.equal(def.replaySafe, false);
+  const receipt = { outcome: "completed", result: 1 };
+  const computer = fakeComputerPort({ answers: { "wasm.run": () => ({ value: receipt, text: JSON.stringify(receipt), images: [] }) } });
+  const hands = handsWith({ computer });
+  const args = { tool: "count", wat: '(module (func (export "run") (result i32) i32.const 1))' };
+  for (const other of [registry("desktop", ["wasm"]), registry("phone", ["wasm"]), registry("embedded", ["screen"])]) {
+    assert.equal(other.get(tool), undefined);
+    assert.ok((await other.invoke(tool, args, { hands })).error);
+  }
+  assert.deepEqual((await embedded.invoke(tool, args, { hands })).structured, receipt);
+  assert.deepEqual(computer.calls, [["wasm.run", args]]);
+});
+
+test("the frame travels as a parameter of one non-replayable Wasm call", async () => {
+  const registry = createRegistry({ maxExecS: 600, shell: "none", kinds: ["embedded"], groups: ["wasm"], executors: injected });
+  const def = registry.get("computer_wasm_run");
+  assert.equal(def.parameters.properties.frame.type, "string");
+  assert.match(def.parameters.properties.frame.description, /8192/);
+  assert.equal(def.replaySafe, false);
+  const args = { tool: "circle", wat: '(module (func (export "run") (result i32) i32.const 1))', frame: "01".repeat(4096) };
+  const computer = fakeComputerPort({ answers: { "wasm.run": () => ({ value: {}, text: "{}", images: [] }) } });
+  await registry.invoke("computer_wasm_run", args, { hands: handsWith({ computer }) });
+  assert.deepEqual(computer.calls, [["wasm.run", args]]);
 });

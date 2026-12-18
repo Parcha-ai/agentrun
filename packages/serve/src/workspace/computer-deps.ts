@@ -33,6 +33,7 @@ import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
+import type { EmbeddedGrants } from "./embedded-grant.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
 import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
@@ -148,6 +149,7 @@ export function dockerVolumeOf(paths: DockerPaths): DockerComputerOptions | unde
 export type ComputerDeps = Omit<ComputerForClaimDeps, "mode" | "noExec" | "workspace" | "sealKey" | "revokeMount" | "signal">;
 
 export interface ComputerDepsOptions {
+  readonly embeddedGrant?: EmbeddedGrants;
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
   readonly env: KeyEnv;
@@ -277,7 +279,8 @@ const OS_NAMES: Readonly<Record<string, string>> = { linux: "Linux", windows: "W
 
 /** The run's timeline phase as its claim starts making its computer (computerForClaim's onStarting): a phone takes
  *  tens of seconds to boot, and until it is up the run's timeline has nothing else to say. */
-export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string => `Starting a ${kind} from ${provider}…`;
+export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string =>
+  kind === "embedded" ? `Connecting to ${provider}…` : `Starting a ${kind} from ${provider}…`;
 
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
@@ -292,6 +295,7 @@ export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "pr
  *  could reach the machine took the run. Where that runner is still there, the one before runs until its end, so the
  *  words say only that nothing on it comes with the new one, never that it is gone. */
 export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: ComputerSaid): string => {
+  if (kind === "embedded") return `${provider} is ready to run WebAssembly.`;
   const ready = `The ${kind} is ready: ${[OS_NAMES[hello.os] ?? hello.os, hello.osVersion].filter(Boolean).join(" ")} (${hello.arch}), from ${provider}.`;
   if (kept) return `${ready} It's the same ${kind}, as the wait left it.`;
   if (!replaced) return ready;
@@ -432,6 +436,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   // The claim and Settings → Computers' test alike.
   const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
+    embeddedGrant: options.embeddedGrant,
     kinds,
     providers,
     spec: computerSpecOf(env),

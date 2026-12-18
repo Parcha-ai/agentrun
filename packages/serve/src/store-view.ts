@@ -61,6 +61,7 @@ import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { idleBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
@@ -794,7 +795,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // workflow's end stores it by the same rule (workflow-spec.ts); a native run's end reads its own, so it keeps the
   // reading below.
   // A pane's too while it goes on: its turns are its session's, so it has no usage row to read its cost from.
-  const bookedCost = bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
+  const idleCost = idleBooking(records.entries as never, model, !lookingBack && stoppedByPerson(runRow, row.kind));
+  const bookedCost = idleCost ?? bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
   const endCost = bookedCost?.requests ? bookedCost : undefined;
   const endSaid = (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.costUsd;
   // A run looking back has no end of its own stored yet (its job's is kept apart): its cost is its booking so far, by the
@@ -803,7 +805,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const endUnread = !lookingBack && bookedCost !== undefined && !endCost && endSaid === null;
   // The requests its end booked cut, read where its cost is its booking's (endCost).
   const endCuts = endCost ? endCutsOf(records.entries as never) : 0;
-  const heal = lookingBack ? undefined : healOf(endCost, runRow);
+  // A stopped turn is resumable. Its read must never repair the run's stored end.
+  const heal = lookingBack || idleCost ? undefined : healOf(endCost, runRow);
   const factory: StoreRun["factory"] = deps.factory ? {
     lifecycle_version: await store.runs.changesHead(),
     ...factorySource(launch, harness),

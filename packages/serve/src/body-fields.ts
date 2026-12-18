@@ -22,7 +22,12 @@ const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] a
 const CALENDAR_FIELDS = ["url"] as const;
 /** A trigger, created or updated (triggers.ts). */
 const TRIGGER_FIELDS = ["name", "enabled", "source", "target", "catchup_window_s", "max_active_runs"] as const;
+export const BOARD_EVENT_FIELDS = ["type", "id", "gap_ms", "peak"] as const;
 const NONE = [] as const;
+
+/** For closed request bodies with every field required. The handler checks the values separately. */
+export const hasExactFields = (body: object, fields: readonly string[]): boolean =>
+  Object.keys(body).length === fields.length && fields.every((key) => Object.hasOwn(body, key));
 /** An SDK or CLI learning run's event batch (sdk/runs.ts events). */
 const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
@@ -48,6 +53,10 @@ export const BODY_FIELDS = {
   validateWorkflow: ["workflow", "tools"],
   startLearnedWorkflowReplay: ["inputs"],
   handBackRunBrowser: ["outcome"],
+  createEmbeddedPairing: ["provider"],
+  pairEmbeddedDevice: ["code", "name", "hello"],
+  receiveEmbeddedEvent: [...BOARD_EVENT_FIELDS, "metric", "unit", "value", "observed_at"],
+  receiveBoardEvent: BOARD_EVENT_FIELDS,
   takeOverRunComputer: NONE,
   handBackRunComputer: ["outcome"],
   createRunComputerViewer: NONE,

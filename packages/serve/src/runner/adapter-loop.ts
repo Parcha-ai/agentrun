@@ -76,7 +76,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
 import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
@@ -4311,6 +4311,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The amendment and the end share a writer. Waiting inside the end's
     // commit would put the charge behind the very commit waiting for it.
     if (specNow?.runCap?.drainReports) await reports.finish();
+    // The runner's ledger of the claim's paid steps written (LoopDeps.ledgerSettled), its settles and the amendments above
+    // among them, before the late stop below is read: a stop that comes while those writes land is this end's, never
+    // refused as an ended run's. The end's own commit still waits for anything left (run-child-host.ts journalTarget),
+    // with nothing to wait for then. An answer that never comes is no end's: the end goes on.
+    if (deps.ledgerSettled) {
+      // Bounded here too, a second past the runner's own bound: a channel that never answers holds no end.
+      let unanswered: NodeJS.Timeout | undefined;
+      await Promise.race([
+        deps.ledgerSettled().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          unanswered = setTimeout(resolve, (deps.releaseMarginMs ?? RELEASE_MARGIN_MS) + 1_000);
+          unanswered.unref?.();
+        }),
+      ]).finally(() => clearTimeout(unanswered));
+    }
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
