@@ -663,8 +663,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // A listener's throw is its own.
     }
   };
-  /** Run `runId`'s step `step`, begun at `startedAt` (stepNow()) and ended now (step-marks.ts). */
-  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields) => emit({ type: "step", runId, step, ...stepSpan(startedAt), ...(fields ? { fields } : {}) });
+  /** Run `runId`'s step `step`, begun at `startedAt` (stepNow()) and ended now, or at `endedAt` (step-marks.ts). */
+  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields, endedAt?: number) => emit({ type: "step", runId, step, ...stepSpan(startedAt, endedAt), ...(fields ? { fields } : {}) });
   /** Each run's start line in flight, so its end line (announceEnd) never comes before it. */
   const startLines = new Map<string, Promise<void>>();
   /** A run's start, said once: only its first claim (from queued) says it, so a claim taken over after a lost one, or a
@@ -2525,7 +2525,8 @@ export function startRunner(options: RunnerOptions): Runner {
   // written mid-delivery is never left to the next poll.
   unwatchCommands = store.watchCommands(({ runId, what }) => {
     if (what === "queued") {
-      stepped(runId, "runner.wake", stepNow());
+      const woke = stepNow();
+      stepped(runId, "runner.wake", woke, undefined, woke);
       return claimNow();
     }
     if (what !== "written" || !shutdown.delivering) return;

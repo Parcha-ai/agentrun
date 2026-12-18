@@ -2755,7 +2755,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           };
           // The MCP reach and whom the server serves, read for the start; then the start sent (a point).
           mark("runner.reach", at);
-          mark("child.start", stepNow());
+          const sent = stepNow();
+          mark("child.start", sent, {}, sent);
           const ended = channel.call("loop", "start", [init]) as Promise<LoopEnd>;
           // From here a command or a stop goes to the run's process, after its start on the channel.
           ready();

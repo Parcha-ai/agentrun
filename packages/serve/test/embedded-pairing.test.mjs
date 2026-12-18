@@ -107,7 +107,7 @@ test("the board exchange rejects other drivers before consumption and keeps the 
 });
 
 /** Speak the board protocol on loopback. An HTTP refusal returns only its status. */
-async function dial(t, server, token, { headers, device = hello, onRun } = {}) {
+async function dial(t, server, token, { headers, device = hello, onRun, onPing } = {}) {
   const socket = new WebSocket(server.baseUrl.replace(/^http/, "ws") + path + "/attach", "agentrun.computer.0.3", {
     headers: { authorization: `Bearer ${token}`, ...headers }, handshakeTimeout: 10_000,
   });
@@ -123,6 +123,7 @@ async function dial(t, server, token, { headers, device = hello, onRun } = {}) {
   });
   socket.on("message", (data) => {
     const { jsonrpc, method, id, params } = JSON.parse(data);
+    if (method === "ping") onPing?.();
     const result = method === "hello" ? device : method === "wasm.run" ? onRun?.(params) : {};
     socket.send(JSON.stringify({ jsonrpc, id, result }));
   });
@@ -545,7 +546,9 @@ test("only the same reservation's backend can distinguish retired from unused af
 test("an events-only reservation can announce presence but cannot change profiles at attach", async (t) => {
   const { server, enroll, status, revoke } = await lab(t);
   const token = await enroll(sensor);
-  const live = await dial(t, server, token, { device: thermometer });
+  let admitted = false;
+  const live = await dial(t, server, token, { device: thermometer, onPing: () => { admitted = true; } });
+  await until(() => admitted, 5000, "the server admits the thermometer after hello");
   await until(async () => (await status(sensor)).body.online, 5000, "sensor hello");
   const mismatch = await dial(t, server, token, { device: hello });
   assert.equal(await closeCode(mismatch), 4400);
