@@ -325,7 +325,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const run = await store.runs.get(runId);
   const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && !reflect
     ? inFlightEntries(entries, read.turnCut === true) : undefined;
-  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries) : withFreeUsage(rendered, entries, options);
+  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
@@ -465,7 +465,7 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
  *  usage row, unless it is a CLI run whose model worked with none booked (metrics.ts cliModelWorked: its requests went
  *  past its model proxy): its usage row says its cost is unknown, its model's work one charge with no price, so its view,
  *  live or ended, reads unknown, never $0. */
-function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries): TimelineEvent[] {
+function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries, startedAt?: number): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
   const paid = bookedSpend(entries, "paid");
@@ -502,7 +502,9 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   // Its so-far figures whenever the words say them: while the cost is unknown, and beside a bound (its exact part and holds).
   const usage = { usd, requests: nativeAggregate ? null : requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
   const last = rows[rows.length - 1];
+  const start = !last && startedAt !== undefined ? new Date(startedAt).toISOString() : undefined;
   const base: TimelineEvent = at >= 0 ? rows[at]! : {
+    ...(start ? { timestamp: start, created_at: start } : {}),
     ...last!, id: `${last?.conversation_id ?? 0}:usage`, agent_label: null, text: null,
     tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
   };

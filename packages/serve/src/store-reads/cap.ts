@@ -136,8 +136,10 @@ type KnownMeters = MeterFigures;
  *  tools meter beside them. A run with no journal reads as a store that was never there: every figure 0, tokens unknown. */
 export async function metersOverStore(store: Store, runId: string, context: Context): Promise<KnownMeters> {
   const raw = await runEntries(store, runId, context);
-  if (!raw.length) return metersOfEntries(store, runId, raw, context);
-  return parallelDecisionsOn(store, runId, raw, context, await metersOfEntries(store, runId, raw, context));
+  const ids = booksDecisions(raw) ? parallelChargedDecisions(await decisionsOverStore(store, runId, context)) : undefined;
+  const charged = ids?.size ? bookedDecisionsOf(raw, ids) : undefined;
+  const meters = await metersOfEntries(store, runId, raw, context, charged?.known ?? 0);
+  return charged?.requests ? parallelDecisionsOn(charged, meters) : meters;
 }
 
 /** A run's decisions Parallel charged on its own API (store-reads/decisions.ts chargedByParallel) on its tools meter, as
@@ -145,19 +147,14 @@ export async function metersOverStore(store: Store, runId: string, context: Cont
  *  of the run's cost (its tokens meter, which /usage reads as its cost less its tools) as they join its tools, so no
  *  total moves. As for a paid call, /usage says no "at most": one booked at its hold, or of no known cost, makes the
  *  meter unknown, its exact charges known beside it. */
-async function parallelDecisionsOn(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, meters: KnownMeters): Promise<KnownMeters> {
-  if (!booksDecisions(raw)) return meters;
-  const ids = parallelChargedDecisions(await decisionsOverStore(store, runId, context));
-  if (!ids.size) return meters;
-  const charged = bookedDecisionsOf(raw, ids);
-  if (!charged.requests) return meters;
+function parallelDecisionsOn(charged: BookedSpend, meters: KnownMeters): KnownMeters {
   const usd = charged.unpriced > 0 || charged.bounded > 0 ? null : charged.known;
   const plus = (figure: number | null) => (figure === null || usd === null ? null : figure + usd);
   return { ...meters, tools: plus(meters.tools), others: plus(meters.others), known: { ...meters.known, others: meters.known.others + charged.known } };
 }
 
 /** metersOverStore's figures over `raw`, the run's entries, before its Parallel decisions join its tools meter. */
-async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context): Promise<KnownMeters> {
+async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, parallelKnown: number): Promise<KnownMeters> {
   if (!raw.length) {
     // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
     // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
@@ -174,16 +171,20 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   // Live and stopped turns keep their booked subtotal when any price is unknown.
   let model = bookedSpend(raw, "model");
+  let decisions = 0;
   if (!costIsBooked(raw, isCliRecord(raw))) {
     if (!model.requests) return figures;
     const state = await spendTurn(store, runId);
-    if (state === "running") model = bookedSpend(withoutOpenRequests(raw, await liveCut(store, runId, context, raw, "whole")), "model");
-    else if (state !== "idle") return figures;
+    if (state === "running") {
+      model = bookedSpend(withoutOpenRequests(raw, await liveCut(store, runId, context, raw, "whole")), "model");
+      // Parallel's own charges already join tools by receipt id.
+      decisions = bookedSpend(raw, "decisions").known - parallelKnown;
+    } else if (state !== "idle") return figures;
   }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
   // /usage says no "at most": a request booked at its hold (`bounded`) is no spend there, so its meter is unknown, as for
   // a request of no known cost, and its known dollars are the exact charges alone.
-  return { ...figures, tokens: model.bounded > 0 ? null : model.usd, known: { ...figures.known, tokens: model.known } };
+  return { ...figures, tokens: model.bounded > 0 ? null : model.usd, known: { ...figures.known, tokens: model.known + decisions } };
 }
 
 /** What each store's readers last summed of a run's spend (spendOverStore's spentOf, a render of its whole journal), by
