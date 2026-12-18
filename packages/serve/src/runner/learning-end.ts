@@ -658,12 +658,13 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
   const cut = (text: string | null | undefined) => excerptShown(String(text ?? ""), shown, TRACE_TEXT);
-  // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the person's.
+  // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the
+  // person's, and its answer, however late it came, is never the run's.
   const messages = rows.filter((row) => !row.parent_tool_use_id && isMessageRow(row));
   const failed = new Set(rows.filter((row) => row.kind === "tool_result" && row.tool_status === "failed").map((row) => row.tool_use_id));
   const models = modelsOwn(rows);
   const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));
-  const answer = rows.findLast((row) => row.kind === "final_answer")?.text;
+  const answer = rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id)?.text;
   const first = messages[0];
   const words = personWords(messages.slice(1), taken);
   return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };

@@ -288,6 +288,20 @@ test("a Claude Code agent run in the background is nested under its Agent call, 
   assert.equal(rows.some((row) => row.kind === "subagent_completed"), false);
 });
 
+test("a Claude Code pane whose background helper answers after the root: the learning trace's answer is the root's", async (t) => {
+  const prompt = "Watch the logs.";
+  const parent = lines([
+    claudeUser("u1", 1, "Watch the logs in the background"),
+    claudeAnswer("p1", 2, "m1", { type: "tool_use", id: "toolu_bg", name: "Agent", input: { prompt, run_in_background: true } }),
+    claudeUser("u2", 3, [{ type: "tool_result", tool_use_id: "toolu_bg", content: [{ type: "text", text: "Async agent launched successfully. agentId: b1 (internal ID - do not mention to user. Use SendMessage with to: 'b1')" }] }]),
+    claudeAnswer("p2", 4, "m2", { type: "text", text: "A helper is watching the logs." }),
+  ]);
+  const sub = lines([{ ...claudeUser("b-1", 5, prompt), isSidechain: true, agentId: "b1" }, { ...claudeAnswer("b-2", 6, "m-b", { type: "text", text: "The logs are quiet." }), isSidechain: true, agentId: "b1" }]);
+  const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-b1.jsonl", sub)]))();
+  assert.equal(rows.findLast((row) => row.kind === "final_answer").text, "The logs are quiet.", "the helper's answer is the timeline's last");
+  assert.equal(traceFrom(rows, []).answer, "A helper is watching the logs.");
+});
+
 test("a Codex rollout's thread is read from its session_meta: its id, its parent and its task path", () => {
   assert.deepEqual(codexThreadOf(`${JSON.stringify({ type: "session_meta", payload: { id: "t2", source: { subagent: { thread_spawn: { parent_thread_id: "t1", agent_path: "/root/x" } } } } })}\n{}`), { id: "t2", parent: "t1", path: "/root/x" });
   assert.deepEqual(codexThreadOf(JSON.stringify({ type: "session_meta", payload: { id: "t3", parent_thread_id: "t1" } })), { id: "t3", parent: "t1" }, "an older rollout's top-level parent");
