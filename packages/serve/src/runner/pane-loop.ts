@@ -84,6 +84,7 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
+import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
@@ -1045,6 +1046,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 append(MODEL_REQUEST_UNSENT, { status, message: redact(message), at: Date.now() }).catch((error: unknown) => paneLog(`a refused request could not be journaled: ${(error as Error)?.message ?? error}`));
               },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+              // Its sub-agents: the run's setting, then its revision's, then the server's (subagents-setting.ts).
+              subagents: claimSubagents(launch, (revision.body as { subagents?: unknown }).subagents, host.env),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,
               clock,
