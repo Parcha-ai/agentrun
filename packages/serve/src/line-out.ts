@@ -304,20 +304,31 @@ function ship(line: string, level: LineLevel, run?: string): void {
   }
 }
 
-/** Whether the record of `line` (shipped after this) was taken by a collector (LogShipper.watch): false while logs are
- *  off, while its shipper loads (watched once it has loaded, before any export of it is answered), or with none. */
-function watchLine(line: string): () => boolean {
+/** Whether the record of `line` (shipped after this) was taken by a collector (LogShipper.watch), until `stop`: false
+ *  while logs are off, while its shipper loads (watched once it has loaded, before any export of it is answered), or
+ *  with none. */
+function watchLine(line: string): { taken(): boolean; stop(): void } {
+  const none = { taken: () => false, stop: () => {} };
   let state: typeof shipping;
   try {
     state = shippingNow();
   } catch {
-    return () => false;
+    return none;
   }
-  if (!state) return () => false;
+  if (!state) return none;
   if (state.ready) return state.ready.watch(line);
-  let taken: (() => boolean) | undefined;
-  state.loading.then((shipper) => (taken = shipper?.watch(line)), () => undefined);
-  return () => taken?.() ?? false;
+  let watch: { taken(): boolean; stop(): void } | undefined;
+  let stopped = false;
+  state.loading.then((shipper) => {
+    if (!stopped) watch = shipper?.watch(line);
+  }, () => undefined);
+  return {
+    taken: () => watch?.taken() ?? false,
+    stop: () => {
+      stopped = true;
+      watch?.stop();
+    },
+  };
 }
 
 function startShipping(): NonNullable<typeof shipping> {
@@ -465,12 +476,16 @@ async function noteWithoutLogs(note: string, letGo: ReadonlySet<number>, deadlin
 }
 
 /** Where noteWithoutLogs writes the note: the first of stdout and stderr not in `letGo`, with its LineWriter when it is
- *  a file (one that holds nothing), or undefined when it can take no note (a terminal, a file still writing). */
+ *  a file (one that holds nothing), or undefined when it can take no note (a terminal, a file still writing, a stream
+ *  that holds bytes). */
 function noteTarget(letGo: ReadonlySet<number>): { fd: number; writer: LineWriter | null } | undefined {
   for (const fd of [1, 2]) {
     if (letGo.has(fd)) continue;
     const writer = writerFor(fd);
     if (writer) return writer.queued > 0 ? undefined : { fd, writer };
+    // A stream that holds bytes now (written since its wait) has a line part-written, maybe: a write of the fd's own
+    // would go in ahead of the rest, so it gets none.
+    if ((fd === 1 ? process.stdout : process.stderr).writableLength > 0) return undefined;
     return writesWithoutWaiting(fd) ? { fd, writer: null } : undefined;
   }
   return undefined;
@@ -522,7 +537,7 @@ export async function flushLines(boundMs: number, { keepOff = [] }: { keepOff?: 
     return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
   }
   // Watched before it is shipped: once its record is shipped, only an export a collector took says it was said.
-  const taken = watchLine(note);
+  const watch = watchLine(note);
   shipLine(note, "warn");
   const sent = await flushLogRecords(Math.max(0, deadline - Date.now()));
   // A note whose record no collector took within the bound goes where it would with logs off, since the process exits
@@ -530,6 +545,8 @@ export async function flushLines(boundMs: number, { keepOff = [] }: { keepOff?: 
   // which flushLogRecords answers as nothing left to send); a queue dropped it (the one that waits for the module to
   // load, or the exporter's), or its export failed (flushLogRecords answers both as sent); or it was not sent in time.
   // A file's write is waited for FILE_NOTE_MS at least, though the record took the rest of the bound.
-  if (!sent || !taken()) await noteWithoutLogs(note, letGo, deadline);
+  const taken = watch.taken();
+  watch.stop();
+  if (!sent || !taken) await noteWithoutLogs(note, letGo, deadline);
   return [...(await filesWritten), ...streamsWritten, await records, sent].every(Boolean);
 }

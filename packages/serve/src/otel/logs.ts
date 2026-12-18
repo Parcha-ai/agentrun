@@ -114,10 +114,10 @@ export interface LogShipper {
   ship(line: string, level: LogLevel, writtenAt: number, run?: string): void;
   /** Resolves true once every record shipped so far is sent (or its export failed), or false `boundMs` from now. */
   flush(boundMs: number): Promise<boolean>;
-  /** Watches the record of `line` (shipped after this, or before it with no export answered yet): the answer says
-   *  whether an export that carried it was taken by a collector. A record a queue dropped (one past its room) or whose
-   *  export failed is never taken, though flush answers true. */
-  watch(line: string): () => boolean;
+  /** Watches the record of `line` (shipped after this, or before it with no export answered yet): `taken` says whether
+   *  an export that carried it was taken by a collector since. A record a queue dropped (one past its room) or whose
+   *  export failed is never taken, though flush answers true. `stop` ends the watch; each watch is its own. */
+  watch(line: string): { taken(): boolean; stop(): void };
 }
 
 /** For tests: the exporter in place of the first endpoint's OTLP exporter, and where the `[otel]` lines go. */
@@ -160,15 +160,15 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest, own: Nod
   try {
     const [api, sdk, resources] = await Promise.all([import("@opentelemetry/api"), import("@opentelemetry/sdk-logs"), import("@opentelemetry/resources")]);
     const wheres = configs.map((config) => shownEndpoint(config.url));
-    // Each body watched (watch), and whether an export that carried it was taken.
-    const watched = new Map<string, boolean>();
+    // Each body watched (watch): its watches, each whether an export that carried it was taken since it began.
+    const watched = new Map<string, Set<{ taken: boolean }>>();
     const processors = await Promise.all(
       configs.map(async (config, at) => {
         const exporter = safeExporter((at === 0 ? test?.exporter : undefined) ?? new (await import("@opentelemetry/exporter-logs-otlp-http")).OTLPLogExporter(config), log, wheres[at]!, Date.now, LOG_WORDS);
         const taken: LogRecordExporter = {
           export: (records, done) =>
             exporter.export(records, (result) => {
-              if (result.code === 0 && watched.size > 0) for (const record of records) if (watched.has(String(record.body))) watched.set(String(record.body), true);
+              if (result.code === 0 && watched.size > 0) for (const record of records) for (const each of watched.get(String(record.body)) ?? []) each.taken = true;
               done(result);
             }),
           shutdown: () => exporter.shutdown(),
@@ -196,8 +196,16 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest, own: Nod
       flush,
       watch: (line) => {
         const body = cut(line);
-        if (!watched.has(body)) watched.set(body, false);
-        return () => watched.get(body) === true;
+        const watch = { taken: false };
+        const watches = watched.get(body) ?? new Set();
+        watched.set(body, watches.add(watch));
+        return {
+          taken: () => watch.taken,
+          stop: () => {
+            watches.delete(watch);
+            if (watches.size === 0 && watched.get(body) === watches) watched.delete(body);
+          },
+        };
       },
       ship: (line, level, writtenAt, run) => {
         try {

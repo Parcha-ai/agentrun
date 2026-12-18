@@ -458,8 +458,8 @@ test("with records off and stdout a character device (a terminal's kind), the no
 });
 
 test("with records asked for but every endpoint refused, the close's note, the first record, is written to stdout once its module says there is no shipper", { timeout: 60_000 }, async () => {
-  // A user in the URL is refused (the key goes to it), so logs end up off only once their module loads, at the note.
-  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", logsEndpoint: "http://user:secret@127.0.0.1:1/v1/logs" });
+  // A query in the URL is refused (the key goes to it), so logs end up off only once their module loads, at the note.
+  const { exit, said, stdout } = await closedWithPipes({ stdout: "read", stderr: "held", logsEndpoint: "http://127.0.0.1:1/v1/logs?refused=1" });
   assert.equal(exit, 0);
   // No bound on the flush here: the records' module loads at this first record, and its import holds the thread longer
   // than the close's last quarter on a busy host (a runner's first line loads it as the runner starts, not at its close).
