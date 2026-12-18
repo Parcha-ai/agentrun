@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FolderHeld } from "../dist/workspace/folder-takeover.js";
-import { paneDiskOf, paneTakeOver } from "../dist/workspace/pane-folder.js";
+import { cutLayer, LAYER_BYTES, paneDiskOf, paneTakeOver } from "../dist/workspace/pane-folder.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { workspaceDiskKey } from "../dist/workspace/workspace-disk.js";
 
@@ -137,4 +137,18 @@ test("instructionLayers: a first read on a cold disk (a key minted, the gateway 
     t.mock.timers.tick(1_000);
   }
   assert.deepEqual(await reading, { workspace: files["desk/AGENTS.md"], agent: "You are claude." }, `the layers a cold disk gives in 6 s: ${lines.join(" | ")}`);
+});
+
+// The head of a held value left out at a full read's end is looked for in time that grows with the value and the text,
+// not with their product: a long value of one repeated character, and a last word nearly that value, takes milliseconds.
+test("cutLayer: a full read whose last whole word is nearly a long held value of one repeated character is cut in time linear in both", () => {
+  const value = `b${"a".repeat(32_768)}`;
+  const cut = Object.assign((text) => text, { offered: () => [value] });
+  const head = `Say MARK-FIRST. ${"filler words ".repeat(5_000)}`;
+  const text = `${head}c${"a".repeat(32_768)} ${"z".repeat(2 * LAYER_BYTES)}`;
+  const started = performance.now();
+  const kept = cutLayer(text, cut);
+  const ms = performance.now() - started;
+  assert.ok(kept.startsWith("Say MARK-FIRST.") && Buffer.byteLength(kept) <= LAYER_BYTES, "cut and trimmed");
+  assert.ok(ms < 1_000, `cut in ${Math.round(ms)} ms`);
 });

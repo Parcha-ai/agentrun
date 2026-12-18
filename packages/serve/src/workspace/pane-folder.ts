@@ -99,33 +99,47 @@ const SPACE = /\s/;
  *  aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
  *  the tail starts a word of `text` (the value written split, its rest past the space the read was cut at). Of every
  *  value's, the longest: a value that holds another is left out whole, not from the other's start. A whole value is left
- *  for the cut. */
+ *  for the cut. Found with a prefix table (Knuth-Morris-Pratt), in time that grows with the values and the text's tail,
+ *  never their product: it runs on the runner's loop. */
 function heldHeadStart(text: string, values: readonly string[]): number {
-  let last = text.length - 1;
-  while (last >= 0 && SPACE.test(text[last]!)) last--;
-  if (last < 0) return text.length;
-  let start = text.length;
-  for (const form of values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)])) {
-    // The form's characters, whitespace aside, and after which of them it goes on past a space.
+  // Each form's characters, whitespace aside, and after which of them it goes on past a space.
+  const forms = values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)]).map((form) => {
     const chars: string[] = [];
     const spaced: boolean[] = [];
     for (let i = 0; i < form.length; i++) {
       if (!SPACE.test(form[i]!)) chars.push(form[i]!);
       else if (chars.length) spaced[chars.length - 1] = true;
     }
-    for (let k = chars.length - 1; k > 0; k--) {
-      if (chars[k - 1] !== text[last]) continue;
-      let at = last + 1;
-      let q = k;
-      while (q > 0 && at > 0) {
-        const char = text[--at]!;
-        if (SPACE.test(char)) continue;
-        if (char !== chars[q - 1]) break;
-        q--;
+    return { chars, spaced };
+  });
+  // Where each of the text's last characters stands, whitespace aside, as many as the longest form has, in order.
+  const longest = Math.max(0, ...forms.map(({ chars }) => chars.length));
+  const tail: number[] = [];
+  for (let at = text.length - 1; at >= 0 && tail.length < longest; at--) if (!SPACE.test(text[at]!)) tail.push(at);
+  tail.reverse();
+  let start = text.length;
+  for (const { chars, spaced } of forms) {
+    const n = chars.length;
+    if (n < 2) continue;
+    // border[i]: the longest head of the form, short of chars[0..i] itself, that chars[0..i] ends with.
+    const border = new Int32Array(n);
+    for (let i = 1, k = 0; i < n; i++) {
+      while (k > 0 && chars[i] !== chars[k]) k = border[k - 1]!;
+      if (chars[i] === chars[k]) k++;
+      border[i] = k;
+    }
+    // The longest head of the form the text's tail ends with, then each shorter one it ends with, longest first.
+    let k = 0;
+    for (const at of tail.slice(-n)) {
+      while (k > 0 && (k === n || text[at] !== chars[k])) k = border[k - 1]!;
+      if (text[at] === chars[k]) k++;
+    }
+    for (; k > 0; k = border[k - 1]!) {
+      const at = tail[tail.length - k]!;
+      if (k < n && (spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!))) {
+        start = Math.min(start, at);
+        break;
       }
-      if (q > 0 || !(spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!))) continue;
-      start = Math.min(start, at);
-      break;
     }
   }
   return start;
