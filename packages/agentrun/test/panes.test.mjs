@@ -66,7 +66,8 @@ test("--pane on a server with named panes off: a name other than main is refused
   const older = await projectServer(t, TOKEN, { agents: [WIDGET] });
   const old = await paneOf(piPane, TOKEN, older.base, ["--pane", "feat-x"], env, git);
   assert.equal(old.code, 1);
-  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\./);
+  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\. Start without --pane for the agent's one pane\.\n/);
+  assert.doesNotMatch(old.said, /--pane main/, "an older server takes no pane name, main neither");
   assert.deepEqual(older.seen.runs, []);
 
   // main: no read, the name sent.
@@ -101,22 +102,28 @@ test("--pane NAME on a server with named panes off, in a checkout with no agent 
   assert.equal((await paneOf(piPane, TOKEN, other.base, ["--pane", "feat-x"], env, git)).code, 1);
   assert.deepEqual(other.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/gadget/panes"]);
 
-  // An older server (no panes route) with no agent at all: its 404 for the new agent's id says so, nothing made.
+  // An older server (no panes route) with no agent at all: its 404 for the new agent's id says so, nothing made; told to
+  // start without --pane, never with main (an older server takes no pane name).
   const older = await projectServer(t, TOKEN);
   const old = await paneOf(piPane, TOKEN, older.base, ["--pane", "feat-x"], env, git);
   assert.equal(old.code, 1);
-  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\./);
+  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\. Start without --pane for the agent's one pane\.\n/);
+  assert.doesNotMatch(old.said, /--pane main/);
   assert.deepEqual(older.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes"]);
   assert.deepEqual(older.seen.agents, []);
 
-  // A server with no agent to read the setting from: the agent is made, checked, and archived on the refusal.
-  const empty = await projectServer(t, TOKEN, { panes: { panes: [], max_panes: 1 } });
-  const bare = await paneOf(piPane, TOKEN, empty.base, ["--pane", "feat-x"], env, git);
-  assert.equal(bare.code, 1);
-  assert.match(bare.said, new RegExp(`agentrun pi${OFF.source}`));
-  assert.deepEqual(empty.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes", "POST /v2/agents", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/archive"]);
-  assert.deepEqual(empty.seen.archived, ["widget"]);
-  assert.deepEqual(empty.seen.runs, []);
+  // A current server with no agent: none to read its setting from (the new id's read is its own 404), and no other route
+  // says it. Refused, nothing made, nothing archived.
+  for (const choose of [claudePane, piPane]) {
+    const empty = await projectServer(t, TOKEN, { panes: { panes: [], max_panes: 4 } });
+    const bare = await paneOf(choose, TOKEN, empty.base, ["--pane", "feat-x"], env, git);
+    assert.equal(bare.code, 1, bare.said);
+    assert.match(bare.said, /^agentrun (claude|pi): --pane feat-x: named panes need an existing agent: run once without --pane, or pass --agent\.\n/m);
+    assert.deepEqual(empty.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes"]);
+    assert.deepEqual(empty.seen.agents, []);
+    assert.deepEqual(empty.seen.archived, []);
+    assert.deepEqual(empty.seen.runs, []);
+  }
 
   // Named panes on: the agent made after the read, then the pane started.
   const on = await projectServer(t, TOKEN, { agents: [{ agent_id: "pi", definition: { id: "pi" } }], panes: ON });

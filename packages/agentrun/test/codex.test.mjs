@@ -130,7 +130,7 @@ test("agentrun codex --agent: a pane asked for, the TUI attached through the ser
   assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined }, "the CLI's token in place of the TUI's, no Origin");
   assert.ok(seen.probes >= 3, "it waited for the session");
   assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
-  assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --run run-7\n  To end it: agentrun runs stop run-7\n/);
+  assert.ok(out.err.includes(`run run-7's session goes on. To attach again: agentrun codex --run run-7 --base-url ${base}\n  To end it: agentrun runs stop run-7\n`), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
 });
 
@@ -689,12 +689,13 @@ test("leaving the TUI on a terminal: Codex's summary, with this machine's socket
   const { dir, env: base0 } = scratch("codex-leave");
   const { base } = await standIn(t, { readyAfter: 0 });
   const { codex, env, saw } = screenCodexIn(dir, base0);
-  const { text, code } = await inTmux(t, dir, env, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  // Wide enough for the line, which names the server, on one row.
+  const { text, code } = await inTmux(t, dir, env, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { columns: 200 });
   assert.equal(code, 0, text);
   assert.match(text, /BEFORE-MARK/, `what was on the screen before stays:\n${text}`);
   assert.match(text, /agentrun codex: run run-7\n/, text);
   assert.doesNotMatch(text, /unix:\/\/|codex\.sock|To reconnect|Stop the current turn/, `no socket of this machine's, no command that dies with the CLI:\n${text}`);
-  assert.match(text, /run run-7's session goes on\. To attach again: agentrun codex --run run-7\n {2}To end it: agentrun runs stop run-7\n/, text);
+  assert.ok(text.includes(`run run-7's session goes on. To attach again: agentrun codex --run run-7 --base-url ${base}\n  To end it: agentrun runs stop run-7\n`), text);
   assert.match(saw().config, /^\[tui\]\nalternate_screen = "always"$/m, "Codex draws on its own screen, whatever the person's config says");
 });
 
@@ -904,10 +905,10 @@ test("the CLI's line reopens the conversation left, by its thread, on the same r
   const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
   const out = await cli(env, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex]);
   assert.equal(out.code, 0, out.err);
-  assert.match(out.err, new RegExp(`run run-7's session goes on\\. To reopen this conversation: agentrun codex --run run-7 resume ${THREAD}\\n {2}A new one: agentrun codex --run run-7 --new\\n {2}To end it: agentrun runs stop run-7\\n`), out.err);
+  assert.ok(out.err.includes(`run run-7's session goes on. To reopen this conversation: agentrun codex --run run-7 --base-url ${base} resume ${THREAD}\n  A new one: agentrun codex --run run-7 --base-url ${base} --new\n  To end it: agentrun runs stop run-7\n`), out.err);
   const resumed = await cli(env, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex, "resume", THREAD]);
   assert.equal(resumed.code, 0, resumed.err);
-  assert.match(resumed.err, new RegExp(`To reopen this conversation: agentrun codex --run run-7 resume ${THREAD}\\n`), "a resumed one, the same");
+  assert.ok(resumed.err.includes(`To reopen this conversation: agentrun codex --run run-7 --base-url ${base} resume ${THREAD}\n`), "a resumed one, the same");
 });
 
 test("agentrun codex: --max-cost-usd on a run already started (--run, or the live pane joined) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
@@ -938,17 +939,46 @@ test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names
   const out = await cli(env, ["codex", "--pane", "feat-x", "--base-url", first.base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(first.seen.runs.map((run) => run.agent), ["widget"]);
-  const line = /To attach again: agentrun (codex --agent widget --pane feat-x)\n/.exec(out.err);
+  const line = new RegExp(`To attach again: agentrun (codex --agent widget --pane feat-x --base-url \\S+)\n`).exec(out.err);
   assert.ok(line, out.err);
 
-  // From a checkout of another repo, which has no agent of its own: the same agent's pane, joined; no agent made or read.
-  const back = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 }, existing: true });
-  const again = await cli(env, [...line[1].split(" "), "--base-url", back.base, "--codex", codex], { cwd: elsewhere });
+  // From a checkout of another repo, which has no agent of its own: the same agent's pane; no agent made or read.
+  const before = first.seen.requests.length;
+  const again = await cli(env, [...line[1].split(" "), "--codex", codex], { cwd: elsewhere });
   assert.equal(again.code, 0, again.err);
-  assert.deepEqual(back.seen.requests, ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
-  assert.deepEqual(back.seen.agents, []);
-  assert.deepEqual(back.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"]]);
-  assert.match(again.err, /agentrun codex: joining run run-7, the agent's live pane feat-x/);
+  assert.deepEqual(first.seen.requests.slice(before), ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
+  assert.deepEqual(first.seen.agents, []);
+  assert.deepEqual(first.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"], ["widget", "feat-x"]]);
+});
+
+test("agentrun codex: the exit line names the server the command did (--base-url, --data), quoted for a shell, and never a token; run, it reaches that server", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-again-target");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const { codex, env } = codexIn(dir, base0);
+  const data = join(dir, "it's data");
+  mkdirSync(data);
+  const server = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  // What a shell makes of the line's words.
+  const words = (line) => execFileSync("bash", ["-c", `printf '%s\\0' ${line}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+  // Run again: the named line starts the pane on this server; the --run line attaches there (the server's attach is all
+  // it asks, which a run read or an attach elsewhere would not reach: there is no other server).
+  for (const [argv, said, reached] of [
+    [["--pane", "feat-x"], `codex --agent widget --pane feat-x --base-url ${server.base} --data '${data.replace("'", "'\\''")}'`, ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]],
+    [[], `codex --run run-7 --base-url ${server.base} --data '${data.replace("'", "'\\''")}'`, []],
+  ]) {
+    const out = await cli(env, ["codex", ...argv, "--base-url", server.base, "--data", data, "--codex", codex], { cwd });
+    assert.equal(out.code, 0, out.err);
+    assert.ok(out.err.includes(`To attach again: agentrun ${said}\n`), out.err);
+    assert.ok(!out.err.includes(TOKEN), "no token in the line");
+    assert.doesNotMatch(out.err, /--(token|api-key)\b/);
+    const back = words(said);
+    assert.deepEqual(back.slice(-4), ["--base-url", server.base, "--data", data], "a shell reads the server back as given");
+    const before = server.seen.requests.length;
+    const again = await cli(env, [...back, "--codex", codex], { cwd: dir });
+    assert.equal(again.code, 0, again.err);
+    assert.deepEqual(server.seen.requests.slice(before), reached, "the same server reached");
+  }
 });
 
 test("agentrun codex --pane NAME: the start names the pane, joined or made, and the exit line attaches again by it; without --pane, the start and the line are as before", { timeout: 60_000 }, async (t) => {
@@ -962,32 +992,31 @@ test("agentrun codex --pane NAME: the start names the pane, joined or made, and 
   assert.deepEqual(named.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
   assert.equal(named.seen.runs[0].body.pane_name, "feat-x");
   assert.match(out.err, /agentrun codex: run run-7, pane feat-x\n/);
-  assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --agent widget --pane feat-x\n {2}To end it: agentrun runs stop run-7\n/);
+  assert.ok(out.err.includes(`run run-7's session goes on. To attach again: agentrun codex --agent widget --pane feat-x --base-url ${named.base}\n  To end it: agentrun runs stop run-7\n`), out.err);
 
   const joined = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 }, existing: true });
   const again = await cli(env, ["codex", "--pane", "feat-x", "--agent", "widget", "--base-url", joined.base, "--codex", codex], { cwd });
   assert.equal(again.code, 0, again.err);
   assert.match(again.err, /agentrun codex: joining run run-7, the agent's live pane feat-x, at its latest conversation/);
-  assert.match(again.err, /To attach again: agentrun codex --agent widget --pane feat-x\n/);
+  assert.ok(again.err.includes(`To attach again: agentrun codex --agent widget --pane feat-x --base-url ${joined.base}\n`), again.err);
 
   const plain = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
   const none = await cli(env, ["codex", "--base-url", plain.base, "--codex", codex], { cwd });
   assert.equal(none.code, 0, none.err);
   assert.deepEqual(plain.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
   assert.equal("pane_name" in plain.seen.runs[0].body, false);
-  assert.match(none.err, /To attach again: agentrun codex --run run-7\n/);
+  assert.ok(none.err.includes(`To attach again: agentrun codex --run run-7 --base-url ${plain.base}\n`), none.err);
 
   // A capped named start: the line carries the cap, and run again (the pane ended, so the server makes it anew) it is sent.
   const capped = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
   const first = await cli(env, ["codex", "--pane", "feat-x", "--max-cost-usd", "3", "--base-url", capped.base, "--codex", codex], { cwd });
   assert.equal(first.code, 0, first.err);
-  const line = /To attach again: agentrun (codex --agent widget --pane feat-x --max-cost-usd 3)\n/.exec(first.err);
+  const line = new RegExp(`To attach again: agentrun (codex --agent widget --pane feat-x --max-cost-usd 3 --base-url \\S+)\n`).exec(first.err);
   assert.ok(line, first.err);
-  const after = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
-  const rerun = await cli(env, [...line[1].split(" "), "--base-url", after.base, "--codex", codex], { cwd });
+  const rerun = await cli(env, [...line[1].split(" "), "--codex", codex], { cwd });
   assert.equal(rerun.code, 0, rerun.err);
-  assert.equal(after.seen.runs[0].body.pane_name, "feat-x");
-  assert.equal(after.seen.runs[0].body.max_cost_usd, 3);
+  assert.equal(capped.seen.runs[1].body.pane_name, "feat-x");
+  assert.equal(capped.seen.runs[1].body.max_cost_usd, 3);
 
   // Named panes off (one live pane an agent): refused before any start.
   const off = await projectServer(t, { agents, panes: { panes: [], max_panes: 1 } });
