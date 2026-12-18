@@ -147,9 +147,44 @@ test("a computer's time its meter settles as the claim's release lets it go is c
 });
 
 /** The journal the run's process commits through, as its claim's channel exposes it (journalTarget), the claim's end
- *  commit flushing `side`'s ledger first as the claim wires it. */
-const processJournal = (store, claim, side, boundMs = LEASE_MS) =>
-  host.journalTarget(store.journal(claim), heldRedactor((text) => text), () => undefined, undefined, () => side.ledger.flush(boundMs));
+ *  commit flushing `side`'s ledger first as the claim wires it; `then`, when given, is awaited after the flush. */
+const processJournal = (store, claim, side, boundMs = LEASE_MS, then = undefined) =>
+  host.journalTarget(store.journal(claim), heldRedactor((text) => text), () => undefined, undefined, async () => {
+    const flushed = await side.ledger.flush(boundMs);
+    await then?.();
+    return flushed;
+  });
+
+/** `store` that tells (`landed`) when a write of the runner's ledger row records A's reported amount has answered. */
+function watchReported(store) {
+  let told;
+  const landed = new Promise((resolve) => (told = resolve));
+  const settings = new Proxy(store.settings, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      const bound = value.bind(target);
+      if (key !== "replaceIf" && key !== "putIfAbsent") return bound;
+      const at = key === "replaceIf" ? 2 : 1;
+      return async (...args) => {
+        const reported = args[0] === runnerLedgerKey(RUN) && args[at]?.awaiting?.[A]?.reported !== undefined;
+        try {
+          return await bound(...args);
+        } finally {
+          if (reported) told();
+        }
+      };
+    },
+  });
+  const watched = new Proxy(store, {
+    get(target, key) {
+      if (key === "settings") return settings;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { watched, landed };
+}
 
 /** `write` committed through `journal` as one batch; rejects with the store's refusal. */
 async function commit(journal, write) {
@@ -341,8 +376,13 @@ async function endWithAmendOpen(t, order, price) {
   // The queued order's change ahead of the amend: a receipt remembered on open step B, its write held.
   const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
   t.after(() => gate.open());
-  const side = claimSide(t, queuedAmend ? gated : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
-  const journal = processJournal(store, first, side, AMEND_FLUSH_MS);
+  // The queued order's flush ends once the amend begins, before the amend's price is written (runner-ledger.ts flush):
+  // its end commit waits for that write's answer, so the end lands after the committed amount, as in the other orders,
+  // and refuses only its delivery. A hang guard, not a wait the row depends on, bounds it.
+  const { watched, landed } = watchReported(gated);
+  const reportedAnswered = () => Promise.race([landed, new Promise((resolve) => setTimeout(resolve, GUARD_MS * 25).unref?.())]);
+  const side = claimSide(t, queuedAmend ? watched : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
+  const journal = processJournal(store, first, side, AMEND_FLUSH_MS, queuedAmend ? reportedAnswered : undefined);
   const cap = await journalCap(journal);
   const booking = side.ledger.over(cap.paid);
   await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
