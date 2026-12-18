@@ -1091,7 +1091,12 @@ function tokensOfView(run: StoreRun): Record<string, number> | undefined {
  *  going (a pane's, `pane`, read all along), a native run (its end reads its own), or an imported one. */
 function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[], pane = false): RunCost | undefined {
   if ((row.state === "running" && !pane) || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
-  return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never) });
+  return bookingTotal(entries as readonly EntryLike[]);
+}
+
+// A lower receipt cannot price work that bypassed the CLI model proxy.
+function bookingTotal(entries: readonly EntryLike[]): RunCost {
+  return runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
 }
 
 /** A runner can commit a lower price and lose delivery before its end. Only a
@@ -1100,7 +1105,9 @@ function bookedCostOf(row: { readonly state: string; readonly kind: string; read
  *  Recheck on a later view too: the row can have healed while the journal has
  *  stayed at the original price. */
 function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly EntryLike[]): StoreRun["checkCost"] {
-  if (!cost || cost.usd === null || row.endedAt === null || row.costAtMostUsd !== null || row.costUsd === cost.usd) return;
+  if (!cost || row.endedAt === null || row.costAtMostUsd !== null) return;
+  // Two unknown totals say nothing about the price of a receipt in the known subtotal.
+  if (cost.usd !== null && row.costUsd === cost.usd) return;
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return;
   const receipts = new Map<number, { turn: number; key: string }>();
@@ -1130,7 +1137,7 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
       const charge = { kind: "runner.charge", data: { ...receipt, usd } };
       projected[index] = reportedTurns([entry, charge])[0]!;
     }
-    return runCostOf(projected);
+    return bookingTotal(projected);
   };
 }
 
@@ -1167,7 +1174,8 @@ export async function healedOverStore(store: Store, runId: string): Promise<bool
     const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
     buildsOutside.seen?.("heal");
     const booked = bookedCostOf(row, Boolean(launch?.native), records.entries);
-    if (!booked?.requests) return;
+    // A partial total can show a different subtotal, but the sweep cannot heal it.
+    if (!booked?.requests || booked.usd === null) return;
     return { booked, runRow, check: reportCheck(booked, runRow, records.entries as never) };
   }, readAheadSaid("heal", runId));
   if (!candidate) return false;
