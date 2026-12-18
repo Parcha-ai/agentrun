@@ -131,7 +131,8 @@ export function runReadRoutes({
           if (!run) throw new ApiError("not_found", `no run ${id}`);
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
-          const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+          const budgetCut = ended ? cut : cut.admission ?? cut;
+          const current = Date.now() < Date.parse(budgetCut.validUntil) ? budgetCut : { ...cut, admission: undefined, complete: false };
           // A terminal answer is still readable while its fal cost is unknown. Report no budget from a partial cut.
           const budget = ended && run.poll_after_ms === 0 && current.falCostUnknown
             ? { host_scope: current.hostScope, turn_budget_unavailable: {

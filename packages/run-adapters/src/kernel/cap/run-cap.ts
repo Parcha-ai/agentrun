@@ -7,7 +7,7 @@
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
-import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
+import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
@@ -35,6 +35,8 @@ export interface RunCapOptions {
   learningCeilingUsd?(capUsd: number): number;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
+  amendReservation?: ModelPortOptions["amendReservation"];
+  recoverReservation?: ModelPortOptions["recoverReservation"];
   /** The run's model requests' models, by id and route (BeforeRequestOptions.modelOf; its decisions' are the cap's own). */
   modelOf(id: string, route?: string): CapModel | undefined;
   /** The run's priced tools' charges and holds beside its requests (beforeRequestOf's), when it has any. */
@@ -89,6 +91,8 @@ export interface RunCapOptions {
    *  each step is booked with its provider, so its rate is known. What is held and booked stays the providers' dollars.
    *  Undefined: every figure is the provider's, as ever. */
   rateOf?: RateOf;
+  /** Optional separate launch rate for the model key, independent of the turn card. */
+  keyRateOf?: RateOf;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -191,6 +195,7 @@ export function runCap(options: RunCapOptions): RunCap {
     capUsd: options.capUsd,
     ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
+    keyRateOf: options.keyRateOf,
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
@@ -230,7 +235,11 @@ export function runCap(options: RunCapOptions): RunCap {
     const turn = options.turnBudget && !request.paid?.owed ? await options.turnBudget() : undefined;
     const rule = turn ? makeRule(turn) : ordinary;
     const answer = await rule(request);
-    if (answer && "refuse" in answer) return { ...(await roomOf(request, answer, rule, turn)), limit: "usd" };
+    if (answer && "refuse" in answer) {
+      const refusal = await roomOf(request, answer, rule, turn);
+      if (turn?.raiseUnavailable && refusal.figures && !refusal.waits) throw turn.raiseUnavailable();
+      return { ...refusal, limit: "usd" };
+    }
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.
@@ -238,6 +247,18 @@ export function runCap(options: RunCapOptions): RunCap {
     const by = host && deciding.get(request.model)?.chargedBy === host ? host
       : !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
+    if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
+      const provider = request.paid?.charged_by ?? by;
+      const reservation = await turn.reserve({
+        holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
+        meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
+        ...(!request.paid && options.servedBy && !request.model.startsWith(DECISION_KEY) && { routed: true as const }),
+        ...(provider !== undefined && { provider }),
+        ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
+      });
+      if (reservation && "refuse" in reservation) return { ...reservation, limit: "usd" };
+      if (reservation) return { ...charged, reservation };
+    }
     if (!free) return charged;
     return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
   };
@@ -277,7 +298,9 @@ export function runCap(options: RunCapOptions): RunCap {
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
-  const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const keyRate = options.modelKeyUsd && options.keyRateOf;
+  const separate = keyRate && options.rateOf;
+  const sessions = options.rateOf && !separate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
@@ -285,11 +308,16 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, {
+    ...(keyRate && separate && { keyPricing: {
+      turn: separate,
+      key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
+    } }),
+    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
-  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
+  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
   return {
     before,
     asked: (request) => capRequestOf("asked", request, pricing),
@@ -410,7 +438,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
 }
 
 /** On a run with rates, how its steps' bookings read their figures for the cap (ModelPortOptions.rateOf, servedBy). */
-type StepRating = { readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
+type StepRating = { readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
@@ -436,7 +464,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
       },
       // Its hold durable before it leaves: the booking awaits request_start once its runner.request is written.
       ...(flush ? { onEvent: async (event: { type: string }) => { if (event.type === "request_start") await flush(); } } : {}),
-      ...(rating ? { rateOf: rating.rateOf, ...(rating.servedBy ? { servedBy: rating.servedBy } : {}) } : {}),
+      ...rating,
     });
     // A step an earlier claim admitted and that never answered: booked cut, counted at its hold.
     await booking.bookCut();

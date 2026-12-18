@@ -7,7 +7,7 @@
 // the rows) by the run's handed sign-ins.
 import type { Context } from "@earendil-works/chord/context";
 import { decodeRunLife } from "../store/run-life.js";
-import type { ImportedFrom, RunLabels, RunRow, Store } from "../store/store.js";
+import { type ImportedFrom, type RunLabels, type RunRow, stoppedByPerson, type Store } from "../store/store.js";
 import { type SpendJournal, spendOverStore, spendReads } from "./cap.js";
 import { type CostBasis, storedBasisOf } from "../runner/metrics.js";
 
@@ -111,7 +111,7 @@ function joins(store: Store, context: Context, journal?: SpendJournal) {
       // basis as its end stored it (an imported run's catalog estimate reads as an estimate: storedBasisOf).
       const kind = kinds.get(run.revisionId)!;
       const state = runReadState(run, kind);
-      const spend = state === "running" ? await spendOverStore(store, run.id, context, journal) : { usd: costOfRun(run), basis: undefined };
+      const spend = state === "running" ? await spendOverStore(store, run.id, context, journal, stoppedByPerson(run, kind)) : { usd: costOfRun(run), basis: undefined };
       return viewOf(run, agentArchived.get(run.agentId)!, kind, state, spend.usd, spend.basis);
     },
   };

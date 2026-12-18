@@ -265,6 +265,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
   const body = launchBody({
     title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd: maxCostUsd ?? undefined, limits, defaultTools,
+    ...(guarded && { turnRates: limits?.rates ?? { "*": 1 } }),
     ...(admission ? { features: { tool_admission_v1: true, ...(guarded ? { turn_budget_v1: true } : {}) }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code },
@@ -272,7 +273,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   const launch = readLaunchBody(body);
   if (guarded && !admission) {
     launch.features = { ...launch.features, turn_budget_v1: true };
-    store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+    store.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
   }
   assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
   assert.deepEqual(body.media_place, { mode: "runner" });

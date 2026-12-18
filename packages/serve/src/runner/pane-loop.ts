@@ -1,3 +1,4 @@
+import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
@@ -46,7 +47,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { BridgeOperation, RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
@@ -61,7 +62,7 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_LAYERS_UNREAD, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
@@ -207,6 +208,20 @@ export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refus
   };
 }
 
+
+/** How many claims of an open-egress pane may be handed back because its start could not read a workspace disk
+ *  instruction layer (PANE_LAYERS_UNREAD), each before its CLI starts: the miss after them ends the run failed, in words
+ *  that say the instruction layers could not be read. Its own count, apart from the runner's self-close budget
+ *  (run-death.ts RUN_SELF_CLOSE_RESUMES), which such a hand-back never spends (LoopEnd `unstarted`). */
+export const LAYER_READ_RETRIES = 4;
+
+/** The layers an open pane's journal kept (PANE_LAYERS), or undefined where it kept none or what it kept isn't theirs. */
+function layersKept(data: unknown): { workspace?: string; agent?: string } | undefined {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const { workspace, agent } = data as { workspace?: unknown; agent?: unknown };
+  if ((workspace !== undefined && typeof workspace !== "string") || (agent !== undefined && typeof agent !== "string")) return undefined;
+  return { ...(typeof workspace === "string" ? { workspace } : {}), ...(typeof agent === "string" ? { agent } : {}) };
+}
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
@@ -531,8 +546,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const noExec = noExecRegionOf(archil);
             // The workspace's and the agent's AGENTS.md on the workspace disk, read from here on, beside the pane's setup (its
             // first read on a cold disk takes seconds), and awaited where its instructions are put together.
-            const layersRead = paneDisk !== undefined && archil !== undefined
-              ? instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
+            // A pane whose computer has open egress (or keeps one this server does not read) is told the layers its first claim
+            // read, kept in its journal (PANE_LAYERS), at every later claim: a file written on the disk after its start, by a
+            // caller who may not drive it, never reaches its next turn on the open network. Other panes read them at each claim.
+            const openPane = launch.egress !== undefined || launch.unreadEgress !== undefined;
+            // One kept that isn't readable as layers is told as none, never read from the disk again.
+            const keptEntry = openPane ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
+            const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
+            const layersRead = keptLayers !== undefined || (paneDisk !== undefined && archil !== undefined)
+              ? keptLayers !== undefined
+                ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
+                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -818,8 +842,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
+            const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
@@ -927,14 +952,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
                     noUsages.delete(next);
                     clock.work.end(Date.now());
+                    await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });
@@ -982,13 +1009,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (booking && booking.usd !== null && usage.usd === null && reported === undefined && !model.plan && ended?.end !== "nothing") {
                     warnNoUsage(claim.runId, driver.cli, { type: "request_end", key: "pane", turn: at, noUsage: { model: modelName, bookedUsd: booking.usd, ...(held === undefined ? {} : { heldUsd: held }), rule: booking.rule } });
                   }
+                  const servedHost = admission.turnBudget ? usage.servedHost : undefined;
+                  const by = servedProviderOfHost(servedHost);
+                  const deployment = servedHost ? { servedHost } : {};
                   // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
                   if (reported !== undefined && booking) {
-                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, ...deployment, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
+                  reservations.delete(at);
                   flying.delete(at);
                   stoppedPrices.delete(at);
                   noUsages.delete(at);
@@ -1028,16 +1061,58 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 })
               : undefined;
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
-            // prime). An opted-in pane needs both reads to finish before the CLI can display workspace files.
+            // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
+            // slow 1Password never holds the pane back. `keysUnread`: what this read left uncut, which an open pane's start
+            // waits on before it keeps its layers (below). An opted-in pane needs both reads before the CLI starts.
+            let keysUnread: string[] = [];
             if (secrets) {
+              const primeMs = host.paneTimes?.primeMs ?? PRIME_MS;
               let timer: ReturnType<typeof setTimeout> | undefined;
-              const deadline = performance.now() + PRIME_MS;
-              const primed = await Promise.race([secrets.prime(deadline), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              const deadline = performance.now() + primeMs;
+              const primed = await Promise.race([secrets.prime(deadline), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), primeMs); })]);
               clearTimeout(timer);
               if (launch.tokenInBox && (!primed || primed.missingGrants)) throw new ClaimRefused(PANE_PRIME_FAILED);
-              if (!primed) paneLog(`some masks were still loading after ${PRIME_MS / 1000} s. Saved workspace values may be visible until their masks load.`);
-              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              if (!primed) {
+                keysUnread = [`not read in ${primeMs / 1000} s`];
+                paneLog(`some masks were still loading after ${primeMs / 1000} s. Saved workspace values may be visible until their masks load.`);
+              } else if (primed.unread.length) {
+                keysUnread = primed.unread;
+                paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              }
             }
+            const read = layersRead === undefined ? undefined : await layersRead;
+            let layers = read?.layers;
+            if (openPane && keptLayers === undefined) {
+              // An open pane's start keeps its layers for good, so it keeps them whole or not at all: a layer that could not
+              // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
+              // (no turn has run), so the next claim reads the disk again as this pane's start. Handed back as unstarted (the
+              // interrupted backoff, never a self-close), LAYER_READ_RETRIES times; the miss after them ends the run.
+              // So too when a key granted to the agent was not read (keysUnread) and there are layers to keep: the journal
+              // cuts only what the run carries, so a value in a layer is kept cut only once its key is read.
+              const layersUnread = read?.unread ?? [];
+              const keysMissed = read !== undefined && (read.layers.workspace !== undefined || read.layers.agent !== undefined) && keysUnread.length > 0;
+              if (layersUnread.length || keysMissed) {
+                const missed = previous.filter((e) => e.kind === PANE_LAYERS_UNREAD && atRoot(e)).length + 1;
+                if (missed > LAYER_READ_RETRIES) {
+                  throw new PaneUnstarted(new Error(layersUnread.length
+                    ? `The pane's instruction layers could not be read on the workspace disk (${layersUnread.join(" and ")}) on ${missed} claims in a row. A pane with open egress keeps the instructions its start read for good, so it does not start without them.`
+                    : `The keys granted to this pane's agent could not be read in 1Password (${keysUnread.join(", ")}) on ${missed} claims in a row, so they could not be cut from the instruction layers it keeps. A pane with open egress keeps the instructions its start read for good, so it does not start before they are cut.`));
+                }
+                await append(PANE_LAYERS_UNREAD, { unread: layersUnread, ...(keysMissed ? { keys: keysUnread } : {}) });
+                paneLog(layersUnread.length
+                  ? `open egress: the instructions in ${layersUnread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`
+                  : `open egress: the keys granted to this agent (${keysUnread.join(", ")}) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`);
+                await paneSlot?.release();
+                return { state: "interrupted" as const, unstarted: true as const };
+              }
+              // Kept before the CLI starts (a claim that can't keep them ends here, before its first turn), and told as kept:
+              // the journal cuts what the run's redactor carries, so this claim is told what every later one will be. A pane
+              // with no workspace disk at its start keeps none, so a disk made later is never read for it either.
+              // Cut of every value the runner holds (the run's model key, the claim's tool keys), not only what the run carries.
+              await append(PANE_LAYERS, JSON.parse(JSON.stringify({ workspace: read?.layers.workspace && redact(read.layers.workspace), agent: read?.layers.agent && redact(read.layers.agent) })));
+              layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
+            }
+            if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
@@ -1048,6 +1123,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               },
               ...(secrets ? { secrets } : {}),
               makeBox,
+              ...(openPane ? { openEgress: true } : {}),
               dir: join(home, "private"),
               ...(paneSlot ? { paneSlot } : {}),
               hooks,
@@ -1073,7 +1149,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
-                ...(layersRead !== undefined ? { layers: await layersRead } : {}),
+                ...(layers !== undefined ? { layers } : {}),
                 generated: await generatedSections(
                   host.instructionSections ?? [],
                   { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },

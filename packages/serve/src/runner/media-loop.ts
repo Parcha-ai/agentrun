@@ -1,3 +1,4 @@
+import { turnRate } from "../turn-rates.js";
 import { isDeepStrictEqual } from "node:util";
 // A media run owns a normal claim and tool session. It never starts a model session.
 // Pending jobs return the claim to the runner's ordinary wake_at queue.
@@ -38,7 +39,7 @@ import { withoutAbsorbed } from "./adapter-loop.js";
 import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
 import { KINDS, type EndData, type RaiseData } from "./journal-kinds.js";
-import { capOf } from "./runner-ledger.js";
+import { capOf, protectedLedger } from "./runner-ledger.js";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
@@ -104,7 +105,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const settings = body.toolSettings?.fal as { models?: unknown; only_listed?: boolean } | undefined;
   const work = await mediaWorkspace(host, deps, claim, launch, run.agentId, holds, signal);
   const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), claim: { runId, runner: claim.runner } });
-  const rateOf = rateOfLimits(launch.limits);
+  const rateOf = launch.features?.turn_budget_v1 ? turnRate(launch.turnRates, claim.runId) : rateOfLimits(launch.limits);
   const allowances = launch.limits?.allowances;
   const absorbed = absorbedProviders(env);
   const cap = runCap({
@@ -137,7 +138,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
         (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
         !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
     const read = tools.read;
-    tools = { ...tools, read: async (tx, id) => {
+    tools = { ...tools, ...(launch.features?.turn_budget_v1 && { runner: protectedLedger(host.store, claim, launch, host.log) }), read: async (tx, id) => {
       if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
       if (await hasActiveBalanceStop(tx, id)) throw new MediaWait("pause_balance", "Waiting for funding.");
       return read(tx, id);
