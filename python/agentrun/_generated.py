@@ -15590,7 +15590,7 @@ OPERATIONS: dict[str, Operation] = {
     "saveWebhook": Operation(method="PUT", path="/settings/webhook", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "testWebhook": Operation(method="POST", path="/settings/webhook/test", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "validateWorkflow": Operation(method="POST", path="/workflows/validate", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "getWrapped": Operation(method="GET", path="/wrapped", path_params=(), multi_segment=(), query=("year",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getWrapped": Operation(method="GET", path="/wrapped", path_params=(), multi_segment=(), query=("year", "timezone"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
 }
 
 
@@ -16723,6 +16723,6 @@ class Resources:
         """Usage by meter over a period (GET /usage)."""
         return self._operation("getUsage", (), None, {"from": from_, "to": to, "group_by": group_by}, timeout=timeout)
 
-    def wrapped(self, *, year: int | None = None, timeout: float | None = None) -> GetWrappedResponse:
+    def wrapped(self, *, year: int | None = None, timezone: str | None = None, timeout: float | None = None) -> GetWrappedResponse:
         """A year of the work under this machine's session files (GET /wrapped)."""
-        return self._operation("getWrapped", (), None, {"year": year}, timeout=timeout)
+        return self._operation("getWrapped", (), None, {"year": year, "timezone": timezone}, timeout=timeout)

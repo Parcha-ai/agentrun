@@ -1,5 +1,5 @@
 // A year of work under a home, as numbers: what the year used, by which harnesses and models, and when. Every figure is
-// bucketed by its REQUEST's time in the machine's local zone (a session that spans New Year splits); a session counts in
+// bucketed by its REQUEST's time in the requested IANA zone (the machine's local zone by default; a session that spans New Year splits); a session counts in
 // `sessions` for the year its first request falls in. Text-free as parseHome's totals are: counts, names and times only,
 // never a prompt, a title, a path or a project.
 import { type Catalog, builtinCatalog, priceRequests } from "./price.js";
@@ -10,6 +10,7 @@ import { addTokens, noTokens, type Tokens } from "./usage.js";
 
 export type Wrapped = {
   year: number;
+  timezone: string;
   /** Sessions whose first request is in the year, their prompts (`turns`, the person's own) with them. */
   sessions: number;
   turns: number;
@@ -54,14 +55,33 @@ export type Wrapped = {
 };
 
 const all = (t: Tokens) => t.input + t.output + t.cacheRead + t.cacheWrite;
-const day = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const by = <T>(map: Map<string, T>, key: string, make: () => T): T => map.get(key) ?? map.set(key, make()).get(key)!;
 
+const WEEKDAY = new Map(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((name, index) => [name, index]));
+function localClock(timezone: string) {
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", weekday: "short" });
+  } catch {
+    throw new RangeError(`timezone: an IANA time zone, not ${timezone}`);
+  }
+  const canonical = formatter.resolvedOptions().timeZone || timezone;
+  return {
+    timezone: canonical,
+    at(ms: number) {
+      const parts = Object.fromEntries(formatter.formatToParts(ms).map(({ type, value }) => [type, value]));
+      const day = `${parts.year}-${parts.month}-${parts.day}`;
+      return { year: Number(parts.year), day, month: day.slice(0, 7), hour: Number(parts.hour), weekday: WEEKDAY.get(parts.weekday!)! };
+    },
+  };
+}
+
 /** `year` under `home`, from parseHome's reads: its options (`state` and `requests` aside). */
-export async function wrappedHome(home: string, year: number, options: Omit<ParseOptions, "state" | "requests"> & { price?: (model: string | undefined, usage: Usage) => Promise<number | undefined> | number | undefined } = {}): Promise<Wrapped> {
+export async function wrappedHome(home: string, year: number, options: Omit<ParseOptions, "state" | "requests"> & { timezone?: string; price?: (model: string | undefined, usage: Usage) => Promise<number | undefined> | number | undefined } = {}): Promise<Wrapped> {
+  const clock = localClock(options.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
   const prices: Catalog | undefined = options.catalog === false ? undefined : (options.catalog ?? (await builtinCatalog()));
   const out: Wrapped = {
-    year, sessions: 0, turns: 0, qualifyingRequests: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0,
+    year, timezone: clock.timezone, sessions: 0, turns: 0, qualifyingRequests: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0,
     tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [],
     hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0),
     timedHours: new Array<number>(24).fill(0), timedWeekdays: new Array<number>(7).fill(0),
@@ -86,8 +106,8 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
     sourceOutcomes: outcomes,
     requests: (totals, requests, started) => {
       const timed = requests.filter((r) => Number.isFinite(r.at)).sort((a, b) => a.at - b.at);
-      const mine = timed.filter((r) => new Date(r.at).getFullYear() === year);
-      const counted = started !== undefined && new Date(started).getFullYear() === year;
+      const mine = timed.filter((r) => clock.at(r.at).year === year);
+      const counted = started !== undefined && clock.at(started).year === year;
       if (counted) {
         out.sessions += 1;
         out.turns += totals.turns;
@@ -102,7 +122,8 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
         else out.sessionPromptBuckets.sevenPlus += 1;
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).sessions += 1;
         by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 })).sessions += 1;
-        monthSessions.set(day(new Date(started!)).slice(0, 7), (monthSessions.get(day(new Date(started!)).slice(0, 7)) ?? 0) + 1);
+        const month = clock.at(started!).month;
+        monthSessions.set(month, (monthSessions.get(month) ?? 0) + 1);
       }
       const untimed = readerOf(totals.source)?.untimed === true;
       if (counted) {
@@ -119,20 +140,20 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
       }
       for (let i = 0; i < mine.length; i++) {
         const r = mine[i]!;
-        const when = new Date(r.at);
+        const when = clock.at(r.at);
         const held = all(addTokens(noTokens(), r.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }));
         out.requests += 1;
         if (r.usage) addTokens(out.tokens, r.usage);
-        out.hours[when.getHours()]! += 1;
-        out.weekdays[when.getDay()]! += 1;
+        out.hours[when.hour]! += 1;
+        out.weekdays[when.weekday]! += 1;
         if (!untimed) {
-          out.timedHours[when.getHours()]! += 1;
-          out.timedWeekdays[when.getDay()]! += 1;
+          out.timedHours[when.hour]! += 1;
+          out.timedWeekdays[when.weekday]! += 1;
         }
-        const d = by(days, day(when), () => ({ requests: 0, tokens: 0 }));
+        const d = by(days, when.day, () => ({ requests: 0, tokens: 0 }));
         d.requests += 1;
         d.tokens += held;
-        by(sourceDays, totals.source, () => new Set()).add(day(when));
+        by(sourceDays, totals.source, () => new Set()).add(when.day);
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).requests += 1;
         const h = by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 }));
         h.requests += 1;

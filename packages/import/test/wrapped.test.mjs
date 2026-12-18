@@ -59,21 +59,17 @@ test("a forked Codex transcript counts copied history once through the import li
   assert.deepEqual([wrapped.sessions, wrapped.requests], [2, 2], "the parent's request and the fork's own request");
 });
 
-test("hours and weekdays follow the machine's local zone", async (t) => {
+test("hours, weekdays and year boundaries follow an explicit IANA zone, or the machine zone by default", async (t) => {
   const home = await tempHome(t);
   await writeJsonl(claudeFile(home), [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 5 * 3600), answer(2, 5 * 3600 + 30)]);
   const utc = await wrappedHome(home, 2026, nothing);
   assert.deepEqual([utc.hours[5], utc.weekdays[4]], [2, 2], "05:00 UTC, Thursday 2026-01-01");
   assert.deepEqual([utc.timedHours[5], utc.timedWeekdays[4]], [2, 2], "both requests have their own time");
-  process.env.TZ = "America/Los_Angeles";
-  try {
-    const la = await wrappedHome(home, 2026, nothing);
-    assert.equal(la.requests, 0, "21:00 on Dec 31 there: 2025");
-    const was = await wrappedHome(home, 2025, nothing);
-    assert.deepEqual([was.requests, was.hours[21], was.weekdays[3], was.days[0].day], [2, 2, 2, "2025-12-31"]);
-  } finally {
-    process.env.TZ = "UTC";
-  }
+  const la = await wrappedHome(home, 2026, { ...nothing, timezone: "America/Los_Angeles" });
+  assert.equal(la.requests, 0, "21:00 on Dec 31 there: 2025");
+  const was = await wrappedHome(home, 2025, { ...nothing, timezone: "America/Los_Angeles" });
+  assert.deepEqual([was.timezone, was.requests, was.hours[21], was.weekdays[3], was.days[0].day], ["America/Los_Angeles", 2, 2, 2, "2025-12-31"]);
+  await assert.rejects(wrappedHome(home, 2026, { ...nothing, timezone: "Mars/Olympus" }), /timezone: an IANA time zone/);
 });
 
 test("time at work and session-length buckets count the gaps under the idle limit and none past it", async (t) => {

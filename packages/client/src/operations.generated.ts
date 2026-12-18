@@ -9447,6 +9447,7 @@ export type ValidateWorkflowResponse = {
 /** A year of the work under this machine's session files (GET /wrapped). */
 export interface GetWrappedParams {
   year?: number;
+  timezone?: string;
 }
 export type GetWrappedResponse = {
   year: number;
@@ -9925,7 +9926,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   saveWebhook: {"method":"PUT","path":"/settings/webhook","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   testWebhook: {"method":"POST","path":"/settings/webhook/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   validateWorkflow: {"method":"POST","path":"/workflows/validate","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getWrapped: {"method":"GET","path":"/wrapped","pathParams":[],"multiSegment":[],"query":["year","timezone"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
 };
 
 /** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it

@@ -6364,6 +6364,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "A four-digit year, in the server's local zone. Default the current year."
+      },
+      {
+        "name": "timezone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone used for year, month, day, hour and weekday boundaries. Default the server's local zone."
       }
     ],
     "headers": [],

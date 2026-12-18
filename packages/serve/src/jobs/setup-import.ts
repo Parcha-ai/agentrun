@@ -18,14 +18,14 @@ const IMPORT_STARTS = 3;
 export function setupImport({ data, closing, launch, answerCall }: {
   data: string;
   closing(): boolean;
-  launch(task: ImportTask["task"], projects?: readonly string[], year?: number): Worker;
+  launch(task: ImportTask["task"], projects?: readonly string[], year?: number, timezone?: string): Worker;
   answerCall(message: StoreCall): Promise<StoreReply>;
 }) {
   const workers = new Map<Worker, { task: ImportTask["task"]; exit: Promise<unknown> }>();
   // Once the server closes, no worker starts: a setup still being answered then leaves its yes for the next start.
-  const onWorker = (task: ImportTask["task"], projects?: readonly string[], year?: number): Promise<ImportAnswer> =>
+  const onWorker = (task: ImportTask["task"], projects?: readonly string[], year?: number, timezone?: string): Promise<ImportAnswer> =>
     closing() ? Promise.resolve({ stopped: true }) : new Promise((answered, failed) => {
-      const worker = launch(task, projects, year);
+      const worker = launch(task, projects, year, timezone);
       workers.set(worker, { task, exit: once(worker, "exit").catch(() => undefined) });
       let answer: ImportAnswer | undefined;
       // The import worker opens no store of its own: a message carrying `req` is one of its calls to this server's open
@@ -46,10 +46,18 @@ export function setupImport({ data, closing, launch, answerCall }: {
   // GET /v2/wrapped's reads of this machine's home (wrapped.ts), each year's on the import worker, so its parsing never holds
   // up a request; shared and kept as keptReads says. A read the close ended answers `stopped`, a failure like any other. A
   // failure is logged here, once per read: the ask that started it may have had its 503 long before.
-  const readWrapped = loggedReads(
-    (year) => onWorker("wrapped", undefined, year).then((answer) => ("wrapped" in answer ? answer : Promise.reject(new Error("the server stopped before this machine's session history was read")))),
-    (year, error) => void (closing() || process.stderr.write(`agentrun-serve: the read of this machine's session history for ${year} failed: ${error.message}\n`)),
-  );
+  const readsByTimezone = new Map<string, ReturnType<typeof loggedReads>>();
+  const readWrapped = (year: number, timezone: string) => {
+    let read = readsByTimezone.get(timezone);
+    if (!read) {
+      read = loggedReads(
+        (one) => onWorker("wrapped", undefined, one, timezone).then((answer) => ("wrapped" in answer ? answer : Promise.reject(new Error("the server stopped before this machine's session history was read")))),
+        (one, error) => void (closing() || process.stderr.write(`agentrun-serve: the read of this machine's session history for ${one} in ${timezone} failed: ${error.message}\n`)),
+      );
+      readsByTimezone.set(timezone, read);
+    }
+    return read(year);
+  };
   // The count of what setup would import: started once (at start, or by the page's first read), read as it stands. One
   // stopped (by close, or by setup) starts again on the next read; one that failed stays failed.
   let count: { state: "counting" } | { state: "counted"; projects: number; sessions: number; candidates: ImportCandidate[] } | { state: "failed" } | undefined;

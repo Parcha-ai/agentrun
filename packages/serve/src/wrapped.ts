@@ -7,6 +7,21 @@ import type { StoreAnalytics } from "./store-reads/analytics.js";
 
 const total = ({ input, output, cacheRead, cacheWrite }: Wrapped["tokens"]) => input + output + cacheRead + cacheWrite;
 
+const localYear = (at: Date, timezone: string) => Number(new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric" }).format(at));
+const localYearStart = (year: number, timezone: string): Date => {
+  const formatter = new Intl.DateTimeFormat("en-US", { timeZone: timezone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const target = Date.UTC(year, 0, 1);
+  let instant = target;
+  for (let pass = 0; pass < 2; pass++) {
+    const parts = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, value]));
+    const shown = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second));
+    instant -= shown - target;
+  }
+  return new Date(instant);
+};
+
+export const wrappedYearBounds = (year: number, timezone: string) => ({ from: localYearStart(year, timezone).toISOString(), to: localYearStart(year + 1, timezone).toISOString() });
+
 /** The year's imported runs' cache (the store's sums, StoreAnalytics.cache) as GET /v2/wrapped serves it: null when no
  *  run of the year was analyzed. Each cause there, 0 where none. Only runs imported here are in it: a session the owner
  *  left out of the import, or imported before the import analyzed caches, is not. */
@@ -33,8 +48,8 @@ export function secretsView(secrets: StoreAnalytics["secrets"] | undefined) {
 /** `wrapped` (the import package's) as GET /v2/wrapped serves it, the runs imported from each source (`imported`), their
  *  cache (`cache`, cacheView) and the keys their import cut (`secrets`, secretsView). */
 export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary {
-  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const cutoff = wrapped.year === now.getFullYear() ? now.toISOString() : new Date(wrapped.year + 1, 0, 1).toISOString();
+  const timezone = wrapped.timezone;
+  const cutoff = wrapped.year === localYear(now, timezone) ? now.toISOString() : wrappedYearBounds(wrapped.year, timezone).to;
   return deriveWrappedSummary({
     surface: "local",
     year: wrapped.year,

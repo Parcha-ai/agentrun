@@ -66,6 +66,9 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.equal(body.summary.metrics.months.find((month) => month.month === "2026-03").requests.value, 2);
   assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "unknown"), "the mix always carries the unknown bucket");
   assert.equal(body.summary.coverage.sources.find(({ source }) => source === "claude-code").status, "read");
+  const tokyo = (await api("GET", "/wrapped?year=2026&timezone=Asia%2FTokyo")).body;
+  assert.equal(tokyo.summary.timezone, "Asia/Tokyo");
+  assert.deepEqual([tokyo.sessions, tokyo.requests, tokyo.hours[8], tokyo.days[0].day], [1, 3, 1, "2026-01-01"], "the same year has its own cached read and calendar boundaries for this zone");
   const was = (await api("GET", "/wrapped?year=2025")).body;
   assert.deepEqual([was.sessions, was.turns, was.requests], [1, 1, 1]);
   const text = JSON.stringify(body) + JSON.stringify(was);
@@ -138,12 +141,16 @@ test("GET /wrapped sums the keys and tokens the import cut from the year's runs:
   assert.deepEqual(body.secrets, { runs: 3, runs_holding: 2, removed: 4 }, "the year's three counted runs, of any source: one imported before the count, and one of 2025, are in no figure");
 });
 
-test("a year that is not four digits, or is after this one, is 400; no year is the current one", { timeout: 120_000 }, async (t) => {
+test("an invalid year or IANA timezone is 400; no year uses the current year in the selected zone", { timeout: 120_000 }, async (t) => {
   const home = await homeWith(t);
   const { api } = await serve(t, { sessionsHome: { home } });
   for (const year of ["26", "2026x", "-2026", "20260", "", "0050", "0000", String(new Date().getFullYear() + 1)]) {
     const refused = await api("GET", `/wrapped?year=${year}`);
     assert.deepEqual([refused.status, refused.body.error?.code], [400, "bad_request"], `${year}: ${JSON.stringify(refused.body)}`);
+  }
+  for (const timezone of ["Mars/Olympus", "", "Los_Angeles"]) {
+    const refused = await api("GET", `/wrapped?timezone=${encodeURIComponent(timezone)}`);
+    assert.deepEqual([refused.status, refused.body.error?.code], [400, "bad_request"], `${timezone}: ${JSON.stringify(refused.body)}`);
   }
   const now = await api("GET", "/wrapped");
   assert.equal(now.status, 200);
@@ -254,20 +261,20 @@ test("the import worker's Wrapped read names its bounds and counts timed-out fil
   t.after(() => rm(dir, { recursive: true, force: true }));
   // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
   const stub = join(dir, "stub.mjs");
-  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs }) => ({ threads, readAhead, sourceTimeoutMs, coverage: [{ unreadFiles: 3 }] });\nexport const withRetired = (catalog) => catalog;\n");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs, timezone }) => ({ threads, readAhead, sourceTimeoutMs, timezone, coverage: [{ unreadFiles: 3 }] });\nexport const withRetired = (catalog) => catalog;\n");
   const hooks = join(dir, "hooks.mjs");
   await writeFile(hooks, `import { registerHooks } from "node:module";
 registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });
 `);
-  const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
+  const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026, timezone: "America/Los_Angeles" }, execArgv: ["--import", pathToFileURL(hooks).href] });
   const [answer] = await once(worker, "message");
-  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 120_000, coverage: [{ unreadFiles: 3 }] }, unread: 3 });
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 120_000, timezone: "America/Los_Angeles", coverage: [{ unreadFiles: 3 }] }, unread: 3 });
 });
 
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
   const row = (harness) => ({ harness, sessions: 1, requests: 1, tokens: 1 });
   const src = (source) => ({ source, sessions: 1, requests: 1 });
-  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, qualifyingRequests: 3, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], timedHours: new Array(24).fill(0), timedWeekdays: new Array(7).fill(0), sessionPromptBuckets: { zero: 3, one: 0, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 }, sessionActiveMinuteBuckets: { under15: 3, from15To59: 0, from60To239: 0, from240: 0 }, activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
+  const body = wrappedView({ year: 2026, timezone: "UTC", sessions: 3, turns: 0, qualifyingRequests: 3, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], timedHours: new Array(24).fill(0), timedWeekdays: new Array(7).fill(0), sessionPromptBuckets: { zero: 3, one: 0, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 }, sessionActiveMinuteBuckets: { under15: 3, from15To59: 0, from60To239: 0, from240: 0 }, activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["pi", ["pi"]], ["claude-agent", ["claude-code"]], ["own-harness", ["own-harness"]]]);
 });
 
