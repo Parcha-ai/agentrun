@@ -161,6 +161,19 @@ const request = (method, params) =>
     send({ id, method, params });
   });
 
+/** A rollout's turns as a client reads them on a resume (Codex's `thread.turns`): each task's user and agent messages. */
+function turnsOf(lines) {
+  const turns = [];
+  for (const line of lines) {
+    if (line.type === 'event_msg' && line.payload?.type === 'task_started') turns.push({ id: line.payload.turn_id, items: [] });
+    else if (line.type === 'response_item' && line.payload?.type === 'message' && turns.length) {
+      const text = (line.payload.content ?? []).map((c) => c.text ?? '').join('');
+      turns.at(-1).items.push(line.payload.role === 'user' ? { type: 'userMessage', content: [{ type: 'text', text }] } : { type: 'agentMessage', text });
+    }
+  }
+  return turns;
+}
+
 function findRollout(id) {
   const walk = (d) => {
     if (!existsSync(d)) return undefined;
@@ -698,7 +711,15 @@ async function handle(m) {
       thread = { id: p.threadId, path, cwd: p.cwd, dynamicTools: lines[0]?.payload?.dynamic_tools ?? [], lines, planted: projectConfig(p.cwd) };
       // As Codex's own: a resumed thread keeps the dynamic tools it was started with (thread/resume takes none).
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);
-      return reply({ thread: { id: p.threadId, path } });
+      // `FAKE_CODEX_RESUMES`: each resume's thread id, one line each, for a test to read.
+      if (process.env.FAKE_CODEX_RESUMES) appendFileSync(process.env.FAKE_CODEX_RESUMES, `${p.threadId}\n`);
+      return reply({ thread: { id: p.threadId, path, ...(p.excludeTurns ? {} : { turns: turnsOf(lines) }) } });
+    }
+    case 'thread/list': {
+      const ids = [];
+      const walk = (d) => existsSync(d) && readdirSync(d).forEach((name) => (statSync(join(d, name)).isDirectory() ? walk(join(d, name)) : /^rollout-.*-([0-9a-f-]{36})\.jsonl$/.test(name) && ids.push(/([0-9a-f-]{36})\.jsonl$/.exec(name)[1])));
+      walk(join(home, 'sessions'));
+      return reply({ data: [...ids, 'not-this-run'].map((id) => ({ id })), nextCursor: 'more' });
     }
     case 'thread/inject_items': {
       ensureMeta();

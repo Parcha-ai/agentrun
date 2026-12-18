@@ -103,6 +103,17 @@ const runNode = createHarnessRunner(
   the Claude adapter's check: a lowercase name, a `SKILL.md` whose front matter names it and describes it, plain
   relative paths, 1 MiB in all. Codex itself skips a skill with no front matter or no description and lists one under
   its front matter's name, so each of those is refused here instead.
+- **Clients on the live session (`attach`).** `codexAdapter({ attach: { graceMs } })` gives each session
+  `attach(client, door)`: a client (a person's Codex TUI, on the host's socket) joins the session's live app-server. The
+  session keeps one Codex thread, and a client never gets its own connection. Its `turn/start` and `turn/steer` go
+  through the host's `door.submit(text, id)` (the run's own message queue), under the client's message id. The drive
+  places each one and starts the Codex turn itself, so a client's turn is journaled, recovered and booked like any
+  other. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
+  `thread/read` and `thread/list` name the run's thread. A few read-only methods pass, and every other method is
+  refused. Every app-server notification goes to every client, and app-server's requests stay the harness's to answer.
+  While a client is attached, and for `graceMs` (default 30 s) after the last one leaves, the session holds app-server
+  between turns. A client that attaches to an idle session starts a drive with no turn: the drive rebuilds the thread
+  from the session's records and holds (`test/attach.test.mjs`; design in `docs/codex-attach.md`).
 - **Durable.** A session's records are in the store the host lends (Codex's rollout mirrored line by line, every tool
   call an effect recorded before it runs). A session a process died inside resumes from its records: a `safe` tool runs
   again, a `never` tool's cut-off call is reported to the model as interrupted and never repeated.

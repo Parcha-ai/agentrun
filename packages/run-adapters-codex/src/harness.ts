@@ -36,6 +36,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
@@ -175,6 +176,15 @@ export interface CodexHarnessOptions {
   /**
    */
   test?: { command: string; args?: string[] };
+  /**
+   * The session's attach point (attach.ts): clients on the live app-server. While it is wanted, a drive with nothing to do
+   * starts anyway and holds app-server after its last turn, until a submission comes (a turn) or it is no longer wanted.
+   * Each drive links its app-server to it, and tells it each Codex turn it started. Default none: a drive ends with its
+   * inbox.
+   */
+  attach?: AttachPoint;
+  /** Called once each session turn's end is in the log (a drive that holds after it runs on). */
+  onTurnEnd?: () => void;
 }
 
 /** The session's VM, as a `sandbox()` descriptor resolves it (durable-harness's `codex()` builds it). */
@@ -298,6 +308,8 @@ export const APP_SERVER_RESTARTS = 2;
 export const TIMEOUT_TEXT = 'The command ran out of time in this invocation and was stopped: it may have partly taken effect. Check the state it left before running it again.';
 /** The outcome of a command approved too close to the invocation's end: declined, never run. */
 export const NO_TIME_TEXT = 'Not run: too little time was left in this invocation to run it and record its outcome. Nothing happened; make the same call again.';
+/** How often a drive holding app-server for its clients looks at its inbox with no hint, ms. */
+const HOLD_LOOK_MS = 1_000;
 /** Rollout tail failures in one turn before the turn ends with an `Unavailable` instead of another redelivery. */
 const MAX_TAIL_FAILURES = 3;
 /** The journal stream of the bubblewrap self-test's verdict: `{ sandboxMode, reason? }`, the first one kept. */
@@ -495,7 +507,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const codex = options.test ? { command: options.test.command, args: options.test.args ?? [] } : { command: cliPath(CODEX_CLI), args: [] as string[] };
   const network = spec?.network === undefined || spec.network === 'allow-all' ? 'allow-all' : spec.network === 'deny-all' ? 'deny-all' : 'custom';
   /** Nothing left to do: no turn a crash cut off, nothing in the inbox. */
-  const idle = (ctx: DriveContext) => !recoveryNote(ctx.state()) && ctx.pending().length === 0;
+  const idle = (ctx: DriveContext) => !recoveryNote(ctx.state()) && ctx.pending().length === 0 && !options.attach?.wanted();
   /** Each drive's early start (warm), until its drive takes it. */
   const earlyStarts = new WeakMap<DriveContext, { started: Promise<EarlyStart | undefined>; unlisten: () => void }>();
 
@@ -784,6 +796,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     let tailBroken = false;
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
+    /** This drive's app-server, as the session's attach point has it (from its thread's start to the drive's end). */
+    let linked: AttachLink | undefined;
     const clamps = new Map<string, ReturnType<typeof setTimeout>>();
     // What the drive hung on the session's signal, taken off when it ends: that signal outlives every drive, and a listener
     // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
@@ -1453,6 +1467,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         onNotification: (n) => {
           heardNote(n);
           onNotification(n);
+          options.attach?.notify(n);
         },
         // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
         onRequest: async (r) => {
@@ -1530,6 +1545,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       stream = rolloutStream(threadId);
       poll = setInterval(mirror, 2000);
       mirror();
+      if (options.attach) {
+        // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
+        // item Codex keeps out of the model's input.
+        if (!resume && ctx.pending().length === 0) await guard(rpc.request('thread/inject_items', { threadId, items: [{ type: 'other' }] }));
+        linked = { init, threadId, request: (method, params) => guard(rpc.request(method, params)) };
+        options.attach.link(linked);
+      }
 
       // Steers Codex refused (their turn ended first): each gets the next Codex turn of the same session turn.
       const carry: Submission[] = [];
@@ -1567,6 +1589,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         starting.catch(() => undefined);
         const started = await guard(Promise.race([starting, completed.then(() => undefined)]));
         t.id ??= started?.turn?.id;
+        // A client waiting on this turn's start (attach.ts) is answered with it.
+        options.attach?.started(clientId, started);
         const steering = steer(t);
         let result: Awaited<ActiveTurn['completed']>;
         try {
@@ -1606,6 +1630,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           invocation.notesAcknowledged = true;
         }
         ctx.live({ type: 'idle' });
+        options.onTurnEnd?.();
         // The Drive as the turn left it, for the Files panel (best effort: bounded by the invocation's time left).
         await driveFiles.snapshot();
       };
@@ -1716,11 +1741,38 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
       }
 
+      /**
+       * With clients attached (options.attach), app-server held after the inbox empties: true once a submission is waiting,
+       * false once no client wants the session or the invocation nears its end (the next drive links again).
+       */
+      const hold = async (): Promise<boolean> => {
+        const point = options.attach;
+        if (!point) return false;
+        const until = deadline - COMMAND_MARGIN_MS;
+        for (;;) {
+          await guard(ctx.refresh());
+          if (ctx.pending().length > 0) return true;
+          if (!point.wanted() || Date.now() >= until) return false;
+          const offs: (() => void)[] = [];
+          await guard(
+            new Promise<void>((resolve) => {
+              const hint = ctx.onHint?.(() => resolve());
+              if (hint) offs.push(hint);
+              offs.push(point.onChange(resolve));
+              const timer = setTimeout(resolve, Math.max(0, Math.min(HOLD_LOOK_MS, until - Date.now())));
+              offs.push(() => clearTimeout(timer));
+            })
+          ).finally(() => offs.forEach((off) => off()));
+        }
+      };
       // The inbox: one submission per turn, steers mid-turn.
       for (;;) {
         await guard(ctx.refresh());
         const [s] = ctx.pending();
-        if (!s) break;
+        if (!s) {
+          if (await hold()) continue;
+          break;
+        }
         await placeSubmissions(ctx, [s]);
         await turn(s.text ?? '', s.id);
       }
@@ -1737,6 +1789,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await live(journal.flush());
       }
     } finally {
+      if (linked) options.attach?.unlink(linked);
       for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);

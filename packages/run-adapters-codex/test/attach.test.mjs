@@ -1,0 +1,225 @@
+// Clients on a session's live app-server (attach.ts, docs/codex-attach.md), on the stand-in app-server with its model
+// requests through the session's real proxy to a scripted provider. One session is one run: a client's turn is the
+// session's own submission, any client sees every turn, and the session's booking pays for all of them.
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { transcriptOf } from '@parcha/agentrun-kernel/process';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
+
+process.env.AGENTRUN_CODEX_STANDIN = '1';
+const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+let n = 0;
+
+async function attachedSession(t, { graceMs = 300, script } = {}) {
+  const dir = mkdtempSync(join(ROOT, `t${n++}-`));
+  // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
+  if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
+  const resumes = join(dir, 'resumes');
+  const booked = [];
+  const fetch = async () => {
+    const events = [{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    price: (_model, usage) => (usage.input + usage.output) / 1e6,
+    sessionsDir: join(dir, 'sessions'),
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_RESUMES: resumes, ...(script ? { FAKE_CODEX_SCRIPT: join(dir, 'script.json') } : {}) } },
+    fetch,
+    attach: { graceMs, linkWaitMs: 20_000 },
+  });
+  const spec = { key: `step:attach-${n}`, label: 'attach', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.usd) };
+  const events = [];
+  const stop = new AbortController();
+  const session = await adapter.open(spec, { writer: await store.open(spec.key), models, signal: stop.signal, onEvent: (e) => events.push(e) });
+  t.after(async () => {
+    await session.close();
+    stop.abort();
+  });
+  const folded = async () => foldSession(spec.key, await store.read(spec.key));
+  const transcript = async () => transcriptOf(await folded()).map((r) => r.data);
+  const resumed = () => (existsSync(resumes) ? readFileSync(resumes, 'utf8') : '').split('\n').filter(Boolean);
+  // The host's door: a client's turn is the session's next message, as a console's follow-up is, and its interrupt the
+  // host's stop of the turn (the turn ended in the session's records, not to be resumed).
+  const door = {
+    submit: (text, id) => session.send(text, { id }),
+    interrupt: async () => {
+      await session.interrupt();
+      if (session.state === 'open_turn') await session.settleOpenTurn();
+    },
+  };
+  return { session, folded, transcript, booked, events, door, resumed };
+}
+
+/** A client: what it was sent, and a request that resolves with its answer. */
+function client(session, door) {
+  const got = [];
+  const waiting = new Map();
+  let next = 0;
+  const attached = session.attach({ send: (m) => (got.push(m), m.id !== undefined && waiting.get(m.id)?.(m)) }, door);
+  return {
+    got,
+    close: () => attached.close(),
+    ask: (method, params = {}) => new Promise((resolve) => {
+      const id = ++next;
+      waiting.set(id, resolve);
+      attached.receive({ id, method, params });
+    }),
+  };
+}
+
+const texts = (transcript, role) => transcript.filter((d) => d.type === 'message' && d.role === role).map((d) => d.text);
+const until = async (check, ms = 20_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await check()) return;
+  assert.fail('timed out');
+};
+
+test("a client's turn is the session's own submission: placed and journaled as any turn, streamed to the client, its model request booked", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  await s.session.send('first');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  const tui = client(s.session, s.door);
+  const init = await tui.ask('initialize', { clientInfo: { name: 'codex-tui' } });
+  assert.equal(init.result.userAgent, 'fake-app-server/0');
+  const paidBefore = s.booked.length;
+  const started = await tui.ask('turn/start', { threadId: 'any', clientUserMessageId: 'tui-1', input: [{ type: 'text', text: 'from the tui' }] });
+  assert.equal(typeof started.result.turn.id, 'string', JSON.stringify(started));
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  const folded = await s.folded();
+  // One door: the client's message id is the submission's, placed before Codex's turn started.
+  assert.ok(folded.submissions.some((x) => x.id === 'tui-1' && x.text === 'from the tui'));
+  assert.ok(folded.placed.has('tui-1'));
+  const transcript = await s.transcript();
+  assert.deepEqual(texts(transcript, 'assistant'), ['echo: first', 'echo: from the tui']);
+  assert.deepEqual(transcript.filter((d) => d.type === 'turn').map((d) => d.status), ['completed', 'completed']);
+  assert.ok(s.events.some((e) => e.type === 'turn_end') && s.events.filter((e) => e.type === 'turn_end').length === 2);
+  // Streamed live to the client, as Codex sends it.
+  await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params?.turn?.id === started.result.turn.id));
+  assert.ok(tui.got.some((m) => m.method === 'item/agentMessage/delta'));
+  // Paid on the session's own booking, as a console's turn is.
+  assert.equal(s.booked.length, paidBefore + 1);
+  assert.ok(s.booked.at(-1) > 0);
+});
+
+test('a follow-up through the session continues the same thread, and a client that attaches again sees it', { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { graceMs: 100 });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  const one = await tui.ask('thread/resume', { threadId: 'some-other-thread' });
+  const thread = one.result.thread.id;
+  tui.close();
+  // The console's follow-up, with no client attached.
+  await s.session.send('from the console');
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  const again = client(s.session, s.door);
+  const two = await again.ask('thread/resume', { threadId: 'whatever' });
+  assert.equal(two.result.thread.id, thread, 'the run has one thread');
+  const said = two.result.thread.turns.flatMap((turn) => turn.items.map((i) => i.text ?? i.content?.[0]?.text));
+  assert.deepEqual(said, ['first', 'echo: first', 'from the console', 'echo: from the console']);
+  again.close();
+});
+
+test('detach and attach again keep the history: a client attaching to an idle session starts no turn, resumes the thread from the log, and holds app-server for it', { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { graceMs: 100 });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  await tui.ask('turn/start', { input: [{ type: 'text', text: 'second' }], clientUserMessageId: 'tui-2' });
+  await s.session.turnEnd();
+  tui.close();
+  // Past the grace the drive lets app-server go.
+  await new Promise((r) => setTimeout(r, 600));
+  const turnsBefore = (await s.transcript()).filter((d) => d.type === 'turn').length;
+  const resumesBefore = s.resumed().length;
+  const back = client(s.session, s.door);
+  const resumed = await back.ask('thread/resume', {});
+  // A new app-server, rebuilt from the log (the drive's own resume, then the client's), and no turn of its own.
+  assert.ok(s.resumed().length >= resumesBefore + 2, 'the woken drive resumed the thread from the log');
+  assert.equal((await s.transcript()).filter((d) => d.type === 'turn').length, turnsBefore);
+  const said = resumed.result.thread.turns.flatMap((turn) => turn.items.map((i) => i.text ?? i.content?.[0]?.text));
+  assert.deepEqual(said, ['first', 'echo: first', 'second', 'echo: second']);
+  // Held: one app-server for as long as the client stays, none started again.
+  const held = s.resumed().length;
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.equal(s.resumed().length, held, 'no new app-server while the client is attached');
+  // The held drive takes the next turn.
+  const third = await back.ask('turn/start', { input: [{ type: 'text', text: 'third' }] });
+  assert.ok(third.result.turn.id);
+  await s.session.turnEnd();
+  assert.deepEqual(texts(await s.transcript(), 'assistant'), ['echo: first', 'echo: second', 'echo: third']);
+  back.close();
+});
+
+test('one run, one thread: a new or forked conversation is refused, the thread list names the run\'s thread alone, and other methods are refused', { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  for (const method of ['thread/start', 'thread/fork']) assert.equal((await tui.ask(method, {})).error.message, NEW_RUN);
+  const { result } = await tui.ask('thread/resume', {});
+  const listed = await tui.ask('thread/list', {});
+  assert.deepEqual(listed.result.data.map((x) => x.id), [result.thread.id]);
+  assert.equal(listed.result.nextCursor, null);
+  assert.equal((await tui.ask('config/batchWrite', { edits: [] })).error.code, -32601);
+  assert.match((await tui.ask('turn/start', { input: [{ type: 'localImage', path: '/etc/passwd' }] })).error.message, /takes text/);
+  tui.close();
+});
+
+test('a client attaching to a new session, before any turn, gets the run\'s thread to resume, and its first turn is the session\'s first', { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const tui = client(s.session, s.door);
+  const resumed = await tui.ask('thread/resume', {});
+  assert.equal(typeof resumed.result.thread.id, 'string', JSON.stringify(resumed));
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'hello' }], clientUserMessageId: 'first-from-tui' });
+  assert.ok(started.result.turn.id);
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.deepEqual(texts(await s.transcript(), 'assistant'), ['echo: hello']);
+  assert.deepEqual((await s.folded()).submissions.map((x) => x.id), ['first-from-tui']);
+  tui.close();
+});
+
+test("a client's turn/interrupt is the session's interrupt; the client stays attached and the next drive takes its next turn", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  const busy = await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] });
+  assert.ok(busy.result.turn.id);
+  assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
+  assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  const next = await tui.ask('turn/start', { input: [{ type: 'text', text: 'after the stop' }] });
+  assert.ok(next.result.turn.id, JSON.stringify(next));
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  // The next turn answers the client's message (a stopped prompt the rollout never held is carried into it, as settleOpenTurn does).
+  assert.match(texts(await s.transcript(), 'assistant').at(-1), /^echo: [\s\S]*after the stop$/);
+  tui.close();
+});
+
+test("a client's turn whose app-server dies mid-turn is recovered from the log like any turn: placed once, its client relinked and told the end", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { script: ['first', 'die', 'all done'] });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  const tui = client(s.session, s.door);
+  const started = await tui.ask('turn/start', { input: [{ type: 'text', text: 'die' }], clientUserMessageId: 'tui-die' });
+  assert.ok(started.result.turn.id);
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  const folded = await s.folded();
+  assert.equal(folded.submissions.filter((x) => x.id === 'tui-die').length, 1);
+  assert.equal(texts(await s.transcript(), 'assistant').at(-1), 'echo: all done');
+  assert.ok((await s.transcript()).some((d) => d.type === 'message' && d.role === 'user' && d.synthetic === 'recovery'), 'resumed with its recovery note');
+  // The recovered turn ran on the new app-server, and the client, still attached, heard it end.
+  await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params?.turn?.id !== started.result.turn.id && m.params?.turn?.status === 'completed'));
+  tui.close();
+});
