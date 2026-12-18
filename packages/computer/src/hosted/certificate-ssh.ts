@@ -4,7 +4,7 @@
 // server environment. The private socket directory also contains the one connection's key material.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,7 +134,7 @@ class CertificateClient extends EventEmitter {
 		this.#server?.close();
 		this.#bridge?.destroy();
 		this.#master?.kill();
-		if (this.#directory) rmSync(this.#directory, { recursive: true, force: true });
+		if (this.#directory) removeDirectory(this.#directory);
 		this.emit("close");
 	}
 
@@ -142,6 +142,22 @@ class CertificateClient extends EventEmitter {
 		this.end();
 		this.#master?.kill("SIGKILL");
 	}
+}
+
+// The master, signalled just before, unlinks its control socket as it exits. A recursive rmSync that finds an entry gone
+// partway through its walk returns without an error and leaves the directory (Node 24), so each entry is removed on its
+// own first, an entry already gone counting as removed, and then the directory, empty by then. A directory already gone
+// (removed while the connection was open) counts as removed, as it did under `force`.
+function removeDirectory(directory: string): void {
+	let names: string[];
+	try {
+		names = readdirSync(directory);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	for (const name of names) rmSync(join(directory, name), { recursive: true, force: true });
+	rmSync(directory, { recursive: true, force: true });
 }
 
 export const certificateSsh: Ssh2Module = { Client: CertificateClient };

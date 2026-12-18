@@ -44,6 +44,15 @@ export class WorkerPool<Job extends object, Value> {
     this.#options = options;
   }
 
+  /** Load the same unref'd worker a job would use, without posting a job or waiting for imports. */
+  warm(): void {
+    try {
+      this.#worker ??= this.#make();
+    } catch {
+      // A real job still creates its worker and reports any failure through the usual path.
+    }
+  }
+
   /** `job` run in the worker (posted with an `id` its reply names), or refused past `timeMs`: with `late`'s error when
    *  given, else the pool's. */
   run(job: Job, timeMs: number, late?: (why: string) => Error): Promise<Value> {

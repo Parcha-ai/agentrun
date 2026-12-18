@@ -3,6 +3,8 @@
 // task runs on any computer whose hello declares what it needs (spec/computer/kinds.md). The shapes here are the few
 // fields the bench reads; the protocol's own types (packages/computer/src/protocol.ts) are the authority.
 
+import { createHash } from "node:crypto";
+
 /** A JSON value. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonObject = { [key: string]: Json };
@@ -42,6 +44,7 @@ export const PROTOCOL_METHODS: ReadonlySet<string> = new Set([
 	"hello",
 	"ping",
 	"exec.run",
+	"wasm.run",
 	"files.read",
 	"files.write",
 	"files.stat",
@@ -80,6 +83,7 @@ export const PROTOCOL_METHODS: ReadonlySet<string> = new Set([
 export function groupOf(method: string): string | undefined {
 	if (method === "hello" || method === "ping" || method === "deadline.extend" || method === "mount.sync") return undefined;
 	if (method === "exec.run") return "exec";
+	if (method === "wasm.run") return "wasm";
 	if (method.startsWith("files.") || method.startsWith("tar.")) return "files";
 	if (method.startsWith("process.")) return "processes";
 	if (method.startsWith("screen.")) return "screen";
@@ -106,3 +110,24 @@ export function offers(groups: readonly string[], method: string): boolean {
 
 /** Base64 to text, for exec.run's stdout and stderr. */
 export const fromBase64 = (data: unknown): string => (typeof data === "string" ? Buffer.from(data, "base64").toString("utf8") : "");
+
+/** The bench can proceed only after the device confirms this upload and a completed i32 result. */
+export function completedWasm(params: JsonObject, value: unknown, features?: Hello["features"]): boolean {
+	if (typeof params.module !== "string" || !value || typeof value !== "object") return false;
+	const bytes = Buffer.from(params.module, "base64");
+	const r = value as JsonObject;
+	const named = features?.["wasm.named"] === true || params.tool !== undefined;
+	const integer = (n: Json, min = 0, max = Number.MAX_SAFE_INTEGER) => typeof n === "number" && Number.isSafeInteger(n) && n >= min && n <= max;
+	return bytes.length <= 16 * 1024 && bytes.toString("base64") === params.module
+		&& bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]))
+		&& r.moduleSha256 === createHash("sha256").update(bytes).digest("hex")
+		&& ((!named && r.moduleBytes === undefined) || r.moduleBytes === bytes.length)
+		&& ((!named && r.tool === undefined) || r.tool === (params.tool ?? "wasm.run"))
+		&& ((!named && r.sequence === undefined) || integer(r.sequence, 1, 0xffffffff))
+		&& integer(r.elapsedMs) && (r.runtimeUs === undefined || integer(r.runtimeUs))
+		&& (r.screenRendered === undefined || r.screenRendered === true)
+		&& r.outcome === "completed" && integer(r.result, -2147483648, 2147483647) && r.reason === undefined
+		&& typeof r.effectsApplied === "boolean" && !(features?.["wasm.simulated"] === true && r.effectsApplied)
+		&& Array.isArray(r.effects) && r.effects.length <= 8 && r.effects.every((effect) =>
+			effect && typeof effect === "object" && !Array.isArray(effect) && typeof effect.kind === "string" && Number.isSafeInteger(effect.value));
+}

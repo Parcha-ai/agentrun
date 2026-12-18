@@ -6,9 +6,12 @@
 // by name with nothing run, and every value cut from what the command prints before Codex, its model or a person sees it.
 // The exec-server here is the pinned Codex's own, fetched as the runner fetches it (runnerCodex), run on this machine by
 // a stand-in sandbox client; its frames are the ones app-server 0.172 sends it.
+// A run launched with `github: "operator"` (runner/operator-github.ts) gets its operator's GitHub token the same two
+// ways: in each command's own environment, never in what Codex sent, and cut from what every command prints; none
+// without the opt-in or under a bash policy, none for a refused command, and none after the claim's release.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,9 +69,11 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
   return { fx, secrets, carried, audit, next: () => void (lease = leaseOf()) };
 }
 
-/** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them. */
+/** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them.
+ *  `written`: every byte written to a process's stdin (the frames the relay sent exec-server). */
 function localClient() {
   const procs = new Map();
+  const written = [];
   let next = 0;
   return {
     async call(method, params) {
@@ -83,7 +88,7 @@ function localClient() {
         return { ok: true, value: { id } };
       }
       const p = procs.get(params?.id);
-      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (method === "process.write") return written.push(Buffer.from(params.data, "base64").toString("utf8")), p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
       if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
       if (method === "process.read") {
         if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
@@ -93,6 +98,7 @@ function localClient() {
       return { ok: false, error: { code: "unknown_method", method } };
     },
     stop: () => { for (const p of procs.values()) p.child.kill("SIGKILL"); },
+    written,
   };
 }
 
@@ -122,13 +128,13 @@ const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]
 
 /** Codex's environment connection, relayed to the pinned exec-server: `run(command)` starts one command as Codex does and
  *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). */
-async function relayed(t, secrets) {
+async function relayed(t, secrets, github) {
   const binary = await codexBinary();
   const folder = scratch(t);
   const client = localClient();
   const ws = fakeSocket();
   t.after(() => (ws.close(), client.stop()));
-  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), ...(secrets ? { secrets } : {}) });
+  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), ...(secrets ? { secrets } : {}), ...(github ? { github } : {}) });
   let id = 0;
   const send = (frame) => ws.emit("message", Buffer.from(JSON.stringify(frame)));
   const frames = () => ws.sent.map((frame) => JSON.parse(frame));
@@ -155,7 +161,13 @@ async function relayed(t, secrets) {
     const answer = await until((m) => m.id === id && m.result, "a read");
     return Buffer.concat(answer.result.chunks.map((chunk) => Buffer.from(chunk.chunk, "base64"))).toString("utf8");
   };
-  return { run, read, folder, sent: () => ws.sent.join("\n") };
+  // What the relay sent exec-server: each frame of Codex's as it went on.
+  const forwarded = () => client.written.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const readFile = async (path) => {
+    send({ id: ++id, method: "fs/readFile", params: { path: pathToFileURL(path).href } });
+    return until((m) => m.id === id && (m.result || m.error), "file answer");
+  };
+  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded };
 }
 
 test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -222,6 +234,12 @@ test("a value granted to a Codex pane's agent is cut from what any of its comman
   await secrets.prime();
   const codex = await relayed(t, secrets);
   writeFileSync(join(codex.folder, "held.txt"), `token=${fx.values.github}\n`);
+  const held = await codex.readFile(join(codex.folder, "held.txt"));
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = join(codex.folder, "plain.txt");
+  writeFileSync(plain, "unchanged");
+  assert.equal(Buffer.from((await codex.readFile(plain)).result.dataBase64, "base64").toString(), "unchanged");
   const shown = await codex.run("cat held.txt");
   assert.equal(shown.output, `token=${stars(fx.values.github)}\n`);
   const split = await codex.run("head -c 18 held.txt; sleep 0.4; tail -c +19 held.txt");
@@ -270,6 +288,23 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   const again = read.result.chunks.map((one) => text(one.chunk));
   assert.deepEqual(again.map((one) => one.length), [head, tail].map((one) => text(one.chunk).length), "each chunk keeps its length");
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
+});
+
+test("a file read whose content holds a value only in its JSON-escaped form (a quote and a newline escaped) is refused; a read of other content passes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = 'ghp_quote"and\nnewline0123456789';
+  const relay = codexRelay({ shown: () => [value] });
+  const file = JSON.stringify({ token: value });
+  assert.equal(file.includes(value), false, "the file holds only the escaped form");
+  const answer = async (id, content) => {
+    await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/settings.json" } }));
+    return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(content).toString("base64") } })));
+  };
+  const held = await answer(1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = await answer(2, JSON.stringify({ token: "other" }));
+  assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
 });
 
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
@@ -347,4 +382,122 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
   // The value went in the environment of the one command that asked, and in no command's text.
   assert.deepEqual(runs.map((one) => one.env?.GH_TOKEN === fx.values.github), [true, true, false]);
   assert.equal(JSON.stringify(runs.map((one) => one.argv)).includes(fx.values.github), false, "no value in a command's text");
+});
+
+// The run's operator GitHub token (runner/operator-github.ts), as pane-bridge.ts hands it to pi's and Claude Code's
+// commands: here to each command Codex starts through exec-server and each a person runs through the front.
+const { operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
+const { codexRelay, GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
+const TOKEN = "not-a-secret-operator-token-0001";
+const MINUTE = 60_000;
+/** A claim's operator tokens over an ask that always gives TOKEN; `revoked` lists each token the release revoked. */
+const operatorTokens = () => {
+  const revoked = [];
+  let asked = 0;
+  const tokens = operatorGithubTokens({ ask: async () => (asked++, { token: TOKEN, expiresAt: Date.now() + 60 * MINUTE }), hold: () => {}, revoke: async (token) => void revoked.push(token) });
+  return { tokens, revoked, asked: () => asked, github: { commandEnv: tokens.commandEnv, shown: () => tokens.shown() } };
+};
+/** What a command sees of GitHub's variables, the token compared by its digest (so no command's text holds it), then
+ *  printed. */
+const SEES = `printf 'token=%s prompt=%s/%s count=%s\\n' "\${GH_TOKEN:+set}" "$GH_PROMPT_DISABLED" "$GIT_TERMINAL_PROMPT" "\${GIT_CONFIG_COUNT:-none}"; test "$(printf %s "$GH_TOKEN" | sha256sum | cut -c1-64)" = ${createHash("sha256").update(TOKEN).digest("hex")} && echo same; printenv GH_TOKEN`;
+/** git's credential helper for github.com answers with the command's own $GH_TOKEN. */
+const HELPER = `test "$(printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill 2>/dev/null | sed -n 's/^password=//p')" = "$GH_TOKEN" && echo helper`;
+const outputFrame = (processId, seq, text) => JSON.stringify({ method: "process/output", params: { processId, seq, stream: "stdout", chunk: Buffer.from(text).toString("base64") } });
+const chunkOf = (frame) => Buffer.from(JSON.parse(frame).params.chunk, "base64").toString("utf8");
+
+test("a Codex pane of a run with its operator's GitHub token: each command Codex starts gets the token's variables in its own process's environment alone, git's helper answers with it, and what it prints reaches Codex cut", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { github } = operatorTokens();
+  const codex = await relayed(t, undefined, github);
+  const sees = await codex.run(SEES);
+  assert.equal(sees.exitCode, 0, sees.output);
+  assert.equal(sees.output, `token=set prompt=1/0 count=2\nsame\n${stars(TOKEN)}\n`, "the process had the token; Codex was sent *s of its length");
+  assert.equal(await codex.read(sees.processId), sees.output, "a read of the process answers the same cut chunks");
+  const helper = await codex.run(HELPER);
+  assert.deepEqual([helper.exitCode, helper.output], [0, "helper\n"]);
+  assert.equal(codex.sent().includes(TOKEN), false, "nothing sent to Codex holds the token");
+  const starts = codex.forwarded().filter((m) => m.method === "process/start");
+  assert.equal(starts.length, 2);
+  for (const start of starts) {
+    assert.equal(start.params.env.GH_TOKEN, TOKEN);
+    assert.deepEqual([start.params.env.TERM, start.params.env.PAGER], ["dumb", "cat"], "Codex's own variables kept");
+    assert.equal(JSON.stringify({ ...start, params: { ...start.params, env: undefined } }).includes(TOKEN), false, "the token in the environment alone: no argv, folder or other field holds it");
+  }
+});
+
+test("a Codex pane with keys and the operator's token: a command that asks for a key gets both, Codex's own git config entries kept before the helper; a refused command gets neither", async (t) => {
+  const { fx, secrets } = await paneKeys(t);
+  const { github } = operatorTokens();
+  const relay = codexRelay(secrets, GRANT_MS, github);
+  const frame = startFrame(1, "p1", "agentrun-secret exec --keys LINEAR_API_KEY -- git push", "/tmp");
+  frame.params.env = { ...frame.params.env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.pager", GIT_CONFIG_VALUE_0: "cat" };
+  const asked = JSON.parse(await relay.inbound(JSON.stringify(frame)));
+  assert.equal(asked.params.argv[0], "/bin/bash", "granted");
+  const env = asked.params.env;
+  assert.deepEqual([env.LINEAR_API_KEY, env.GH_TOKEN, env.GH_PROMPT_DISABLED, env.GIT_TERMINAL_PROMPT], [fx.values.envLinear, TOKEN, "1", "0"]);
+  assert.deepEqual([env.GIT_CONFIG_COUNT, env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0, env.GIT_CONFIG_KEY_1, env.GIT_CONFIG_VALUE_1, env.GIT_CONFIG_KEY_2], ["3", "core.pager", "cat", "credential.https://github.com.helper", "", "credential.https://github.com.helper"]);
+  assert.equal(JSON.stringify(asked.params.argv).includes(TOKEN), false);
+  const refused = JSON.parse(await relay.inbound(JSON.stringify(startFrame(2, "p2", "agentrun-secret exec --keys OPS_KEY -- git push", "/tmp"))));
+  assert.deepEqual(refused.params.argv.slice(0, 2), ["/bin/sh", "-c"]);
+  assert.equal(JSON.stringify(refused).includes(TOKEN), false, "a refused command runs only its refusal, with no token");
+  // Both the keys and the token are cut from what any command prints.
+  await secrets.prime();
+  const shown = chunkOf(relay.outbound(outputFrame("p1", 0, `${TOKEN} ${fx.values.envLinear}\n`)));
+  assert.equal(shown, `${stars(TOKEN)} ${stars(fx.values.envLinear)}\n`);
+});
+
+test("no operator token for a Codex pane without the opt-in or under a bash policy: its frames go on as Codex sent them, and nothing is asked", async () => {
+  assert.equal(paneGetsOperatorToken("operator", undefined), true);
+  assert.equal(paneGetsOperatorToken("operator", { bash: {} }), true);
+  assert.equal(paneGetsOperatorToken(undefined, undefined), false, "no opt-in");
+  assert.equal(paneGetsOperatorToken("operator", { bash: { policy: "read-only" } }), false, "a read-only policy");
+  assert.equal(paneGetsOperatorToken("operator", { bash: { policy: "stricter-than-known" } }), false, "a policy this server does not know");
+  // The pane is then started with no `github`: Codex's frames and the front's commands go on as they came.
+  const { asked } = operatorTokens();
+  const relay = codexRelay(undefined);
+  const start = JSON.stringify(startFrame(1, "p1", "git push", "/tmp"));
+  assert.equal(await relay.inbound(start), start);
+  const output = outputFrame("p1", 0, "plain\n");
+  assert.equal(relay.outbound(output), output);
+  const runs = [];
+  const ran = await secretRun(async (command) => (runs.push(command), { exitCode: 0, stdout: "ok", stderr: "", timedOut: false }), undefined)({ argv: ["bash", "-lc", "git push"], cwd: "/tmp", timeoutMs: 1000 });
+  assert.equal(ran.stdout, "ok");
+  assert.equal(runs[0].env, undefined, "no environment added");
+  assert.equal(asked(), 0);
+});
+
+test("a Codex pane's operator token is revoked at the claim's release: a command started after it gets none, and what commands print is still cut of it", async () => {
+  const { tokens, revoked, github } = operatorTokens();
+  const relay = codexRelay(undefined, GRANT_MS, github);
+  const first = JSON.parse(await relay.inbound(JSON.stringify(startFrame(1, "p1", "git push", "/tmp"))));
+  assert.equal(first.params.env.GH_TOKEN, TOKEN);
+  await tokens.release();
+  assert.deepEqual(revoked, [TOKEN], "revoked at GitHub");
+  const after = JSON.parse(await relay.inbound(JSON.stringify(startFrame(2, "p2", "git push", "/tmp"))));
+  assert.equal(after.params.env.GH_TOKEN, undefined);
+  assert.equal(after.params.env.GIT_CONFIG_COUNT, undefined, "no helper either");
+  assert.equal(chunkOf(relay.outbound(outputFrame("p1", 0, `late ${TOKEN}\n`))), `late ${stars(TOKEN)}\n`);
+});
+
+test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the operator's token in its environment and has it cut from both streams; a refused one is not run", async (t) => {
+  const { github } = operatorTokens();
+  const folder = scratch(t);
+  const runs = [];
+  const local = (command) => new Promise((resolve) => {
+    runs.push(command);
+    execFile(command.argv[0], command.argv.slice(1), { cwd: folder, env: { PATH: process.env.PATH, HOME: folder, ...command.env } }, (error, stdout, stderr) => resolve({ exitCode: error ? (error.code ?? 1) : 0, stdout, stderr, timedOut: false }));
+  });
+  const run = secretRun(local, undefined, github);
+  const sees = await run({ argv: ["bash", "-lc", `${SEES}; printenv GH_TOKEN >&2`], cwd: folder, timeoutMs: 10_000 });
+  assert.deepEqual([sees.exitCode, sees.stdout, sees.stderr], [0, `token=set prompt=1/0 count=2\nsame\n${stars(TOKEN)}\n`, `${stars(TOKEN)}\n`]);
+  const helper = await run({ argv: ["bash", "-lc", HELPER], cwd: folder, timeoutMs: 10_000 });
+  assert.equal(helper.stdout, "helper\n");
+  // A view's command/exec with its own environment: the token's variables after it.
+  const viewed = await run({ argv: ["env", "-u", "PAGER", "bash", "-lc", 'echo "$MINE $GIT_CONFIG_COUNT"'], cwd: folder, timeoutMs: 10_000, env: { MINE: "kept" } });
+  assert.equal(viewed.stdout, "kept 2\n");
+  const before = runs.length;
+  const refused = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys OPS_KEY -- git push"], cwd: folder, timeoutMs: 10_000 });
+  assert.equal(refused.exitCode, 2);
+  assert.equal(runs.length, before, "nothing was run");
+  assert.deepEqual(runs.map((one) => one.env?.GH_TOKEN === TOKEN), [true, true, true]);
+  assert.equal(JSON.stringify(runs.map((one) => one.argv)).includes(TOKEN), false, "no token in a command's text");
 });

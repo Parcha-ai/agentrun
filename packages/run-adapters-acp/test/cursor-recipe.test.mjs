@@ -192,9 +192,11 @@ test("its facts: plan billed (no wire of the host's), its own model, no steer, t
   assert.throws(() => cursorFacts.policy({ model: 'x', tools: [] }), /plan/);
 });
 
-test("the owner's card says who bills it, that nothing caps its spend, where it stops, that it edits no file, and whose terms it runs under", () => {
+test("the owner's card says that each run holds the key, who bills it, that nothing caps its spend, where it stops, that it edits no file, and whose terms it runs under", () => {
   const card = cursorCard({ maxTurns: 20, maxToolCalls: 100 });
   assert.match(card, /runs Cursor's CLI on your Cursor API key, under Cursor's terms/);
+  assert.match(card, /each run holds it/);
+  assert.match(card, /separate key made for this server/);
   assert.match(card, /billed to your Cursor plan/);
   assert.match(card, /no spend cap/);
   assert.match(card, /stops after 20 turns or 100 tool calls/);

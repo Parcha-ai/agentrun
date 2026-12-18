@@ -81,6 +81,7 @@ import {
 	type InputAction,
 	type InputActionsResult,
 	type Key,
+	MAX_ACTIONS,
 	MAX_CHUNK_BYTES,
 	MAX_LIST_ENTRIES,
 	MAX_OUTPUT_BYTES,
@@ -234,6 +235,8 @@ const READ_CHUNK_BYTES = 256 * 1024;
 const INLINE_WRITE_CHARS = 96 * 1024;
 /** Orgo's scroll takes at most 50 wheel clicks a call. */
 const SCROLL_MAX = 50;
+/** One full batch of ordinary wheel actions, including calls already waiting on this connection. */
+const MAX_SCROLL_CALLS = MAX_ACTIONS;
 const NETWORK = 'an Orgo Windows or macOS computer takes network "open" only: Orgo has no egress control, and no computerd runs in it to hold its programs to loopback';
 
 /** What a name of this provider's making says, as attach reads it. */
@@ -1285,6 +1288,7 @@ export class OrgoDesktopClient implements ComputerClient {
 	#pressed: { button: Button; at: [number, number] } | undefined;
 	#watching: Promise<unknown> = Promise.resolve();
 	#inputs: Promise<unknown> = Promise.resolve();
+	#scrollCalls = 0;
 	readonly #closing = new AbortController();
 
 	constructor(
@@ -1576,12 +1580,33 @@ export class OrgoDesktopClient implements ComputerClient {
 	}
 
 	/** A batch in its turn: batches run one at a time; a cancel while it waits answers at once with none of it run. */
-	#inTurn(actions: unknown, signal: AbortSignal): Promise<Call> {
+	async #inTurn(actions: unknown, signal: AbortSignal): Promise<Call> {
+		const refused = checkActions(actions, this.profile.groups, { pixelScroll: false });
+		if (refused !== undefined) return ok({ done: 0, failed: refused } satisfies InputActionsResult);
+		// Keep the validated input while the batch waits, including each point of a drag.
+		const list = (actions as InputAction[]).map((action) => {
+			const copy = { ...action };
+			if ("keys" in copy && Array.isArray(copy.keys)) copy.keys = [...copy.keys];
+			if ("at" in copy && Array.isArray(copy.at)) copy.at = [...copy.at];
+			if (copy.type === "drag" || copy.type === "swipe") copy.path = copy.path.map(([x, y]) => [x, y]);
+			return copy;
+		});
+		// Count before #steps expands any action.
+		let calls = 0;
+		for (const [index, action] of list.entries()) {
+			if (action.type !== "scroll") continue;
+			calls += Math.ceil(Math.abs(Math.round(action.dy ?? 0)) / SCROLL_MAX);
+			if (this.#scrollCalls + calls > MAX_SCROLL_CALLS) {
+				const message = `action ${index}: Orgo allows up to ${MAX_SCROLL_CALLS} pending scroll calls per connection, each up to ${SCROLL_MAX} clicks. Wait for earlier input or split the batch.`;
+				return ok({ done: 0, failed: { index, kind: "limit", message } } satisfies InputActionsResult);
+			}
+		}
+		this.#scrollCalls += calls;
 		const waitedOut = (): Call => ok({ done: 0, failed: { index: 0, kind: "aborted", message: "action 0: the batch was aborted while it waited for the batch before it; none of it ran" } } satisfies InputActionsResult);
 		let started = false;
 		const turn = this.#inputs.then((): Promise<Call> | Call => {
 			started = true;
-			return signal.aborted ? waitedOut() : this.#actions(actions, signal);
+			return signal.aborted ? waitedOut() : this.#actions(list, signal);
 		});
 		this.#inputs = turn.catch(() => undefined);
 		return new Promise<Call>((resolve, reject) => {
@@ -1591,6 +1616,9 @@ export class OrgoDesktopClient implements ComputerClient {
 			signal.addEventListener("abort", stop, { once: true });
 			if (signal.aborted) stop();
 			turn.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+		}).finally(() => {
+			// A cancelled waiter returns its capacity without waiting for the batch ahead of it.
+			this.#scrollCalls -= calls;
 		});
 	}
 
@@ -1620,10 +1648,7 @@ export class OrgoDesktopClient implements ComputerClient {
 	 * has done n. A press down is held in the client until its up (#release), across batches as the protocol says, and a
 	 * batch that fails releases it where the pointer is.
 	 */
-	async #actions(actions: unknown, signal: AbortSignal): Promise<Call> {
-		const refused = checkActions(actions, this.profile.groups, { pixelScroll: false });
-		if (refused !== undefined) return ok({ done: 0, failed: refused } satisfies InputActionsResult);
-		const list = actions as InputAction[];
+	async #actions(list: InputAction[], signal: AbortSignal): Promise<Call> {
 		for (const [index, action] of list.entries()) {
 			const steps = this.#steps(action, [0, 0]);
 			if (!Array.isArray(steps) && steps.kind === "unsupported") return ok({ done: 0, failed: { index, kind: steps.kind, message: `action ${index}: ${steps.message}` } } satisfies InputActionsResult);

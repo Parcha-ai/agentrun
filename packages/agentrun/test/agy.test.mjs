@@ -90,10 +90,10 @@ test("coming back: the plain command that joins the agent's live pane, or --run,
   const live = await projectServer(t, TOKEN, { agents: [{ agent_id: "agy", definition: { id: "agy" } }], existing: true });
   const back = await of(live.base, []);
   assert.equal(back.code, 0, back.said);
-  assert.deepEqual(back.pane, { runId: "run-7", hello: { pty: "last" } }, "the plain command, joining: the conversation left");
-  assert.deepEqual((await of(live.base, ["--new"])).pane, { runId: "run-7", hello: { pty: "new" } });
+  assert.deepEqual(back.pane, { runId: "run-7", agent: "agy", hello: { pty: "last" } }, "the plain command, joining: the conversation left");
+  assert.deepEqual((await of(live.base, ["--new"])).pane, { runId: "run-7", agent: "agy", hello: { pty: "new" } });
   const fresh = await projectServer(t, TOKEN, { agents: [{ agent_id: "agy", definition: { id: "agy" } }] });
-  assert.deepEqual((await of(fresh.base, [])).pane, { runId: "run-7", hello: { pty: "new" } }, "a pane started now: a new conversation");
+  assert.deepEqual((await of(fresh.base, [])).pane, { runId: "run-7", agent: "agy", hello: { pty: "new" } }, "a pane started now: a new conversation");
 });
 
 test("agentrun agy --new refuses -c and resume, before any request", { timeout: 60_000 }, async () => {

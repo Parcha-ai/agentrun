@@ -479,7 +479,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+      kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider?: string;
       image?: string | {
         from: string;
@@ -574,6 +574,9 @@ export interface components {
       phone?: {
         permission?: "allow" | "deny";
       };
+      embedded?: {
+        permission?: "allow" | "deny";
+      };
       jev?: {
         permission?: "allow" | "deny";
       };
@@ -639,6 +642,11 @@ export interface components {
       answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     max_requests?: number;
   };
   Effort: "low" | "medium" | "high";
@@ -744,9 +752,21 @@ export interface components {
     tool_quota_check?: boolean;
     github_operator?: boolean;
     operator_system?: boolean;
+    egress_open?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
+    subagents?: {
+      default: {
+        enabled: boolean;
+        max_depth: number;
+        max_threads: number;
+      };
+      max_depth: number;
+      max_threads: number;
+      panes: string[];
+      harnesses: string[];
+    };
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -755,7 +775,7 @@ export interface components {
       ask: boolean;
     };
     computers?: {
-      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+      kinds: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
     };
     claude_login?: boolean;
     tool_keys?: {
@@ -791,6 +811,7 @@ export interface components {
       enforced: boolean;
       required_for_tokens: boolean;
       echoed: boolean;
+      accounts: boolean;
       routes: string[];
     };
     fetch_budget?: {
@@ -813,7 +834,7 @@ export interface components {
     };
     triggers?: {
       routes: boolean;
-      sources: ("schedule" | "webhook" | "github" | "composio" | "email" | "feed")[];
+      sources: ("schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device")[];
       targets: ("start_run" | "message_run")[];
       min_every_s: number;
       history_kept: number;
@@ -1171,6 +1192,7 @@ export interface components {
       permission: "deny";
     }>;
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
@@ -1207,7 +1229,7 @@ export interface components {
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -1440,6 +1462,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1456,7 +1479,13 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1531,6 +1560,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1546,7 +1576,13 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    subagents?: {
+      enabled?: boolean;
+      max_depth?: number;
+      max_threads?: number;
+    };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1595,6 +1631,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     labels?: Record<string, string>;
     limits?: {
       time_usd: number;
@@ -1695,7 +1732,7 @@ export interface components {
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
     computer?: {
-      kind: "sandbox" | "desktop" | "phone" | "browser";
+      kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
       image?: string | {
@@ -2004,7 +2041,7 @@ export interface components {
     origin?: "server" | "trigger";
     trigger?: {
       id: string;
-      source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed";
+      source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
       owner: boolean;
       name?: string;
     };
@@ -2141,7 +2178,7 @@ export interface operations {
       triggers: {
         trigger_id: string;
         name: string;
-        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device";
         enabled: boolean;
       }[];
       warnings: components["InputIssue"][];
@@ -2194,7 +2231,7 @@ export interface operations {
       triggers: {
         trigger_id: string;
         name: string;
-        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+        kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device";
         enabled: boolean;
       }[];
       warnings: components["InputIssue"][];
@@ -2220,6 +2257,10 @@ export interface operations {
     answer: Record<string, unknown>;
   };
   attachComputer: {
+    body: never;
+    answer: never;
+  };
+  attachEmbeddedDevice: {
     body: never;
     answer: never;
   };
@@ -2496,6 +2537,15 @@ export interface operations {
       api_key: string;
     };
   };
+  createEmbeddedPairing: {
+    body: {
+      provider: string;
+    };
+    answer: {
+      code: string;
+      expires_at: string;
+    };
+  };
   createFile: {
     body: components["FileCreate"];
     answer: components["FileUpload"];
@@ -2712,6 +2762,17 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+      } | {
+        kind: "device";
+        computer: string;
+        event: "board.double_clap";
+      } | {
+        kind: "device";
+        computer: string;
+        event: "sensor.reading";
+        metric: "temperature";
+        unit: "F";
+        above: number;
       };
       target: {
         kind: "start_run";
@@ -2851,6 +2912,17 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+      } | {
+        kind: "device";
+        computer: string;
+        event: "board.double_clap";
+      } | {
+        kind: "device";
+        computer: string;
+        event: "sensor.reading";
+        metric: "temperature";
+        unit: "F";
+        above: number;
       };
       target: {
         kind: "start_run";
@@ -2903,7 +2975,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -2975,6 +3047,10 @@ export interface operations {
     };
   };
   deleteEmailAccount: {
+    body: never;
+    answer: never;
+  };
+  deleteEmbeddedDevice: {
     body: never;
     answer: never;
   };
@@ -3307,7 +3383,7 @@ export interface operations {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -3591,6 +3667,13 @@ export interface operations {
         port: number;
       } | null;
       password_unreadable: boolean;
+    };
+  };
+  getEmbeddedDevice: {
+    body: never;
+    answer: {
+      provider: string;
+      online: boolean;
     };
   };
   getFile: {
@@ -4500,6 +4583,10 @@ export interface operations {
         digest: string | null;
         promoted: boolean | null;
         stopped?: "learning_bound";
+        repick?: {
+          outcome: "rewritten" | "unreached" | "refused";
+          rules?: string[];
+        };
       } | null;
       draft_errors: string[];
       compile: {
@@ -5257,6 +5344,17 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+      } | {
+        kind: "device";
+        computer: string;
+        event: "board.double_clap";
+      } | {
+        kind: "device";
+        computer: string;
+        event: "sensor.reading";
+        metric: "temperature";
+        unit: "F";
+        above: number;
       };
       target: {
         kind: "start_run";
@@ -5309,7 +5407,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -5349,7 +5447,7 @@ export interface operations {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -6141,11 +6239,55 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
         billing?: string;
       }[];
       skipped: {
         provider: string;
         reason: string;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
       }[];
     } | {
       kinds: {
@@ -6228,11 +6370,55 @@ export interface operations {
           } | null;
           volumes: string | null;
           ports: "provider_token" | null;
+          availability?: {
+            source: "vendor" | "declared";
+            evidence: "capacity" | "catalog" | "quota" | "unknown";
+            read_at: string;
+            rows: {
+              type: string;
+              regions_with_capacity: string[] | null;
+              startable?: boolean;
+              gpu?: {
+                type: string;
+                count: number;
+              };
+              aliases?: string[];
+              cpus?: number;
+              memory_gb?: number;
+              arch?: "amd64" | "arm64";
+              usd_per_hour?: number;
+              billing?: string;
+              observed_at?: string;
+            }[];
+            error?: string;
+          };
           billing?: string;
         }[];
         skipped: {
           provider: string;
           reason: string;
+          availability?: {
+            source: "vendor" | "declared";
+            evidence: "capacity" | "catalog" | "quota" | "unknown";
+            read_at: string;
+            rows: {
+              type: string;
+              regions_with_capacity: string[] | null;
+              startable?: boolean;
+              gpu?: {
+                type: string;
+                count: number;
+              };
+              aliases?: string[];
+              cpus?: number;
+              memory_gb?: number;
+              arch?: "amd64" | "arm64";
+              usd_per_hour?: number;
+              billing?: string;
+              observed_at?: string;
+            }[];
+            error?: string;
+          };
         }[];
       }[];
     };
@@ -6244,7 +6430,7 @@ export interface operations {
         id: string;
         name: string;
         kind: string;
-        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser")[];
+        serves: ("none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded")[];
         unserved: string | null;
         runs_refused: string | null;
         os: string;
@@ -6274,7 +6460,7 @@ export interface operations {
         seen_at: string | null;
       }[];
       kinds: {
-        kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+        kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
         offered: boolean;
         groups: string[];
         tools: string[];
@@ -6348,6 +6534,16 @@ export interface operations {
         size_bytes: number | null;
         created_at: string;
         mounted_by: components["Id"][];
+      }[];
+    };
+  };
+  listEmbeddedReservations: {
+    body: never;
+    answer: {
+      devices: {
+        provider: string;
+        profile: "board.v1" | "thermometer.v1";
+        status: "unpaired" | "online" | "offline" | "retired" | "unavailable";
       }[];
     };
   };
@@ -7281,7 +7477,7 @@ export interface operations {
     answer: {
       firings: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -7416,6 +7612,17 @@ export interface operations {
               prefix: string;
             })[];
           }[];
+        } | {
+          kind: "device";
+          computer: string;
+          event: "board.double_clap";
+        } | {
+          kind: "device";
+          computer: string;
+          event: "sensor.reading";
+          metric: "temperature";
+          unit: "F";
+          above: number;
         };
         target: {
           kind: "start_run";
@@ -7468,7 +7675,7 @@ export interface operations {
         updated_at: string;
         last_firing: {
           key: string;
-          by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+          by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
           nominal_at: string;
           status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
           at: string;
@@ -7612,6 +7819,60 @@ export interface operations {
       computer: string;
       token: string;
       runs_refused: string | null;
+    };
+  };
+  pairEmbeddedDevice: {
+    body: {
+      code: string;
+      name: string;
+      hello: {
+        protocol: "0.3";
+        version: "0.3.0";
+        os: "esp-idf";
+        arch: "xtensa";
+        kind: "embedded";
+        groups: "events"[];
+        device: {
+          maker: "Lab";
+          model: "Thermometer";
+        };
+        features: {
+          "events.temperature_f": true;
+        };
+      } | {
+        protocol: "0.3";
+        version: "0.3.0";
+        os: "linux" | "macos" | "windows";
+        arch: "x64" | "arm64" | "arm" | "ia32";
+        kind: "embedded";
+        groups: "events"[];
+        device: {
+          maker: "Lab";
+          model: "Thermometer";
+        };
+        features: {
+          "events.temperature_f": true;
+        };
+      } | {
+        protocol: "0.3";
+        version: string;
+        os: "esp-idf";
+        kind: "embedded";
+        arch: "xtensa";
+        groups: "wasm"[];
+        device: {
+          maker: "M5Stack";
+          model: "StackChan K151";
+        };
+        features: {
+          "wasm.named": true;
+          "wasm.mic_event": true;
+        };
+      };
+    };
+    answer: {
+      computer: string;
+      token: string;
     };
   };
   pauseRun: {
@@ -7838,6 +8099,9 @@ export interface operations {
       phone?: {
         permission?: "allow" | "deny";
       };
+      embedded?: {
+        permission?: "allow" | "deny";
+      };
       jev?: {
         permission?: "allow" | "deny";
       };
@@ -7992,11 +8256,46 @@ export interface operations {
     body: never;
     answer: never;
   };
+  receiveBoardEvent: {
+    body: {
+      id: string;
+      type: "board.double_clap";
+      gap_ms: number;
+      peak: number;
+    };
+    answer: {
+      firings: {
+        key: string;
+      }[];
+    };
+  };
+  receiveEmbeddedEvent: {
+    body: {
+      id: string;
+      type: "board.double_clap";
+      gap_ms: number;
+      peak: number;
+    } | {
+      id: string;
+      type: "sensor.reading";
+      metric: "temperature";
+      unit: "F";
+      value: number;
+      observed_at: number;
+    };
+    answer: {
+      accepted: true;
+    } | {
+      firings: {
+        key: string;
+      }[];
+    };
+  };
   receiveHook: {
     body: never;
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -8018,7 +8317,7 @@ export interface operations {
       ok: "duplicate";
     } | {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -8041,7 +8340,7 @@ export interface operations {
     answer: {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8065,7 +8364,7 @@ export interface operations {
     } | {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8091,7 +8390,7 @@ export interface operations {
     answer: {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8115,7 +8414,7 @@ export interface operations {
     } | Record<string, unknown> | {
       firings: ({
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;
@@ -8282,7 +8581,7 @@ export interface operations {
     };
     answer: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -9314,6 +9613,28 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
         billing?: string;
       } | "named" | "volumes" | "replayed";
       tried: {
@@ -9775,6 +10096,17 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+      } | {
+        kind: "device";
+        computer: string;
+        event: "board.double_clap";
+      } | {
+        kind: "device";
+        computer: string;
+        event: "sensor.reading";
+        metric: "temperature";
+        unit: "F";
+        above: number;
       };
       target?: {
         kind: "start_run";
@@ -9914,6 +10246,17 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+      } | {
+        kind: "device";
+        computer: string;
+        event: "board.double_clap";
+      } | {
+        kind: "device";
+        computer: string;
+        event: "sensor.reading";
+        metric: "temperature";
+        unit: "F";
+        above: number;
       };
       target: {
         kind: "start_run";
@@ -9966,7 +10309,7 @@ export interface operations {
       updated_at: string;
       last_firing: {
         key: string;
-        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+        by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
         nominal_at: string;
         status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
         at: string;

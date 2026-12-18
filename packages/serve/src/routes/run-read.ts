@@ -19,7 +19,7 @@ import { UsageCutUnavailable } from "../store/usage-snapshots.js";
 import { turnBudget, usageUnavailable } from "../turn-budget.js";
 import { privateBudget } from "../turn-limits.js";
 import { hostScopeOf, type HostScope } from "../run-launch.js";
-import { billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
+import { type CheckedReceipts, billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
@@ -58,11 +58,11 @@ export function runReadRoutes({
    *  then its known lines (store-view.ts knownLinesOverStore), `usd` and `unpriced` as they are, and its learning's room
    *  read against them. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
    *  work (store-view.ts runViewOverStore), so a run at work subtracts only time its `usd` holds. */
-  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
+  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null, checked?: CheckedReceipts): Promise<Record<string, unknown>> => {
     const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
     const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
-    const { all, tools_usd, absorbed_usd, known_lines } = await runCostOverStore(from, runId, own, atWork, unpriced);
+    const { all, tools_usd, absorbed_usd, known_lines } = await runCostOverStore(from, runId, own, atWork, unpriced, checked);
     if (!all) return {};
     // A bound stays the view's bound. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
@@ -91,7 +91,7 @@ export function runReadRoutes({
     const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork)) };
+    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
     return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
   };
   /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
@@ -131,7 +131,8 @@ export function runReadRoutes({
           if (!run) throw new ApiError("not_found", `no run ${id}`);
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
-          const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+          const budgetCut = ended ? cut : cut.admission ?? cut;
+          const current = Date.now() < Date.parse(budgetCut.validUntil) ? budgetCut : { ...cut, admission: undefined, complete: false };
           // A terminal answer is still readable while its fal cost is unknown. Report no budget from a partial cut.
           const budget = ended && run.poll_after_ms === 0 && current.falCostUnknown
             ? { host_scope: current.hostScope, turn_budget_unavailable: {

@@ -688,8 +688,17 @@ test("an API-only PATCH of a trigger in a workspace: any field; a new source or 
   const startRun = { kind: "start_run", agent_id: "agt_1", input: { content: "Answer." } };
   for (const kind of SOURCE_KINDS) {
     const makes = kind === "schedule" || kind === "feed" || kind === "webhook";
-    // A name, caps and a catch-up window change on any trigger, hook or not, as they make it no other trigger.
-    for (const hooked of [true, false]) assert.deepEqual(reasons({ name: "renamed", max_active_runs: 2, catchup_window_s: 0 }, kind, hooked), [], `${kind} renamed, hooked ${hooked}`);
+    // Both subscription formats reserve edits to the backend. A member can still pause them.
+    const subscription = kind === "device";
+    for (const hooked of [true, false]) {
+      for (const patch of [
+        { name: "renamed", max_active_runs: 2, catchup_window_s: 0 },
+        { max_active_runs: 2 }, { catchup_window_s: 0 }, { enabled: false, max_active_runs: 2 },
+      ]) {
+        assert.deepEqual(reasons(patch, kind, hooked), subscription ? ["source:not_allowed"] : [], `${kind} ${JSON.stringify(patch)}, hooked ${hooked}`);
+        if (subscription) assert.deepEqual(apiOnlyTriggerEdit(patch, kind, hooked, "start_run", true, true), []);
+      }
+    }
     // A new source or target: the trigger as it would be, as a make in the workspace takes it (apiOnlyTriggerMade).
     for (const body of [{ source: { kind } }, { target: startRun }, { source: { kind }, target: startRun, enabled: true }]) {
       assert.deepEqual(reasons(body, kind, true), makes ? [] : ["source.kind:not_an_option"], `${kind} ${JSON.stringify(body)}, hooked`);

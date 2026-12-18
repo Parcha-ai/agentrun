@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
+import { channel, turnRate } from "../turn-rates.js";
 // All reads use the caller's transaction and run lock. Recheck these limits
 // when consuming a decision. A stop can arrive without a new usage revision.
 import { ratedTurn, TURN_GUARD_MICROS } from "../turn-budget.js";
-import { rateOfLimits, runLimitsOf } from "../run-limits.js";
+import { runLimitsOf } from "../run-limits.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
 import { claimFence, storeNow } from "./fence.js";
 import type { Tx } from "./sqlite/connection.js";
@@ -11,7 +13,8 @@ import { readUsageCut, readUsageHead, UsageCutUnavailable } from "./usage-snapsh
 async function current(tx: Tx, runId: string) {
   const head = await readUsageHead(tx, runId);
   if (!head) throw new UsageCutUnavailable(runId);
-  const cut = await readUsageCut(tx, runId, head.sequence);
+  const observation = await readUsageCut(tx, runId, head.sequence);
+  const cut = observation.admission ?? observation;
   const row = await tx.get<{ state: string; runner: string | null; body: string; raised: string | null }>(
     `SELECT r.state, r.runner, l.body,
        (SELECT body FROM commands WHERE run_id = r.id AND kind = 'raise' AND taken_at IS NOT NULL
@@ -26,6 +29,10 @@ async function current(tx: Tx, runId: string) {
   const stopped = row.state !== "running" || row.runner === null ||
     !!await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop','cancel','pause') LIMIT 1", runId) ||
     await hasActiveBalanceStop(tx, runId);
+  if (head.turnBudgetV1) {
+    turnRate(launch.turn_rates, runId);
+    if (!isDeepStrictEqual(cut.turnRates, launch.turn_rates)) throw new UsageCutUnavailable(runId);
+  }
   const limits = runLimitsOf(launch.limits);
   if (launch.limits !== undefined && !limits) throw new UsageCutUnavailable(runId);
   return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits) };
@@ -50,18 +57,20 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);
   if (!row || stopped) throw new Fenced(claim.runId, claim.epoch);
   if (!head.turnBudgetV1 || !cut.complete || !(Number(row.at) < Date.parse(cut.validUntil))) throw new UsageCutUnavailable(claim.runId);
-  const rate = rateOfLimits(limits);
+  const rate = turnRate(cut.turnRates, claim.runId);
   const compute = cut.lines.filter(line => line.meter === "compute_time");
-  const time = ratedTurn({ ...cut, lines: compute, unmatched: [] }, limits);
+  const { reservations, ...measured } = cut;
+  const time = ratedTurn({ ...measured, lines: compute, unmatched: [] }, limits);
   const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId).map(one =>
-    [one.callId, one.reservedProviderMicros! * (rate?.(one.charged_by ?? one.provider ?? undefined) ?? 1) / 1e6]));
+    [one.callId, one.reservedProviderMicros! * (rate(one.charged_by ?? one.provider ?? undefined, channel(one.meter))) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
+    ...(reservations && { reservationOverlap: reservations.overlap, raiseUnavailable: () => new UsageCutUnavailable(claim.runId) }),
     compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
     ...(cut.journalThrough && { journalThrough: cut.journalThrough }),
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),
     ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
-      turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate?.(charge.provider ?? undefined) ?? 1)),
+      turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate(charge.provider ?? undefined, charge.meter ?? "tools"))),
     }])) }),
     guardUsd: TURN_GUARD_MICROS / 1e6,
     spentUsd: rated.spentMicros / 1e6,

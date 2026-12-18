@@ -121,8 +121,9 @@ export function compileKept(value: unknown): LearningCompile | undefined {
 }
 /** A compile turn's record (learn/compile.ts CompiledRecord): `digest`, the kept draft's; `promoted`, read from the agent's
  *  promotion records when the run's learning is read, absent while undecided. `stopped`: `learning_bound`, refused at
- *  learning's runaway bound (learn/compile.ts CompiledRecord). */
-export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound" };
+ *  learning's runaway bound (learn/compile.ts CompiledRecord). `repick`: what learning.repick made of the kept draft
+ *  (learn/compile.ts DraftRepick). */
+export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound"; repick?: { outcome: "rewritten" | "unreached" } | { outcome: "refused"; rules: string[] } };
 /** A workflow draft a merge added or changed. */
 export type LearnedFile = { file: string; name: string; pending?: true };
 

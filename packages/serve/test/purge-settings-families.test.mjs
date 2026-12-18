@@ -3,6 +3,7 @@
 // Spell out the persisted keys so a change to a writer's codec cannot move this oracle.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { jevAllowance } from "../dist/runner/jev-allowance.js";
 import { ApiError } from "../dist/errors.js";
 import { openPostgresStore, openSqliteStore } from "../dist/store/index.js";
 import { T0 } from "./store-helpers.mjs";
@@ -33,7 +34,7 @@ const receipt = {
   until: T0 + 60_000,
 };
 
-async function fixture(t, { external = false } = {}) {
+async function fixture(t, { external = false, book = false } = {}) {
   let schema;
   if (PG_URL) {
     schema = await freshSchema();
@@ -68,6 +69,10 @@ async function fixture(t, { external = false } = {}) {
   }
   const claim = await store.claim(run, "runner-test", { leaseMs: 60_000 });
   assert.ok(claim);
+  if (book) {
+    const settle = await jevAllowance(store, claim, {}, () => {})(0.02);
+    await settle(0.01, true, "decision");
+  }
   await store.runs.update(claim, { state: "ended", costUsd: 0.07, metrics: { path: "agent" } });
   return { api, store };
 }
@@ -248,3 +253,17 @@ test("standalone DELETE attempts even an absent disk pin, retries from the inbox
   assert.deepEqual(await tombstone(api), tomb);
   assert.deepEqual(await usage(api), before);
 });
+
+for (const external of [false, true]) {
+  test(`${external ? "external agent" : "run"} DELETE removes only the deleted run's operator Jev bookings`, async t => {
+    const { api, store } = await fixture(t, { external, book: true });
+    const key = `runner-jev.${run}`;
+    const row = await store.settings.get(key);
+    assert.equal(row.spent, 10_000);
+    await store.settings.put(key + "0", row);
+    const path = external ? `/agents/${owner}` : `/runs/${run}`;
+    assert.equal((await api("DELETE", path)).status, 204);
+    assert.equal(await store.settings.get(key), undefined);
+    assert.deepEqual(await store.settings.get(key + "0"), row);
+  });
+}

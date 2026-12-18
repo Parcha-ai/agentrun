@@ -29,9 +29,10 @@ function origin(history: History, tag: AttemptTag) {
 }
 
 // Fixed point with 18 decimal places. Keep the price and quantity separate
-// until a group's full provider cost can be rounded once, half up.
+// until a group's full provider cost can be rounded once.
 const scale = 10n ** 18n;
 const round = (n: bigint, d: bigint) => (n + d / 2n) / d;
+const ceil = (n: bigint, d: bigint) => (n + d - 1n) / d;
 function decimal(n: number) {
   if (!Number.isFinite(n) || n < 0) throw new Error("Invalid time measurement.");
   const [mantissa, exponent = "0"] = String(n).split("e");
@@ -62,10 +63,10 @@ function groups() {
       if (open) sum.open++;
       sums.set(id, sum);
     },
-    result(): Evidence {
+    result(roundCost = round): Evidence {
       const lines: UsageTimeLine[] = [];
       for (const [sourceLineId, { group, quantity, unheld, cost, open }] of sums) {
-        const providerMicros = cost === null ? null : Number(round(cost * 1_000_000n, scale * scale));
+        const providerMicros = cost === null ? null : Number(roundCost(cost * 1_000_000n, scale * scale));
         if (providerMicros !== null && !Number.isSafeInteger(providerMicros)) throw new Error("Time charge exceeds range.");
         lines.push({ ...group, sourceLineId, quantity: text(quantity), providerMicros,
           basis: providerMicros === null ? "unpriced" : "estimate",
@@ -99,7 +100,7 @@ function idleMs(history: ComputeHistory, row: ComputerIntervalRow, holds: Comput
   return idle + (end - cursor);
 }
 
-export function computeTime(history: ComputeHistory, rows: readonly ComputerIntervalRow[]): Evidence {
+export function computeTime(history: ComputeHistory, rows: readonly ComputerIntervalRow[], turnBudgetV1 = false): Evidence {
   const sums = groups();
   const tags = attemptTags(history.attempts, history.turns);
   // Custody may survive a failed interval insert. Never publish a complete
@@ -147,7 +148,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
       }
     }
   }
-  return sums.result();
+  // A turn budget must cover every fraction of a micro on each sampled compute line.
+  return sums.result(turnBudgetV1 ? ceil : round);
 }
 
 export function browserTime(history: History, entries: readonly EntryLike[]): Evidence {

@@ -645,7 +645,11 @@ test("the parent checks direct grants before handing a protected run to an isola
   const parent = { sealKey: Buffer.alloc(32) };
   assert.equal(typeof checkProtectedRoutes, "function");
   await assert.rejects(checkProtectedRoutes(parent, launch, revision), /direct tool route/);
-  await checkProtectedRoutes({ ...parent, directTools: () => assert.fail("no send while checking grants") }, launch, revision);
+  const equipped = { ...parent, directTools: () => assert.fail("no send while checking grants") };
+  await assert.rejects(checkProtectedRoutes(equipped, launch, revision), /direct tool route/);
+  const web = { kind: "agentic", body: { tools: ["web_search"] } };
+  await assert.rejects(checkProtectedRoutes(parent, launch, web), /direct tool route/);
+  await checkProtectedRoutes(equipped, launch, web);
 });
 
 function assertSent(result) {
