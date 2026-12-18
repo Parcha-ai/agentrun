@@ -424,7 +424,7 @@ test("op runs nothing whose binary is not the pinned one, or whose signature is 
   const otherKey = opFixture(t, { key: "1password" });
   ran = otherKey.run();
   assert.equal(ran.status, 1, ran.stderr);
-  assert.match(ran.stderr, /op\.sig is not a good signature by 1Password's code-signing key \(3FEF9748469ADBE15DA7CA80AC2D62742012EA22\), so the download was removed and nothing runs/);
+  assert.match(ran.stderr, /op\.sig is not a good signature by 1Password's code-signing key \(3FEF9748469ADBE15DA7CA80AC2D62742012EA22\) \(gpgv says ERRSIG\), so the download was removed and nothing runs/);
   assert.ok(!existsSync(otherKey.cache) && otherKey.left() === "" && !ran.stdout.includes("fake op"));
 });
 
@@ -468,12 +468,13 @@ test("op caches after one verified download: later calls run the cached binary w
 /** The stamp of the amd64 fake op, after the check KIND (gpg, or sha256 where gpgv was missing). */
 const stampOf = (kind) => `${kind} ${sha256(OP_FAKE.amd64.op)} ${OP_FAKE.amd64.op.length}\n`;
 const cacheEntries = (fx) => (existsSync(fx.cache) ? spawnSync("ls", ["-A", fx.cache], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean) : []);
-/** A PATH of the commands the shim and the fake curl use, and no gpgv. */
-function noGpgv(fx) {
-  const only = join(fx.root, "only");
+/** A PATH of the commands the shim and the fake curl use, and no gpgv; `with` adds commands, `without` takes some out. */
+function noGpgv(fx, { name = "only", with: more = [], without = [] } = {}) {
+  const only = join(fx.root, name);
   if (existsSync(only)) return only;
   mkdirSync(only);
-  for (const name of ["cat", "cp", "wc", "tr", "base64", "sha256sum", "cut", "mktemp", "rm", "mkdir", "chmod", "mv", "grep", "unzip", "find", "id", "sed", "head"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim(), join(only, name));
+  const names = ["cat", "cp", "wc", "tr", "base64", "sha256sum", "cut", "mktemp", "rm", "mkdir", "chmod", "mv", "grep", "unzip", "find", "id", "sed", "head", "stat", ...more];
+  for (const name of names.filter((name) => !without.includes(name))) symlinkSync(spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim(), join(only, name));
   for (const name of ["curl", "uname"]) symlinkSync(join(fx.bin, name), join(only, name));
   return only;
 }
@@ -604,6 +605,41 @@ test("op refuses a cached op stamped by its sums alone whose signature gpgv now 
     assert.deepEqual(cacheEntries(fx), [], `${why}: op, op.sig and the stamp are set aside, and nothing is left`);
     assert.deepEqual(fx.requests(), [url("amd64")], `${why}: no download yet`);
   }
+});
+
+test("op with gpgv that cannot make a check (no base64 to decode the key) keeps a sha256-stamped cache and runs it, and a later healthy call upgrades it", { skip: NEEDS.gpgv }, (t) => {
+  const fx = opFixture(t);
+  assert.equal(fx.run({ path: noGpgv(fx) }).status, 0, "installed without gpgv");
+  let ran = fx.run({ path: noGpgv(fx, { name: "no-base64", with: ["gpgv"], without: ["base64"] }) });
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.match(ran.stderr, /op\.sig could not be checked \(the key would not decode\), so the pinned sha256 sums are all that was checked, as without gpgv/);
+  assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"), "the stamp stays sha256");
+  assert.deepEqual(cacheEntries(fx), ["op", "op.sig", "op.verified"], "nothing is set aside");
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout, ran.stderr], [0, "fake op amd64: --version\n", ""]);
+  verifiedCache(fx);
+  assert.deepEqual(fx.requests(), [url("amd64")], "one download");
+});
+
+test("op that refuses a cached op.sig sets aside only what it checked: a set another call installed meanwhile stays, and that call runs", { skip: NEEDS.gpgv }, async (t) => {
+  // A sha256-stamped cache whose op.sig is a good signature of other bytes (gpgv says BADSIG). A's mv pauses right after
+  // it sets the stamp aside, until B, seeing no stamp, has downloaded and installed a fresh verified set.
+  const fx = opFixture(t);
+  assert.equal(fx.run({ path: noGpgv(fx) }).status, 0);
+  writeFileSync(join(fx.cache, "op.sig"), Buffer.from(OP_FAKE.arm64.sig, "base64"));
+  const [paused, resume] = [join(fx.root, "a-paused"), join(fx.root, "a-resume")];
+  const mv = spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(join(fx.bin, "mv"), `#!/bin/sh\nfor arg; do case "$arg" in -*) ;; *) src=$arg; break ;; esac; done\n"${mv}" "$@"\nstatus=$?\nif [ "$OP_TEST_ROLE" = A ] && [ "$src" = "${join(fx.cache, "op.verified")}" ]; then : >"${paused}"; i=0; while [ ! -e "${resume}" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done; fi\nexit $status\n`, { mode: 0o755 });
+  const a = fx.start({ OP_TEST_ROLE: "A" });
+  for (let i = 0; i < 500 && !existsSync(paused); i++) await new Promise((done) => setTimeout(done, 10));
+  assert.ok(existsSync(paused), "A set the stamp aside and paused");
+  const b = fx.run();
+  writeFileSync(resume, "");
+  const refused = await a;
+  assert.deepEqual([b.status, b.stdout], [0, "fake op amd64: --version\n"], `B: ${b.stderr}`);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /\(gpgv says BADSIG\), so the cached op, op\.sig and stamp were set aside and nothing runs/);
+  verifiedCache(fx);
 });
 
 test("op trusts a gpg stamp without checking op.sig again", { skip: NEEDS.gpgv }, (t) => {

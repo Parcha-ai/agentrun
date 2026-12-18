@@ -9,12 +9,14 @@
 # "sha256" where gpgv was missing and the pinned sums alone were. Every call after that runs op from there when it is a
 # regular file, the stamp names the pinned sum, and op's size is the one the stamp recorded. A "sha256" stamp, where
 # gpgv is there now, has op checked against op.sig first, under the same rules: a good one makes the stamp "gpg", a bad
-# one sets op, op.sig and the stamp aside and runs nothing. Anything else (a folder or a link where op should be, too)
-# is replaced by a fresh download, checked again. Each entry is put by renaming a checked copy over its path, so racing
-# calls each find a whole one. The size is the cheap check, not a second hash: only the user can write that folder, and
-# that user could rewrite the stamp or this script's PATH just as well. A failed check removes the download, says which
-# check failed, and runs nothing. The first call needs egress to cache.agilebits.com, and tries once. It holds no
-# account and no token: signing in is op's own business, with whatever the run gives it.
+# one sets aside the op, op.sig and stamp it checked (never ones another call has put since) and runs nothing, and a
+# check that cannot be made at all (no key decoded, no verdict from gpgv) leaves the cache as it is and runs op, as
+# without gpgv. Anything else (a folder or a link where op should be, too) is replaced by a fresh download, checked
+# again. Each entry is put by renaming a checked copy over its path, so racing calls each find a whole one. The size is
+# the cheap check, not a second hash: only the user can write that folder, and that user could rewrite the stamp or this
+# script's PATH just as well. A failed check removes the download, says which check failed, and runs nothing. The first
+# call needs egress to cache.agilebits.com, and tries once. It holds no account and no token: signing in is op's own
+# business, with whatever the run gives it.
 set -eu
 
 # The release, pinned for each architecture: the sums of 1Password's zip and of the op inside it, read from the
@@ -137,14 +139,31 @@ put_stamp() {
 	put "$new_stamp" "$stamp"
 }
 
-# signed OP SIG: whether SIG is a good signature of OP (a GOODSIG, and a VALIDSIG whose last field, the primary key's
+# signed OP SIG: 0 when SIG is a good signature of OP (a GOODSIG, and a VALIDSIG whose last field, the primary key's
 # fingerprint, is the pinned one) with none of the lines gpgv still exits 0 beside: a signature by an expired or revoked
-# key, an expired signature, or a bad or unchecked one. $why names such a line. $part holds the key and gpgv's home.
+# key, an expired signature, or a bad or unchecked one; 1 when gpgv's check gives such a verdict ($why names its line);
+# 2 when no check could be made at all (the key would not decode, or gpgv gave no verdict, as when it cannot run or read
+# its files), with $why saying which. Then the pinned sums are all there is, as without gpgv. $part holds the key and
+# gpgv's home.
 signed() {
-	op_key >"$part/key.gpg"
-	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || status=
-	why=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] (EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) .*/\1/p' | head -n 1)
-	[ -z "$why" ] && printf '%s\n' "$status" | grep -q '^\[GNUPG:\] GOODSIG ' && printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$"
+	why=
+	{ op_key >"$part/key.gpg" && [ -s "$part/key.gpg" ]; } 2>/dev/null || { why="the key would not decode"; return 2; }
+	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || :
+	verdict=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] (GOODSIG|EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) .*/\1/p')
+	[ -n "$verdict" ] || { why="gpgv gave no verdict"; return 2; }
+	why=$(printf '%s\n' "$verdict" | grep -v '^GOODSIG$' | head -n 1) || :
+	[ -z "$why" ] && printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$" && return 0
+	return 1
+}
+unchecked() { say "op.sig could not be checked ($why), so the pinned sha256 sums are all that was checked, as without gpgv"; }
+# ident PATH: its device and inode, which renaming keeps and putting another entry there changes.
+ident() { stat -c '%d:%i' "$1" 2>/dev/null || :; }
+# set_aside PATH ID: PATH renamed into $aside if it is still the entry ID that this call checked. One another call has
+# put there since is left as it is, and one that changed between the look and the rename goes back unless taken.
+set_aside() {
+	[ -n "$2" ] && [ "$(ident "$1")" = "$2" ] || return 0
+	mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
+	[ "$(ident "$aside/${1##*/}")" = "$2" ] || mv -n -T "$aside/${1##*/}" "$1" 2>/dev/null || :
 }
 refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so $1 and nothing runs"; exit 1; }
 
@@ -159,13 +178,20 @@ sha256)
 	command -v gpgv >/dev/null || exec "$dir/op" "$@"
 	if [ -f "$dir/op.sig" ] && [ ! -L "$dir/op.sig" ]; then
 		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX")
-		if ! signed "$dir/op" "$dir/op.sig"; then
-			# The stamp first, so no call trusts op from here, then op and op.sig: the next call downloads again.
+		seen_stamp=$(ident "$stamp") seen_op=$(ident "$dir/op") seen_sig=$(ident "$dir/op.sig")
+		rc=0
+		signed "$dir/op" "$dir/op.sig" || rc=$?
+		if [ "$rc" = 1 ]; then
+			# What this call checked goes aside, the stamp first so no call trusts op from here: the next call downloads
+			# again. An entry another call has put since is not what was checked, and stays.
 			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX")
-			for x in op.verified op op.sig; do mv -T "$dir/$x" "$aside/$x" 2>/dev/null || true; done
+			set_aside "$stamp" "$seen_stamp"
+			set_aside "$dir/op" "$seen_op"
+			set_aside "$dir/op.sig" "$seen_sig"
 			refused "the cached op, op.sig and stamp were set aside"
 		fi
-		put_stamp gpg
+		# No check could be made: the cache runs as it would without gpgv, its stamp still sha256 for a later call.
+		if [ "$rc" = 0 ]; then put_stamp gpg; else unchecked; fi
 		rm -rf "$part"
 		trap - EXIT
 		exec "$dir/op" "$@"
@@ -188,8 +214,13 @@ got=$(sha256sum "$part/unpacked/op" | cut -c1-64)
 [ "$got" = "$sum" ] || { say "the op in the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
 checked=sha256
 if command -v gpgv >/dev/null; then
-	signed "$part/unpacked/op" "$part/unpacked/op.sig" || refused "the download was removed"
-	checked=gpg
+	rc=0
+	signed "$part/unpacked/op" "$part/unpacked/op.sig" || rc=$?
+	case "$rc" in
+	0) checked=gpg ;;
+	1) refused "the download was removed" ;;
+	*) unchecked ;;
+	esac
 else
 	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
 fi

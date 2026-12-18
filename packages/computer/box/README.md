@@ -71,13 +71,15 @@ SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's
 the shim pins, from a key that hasn't expired or been revoked. Then it puts the binary and `op.sig` in
 `$HOME/.local/share/agentrun-op`, and after them a stamp that names what was checked: `gpg`, or `sha256` where gpgv
 was missing. Later calls run the binary from there while it is a regular file and the stamp and its size still match.
-A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`, and a
-bad one sets the binary, `op.sig` and the stamp aside and runs nothing. Anything else is downloaded and checked again.
-Each entry is put by renaming a checked copy over its path, so calls racing through a first use each run a whole
-binary, and each call sweeps the staging entries and download folders, named by pid, that killed calls left an hour or
-more ago, never a running or paused call's. A failed check removes the download, and nothing runs. The first call
-needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to
-`AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it doesn't retry.
+A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`, a bad
+one sets aside the binary, `op.sig` and stamp that call checked (never ones another call has put since) and runs
+nothing, and a check that can't be made at all (gpgv gives no verdict, or the key won't decode) leaves the cache as it
+is and runs the binary, as without gpgv. Anything else is downloaded and checked again. Each entry is put by renaming
+a checked copy over its path, so calls racing through a first use each run a whole binary, and each call sweeps the
+staging entries and download folders, named by pid, that killed calls left an hour or more ago, never a running or
+paused call's. A failed check removes the download, and nothing runs. The first call needs egress to
+`cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to `AGENTRUN_BOX_ALLOW` where
+boxes' hosts are limited. Without egress, `op` exits 1 and says so; it doesn't retry.
 
 The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
 files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as
