@@ -10,6 +10,8 @@ import { savedIn } from "./secrets.js";
 /** The path of TypeSafe's API on a model gateway (LiteLLM's pass-through): `<gateway>/typesafe/v1/systemone`. */
 export const JEV_GATEWAY_PATH = "/typesafe";
 
+export const OPERATOR_JEV_MODELS: readonly string[] = Object.freeze([JEV_MODEL, "jev-1.14.0"]);
+
 /** Jev's base on the model gateway at AGENT_MODEL_BASE_URL: that gateway's base by the one rule a run's model key goes by
  *  (provider.ts gatewayBase: https, or http on loopback; no user, query or fragment; a trailing /v1 dropped, so
  *  `https://gw.example/v1` and `https://gw.example` are one gateway) with JEV_GATEWAY_PATH after it. Undefined where no
@@ -101,14 +103,15 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   const disabled = jevOperatorLimit(env) === 0;
   const shape = transport(fetcher);
   const provider: DecisionProvider = {
-    ...shape, capabilities: { ...shape.capabilities, models: [JEV_MODEL] },
+    ...shape, capabilities: { ...shape.capabilities, models: [...OPERATOR_JEV_MODELS] },
     async decide(request, ctx) {
-      if (request.model !== undefined && request.model !== JEV_MODEL) {
-        throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });
+      const { model = JEV_MODEL } = request;
+      if (!OPERATOR_JEV_MODELS.includes(model)) {
+        throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${OPERATOR_JEV_MODELS.join(" and ")}. Omit model or name a supported version.`, { unsent: true });
       }
       if (disabled) throw Object.assign(new DecisionProviderError("payment_required", jevCeilingError().message, { unsent: true }), { retryable: false });
       return gatewayDecision(fetcher, "The Jev operator account has no budget left at the model gateway.",
-        send => transport(send).decide({ ...request, model: JEV_MODEL }, ctx));
+        send => transport(send).decide({ ...request, model }, ctx));
     },
   };
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });

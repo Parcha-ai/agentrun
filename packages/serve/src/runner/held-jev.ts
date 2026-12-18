@@ -5,7 +5,7 @@ import { JEV_MODEL, type Hit, type WebDecider } from "@parcha/agentrun-web";
 import { GUARD_CHARS, judgeRequest, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
-import { type HostedJev } from "../jev-operator.js";
+import { OPERATOR_JEV_MODELS, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
 import { jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
@@ -80,14 +80,14 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const decide = (rankTag?: string): DecisionProvider["decide"] => {
     let used = false;
     return async (request, ctx) => {
-      const { label, kind, state, questions, images } = request;
+      const { label, kind, state, questions, images, model = JEV_MODEL } = request;
       const tool = kind === "sift" ? "web_search" : "web_fetch";
       if (rankTag && used) throw new DecisionProviderError("invalid_request", "This ranking booking is spent.", { unsent: true });
       used = true;
-      if (!raw || !await authorized(rankTag ? tool : "decision") || (request.model !== undefined && request.model !== JEV_MODEL)) {
+      if (!raw || !await authorized(rankTag ? tool : "decision") || !OPERATOR_JEV_MODELS.includes(model)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
-      const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model: JEV_MODEL });
+      const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model });
       if (rankTag) {
         const first = Number(Object.keys(asked.questions)[0]?.slice(1));
         const input = asked.state as { query: string; task: string; url: string; results?: Record<string, Hit>; passages?: Record<string, string> };

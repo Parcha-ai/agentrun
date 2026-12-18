@@ -2545,8 +2545,9 @@ For page checks the run sends only bounded text. The runner supplies the questio
 | `operator_gateway` | Operator account, including runs without a model key | Operator account |
 | `run_gateway` | Run's own model key. Without one, decisions fail and ranking is skipped. | Operator account |
 
-On `operator_gateway`, omit the workflow node's `model` or name the pinned Jev version listed in capabilities.
-Serve rejects any other model before sending a request. On `run_gateway`, the run may choose its decision model.
+On `operator_gateway`, workflow decisions default to `jev-1.16.0`. A node may explicitly name `jev-1.16.0` or
+`jev-1.14.0`. Serve rejects other models before sending a request. Ranking and guard checks always use
+`jev-1.16.0`. On `run_gateway`, the run may choose its decision model.
 
 Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
 ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.

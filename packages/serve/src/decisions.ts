@@ -18,7 +18,7 @@ import { JEV_MODEL } from "@parcha/agentrun-web";
 import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
-import { gatewayDecision, hostedJev, jevGatewayBase } from "./jev-operator.js";
+import { gatewayDecision, hostedJev, jevGatewayBase, OPERATOR_JEV_MODELS } from "./jev-operator.js";
 export { JEV_GATEWAY_PATH, jevGatewayBase } from "./jev-operator.js";
 
 export const JEV_KEY_ENV = "TYPESAFE_API_KEY";
@@ -50,7 +50,7 @@ export const FAUX_OPENROUTER_ENV = "AGENTRUN_SERVE_FAUX_OPENROUTER";
  *  suggestions. */
 export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[]; closed?: boolean };
 /** The models a node may name on Jev by TypeSafe's names: the alias of its latest, the version AgentRun's own web
- *  decisions pin (JEV_MODEL), and the preview alias. Only the pinned version is available on the operator account. */
+ *  decisions pin (JEV_MODEL), and the preview alias. The operator account has its own closed list. */
 export const JEV_MODELS: readonly string[] = ["jev-latest", JEV_MODEL, "jev-preview"];
 /** The models a node may name on Parallel, one a mode, on either route: the only ones it takes. */
 export const PARALLEL_MODELS: readonly string[] = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
@@ -271,7 +271,7 @@ export function decisionsOf(env: NodeJS.ProcessEnv): DecisionOffer[] {
   const route = jevRoute(env);
   // Jev's models by TypeSafe's names, on its routes that send them (TypeSafe's, and the gateway's to TypeSafe); OpenRouter
   // names Jev otherwise (~typesafe/...), so none there.
-  const jevModels = route === "operator_gateway" ? { models: [JEV_MODEL], closed: true } : { models: [...JEV_MODELS] };
+  const jevModels = route === "operator_gateway" ? { models: [...OPERATOR_JEV_MODELS], closed: true } : { models: [...JEV_MODELS] };
   const jev: DecisionOffer = hostedJev(env)
     ? route ? { id: "jev", available: true, ...jevModels, note: route === "operator_gateway" ? operatorNote : runNote }
       : { id: "jev", available: false, reason: gatewayMissing }
