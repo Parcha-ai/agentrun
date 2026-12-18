@@ -184,7 +184,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** Counts and sums from the server's store, for Mission Control (`GET /v2/stats`, a serve extension). */
     stats: () => call<Stats>("GET", "/stats"),
     /** GET /v2/wrapped: a year of the work under the machine the server runs on (403 from any other server). */
-    wrapped: (year?: number, signal?: AbortSignal) => call<Wrapped>("GET", `/wrapped${year === undefined ? "" : `?year=${year}`}`, { signal }),
+    wrapped: (year?: number, timezone?: string, signal?: AbortSignal) => {
+      const query = new URLSearchParams();
+      if (year !== undefined) query.set("year", String(year));
+      if (timezone) query.set("timezone", timezone);
+      return call<Wrapped>("GET", `/wrapped${query.size ? `?${query}` : ""}`, { signal });
+    },
     listRuns: (limit = 50, cursor?: string | null, filter?: RunsFilter) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `/runs${runsQuery(limit, cursor, filter)}`),
     /** Filtered before pagination; never reads a recent-history page as the active fleet. */
     listFactoryRuns: (scope: import("./v2").FactoryScope, cursor?: string | null, signal?: AbortSignal) => {

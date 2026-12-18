@@ -164,7 +164,7 @@ const sections = {
       { hash: "#/templates", bar: "Templates", whole: true },
       { hash: `#/templates/${encodeURIComponent(template)}`, bar: "Templates", whole: true },
       { hash: "#/triggers", bar: "Triggers", whole: true },
-      { hash: "#/wrapped", bar: "Wrapped" },
+      { hash: "#/wrapped", bar: "Unwrapped" },
     ]);
   },
 };

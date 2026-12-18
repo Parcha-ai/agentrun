@@ -92,6 +92,12 @@ describe("createClient", () => {
     await v2.getTimeline("r 1", { after: 1793221732286025, waitMs: 25000 });
     expect(calls[0].url).toBe("/v2/runs/r%201/timeline?after=1793221732286025&wait_ms=25000");
   });
+
+  it("sends the browser time zone with the Wrapped year so the server groups local activity in that zone", async () => {
+    const { fn, calls } = fakeFetch(() => json(200, {}));
+    await createClient({ fetch: fn }).wrapped(2026, "America/Los_Angeles");
+    expect(calls[0].url).toBe("/v2/wrapped?year=2026&timezone=America%2FLos_Angeles");
+  });
 });
 
 describe("raiseCap", () => {

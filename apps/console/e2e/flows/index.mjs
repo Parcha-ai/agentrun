@@ -65,6 +65,7 @@ import devToolsPanelWidth from "./dev-tools-panel-width.mjs";
 import suggestAgents from "./suggest-agents.mjs";
 import pageFrames from "./page-frames.mjs";
 import workflowsSection from "./workflows-section.mjs";
+import wrappedStory from "./wrapped-story.mjs";
 
 export const flows = [
   setupOpen,
@@ -117,4 +118,5 @@ export const flows = [
   ...suggestAgents,
   ...pageFrames,
   ...workflowsSection,
+  wrappedStory,
 ];
