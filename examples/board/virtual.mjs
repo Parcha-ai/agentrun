@@ -136,7 +136,12 @@ async function pair(endpoint, code) {
 /** Trade an operator's local pairing code and wait for the server to accept the socket. No reconnect or token storage. */
 export async function startVirtualBoard({ server, code }) {
   const enrolled = await enrollVirtualBoard({ server, code });
-  return enrolled.connect();
+  try {
+    return await enrolled.connect();
+  } catch (error) {
+    // Pairing already consumed the code. Keep an explicit reconnect available to the caller.
+    throw Object.defineProperty(error, "enrollment", { value: enrolled });
+  }
 }
 
 /** Keep one pairing in memory across a local server restart. The credential stays bound to the original origin. */
@@ -145,11 +150,11 @@ export async function enrollVirtualBoard({ server, code }) {
   if (typeof code !== "string" || !code.trim()) throw new Error("A pairing code is required");
   const { computer, token } = await pair(endpoint, code);
   // A runner handoff replaces the socket, but keeps the same microphone and event history.
-  const mic = { seen: new Set(), snapshot: undefined };
-  return { computer, connect: () => connect(endpoint, computer, token, mic) };
+  const state = { seen: new Set(), snapshot: undefined, sequence: 0 };
+  return { computer, connect: () => connect(endpoint, computer, token, state) };
 }
 
-async function connect(endpoint, computer, token, mic) {
+async function connect(endpoint, computer, token, state) {
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
     maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: 5000,
@@ -157,7 +162,7 @@ async function connect(endpoint, computer, token, mic) {
   let armedUntil = 0;
   function arm() {
     if (ws.readyState !== WebSocket.OPEN) throw new Error("Board disconnected");
-    mic.snapshot = undefined;
+    state.snapshot = undefined;
     armedUntil = performance.now() + 12_000;
   }
   async function doubleClap(input) {
@@ -174,10 +179,10 @@ async function connect(endpoint, computer, token, mic) {
     // Only this gesture can receive its peak. A new arm detaches the old reading even mid-POST.
     const reading = { id, peak: 0, expires: now + 90_000 };
     // A replay can also return 202. Never renew its reading or evict IDs to make room.
-    if (!mic.seen.has(id)) {
-      if (mic.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
-      mic.seen.add(id);
-      mic.snapshot = reading;
+    if (!state.seen.has(id)) {
+      if (state.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
+      state.seen.add(id);
+      state.snapshot = reading;
     }
     reading.delivery = post(endpoint, "/events", { id, type: "board.double_clap", gap_ms, peak }, token).then(reply => {
       if (reply.status === 202) reading.peak = peak;
@@ -186,12 +191,12 @@ async function connect(endpoint, computer, token, mic) {
     return reading.delivery;
   }
   function peakFor(event) {
-    const { snapshot } = mic;
+    const { snapshot } = state;
     if (!snapshot || performance.now() >= snapshot.expires) return 0;
     return event === undefined || event === snapshot.id ? snapshot.peak : 0;
   }
 
-  let sequence = 0;
+  const waiting = new Map();
   let online = false;
   const ready = Promise.withResolvers();
   const closed = Promise.withResolvers();
@@ -219,18 +224,30 @@ async function connect(endpoint, computer, token, mic) {
     let message;
     try { message = JSON.parse(data.toString()); } catch { return; }
     const { jsonrpc, id, method, params } = message ?? {};
-    if (jsonrpc !== "2.0" || id === undefined || typeof method !== "string") return;
+    if (jsonrpc !== "2.0" || typeof method !== "string") return;
+    if (id === undefined) {
+      if (method === "$/cancelRequest" && waiting.delete(params?.id)) {
+        ws.send(JSON.stringify({ jsonrpc, id: params.id, error: { code: -32800, message: "Request cancelled." } }));
+      }
+      return;
+    }
     let result;
     let code = -32601;
     if (method === "hello") result = hello;
     else if (method === "ping") result = {};
     else if (method === "wasm.run" && online) {
       // The job can reach the socket before its event POST returns. Never borrow a later arm's reading.
-      const reading = mic.snapshot;
-      if (reading && params?.event === reading.id) await reading.delivery.catch(() => {});
+      const reading = state.snapshot;
+      if (reading && params?.event === reading.id) {
+        const request = {};
+        waiting.set(id, request);
+        await reading.delivery.catch(() => {});
+        if (waiting.get(id) !== request) return;
+        waiting.delete(id);
+      }
       if (ws.readyState !== WebSocket.OPEN) return;
-      result = run(params, sequence + 1, event => reading === mic.snapshot ? peakFor(event) : 0);
-      if (result) sequence++;
+      result = run(params, state.sequence + 1, event => reading === state.snapshot ? peakFor(event) : 0);
+      if (result) state.sequence++;
       else code = -32602;
     }
     const reply = result ? { result } : { error: { code, message: "Board could not accept that request." } };

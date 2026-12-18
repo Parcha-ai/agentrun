@@ -37,7 +37,7 @@ try {
 }
 ```
 
-`server` accepts the local HTTP origin or its `/v2` URL. Only IPv4 or IPv6 loopback is allowed. The driver maps `localhost` to `127.0.0.1`. It waits for the server to accept the connection before returning. The promise `board.closed` resolves to the socket close code. The pairing token stays in memory. A disconnect requires a new pairing. Check the run record before repeating a call whose reply was lost.
+`server` accepts the local HTTP origin or its `/v2` URL. Only IPv4 or IPv6 loopback is allowed. The driver maps `localhost` to `127.0.0.1`. It waits for the server to accept the connection before returning. The promise `board.closed` resolves to the socket close code. The pairing token stays in memory. For reconnects, keep the object returned by `enrollVirtualBoard({ server, code })` and call its `connect()` method. The receipt sequence continues across sockets. If `startVirtualBoard` pairs successfully but cannot attach, use `error.enrollment.connect()` to try attaching again. Exiting the process loses the pairing. Check the run record before repeating a call whose reply was lost.
 
 For a reserved board on a local API-only server, use a code from the workspace backend and set
 `server` to `http://127.0.0.1:7340/v2/embedded-device`. The driver pairs, attaches and sends
@@ -57,7 +57,7 @@ One gesture allows one event within 12 seconds. Supply 32 lowercase hexadecimal 
 
 Invalid input, a missing or expired gesture, and a disconnected socket reject locally. The driver returns the HTTP status and body even for a refusal. Empty replies, replies over 65,536 characters and replies echoing the device token have a `null` body. It never follows redirects or retries delivery. If the connection fails during submission, check the trigger history before sending another event.
 
-After HTTP 202, submit [mic.wat](./mic.wat) with the same ID in the tool's `event` field to read the synthetic peak. It expires 90 seconds after detection or immediately on the next `arm()`. A matching request waits for the event response. With `enrollVirtualBoard`, the reading and its original expiry survive a runner handoff. A denied, mismatched, replayed or stale event reads zero. Use a new ID for each gesture. The simulator remembers up to 4096 distinct IDs per pairing, then requires a new pairing. Omitting `event` reads the latest available peak for a manual call.
+After HTTP 202, submit [mic.wat](./mic.wat) with the same ID in the tool's `event` field to read the synthetic peak. It expires 90 seconds after detection or immediately on the next `arm()`. A matching request waits for the event response. Cancelling it during that wait stops the guest before execution. With `enrollVirtualBoard`, the reading and its original expiry survive a runner handoff. A denied, mismatched, replayed or stale event reads zero. Use a new ID for each gesture. The simulator remembers up to 4096 distinct IDs per pairing, then requires a new pairing. Omitting `event` reads the latest available peak for a manual call.
 
 For any allowed peak, use `{ preset: "clap", event: id, peak }` with the exact reported value. For the local trigger test, pass [clap.wat](./clap.wat) as `wat` and the triggering ID as `event`. This guest uses a **fixed test peak of 2000**. It reads `board.mic_peak()` before requesting any effects. Exactly `2000` produces the original dance with clip `2` and result `1`. Any other reading returns `0` with an empty effects list. This fixture assumes a synthetic input and does not detect claps from audio.
 

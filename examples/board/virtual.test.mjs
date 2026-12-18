@@ -437,3 +437,46 @@ test("a refusal preserves the status without exposing the device credential or a
     assert.ok(body === null);
   }
 });
+
+test("an initial attach failure leaves an in-memory enrollment for the same board", async (t) => {
+  const host = await endpoints(t);
+  host.ws.once("connection", socket => socket.close(1013));
+  const error = await startVirtualBoard({ server: host.server, code }).then(
+    () => assert.fail("expected attach refusal"), error => error,
+  );
+  assert.match(error.message, /1013/);
+  assert.ok(!JSON.stringify(error).includes(host.token));
+  assert.equal(error.enrollment?.computer, host.computer);
+  const { call } = await connected(t, host, error.enrollment.connect);
+  assert.equal((await call("wasm.run", { module: probe })).result.result, 42);
+});
+
+test("receipt sequences belong to the enrollment across socket handoffs", async (t) => {
+  const host = await endpoints(t);
+  const enrolled = await enrollVirtualBoard({ server: host.server, code });
+  const first = await connected(t, host, enrolled.connect);
+  assert.equal((await first.call("wasm.run", { module: probe })).result.sequence, 1);
+  await first.close();
+  const next = await connected(t, host, enrolled.connect);
+  assert.equal((await next.call("wasm.run", { module: probe })).result.sequence, 2);
+});
+
+test("cancel during a clap POST stops the waiting guest before it takes a sequence", async (t) => {
+  const delayed = Promise.withResolvers();
+  const { board, socket, call } = await paired(t, (_, res) => delayed.resolve(res));
+  board.arm();
+  const sent = board.doubleClap(clap);
+  const response = await delayed.promise;
+  const id = "held";
+  const answer = once(socket, "message");
+  socket.send(JSON.stringify({ jsonrpc: "2.0", id, method: "wasm.run", params: { event: clap.id, module: mic } }));
+  socket.send(JSON.stringify({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id } }));
+  socket.ping();
+  await once(socket, "pong");
+  response.writeHead(202).end(JSON.stringify(accepted));
+  await sent;
+  const reply = JSON.parse((await answer)[0]);
+  assert.equal(reply.id, id);
+  assert.equal(reply.error?.code, -32800);
+  assert.equal((await call("wasm.run", { module: probe })).result.sequence, 1);
+});
