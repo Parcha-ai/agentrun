@@ -1348,7 +1348,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         if (!at) return { ref: { provider: PORT_PROVIDER, modelId: route.model } };
         // A capped run never sends a request it cannot price: an unpriced tier refuses the call, and the run goes on. A
         // ChatGPT plan's tier is not unpriced: it costs the run no dollars (capModelOf).
-        if (at.unpriced && !at.provider.plan && launch.maxCostUsd !== undefined) return { why: `${at.model} has no known price here, so this run's cost cap cannot hold its requests.` };
+        const unpriced = at.unpriced && !at.provider.plan ? unpricedTierWhy(at.model, launch) : undefined;
+        if (unpriced !== undefined) return { why: unpriced };
         return { ref: { provider: tierProvider(subagentRoute(tier)), modelId: at.model } };
       },
       preamble: [launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"),
@@ -1923,4 +1924,14 @@ export async function mcpReachOf(deps: Pick<AdapterSpecDeps, "mcpLoopback" | "mc
   if (!deps.mcpLoopback) return {};
   const own = [...(deps.mcpOwn ?? []), ...((await deps.mcpOwnOf?.()) ?? [])];
   return { loopback: true, ...(own.length ? { own } : {}) };
+}
+
+/** Why a subagent tier on `model`, which has no price here, refuses its call on run `launch`: one bound by its cap or,
+ *  with none, its turn's budget (run-launch.ts spendBound) never sends a request it cannot price. Undefined for a run
+ *  bound by neither. */
+export function unpricedTierWhy(model: string, launch: Pick<RunLaunch, "maxCostUsd" | "features">): string | undefined {
+  if (!spendBound(launch)) return undefined;
+  return launch.maxCostUsd !== undefined
+    ? `${model} has no known price here, so this run's cost cap cannot hold its requests.`
+    : `${model} has no known price here, so this turn's budget cannot hold its requests.`;
 }

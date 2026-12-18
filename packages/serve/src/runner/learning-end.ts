@@ -50,7 +50,7 @@ import { META_TOOLS } from "../meta-tool-names.js";
 import { type CompileSkip, holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";
 import type { RunPath } from "../learning-cost.js";
 import { type CorrectionApplies, said, seedStopped } from "../learning-words.js";
-import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
+import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed, spendBound } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
@@ -243,10 +243,10 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
 }
 
 /** What every cap gate of run `runId` reads as spent beside it on its behalf (adapter-loop.ts RunCapConfig.beside): the
- *  learning work it started (childrenBesideOf), for a capped run with a learning start, the only run whose claims may
- *  start any; none for any other, whose gates read only its own sessions. */
+ *  learning work it started (childrenBesideOf), for a run with a learning start bound by its cap or, with none, its
+ *  turn's budget (run-launch.ts spendBound); none for any other, whose gates read only its own sessions. */
 export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "settings">, runId: string): (() => Promise<number | null>) | undefined {
-  if (launch.maxCostUsd === undefined || !learningStartOf(launch)) return undefined;
+  if (!spendBound(launch) || !learningStartOf(launch)) return undefined;
   return () => childrenBesideOf(store, runId);
 }
 

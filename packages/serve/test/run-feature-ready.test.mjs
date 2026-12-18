@@ -97,8 +97,8 @@ test("R8 (unit): readiness is read at each call, never kept", async () => {
 });
 
 /** prepareLaunch with the server's deps reduced to what a start reads here (turn-limits.test.mjs). */
-function prepare(body, { scoped, ownModelKey = true, media = false } = {}) {
-  const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {} } };
+function prepare(body, { scoped, ownModelKey = true, media = false, refused } = {}) {
+  const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, ...(body.hold ? { computer: { kind: "sandbox", provider: "docker" } } : {}) } };
   const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
   const calls = { scoped: 0, capped: [] };
   const deps = {
@@ -106,7 +106,7 @@ function prepare(body, { scoped, ownModelKey = true, media = false } = {}) {
     ...(scoped ? { scopedRunFeatures: async () => { calls.scoped++; return scoped(); } } : {}),
     runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
     inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
-    runnable: async (_revision, _place, options) => void calls.capped.push(options.capped), readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
+    runnable: async (_revision, _place, options) => (calls.capped.push(options.capped), options.held && refused ? { refused } : undefined), readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
     serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
     mediaReady: async () => true,
   };
@@ -133,6 +133,44 @@ test("R6: a host-scoped start with no run key is refused at model_key, before re
   const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON, ownModelKey: false });
   await assert.rejects(launched, (error) => error.code === "input_invalid" && JSON.stringify(error.details ?? error).includes("model_key"));
   assert.equal(calls.scoped, 0);
+});
+
+test("R6b: a host-scoped start that holds its computer while its model is refused needs no run key, and is held to the turn's guard", async () => {
+  const refused = { message: "No key for this model here.", fields: [], details: {} };
+  const { launched, calls } = prepare({ host_scope: scope, hold: true }, { scoped: async () => ON, ownModelKey: false, refused });
+  const { launch } = await launched;
+  // Its computer's time is bound by the turn's guard, as any protected start's: checked as bound, never uncapped.
+  assert.deepEqual(launch.features, ON);
+  assert.equal(launch.maxCostUsd, undefined);
+  assert.equal(spendBound(launch), true);
+  assert.deepEqual(calls.capped, [true]);
+  assert.equal(launch.hold.refused.message, refused.message);
+  // With its model, a held start still needs the key: refused at model_key once readiness is read.
+  const modeled = prepare({ host_scope: scope, hold: true }, { scoped: async () => ON, ownModelKey: false });
+  await assert.rejects(modeled.launched, (error) => error.code === "input_invalid" && JSON.stringify(error.details ?? error).includes("model_key"));
+  assert.equal(modeled.calls.scoped, 1);
+});
+
+test("an unpriced subagent tier refuses its call on a protected run with no cap, in the turn budget's words; a capped run as before; an unprotected one sends it", async () => {
+  const { unpricedTierWhy } = await import("../dist/runner/adapter-run-spec.js");
+  const protectedRun = { hostScope: scope, initialTurnId: "turn-1", features: ON };
+  assert.equal(unpricedTierWhy("tier-model", protectedRun), "tier-model has no known price here, so this turn's budget cannot hold its requests.");
+  assert.equal(unpricedTierWhy("tier-model", { maxCostUsd: 5 }), "tier-model has no known price here, so this run's cost cap cannot hold its requests.");
+  assert.equal(unpricedTierWhy("tier-model", { maxCostUsd: 5, features: ON }), "tier-model has no known price here, so this run's cost cap cannot hold its requests.");
+  assert.equal(unpricedTierWhy("tier-model", { features: { live_usage_v1: true } }), undefined);
+  assert.equal(unpricedTierWhy("tier-model", {}), undefined);
+});
+
+test("a protected learning start with no cap counts its learning work's spend beside its gates, as a capped one does; an unbound one counts none", async () => {
+  const { spentBesideOf } = await import("../dist/runner/learning-end.js");
+  // Its audit's shadow ended at $3; it started no keyed replays.
+  const store = { runs: { get: async () => ({ state: "ended", costUsd: 3 }), launch: async () => ({ body: {} }) }, settings: { get: async () => undefined } };
+  const learning = { seed: null, section: "" };
+  const beside = (launch) => spentBesideOf({ input: { content: "Do it." }, title: "t", place: { mode: "runner" }, harness: "pi", learning, ...launch }, store, "run-1");
+  assert.equal(await beside({ hostScope: scope, initialTurnId: "turn-1", features: ON })(), 3);
+  assert.equal(await beside({ maxCostUsd: 5 })(), 3);
+  assert.equal(beside({ features: { live_usage_v1: true } }), undefined);
+  assert.equal(spentBesideOf({ input: { content: "Do it." }, title: "t", place: { mode: "runner" }, harness: "pi", features: ON }, store, "run-1"), undefined);
 });
 
 test("R10: switch on but no host scope is an ordinary start: readiness is never read", async () => {

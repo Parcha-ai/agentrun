@@ -1367,7 +1367,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A workflow's priced calls can't wait for its turn's usage yet, so one held to a turn budget would fail at its first:
   // refused here, before readiness is read or anything is held.
   if (scopedStart && revision.kind === "workflow") throw invalid([{ field: "host_scope", reason: "not_allowed", message: "This workflow can't run with a turn budget yet." }]);
-  if (scopedStart && !ownModelKey) throw invalid([{ field: "model_key", reason: "missing", message: "A host-scoped start on this server is held to a turn budget: send the run's own model_key." }]);
+  const keyMissing = invalid([{ field: "model_key", reason: "missing", message: "A host-scoped start on this server is held to a turn budget: send the run's own model_key." }]);
+  // A start that holds its computer may have its model refused (its claim takes a stand-in): asked once that is read.
+  if (scopedStart && !ownModelKey && body.hold !== true) throw keyMissing;
   const runFeatures = scopedStart ? await deps.scopedRunFeatures!() : deps.runFeatures;
   const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
@@ -1460,6 +1462,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // is: an agent's run is never granted it. A workflow's model nodes keep it on their plane, and each call of it answers
   // why it does not run here (default-tools.ts runRevision).
   const modelRefused = checked?.refused;
+  // A held run whose model is refused sends no model request, so it needs no key of its own; its computer's time is
+  // still held to the turn's guard (spendBound).
+  if (scopedStart && !ownModelKey && !modelRefused) throw keyMissing;
   const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
   const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
