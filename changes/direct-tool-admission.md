@@ -1,0 +1,11 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-web
+kind: feature
+---
+On runs with tool admission enabled, paid web calls require host coverage before dispatch. Protected Monid routes remain unavailable. Protected web calls refuse native search, unverified relays and unpriced requests on routes that cannot report a bill. If an expected bill is missing, the caller keeps the reply and the charge remains unresolved until provider evidence arrives. A host denial stops further outcome delivery for the call and preserves the original receipt.
+
+Keyless searches and reads spend the same one-use approval as other web calls. A paused Parallel search or extract can resume with a new provider session when the approved request is unchanged.
+
+Protected web fetches count toward the same per-host limits as other reads by the run and by its workspace or fetch group.
+
+A server with a trusted web outcome sink retries pending receipts after the run ends and across restarts. A provider overrun checks the cap immediately while keeping the original web price on the run.

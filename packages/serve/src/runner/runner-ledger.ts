@@ -261,11 +261,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   // The receipt is durable before local settlement. A crash or a failed
   // settle can leave it ahead of this ledger, even within the same claim.
   // Only open steps can change, so concurrent or repeated closes are inert.
-  const replayMcp = async (at: Row): Promise<Row> => {
+  const replayMeters = async (at: Row): Promise<Row> => {
     if (!store.toolAdmissions) return at;
     const keyed = Object.keys(at.open).filter(id => at.open[id]!.admittedUsd !== undefined);
     if (!keyed.length) return at;
-    const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
+    const meters = await store.toolAdmissions.bookingMeters(claim.runId, keyed, "all");
     let open: Record<string, Open> | undefined;
     let charges: Charges | undefined;
     const turn = at.turn && { ...at.turn };
@@ -273,7 +273,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     for (const [id, step] of Object.entries(at.open)) {
       const meter = meters.get(id);
       if (step.admittedUsd === undefined || !meter) continue;
-      const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+      const charge = meter.uncertain ? undefined : meter.free ? 0 : meter.quote === null || meter.actual > meter.quote
         ? measuredCharge(step, meter.actual) : step.usd;
       if (charge === undefined) { unpricedMeter = true; continue; }
       open ??= { ...at.open };
@@ -323,7 +323,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh = await replayMcp({ ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh = await replayMeters({ ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -342,7 +342,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const owed = request.owed === true;
     let at: Row;
     try {
-      at = row ? await replayMcp(row) : await load();
+      at = row ? await replayMeters(row) : await load();
       if (at !== row) {
         await persist(at);
         row = at;
