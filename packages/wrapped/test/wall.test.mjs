@@ -156,8 +156,8 @@ test("the summary adapter names data that the current private contract does not 
       cardId: "07",
       format: "portrait",
       data: {
-        personaName: "The Graveyard Double Agent.",
-        personaTagline: "Worked while the world slept.\nSwitched toolkits with ease.",
+        personaName: "The Midnight Double Agent.",
+        personaTagline: "Sleep is unconfirmed intel.\nEvery harness thinks it's the one.",
       },
     },
   });
@@ -208,10 +208,13 @@ test("share plans use only the public payload and support both variants and form
   assert.deepEqual([typePlan.width, typePlan.height], [1080, 1920]);
   assert.deepEqual([statsPlan.width, statsPlan.height], [1080, 1080]);
   for (const plan of [typePlan, statsPlan]) {
-    assert.equal(plan.renderedText.includes("The Graveyard Double Agent."), true);
+    assert.equal(plan.renderedText.includes("The Midnight Double Agent."), true);
     assert.equal(plan.renderedText.includes("62% of timed requests landed after dark."), true);
     assert.equal(plan.renderedText.includes("17 active days"), true);
     assert.equal(plan.renderedText.includes("20 sessions"), true);
+    assert.equal(plan.renderedText.includes("Codex 60%"), true);
+    assert.equal(plan.renderedText.includes("Claude Code 40%"), true);
+    assert.equal(plan.renderedText.some((line) => line.includes("claude-code")), false);
     assert.equal(plan.renderedText.includes("agentrun.ai"), true);
     for (const unsafe of ["username-secret", "cost-secret", "project-secret", "/private/path", "timestamp-secret"]) {
       assert.equal(plan.renderedText.join(" ").includes(unsafe), false);

@@ -47,3 +47,24 @@ with zero. A skipped result names the missing field. Card 01 needs `year`. Card 
 
 The share card accepts `WrappedSharePayload` only. It supports `type_led` and `stats_led` in 1080 by 1920 portrait and
 1080 by 1080 square formats.
+
+The LED wall can also be played without a framework:
+
+```ts
+import { createWrappedCardPlayer, type WrappedCardPlayer } from "@parcha/agentrun-wrapped/wall";
+
+const player: WrappedCardPlayer = createWrappedCardPlayer(canvas, options, { reducedMotion: false });
+await player.ready;
+await player.enter();
+await player.exit();
+player.pause();
+player.resume();
+player.destroy();
+```
+
+The player caches the still frame, uses a column reveal for entry, a stepped live hold, and a left-to-right dark exit.
+`reducedMotion` or the user's `prefers-reduced-motion` preference draws the still once. The motion brief is marked
+not designed; recordings are supplied for design sign-off. The demo is `demo/motion.html`.
+
+Design sign-off needed: Card 01's current copy says `Every prompt. Every line. Every file.` although v1 does not
+provide all three counts. Proposed count-safe replacement: `A year of work with AgentRun.`

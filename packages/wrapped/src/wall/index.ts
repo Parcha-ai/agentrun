@@ -1,4 +1,4 @@
-import { WRAPPED_WORK_STYLE_COPY, wrappedWorkStyleName } from "../index.js";
+import { WRAPPED_WORK_STYLE_COPY, wrappedToolDisplayName, wrappedWorkStyleName } from "../index.js";
 import type { WrappedRoleId, WrappedSharePayload, WrappedShiftId, WrappedSummary } from "../index.js";
 
 export type WrappedStoryCardId = "01" | "02" | "05" | "07" | "09";
@@ -107,6 +107,8 @@ function shareBasisFact(payload: WrappedSharePayload): string {
 }
 
 function displayHarness(value: string): string {
+  const shared = wrappedToolDisplayName(value);
+  if (shared !== value) return shared;
   const safe = value.replace(/[-_]+/g, " ").replace(/[^A-Za-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
   return (safe || "Other").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
@@ -882,3 +884,12 @@ export async function renderWrappedCardPng<I extends WrappedCardId>(options: Wra
   await renderWrappedCard(canvas, options);
   return new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("the Wrapped card could not be encoded as PNG"))), "image/png"));
 }
+
+export {
+  createWrappedCardPlayer,
+  wrappedCardMotionDrawsOnce,
+  wrappedCardMotionPhaseAt,
+  WRAPPED_CARD_ENTRY_MS,
+  WRAPPED_CARD_EXIT_MS,
+} from "./motion.js";
+export type { WrappedCardPlayer, WrappedCardMotionPhase } from "./motion.js";

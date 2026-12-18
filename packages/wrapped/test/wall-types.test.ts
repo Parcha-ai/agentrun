@@ -1,5 +1,5 @@
 import type { WrappedSharePayload } from "../src/index.js";
-import type { WrappedCardRenderOptions } from "../src/wall/index.js";
+import type { WrappedCardPlayer, WrappedCardRenderOptions } from "../src/wall/index.js";
 
 const payload: WrappedSharePayload = {
   schema: "wrapped-share/1",
@@ -20,3 +20,13 @@ const unsafePayload: WrappedSharePayload = {
   username: "private-user",
 };
 void unsafePayload;
+
+const playerShape: WrappedCardPlayer = {
+  ready: Promise.resolve(),
+  enter: async () => undefined,
+  exit: async () => undefined,
+  pause: () => undefined,
+  resume: () => undefined,
+  destroy: () => undefined,
+};
+void playerShape;
