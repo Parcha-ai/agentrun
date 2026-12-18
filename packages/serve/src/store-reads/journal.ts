@@ -484,15 +484,15 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   // hold keeps its bound on a known sum ("at most"), and joins no known part of an unknown one.
   const cost = costWordsOf([model, paid], unbooked ? 1 : 0);
   const usd = cost.usd;
-  // Every model request on a free model, booked so, and nothing else charged: its $0 says why.
-  const free = usd === 0 && model.free === true;
+  // Pending requests count as sent and prevent an all-free label. Their holds never add spend.
+  const sentModel = sent === entries ? model : bookedSpend(sent, "model");
+  const free = usd === 0 && sentModel.free === true;
   const dollars = (value: number) => (value === 0 ? "$0" : `$${value.toFixed(4)}`);
   const spent = free ? FREE_COST : usd !== null ? `${cost.upper_bound ? "at most " : ""}${dollars(usd)}` : `${dollars(cost.so_far_usd ?? 0)} known, ${cost.unpriced ?? 0} not priced,`;
   // Its tool calls with no price as the renderer counted them from the journal (TOOL_UNMETERED), as on a pi run's row.
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests - extraBatchItems(entries), notMetered);
-  // A sent request counts on the timeline before it has a price. Its hold never adds spend.
-  const requests = sent === entries ? model.requests : bookedSpend(sent, "model").requests;
+  const requests = sentModel.requests;
   const summary = nativeAggregate
     // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
     ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
@@ -508,6 +508,11 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
     ...last!, id: `${last?.conversation_id ?? 0}:usage`, agent_label: null, text: null,
     tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
   };
+  // A synthetic usage row shares the preceding row's time, never its message origin.
+  if (at < 0) {
+    delete base.origin;
+    delete base.trigger;
+  }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
   out.splice(at >= 0 ? at : out.length, 0, row);
