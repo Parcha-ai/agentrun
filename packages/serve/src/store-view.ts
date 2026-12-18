@@ -65,7 +65,7 @@ import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, keyMeteredOf, type RunCost, runCostOf, stillKeyMeteredOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -1015,7 +1015,9 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (pending?.size) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
-  const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
+  // By what its final end decided (metrics.ts keyMeteredOf), as its booking reads it (bookedCostOf): a call that end marked
+  // is $0 to the run's debit here too, never an unknown that leaves the remaining lines unknown.
+  const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never), keyMetered: keyMeteredOf(entries) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
@@ -1118,12 +1120,14 @@ function tokensOfView(run: StoreRun): Record<string, number> | undefined {
  *  going (a pane's, `pane`, read all along), a native run (its end reads its own), or an imported one. */
 function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[], pane = false): RunCost | undefined {
   if ((row.state === "running" && !pane) || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
-  return bookingTotal(entries as readonly EntryLike[]);
+  // Once it rests in a final state (read as completed, escalated, failed or stopped), by what its final end decided
+  // (metrics.ts keyMeteredOf); a pane read while it goes on or parked (read as running) marks nothing.
+  return bookingTotal(entries as readonly EntryLike[], row.state !== "running" ? keyMeteredOf(entries as never) : undefined);
 }
 
 // A lower receipt cannot price work that bypassed the CLI model proxy.
-function bookingTotal(entries: readonly EntryLike[]): RunCost {
-  return runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
+function bookingTotal(entries: readonly EntryLike[], keyMetered?: ReadonlySet<string>): RunCost {
+  return runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries), keyMetered });
 }
 
 /** A runner can commit a lower price and lose delivery before its end. Only a
@@ -1140,7 +1144,7 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   if (!project) return;
   return async store => {
     const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
-    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
+    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports), stillKeyMeteredOf(keyMeteredOf(entries), entries));
     return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
   };
 }

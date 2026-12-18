@@ -46,7 +46,7 @@ import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory
 import { mediaEffects, type MediaEntry, type MediaHost, type MediaOutcome } from "./media-effects.js";
 import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
 import { MEDIA_FAILED, MediaProblem } from "./media-failure.js";
-import { endCostOf, runCostOf } from "./metrics.js";
+import { closeCostOf, endCloseOf, keyMeteredClosing, rowCostOf } from "./metrics.js";
 import { mustHold } from "./redact.js";
 import { journalSessions } from "./sessions.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -487,9 +487,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       }
       // Closing the harness closes its journal. Finalize under a new handle to this same claim.
       const final = deps.journal(claim);
-      const cost = endCostOf(runCostOf(inLogOrder(await journalEntries(final, ctx))));
+      // Marked by the server's switch (closeCostOf): the mark on the end, its cost on both.
+      // A person's stop keeps no mark (endCloseOf).
+      const cost = endCloseOf(closeCostOf(inLogOrder(await journalEntries(final, ctx)), { on: keyMeteredClosing(host.env ?? process.env) }), end);
       const { state, summary, outcome } = end;
-      await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...cost },
+      await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...rowCostOf(cost) },
         reason?.kind === "command" ? reason.commandId : undefined);
       return state === "failed" ? { state, error: { code: MEDIA_FAILED, message: summary ?? "Media program failed.", ...(end.cause ? { cause: end.cause } : {}) } } : { state };
     }

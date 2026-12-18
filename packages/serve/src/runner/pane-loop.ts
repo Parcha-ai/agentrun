@@ -68,7 +68,7 @@ import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-gener
 import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
-import { runCostOf } from "./metrics.js";
+import { closeCostOf, endCloseOf, keyMeteredClosing, runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { until } from "../until.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
@@ -283,7 +283,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
           if (asked) {
             const end = paneEnd(asked.kind === "cancel");
-            await append(KINDS.end, end, { ...end, costUsd: runCostOf(previous as never).usd }, asked.id);
+            const closed = endCloseOf(closeCostOf(previous as never, { on: keyMeteredClosing(host.env ?? process.env) }), end);
+            await append(KINDS.end, { ...end, ...(closed.keyMetered ? { keyMetered: closed.keyMetered } : {}) }, { ...end, costUsd: closed.costUsd }, asked.id);
             return { state: "stopped" as const };
           }
           const run = await host.store.runs.get(claim.runId);
@@ -300,6 +301,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const bookedOne = (kind: string, data: unknown) => booked.push({ kind, conversationId: ROOT, data });
           // The run's whole cost: its model requests and its paid web requests (the paid-tools session's, booked below).
           const spend = () => runCostOf(booked as never).usd;
+          // Its cost as its end stores it, the run closed (metrics.ts BookedOptions); a park keeps the live one (spend).
+          const closedCost = () => closeCostOf(booked as never, { on: keyMeteredClosing(host.env ?? process.env) });
+          // An end's data with its close's mark (EndData.keyMetered), and the cost its row stores by it.
+          // A person's stop keeps none, and its row the cost with none (metrics.ts endCloseOf).
+          const withMark = <T extends object>(data: T, cost: ReturnType<typeof closedCost>) => {
+            const { keyMetered } = endCloseOf(cost, data);
+            return { ...data, ...(keyMetered ? { keyMetered } : {}) };
+          };
           // The pane's own model requests are on the root; its paid web requests in a session of their own, numbered apart.
           const atRoot = (e: { conversationId?: unknown }) => String(e.conversationId) === String(ROOT);
           const turnOf = (data: unknown) => (data as { turn?: unknown } | undefined)?.turn;
@@ -1285,22 +1294,23 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await settleStopped();
             await settlePaid();
             if (reports) await reports.finish();
-            const patch = { costUsd: spend() };
+            const closed = closedCost();
+            const patch = { costUsd: closed.costUsd };
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
-              await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
+              await append(KINDS.end, withMark(end, closed), { ...end, costUsd: endCloseOf(closed, end).costUsd }, stopped.commandId);
               return { state: "stopped" as const };
             }
             if (sessionEnd !== undefined) {
               const message = redact(sessionEnd);
               host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
               // Its class, kept on the end the run's error is served from: the pane's CLI session ended on its own.
-              await append(KINDS.end, { state: "failed", error: message, cause: "harness_error" as const }, { state: "failed", outcome: null, summary: message, ...patch });
+              await append(KINDS.end, withMark({ state: "failed", error: message, cause: "harness_error" as const }, closed), { state: "failed", outcome: null, summary: message, ...patch });
               return { state: "failed" as const, error: { code: "pane_ended", message, cause: "harness_error" as const } };
             }
             const summary = `Nothing used the session for ${Math.round(idleMs / 60_000)} min: attach to wake it.`;
-            await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
+            await append(`${MARK}.parked`, { summary }, { state: "parked", summary, costUsd: spend() });
             return { state: "parked" as const };
           } catch (error) {
             quietTurn();
@@ -1321,14 +1331,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
-              await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
+              const closed = closedCost();
+              await append(KINDS.end, withMark(end, closed), { ...end, costUsd: endCloseOf(closed, end).costUsd }, stopped.commandId);
               return { state: "stopped" as const };
             }
             // Said in the runner's log as well as on the run's row: a pane that never came up has no other trace there.
             host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
             // Its class by what it caught (failure-of.ts), else the pane's CLI's own.
             const cause = failureOf(error, "harness_error");
-            await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
+            const closed = closedCost();
+            await append(KINDS.end, withMark({ state: "failed", error: message, cause }, closed), { state: "failed", outcome: null, summary: message, costUsd: closed.costUsd });
             return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
             // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the

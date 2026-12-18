@@ -11269,6 +11269,7 @@ class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=
     absorbed: Literal["create_race", "cut_unpriced"]
     held_usd: float | None
     on_model_key: Literal[True]
+    key_metered_unknown_calls: int
     so_far_usd: float
     unpriced: int
     upper_bound: Literal[True]
@@ -15235,6 +15236,7 @@ class UsageLine(_UsageLineRequired, total=False):
     unit: Literal["token", "second", "gib_month"]
     unpriced_runs: int
     not_metered_calls: int
+    key_metered_unknown_calls: int
 
 
 class UsageAccount(TypedDict):

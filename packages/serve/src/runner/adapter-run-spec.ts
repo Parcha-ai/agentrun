@@ -89,7 +89,7 @@ import { DEFAULT_HARNESS } from "../harness.js";
 import { agentEntriesOf, type BoundTimer } from "./loop.js";
 import { routedSubagentTiers, SUBAGENT_TOOL, type SubagentTier, subagentTool } from "./subagent.js";
 import { type Claim, ClaimRefused, type Journal } from "./loop-contract.js";
-import { bookedSpend, cliRunMetrics, costBasisOf, endCostOf, runCostOf, runMetrics } from "./metrics.js";
+import { bookedSpend, closeCostOf, cliRunMetrics, costBasisOf, keyMeteredClosing, runMetrics } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
@@ -1468,7 +1468,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // that reported none is unknown, never the cap's hold for it). A request a cancel or a stop cut while it streamed is
     // booked at no known cost (the provider may bill what it streamed), so the run's cost is unknown, never the $0 its cut
     // answer carries. One cheap read, apart from the metrics below, so metrics that run late never take the cost with them.
-    endCost: async () => endCostOf(runCostOf((await journalEntries(deps.journal(claim), context)) as never)),
+    // Marked by the server's switch (closeCostOf), kept on the end with the cost.
+    endCost: async () => closeCostOf((await journalEntries(deps.journal(claim), context)) as never, { on: keyMeteredClosing(deps.env ?? process.env) }),
     // The end's metrics, from the run's journal, as the old per-run end path read them (metrics.ts runMetrics =
     // runs.ts storedMetrics). A pi run adds its effort, no model (metrics.ts).
     endPatch: async (_end, after) => {

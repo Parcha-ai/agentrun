@@ -95,6 +95,9 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENT_FAL_PRICES",
   // Whether the run's fal tool holds a job it can't price from its input at an estimate (fal-price.ts falEstimating).
   "AGENT_FAL_ESTIMATE",
+  // Whether a close marks the run's key-metered fal jobs at $0 to its debit (metrics.ts keyMeteredClosing): a run's own
+  // end may be written in its process.
+  "AGENTRUN_FAL_GATEWAY_METERED_CLOSE",
   // The browser's rate, which the run reads before holding and booking session time.
   "AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE", "AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL", "AGENTRUN_BROWSER_USD_PER_HOUR_CDP",
   // The faux browser's switches a test sets for the run it starts.

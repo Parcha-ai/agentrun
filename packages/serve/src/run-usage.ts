@@ -63,7 +63,7 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { PANE_SESSION } from "./runner/pane-session.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { pendingToolSteps } from "./paid-calls.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, sessionConversations, usageParts } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, sessionConversations, stillKeyMeteredOf, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -124,6 +124,10 @@ export type RunUsageLine = {
    *  `cost.usd`, left out of `cost.tools_usd`, on a line of its own beside the same charger's other calls. A caller that
    *  bills the key's spend at its gateway has billed them already. Absent on every other line. */
   on_model_key?: true;
+  /** On an `on_model_key` line of a closed run: how many of its calls (built-in fal jobs on the model gateway) have no known
+   *  cost and add $0 to the run's tool debit at its close, the gateway having billed the run's key for whatever they took;
+   *  the line's `usd` is its other calls' known figures. Absent at none, and while the run is live (each is then unknown). */
+  key_metered_unknown_calls?: number;
   /** On `compute_time`: the resource (vcpu, memory, gpu, disk), a GPU's type, the part of `quantity` no claim held (in
    *  no cost), and how many of its computers are still open, their time counted up to `measured_to`. */
   resource?: ComputeResource;
@@ -599,6 +603,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     else turnsOf.set(key, [turn]);
   }
   const lines: RunUsageLine[] = [];
+  // An ended run's lines and total read the built-in fal jobs on the model gateway its final end marked at $0 to its tool
+  // debit (metrics.ts keyMeteredOf), as that end's cost did; a run's journal is `all`, its end among it.
+  const keyMetered = options.ended === true ? keyMeteredOf(all) : undefined;
   /** What the ledger booked for each computer provider and resource (computeLinesOf), by its line's key. */
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
   const batches = new Map<string, Set<string>>();
@@ -607,9 +614,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const requests = booking.get(key) ?? [];
     const part = [...sessionKeys, ...requests];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
-    const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
+    const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid", { keyMetered }), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
     if ((options.prefixes || options.ledgerCharges) && (group.meter === "tools" || group.meter === "tokens")) {
-      const words = costWordsOf(booked.parts);
+      // Overlap is proved against the line as booked: a call the close marked key-metered reads $0 on the bill alone, never
+      // as a measured cost, so its line proves none and the prefix stops short of it (its hold stays on the reservation).
+      const proved = keyMetered && group.meter === "tools" ? joined([bookedSpend(part, "paid"), bookedSpend(part, "decisions")]) : booked;
+      const words = costWordsOf(proved.parts);
       const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
       // Even beside a reserved unknown, priced siblings still prove their own overlap.
       const billed = group.at.billable && !group.absorbed
@@ -660,7 +670,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
       // Parallel decision's list price).
-      const basis = priced <= 0 ? "unpriced" : turns.every((turn) => reported.has(turn)) ? "reported" : "estimate";
+      // Its calls with no known cost its final end marked at $0, metered by the run's key (BookedOptions): no figure of
+      // their own, so no basis either.
+      const keyMetered = booked.parts.reduce((sum, p) => sum + (p.keyMetered ?? 0), 0);
+      const basis = priced - keyMetered <= 0 ? "unpriced" : turns.every((turn) => reported.has(turn)) ? "reported" : "estimate";
       // Calls that ran unpriced only: none booked, so nothing is charged on the line, by its owner's choice of no price.
       const words: CostWords = booked.requests === 0 ? { usd: 0 } : costWordsOf(booked.parts);
       // Its calls' holds beside an absorbed line: the most its cap let them spend, never what they cost.
@@ -671,7 +684,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const calls = batches.get(batchKey) ?? new Set<string>();
       if (pendingReports?.size && group.at.billable) batches.set(batchKey, calls);
       const pending = options.boundaries && group.pendingReport ? { pendingReport: true } : {};
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}), ...(keyMetered > 0 ? { key_metered_unknown_calls: keyMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -683,7 +696,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
     if (options.unknowns && (group.meter === "tools" || group.meter === "tokens")) {
       const line = lines.at(-1)!;
-      if (line.billable && (line.usd === null || line.upper_bound)) {
+      // A call its close marked key-metered has no cost of its own: it stays an unknown here, its known $0 no measure.
+      if (line.billable && (line.usd === null || line.upper_bound || (line.key_metered_unknown_calls ?? 0) > 0)) {
         const pending = new Map<string, string>();
         for (const entry of requests) {
           const key = turnOf(entry);
@@ -721,7 +735,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // The tools line retains the receipt while its report is unreadable. Its
   // ceiling cannot contribute to the known part of the run's total.
   const paid = options.uncheckedReceipts ? receiptProjection(entries)?.(null) ?? entries : entries;
-  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid"), bookedSpend(entries, "decisions")]);
+  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid", { keyMetered: stillKeyMeteredOf(keyMetered, entries) }), bookedSpend(entries, "decisions")]);
   const unbooked = lines.filter((line) => line.usd === null && line.meter === "browser_time" && line.so_far_usd === undefined).length;
   if (!unbooked) return { lines, total };
   const known = total.usd ?? total.so_far_usd ?? 0;
@@ -1448,7 +1462,9 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       const { turnId: attributed, pendingReport } = line as RunUsageLine & { turnId?: string; pendingReport?: boolean };
       if (!attributed && boundaries.length > 1) complete = false;
       const turnId = attributed ?? head.initialTurnId;
-      const providerMicros = line.upper_bound || line.usd === null ? null : actualMicros(line.usd);
+      // A line with calls its close marked at $0 to the run's debit (key_metered_unknown_calls) measured no provider cost
+      // for them: its known subtotal is no complete measurement, so it certifies none.
+      const providerMicros = line.upper_bound || line.usd === null || (line.key_metered_unknown_calls ?? 0) > 0 ? null : actualMicros(line.usd);
       if (billable && providerMicros === null) complete = false;
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
       // An unknown report and a priced call to the same provider are

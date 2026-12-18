@@ -56,6 +56,8 @@ const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back
 /** A raised run's follow-up is the server's message (the kernel cap's followUpOf), never the person's. */
 const CAP_RAISED_ORIGIN: MessageOrigin = { kind: "server", reason: "cap_raised" };
 type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
+/** An end's cost with what its close marked (metrics.ts closeCostOf), kept on the end beside it. */
+type CloseCost = EndCost & Pick<EndData, "keyMetered"> & { readonly unmarked?: EndCost };
 /** Whether anyone wrote in the run after its first input (a person's follow-up, steer, answer to its question or declined
  *  approval's words, or a trigger's message): pi's user entries with no origin or a trigger's (MESSAGE_ORIGIN read as the
  *  Timeline reads it) and a CLI record's person, steer and trigger messages. The server's own messages (a raised cap, an
@@ -86,7 +88,7 @@ import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
-import { END_CUT_FIELD } from "./metrics.js";
+import { END_CUT_FIELD, endCloseOf } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
 import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
@@ -281,7 +283,7 @@ export interface AdapterRunSpec {
    *  read of its booking (metrics.ts runCostOf), so a patch whose metrics run past END_PATCH_MS never takes the cost with
    *  them. Bounded by END_PATCH_MS too: a read that fails is read again (END_COST_TRIES in all, within the bound), and
    *  late or failing every time, the cost is unknown (null), the answer every reader of the ended run then gives. */
-  readonly endCost?: () => Promise<EndCost>;
+  readonly endCost?: () => Promise<CloseCost>;
   /** For tests: the timer the end's bound (END_PATCH_MS) on its patch and cost is armed on. Default: the real one
    *  (REAL_TIMER). */
   readonly endPatchTimer?: BoundTimer;
@@ -3965,7 +3967,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
    *  its cost and metrics are unknown (END_PATCH_UNKNOWN), and `repair` says which (EndRepair), for the runner to read
    *  them again after the end (end-repair.ts), with the spec's own metrics read (`metricsRead`). */
-  async function endPatchOf(data: EndData): Promise<{ patch: Pick<EndData, "outcome" | "costUsd" | "costUpperBound" | "metrics">; repair?: EndRepair }> {
+  async function endPatchOf(data: EndData): Promise<{ patch: Pick<EndData, "outcome" | "costUsd" | "costUpperBound" | "keyMetered" | "metrics"> & { readonly unmarked?: EndCost }; repair?: EndRepair }> {
     const spec = specNow;
     if (!spec?.endPatch && !spec?.endCost) return { patch: {} };
     const bound = spec.endPatchTimer ?? REAL_TIMER;
@@ -3981,7 +3983,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cost = endCost
       ? readAgain(endCost, late, (error, tries, last) =>
           console.warn(last ? `[runner] its end's cost failed ${tries} times, last: ${said(error)}; the end is written with its cost unknown` : `[runner] its end's cost failed: ${said(error)}; read again`),
-        ).then((answer): EndCost => {
+        ).then((answer): CloseCost => {
           if (answer === "late") console.warn(`[runner] its end's cost gave no answer within ${END_PATCH_MS / 1000} s; the end is written with its cost unknown`);
           if (answer === "late" || answer === "failed") costLate = true;
           return answer === "late" || answer === "failed" ? { costUsd: null, costUpperBound: false } : answer;
@@ -4342,7 +4344,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
-    const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
+    // Its mark (EndData.keyMetered) goes with the cost it was read with, never beside one written unknown.
+    const { costUsd, costUpperBound, keyMetered } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false, keyMetered: undefined };
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends
     // stopped and the end takes its row, never written completed with the stop left to be refused (refuseLeftovers).
@@ -4350,13 +4353,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const late = loopStop.snapshot.reason as StopReason | undefined;
     const lateStop = late?.kind === "command" && !take.includes(late.commandId) ? late : undefined;
     if (lateStop) take = [...take, lateStop.commandId];
+    // A cost null for want of an answer: its read came late (`repair.cost`), or an admission was not withdrawn, its durable
+    // booking still to decide it. The one predicate for the end's EndData.costUnread and its repair's cost (`unread`).
+    const costUnreadOf = (cost: number | null | undefined) => cost === null && (!admissionsComplete || repair?.cost === true);
     // An end that keeps the job's takes it too, and stays the job's.
-    const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    const shaped: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}), ...(keyMetered ? { keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(costUnreadOf(costUsd) ? { costUnread: true as const } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    // A person's stop keeps no mark: its cost is the one with none (metrics.ts endCloseOf), as its run reads live.
+    const closed = keyMetered ? endCloseOf({ costUsd: costUsd ?? null, costUpperBound: costUpperBound === true, keyMetered, unmarked: patch.unmarked }, shaped) : undefined;
+    const { keyMetered: _mark, costUpperBound: _bound, ...unmarkedEnd } = shaped;
+    const data: EndData = closed && !closed.keyMetered ? { ...unmarkedEnd, costUsd: closed.costUsd, ...(closed.costUpperBound ? { costUpperBound: true } : {}) } : shaped;
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
     const unread = {
       ...repair,
-      cost: data.costUsd === null && (!admissionsComplete || repair?.cost === true),
+      cost: costUnreadOf(data.costUsd),
       metrics: data.metrics === null && repair?.metrics === true,
     };
     const endRepair = unread.cost || unread.metrics ? unread : undefined;

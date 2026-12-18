@@ -359,6 +359,10 @@ test("with no cap the cut compaction has no hold: the run's cost is unknown and 
   assert.equal(cut.length, 1, `the compaction alone is booked cut by the end: ${JSON.stringify(booked)}`);
   assert.equal(cut[0].turns[0].usd, null, "at no known cost, never $0");
   assert.equal(got.row.costUsd, null, "the stored cost is unknown");
+  const end = got.entries.findLast((entry) => entry.kind === "agentrun.end");
+  assert.equal(end.data.costUsd, null);
+  assert.equal(end.data.costUnread, undefined, "its admissions withdrawn and its cost read: unknown by its booking, never unread");
+  assert.equal(got.repair, undefined, "no repair is pending");
   const cost = got.view.cost;
   assert.equal(cost.usd, null, `the run read says unknown: ${JSON.stringify(cost)}`);
   assert.equal(cost.so_far_usd, 3 * REQUEST_USD, "with what is known");
@@ -368,7 +372,7 @@ test("with no cap the cut compaction has no hold: the run's cost is unknown and 
 
 
 /** Delay the claim's flush after the fourth request was recorded. The flush returns normally once released. */
-function delayCompactionFlush(t, withdrew, refuseWithdrawal = false) {
+function delayCompactionFlush(t, withdrew, refuseWithdrawal = false, stallWithdrawal = undefined) {
   let written = false;
   let waiting = false;
   const flushing = Promise.withResolvers();
@@ -381,6 +385,8 @@ function delayCompactionFlush(t, withdrew, refuseWithdrawal = false) {
       return async (batches, ...rest) => {
         const withdrawing = batches.flat().some((write) => write.type === "entry" && write.value?.kind === "runner.turn" && write.value.data?.turn === 4 && write.value.data.unsent);
         if (withdrawing && refuseWithdrawal) throw new DOMException("the store refused the withdrawal", "AbortError");
+        // A withdrawal whose write the store holds (`stallWithdrawal`, until it settles): the end's wait for it runs out.
+        if (withdrawing && stallWithdrawal) await stallWithdrawal;
         const result = await value.call(target, batches, ...rest);
         if (batches.some((batch) => batch.some((write) => write.type === "entry" && write.value?.kind === "runner.request" && write.value.data?.turn === 4))) written = true;
         if (withdrawing) withdrew();
@@ -450,6 +456,39 @@ async function withinAdmissionTest(promise, what = "the late compaction to reach
   await until(() => reached, what, 15_000);
 }
 
+
+test("an end that cannot confirm an admission withdrawn within its bound writes its cost unread (EndData.costUnread) with a repair pending, though its cost read answered", { timeout: 120_000 }, async (t) => {
+  const stall = Promise.withResolvers();
+  t.after(stall.resolve);
+  const flush = delayCompactionFlush(t, () => {}, false, stall.promise);
+  const got = await endedRun(t, {
+    cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false,
+    over: (spec) => ({
+      ...shortBound(spec),
+      bookingWriteMs: 300,
+      // Expire only the admission wait, so the end withdraws the admission; its withdrawal's write is held past the bound.
+      endWaitForAdmissions: () => {
+        const setTimer = globalThis.setTimeout;
+        t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+          assert.equal(delay, 300);
+          return setTimer(callback, 0, ...args);
+        }, { times: 1 });
+      },
+      // Past the withdrawal's wait (the end calls this after it): the held write lands before the end's cost read.
+      endCheckout: async () => {
+        await withinAdmissionTest(flush.flushing);
+        stall.resolve();
+      },
+    }),
+  }).finally(() => (stall.resolve(), flush.release()));
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+  assert.ok(got.warned.some((line) => /model request admission.*booking bound/.test(line)), "the end exhausted the admission wait");
+  const end = got.entries.findLast((entry) => entry.kind === "agentrun.end");
+  assert.equal(end.data.costUsd, null, "unknown for want of a confirmed withdrawal, whatever the read answered");
+  assert.equal(end.data.costUnread, true, "and said unread, so a later close's carry looks past it (metrics.ts closeCostOf)");
+  assert.equal(got.row.costUsd, null);
+  assert.ok(got.repair, "its repair is pending");
+});
 
 test("an admission past the end's wait is withdrawn before a follow-up can charge its hold", { timeout: 120_000 }, async (t) => {
   const flush = delayCompactionFlush(t, () => {});

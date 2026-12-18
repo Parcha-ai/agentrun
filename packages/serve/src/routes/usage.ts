@@ -5,7 +5,7 @@ import { type CostBasis, joinedBasis } from "../runner/metrics.js";
 import type { Store } from "../store/store.js";
 import { metersOverStore } from "../store-reads/cap.js";
 import { learningSpendOverStore } from "../store-reads/learning.js";
-import type { RunRowView } from "../store-reads/runs.js";
+import { finalReadState, type RunReadState, type RunRowView } from "../store-reads/runs.js";
 import { runLines } from "../usage-lines.js";
 
 interface UsageDeps {
@@ -23,15 +23,18 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
   // again is read again: a grade's round ends it again at the same end time (its look-back keeps the end), its cost moved
   // by the round's spend. A run whose journal cannot be read leaves it all tokens.
   const endedMeters = new Map<string, Awaited<ReturnType<typeof metersOverStore>>>();
-  const metersOf = async (row: { id: string; endedAt?: string | null; costUsd?: number | null }) => {
-    const key = `${row.id} ${row.endedAt} ${row.costUsd}`;
+  const metersOf = async (row: { id: string; state: RunReadState; endedAt?: string | null; costUsd?: number | null }) => {
+    // Its final end's key-metered mark read only once it rests in a final read state (escalated included), as every
+    // reader of a closed run reads it.
+    const ended = finalReadState(row.state);
+    const key = `${row.id} ${row.state} ${row.endedAt} ${row.costUsd}`;
     let meters = endedMeters.get(key);
     if (!meters) {
       // An ended run's meter figures over the one store: cap.ts meterFiguresFrom over A's journal, its paid tools' charges
       // folded back from the paid-tools session (store-reads/journal withPaidCosts).
-      meters = await metersOverStore(store, row.id, ctx);
+      meters = await metersOverStore(store, row.id, ctx, { ended });
       // A live run's known subtotal can change while its total stays null.
-      if (row.endedAt) endedMeters.set(key, meters);
+      if (row.endedAt && !meters.keyMetered) endedMeters.set(key, meters); // a marked call's figure may be priced since
     }
     return meters;
   };
@@ -48,6 +51,9 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
     const lines = new Map<string, { usd: number; unpriced: number }>();
     // Tool calls run with no price (an MCP tool its owner set none for): outside every cost, counted on `tools`.
     let notMetered = 0;
+    // Calls of ended runs their close marked key-metered (store-reads/cap.ts metersOverStore): at $0 in `usd`, counted on
+    // `tools` so its figure never reads as their measured cost.
+    let keyMetered = 0;
     const total = { usd: 0, unpriced: 0 };
     // How the runs' costs in the window were reached (metrics.ts joinedBasis over each run's costBasis).
     const bases: CostBasis[] = [];
@@ -92,6 +98,9 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
       const unmetered = group !== "meter" ? 0 : (all?.notMetered ?? 0);
       notMetered += unmetered;
       if (unmetered && !lines.has("tools")) lines.set("tools", { usd: 0, unpriced: 0 });
+      const marked = group !== "meter" ? 0 : (all?.keyMetered ?? 0);
+      keyMetered += marked;
+      if (marked && !lines.has("tools")) lines.set("tools", { usd: 0, unpriced: 0 });
       for (const part of runLines({ usd, soFar, key, meters })) {
         const line = lines.get(part.name) ?? lines.set(part.name, { usd: 0, unpriced: 0 }).get(part.name)!;
         line.usd += part.usd;
@@ -109,7 +118,7 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
     const round = (v: number) => Math.round(v * 1e6) / 1e6;
     return {
       from: new Date(from).toISOString(), to: new Date(to).toISOString(), currency: "USD", basis: joinedBasis(bases), group_by: group, total_usd: round(total.usd), unpriced_runs: total.unpriced,
-      lines: [...lines].map(([key, line]) => ({ group: key, ...(group === "meter" ? { meter: key } : {}), ...(key === "browser_time" && group === "meter" && browserSeconds !== null ? { quantity: round(browserSeconds), unit: "second" } : {}), usd: round(line.usd), unpriced_runs: line.unpriced, ...(group === "meter" && key === "tools" && notMetered ? { not_metered_calls: notMetered } : {}) })),
+      lines: [...lines].map(([key, line]) => ({ group: key, ...(group === "meter" ? { meter: key } : {}), ...(key === "browser_time" && group === "meter" && browserSeconds !== null ? { quantity: round(browserSeconds), unit: "second" } : {}), usd: round(line.usd), unpriced_runs: line.unpriced, ...(group === "meter" && key === "tools" && notMetered ? { not_metered_calls: notMetered } : {}), ...(group === "meter" && key === "tools" && keyMetered ? { key_metered_unknown_calls: keyMetered } : {}) })),
       account: null,
     };
   }

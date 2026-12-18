@@ -88,7 +88,7 @@ import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
-import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
+import { bookedSpend, closeCostOf, cliModelWorked, cliRunMetrics, costBasisOf, keyMeteredClosing } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
@@ -1273,7 +1273,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // spent what no booking read: unknown, never the $0 an empty booking sums to. One cheap read, apart from the metrics.
     endCost: async () => {
       const all = (await journalEntries(deps.journal(claim), context)) as never;
-      return endCostOf(runCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never) }));
+      return closeCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never), on: keyMeteredClosing(deps.env ?? process.env) });
     },
     endPatch: async (_end, after) => {
       // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.

@@ -12,6 +12,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { viewOverStore } from "../dist/store-view.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
+import { KEY_METERED_CLOSE_ENV, KEY_METERED_RULE } from "../dist/runner/metrics.js";
 import { Fenced } from "../dist/store/store.js";
 import { leaseTicks, pauseAt } from "./runner-lease-ticks.mjs";
 import { fakeClock, queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
@@ -52,6 +54,14 @@ function bookingLoops(plan) {
           const turn = ++state.turn;
           writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: state.session, kind: "runner.request", data: { turn, model: "m" } } });
           writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: state.session, kind: "runner.turn", data: { turn, usd, bookedUsd: usd, tableUsd: usd, usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 }, rule: "answered" } } });
+        }
+        // A built-in fal job on the model gateway whose answer was lost (its charge unknown), once, in the paid-tools session.
+        if (step.falLost && state.fal === undefined) {
+          state.fal = await journal.mintId();
+          writes.push({ type: "conversation", value: { id: state.fal } });
+          writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: state.fal } } });
+          writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: state.fal, kind: "runner.request", data: { turn: 1, model: "paid:fal fal-ai/flux/schnell", paid: true, tool: "fal", on_model_key: true } } });
+          writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: state.fal, kind: "runner.turn", data: { turn: 1, usd: null } } });
         }
         // A request sent and never answered (the cut lands while it is in flight): its booking has no answer.
         if (step.unfinished) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: state.session, kind: "runner.request", data: { turn: ++state.turn, model: "m" } } });
@@ -446,6 +456,29 @@ test("a turn the guard ends keeps what its lost claims spent: the failed row sto
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.09), false], "the runs list reads what it spent, never unknown");
+});
+
+// The guard's own end reads the switch from the environment the runner was given (startRunner's env, its runs'), never the
+// process's: `given` sets it there and the process the other way; with none given, the process's switch is on and the
+// end closes with it off.
+for (const given of ["on", "off", "none"]) test(`a turn the guard ends with a lost fal job on the model gateway, the runner given ${given === "none" ? "no environment" : `the switch ${given}`}: its end ${given === "on" ? "marks it and the row stores $0 for it" : "marks nothing and the row's cost stays unknown"}`, async (t) => {
+  const saved = process.env[KEY_METERED_CLOSE_ENV];
+  t.after(() => (saved === undefined ? delete process.env[KEY_METERED_CLOSE_ENV] : (process.env[KEY_METERED_CLOSE_ENV] = saved)));
+  if (given === "on") delete process.env[KEY_METERED_CLOSE_ENV];
+  else process.env[KEY_METERED_CLOSE_ENV] = "on";
+  const env = given === "none" ? {} : { env: given === "on" ? { [KEY_METERED_CLOSE_ENV]: "on" } : {} };
+  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], env, STEADY_LEASE, (store) => store, 0, { usd: [0.01], falLost: true });
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  const entries = await journalEntries(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  const end = entries.filter((e) => e.kind === "agentrun.end").at(-1);
+  if (given === "on") {
+    assert.deepEqual(end?.data?.keyMetered, { rule: KEY_METERED_RULE, turns: [`${entries.find((e) => e.data?.tool === "fal").conversationId}:1`] }, JSON.stringify(end));
+    assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.03), false], "its three model requests, and $0 for the job");
+  } else {
+    assert.equal(end?.data?.keyMetered, undefined, JSON.stringify(end));
+    assert.equal(row.costUsd, null, "unknown, as before");
+  }
 });
 
 test("a turn the guard ends whose census outlasts its lease still ends failed: its claim is renewed until the end lands", async (t) => {

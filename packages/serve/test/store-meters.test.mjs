@@ -10,6 +10,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { metersOverStore } = await import("../dist/store-reads/cap.js");
+const { KEY_METERED_RULE } = await import("../dist/runner/metrics.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -97,4 +98,35 @@ test("a purged run whose tombstone kept an unknown computer time reads it unknow
   const meters = { tools: null, tokens: 0.02, browser: { usd: 0, seconds: 0 }, compute: null, others: 0, known: { tokens: 0.02, browser: 0, compute: 0.004, others: 0 } };
   await store.runs.purge("gone-unknown", { meters, spend: { usd: null }, learning: null });
   assert.deepEqual(await metersOverStore(store, "gone-unknown", context), meters);
+});
+
+/** An ended run whose one paid call, a fal job on the model key at no known cost, its close marked, booked `bookings`
+ *  times (a second runner.turn of the same turn: two bookings that each read the session open). Its meters as /usage reads
+ *  an ended run. */
+async function markedCallBooked(t, bookings) {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store, { runId: "run-1" });
+  const j = store.journal(claim);
+  const conv = await j.mintId();
+  const turns = [];
+  for (let i = 0; i < bookings; i += 1) turns.push({ type: "entry", value: { id: await j.mintId(), conversationId: conv, kind: "runner.turn", data: { turn: 1, usd: null } } });
+  await commitWrites(j, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "conversation", value: { id: conv } },
+    { type: "entry", value: { id: await j.mintId(), conversationId: ROOT, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: conv } } },
+    { type: "entry", value: { id: await j.mintId(), conversationId: conv, kind: "runner.request", data: { turn: 1, model: "paid:fal x", paid: true, tool: "fal", on_model_key: true } } },
+    ...turns,
+    { type: "entry", value: { id: await j.mintId(), conversationId: ROOT, kind: "agentrun.end", data: { state: "ended", costUsd: 0, keyMetered: { rule: KEY_METERED_RULE, turns: [`${conv}:1`] } } } },
+  ], context);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0, endedAt: T0 + 9 });
+  return metersOverStore(store, "run-1", context, { ended: true });
+}
+
+test("an ended run's marked call booked twice counts once on keyMetered, and its figures match the same call booked once", async (t) => {
+  const once = await markedCallBooked(t, 1);
+  const twice = await markedCallBooked(t, 2);
+  assert.equal(once.keyMetered, 1);
+  assert.equal(twice.keyMetered, 1, "a second booking of the marked call is the same call");
+  assert.equal(twice.tools, 0, "the marked call at $0 on tools");
+  assert.deepEqual(twice, once);
 });

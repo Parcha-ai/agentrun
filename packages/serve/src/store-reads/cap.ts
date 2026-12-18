@@ -7,7 +7,7 @@ import { type MeterFigures, meterFiguresFromYielding, spentFromYielding } from "
 import { decodeRunLife, isStopCandidate, type RunLife } from "../store/run-life.js";
 import type { EntryLike } from "../timeline/index.js";
 import { type JournalReadOptions, type PurgeKept, type Store } from "../store/store.js";
-import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, runCostOf, firstPaidBookings, withoutOpenRequests } from "../runner/metrics.js";
+import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, keyMeteredOf, runCostOf, firstPaidBookings, withoutOpenRequests } from "../runner/metrics.js";
 import { journalSubmissions, type JournalRecords } from "../runner/journal-reader.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
@@ -133,12 +133,14 @@ type KnownMeters = MeterFigures;
 /** /usage's meters for a run that ended, over the one store's journal (design 2.1): cap.ts meterFiguresFrom over A's
  *  entries, with the run's paid tool charges folded back from its paid-tools session (journal.ts withPaidCosts) as the
  *  file-backed run held each on its root, and the decisions Parallel charged on its own API (parallelDecisionsOn) on its
- *  tools meter beside them. A run with no journal reads as a store that was never there: every figure 0, tokens unknown. */
-export async function metersOverStore(store: Store, runId: string, context: Context): Promise<KnownMeters> {
+ *  tools meter beside them. A run with no journal reads as a store that was never there: every figure 0, tokens unknown.
+ *  `ended`: the run rests in a final state, so its final end's key-metered mark (metrics.ts keyMeteredOf) is read: each
+ *  marked call at $0 on its tools meter, as its stored cost has it, and counted (`keyMetered`). */
+export async function metersOverStore(store: Store, runId: string, context: Context, { ended = false }: { readonly ended?: boolean } = {}): Promise<KnownMeters> {
   const raw = await runEntries(store, runId, context);
   const ids = booksDecisions(raw) ? parallelChargedDecisions(await decisionsOverStore(store, runId, context)) : undefined;
   const charged = ids?.size ? bookedDecisionsOf(raw, ids) : undefined;
-  const meters = await metersOfEntries(store, runId, raw, context, ids);
+  const meters = await metersOfEntries(store, runId, raw, context, ended, ids);
   return charged?.requests ? parallelDecisionsOn(charged, meters) : meters;
 }
 
@@ -154,7 +156,7 @@ function parallelDecisionsOn(charged: BookedSpend, meters: KnownMeters): KnownMe
 }
 
 /** metersOverStore's figures over `raw`, the run's entries, before its Parallel decisions join its tools meter. */
-async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, parallel?: ReadonlySet<string>): Promise<KnownMeters> {
+async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>, context: Context, ended: boolean, parallel?: ReadonlySet<string>): Promise<KnownMeters> {
   if (!raw.length) {
     // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
     // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
@@ -166,7 +168,9 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     }
     return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0, known: { tokens: 0, browser: 0, compute: 0, others: 0 } };
   }
-  const figures = await meterFiguresFromYielding(withPaidCosts(firstPaidBookings(raw)).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
+  const marked = ended ? keyMeteredOf(raw) : undefined;
+  const keyMetered = marked ? (bookedSpend(raw, "paid", { keyMetered: marked }).keyMetered ?? 0) : 0;
+  const figures = { ...(await meterFiguresFromYielding(withPaidCosts(firstPaidBookings(raw), marked).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })))), ...(keyMetered > 0 ? { keyMetered } : {}) };
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   // Live and stopped turns keep their booked subtotal when any price is unknown.

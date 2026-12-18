@@ -198,9 +198,9 @@ import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
 import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
-import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
+import { keptMetersOverStore, listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { runEntries } from "./store-reads/journal.js";
-import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
+import { spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
@@ -3412,7 +3412,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const spend = await spendOverStore(store, runId, ctx);
       const learning = await runLearningEnd(store, runId);
       return {
-        meters: await metersOverStore(store, runId, ctx),
+        // Its final end's key-metered mark read as /usage reads a run in a final state (store-reads/runs.ts).
+        meters: await keptMetersOverStore(store, runId, ctx),
         spend: { usd: spend.usd, ...(spend.basis === undefined ? {} : { basis: spend.basis }) },
         learning: learning ? { state: learning.state, reason: learning.reason } : null,
         usage: await keptRunUsage({ serverSecrets, signIns, sealKey }, store, runId),

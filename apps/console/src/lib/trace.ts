@@ -375,6 +375,7 @@ export function lineNotes(line: UsageLine): string[] {
   const notes: string[] = [];
   if (line.not_metered_calls) notes.push(`${line.not_metered_calls} call${line.not_metered_calls === 1 ? "" : "s"} not metered: no price is set, so ${line.not_metered_calls === 1 ? "it is" : "they are"} outside the cost`);
   if (line.unmetered_requests) notes.push(`${line.unmetered_requests} request${line.unmetered_requests === 1 ? "" : "s"} reported no tokens`);
+  if (line.key_metered_unknown_calls) notes.push(`${line.key_metered_unknown_calls === 1 ? "1 call on the run's key has" : `${line.key_metered_unknown_calls} calls on the run's key have`} no known cost yet; this line's total leaves ${line.key_metered_unknown_calls === 1 ? "it" : "them"} out`);
   if (line.unheld_quantity) notes.push(`${quantityWords(line, line.unheld_quantity)} no claim held: outside the cost`);
   if (line.open_computers) notes.push(`${line.open_computers} computer${line.open_computers === 1 ? "" : "s"} still running when read`);
   return notes;

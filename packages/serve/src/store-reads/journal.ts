@@ -20,7 +20,7 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, keyMeteredOf, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -128,8 +128,9 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
  *  included, or of an unknown amount when it says none (null), as main's TOOL_COST renders it. Not metered (main's
  *  TOOL_UNMETERED) is a tool with no price set, which books no paid record on the runner, so none is read here. A hold
  *  given back unused shows nothing. Each charge is placed right after its call's result, joined by `call`, as the ledger
- *  wrote it there. A run with no paid-tools session reads unchanged. */
-export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
+ *  wrote it there. A run with no paid-tools session reads unchanged. `keyMetered`: the turns an ended run's final end
+ *  marked (metrics.ts keyMeteredOf), each charge of unknown amount among them read at $0, as the run's close stored it. */
+export function withPaidCosts(entries: readonly EntryLike[], keyMetered?: ReadonlySet<string>): EntryLike[] {
   const session = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
   const conv = session ? (session.data as { conversation?: unknown }).conversation : undefined;
   if (typeof conv !== "number") return [...entries];
@@ -153,7 +154,8 @@ export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
     // that ran is a charge at what it charged, $0 included (main's TOOL_COST of usd 0, a Parallel 4xx); one whose charge
     // is unknown (null) is a charge of an unknown amount (main's TOOL_COST with no usd).
     if (!req || d.givenBack === true) continue;
-    charges.push({ ...req, turn: d.turn as number, usd: typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0 ? d.usd : null });
+    const usd = typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0 ? d.usd : null;
+    charges.push({ ...req, turn: d.turn as number, usd: usd === null && keyMetered?.has(`${conv}:${d.turn}`) ? 0 : usd });
   }
   if (!charges.length) return [...entries];
   // The tool each call ran, by its id, from the model's answers (a CLI run's record shaped as pi's: piShaped).
@@ -327,7 +329,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const run = await store.runs.get(runId);
   const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && (!reflect || reflect.until !== undefined)
     ? inFlightEntries(entries, read.turnCut === true) : undefined;
-  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
+  const priced = keyMeteredWords(booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options), entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
@@ -460,6 +462,25 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
+/** An ended run's `rows` whose final end marked paid calls key-metered (metrics.ts keyMeteredOf): its usage row keeps them
+ *  unresolved, its cost unknown beside the known subtotal (`so_far_usd`), each counted in `unpriced`, as every unknown
+ *  charge is; its words say how many are still unresolved on the run's key, never a known $0 and never free. The count is
+ *  the paid calls the mark reads at $0 in the run's booking (bookedSpend's keyMetered), so a call an amendment priced
+ *  since counts no more. Its words are its own only where the row says them (TimelineOptions.costWords).
+ *  A live, parked or unmarked run's rows are as rendered. */
+function keyMeteredWords(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
+  const marked = options.ended === true ? keyMeteredOf(entries) : undefined;
+  if (!marked) return [...rows];
+  const keyed = bookedSpend(entries, "paid", { keyMetered: marked }).keyMetered ?? 0;
+  const at = rows.findLastIndex((row) => row.kind === "usage");
+  const row = rows[at];
+  const unpriced = row?.usage?.unpriced;
+  if (keyed <= 0 || !row?.usage || row.usage.usd !== null || unpriced === undefined || unpriced < keyed) return [...rows];
+  const said = `${unpriced === keyed ? "" : `${unpriced - keyed} not priced, `}${keyed} unresolved on the run's key`;
+  const summary = options.costWords === false ? row.summary : (row.summary ?? "").replace(`${unpriced} not priced`, said);
+  return rows.map((each, i) => (i === at ? { ...row, summary } : each));
+}
+
 /** A live, CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
  *  session of the run but its decisions'): its model requests and its paid tool calls, their sum (unknown while one's cost is, with what is known so far,
  *  costsofar/1), in the renderer's words (`Cost` once ended, else `Cost so far`). The renderer's own row is replaced in
@@ -470,6 +491,8 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
 function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries, startedAt?: number): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
+  // Its paid calls as booked: a call its final end marked (keyMeteredOf) is still unresolved here, and keyMeteredWords
+  // names it so, as a pi run's row does; the timeline never reads it as a known $0.
   const paid = bookedSpend(entries, "paid");
   const at = rows.findIndex((row) => row.kind === "usage");
   const kept = rows.filter((row) => row.kind !== "usage");
