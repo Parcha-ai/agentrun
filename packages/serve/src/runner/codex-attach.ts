@@ -405,10 +405,10 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       while (queued.length && !stopped.signal.aborted) {
         const batch = queued.splice(0);
         const target = client;
-        await guarded(async (readKey, checkClaim) => {
+        await guarded(async (readKey, checkClaim, settings) => {
           // The pane may have ended while this write waited for the claim or an earlier frame.
           opts.secrets?.tokenInBox?.throwIfAborted();
-          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey)));
+          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey, settings)));
           // A key lock can wait behind an update until the claim expires on the store clock.
           if (checks.some(Boolean)) await checkClaim?.();
           stopped.signal.throwIfAborted();
@@ -743,8 +743,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       const cancel = new AbortController();
       let pending: Promise<T> | undefined;
       try {
-        const { answer } = await underClaim(async (readKey, checkClaim) => {
-          const remaining = guard ? (await guard(readKey, checkClaim))() : undefined;
+        const { answer } = await underClaim(async (...args) => {
+          const remaining = guard ? (await guard(...args))() : undefined;
           const answer = send(AbortSignal.any([endingBridge, cancel.signal]), remaining);
           pending = answer;
           answer.catch(() => undefined);

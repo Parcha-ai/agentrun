@@ -20,7 +20,7 @@
 import type { FrontCommand, FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
 import { until } from "../until.js";
-import { type GrantChange, grantGuard, type GrantGuard, GRANTS_PAGE, type PaneGrant, type PaneSecrets, StaleGrant } from "./pane-secrets.js";
+import { type GrantChange, grantGuard, type GrantGuard, GRANTS_PAGE, type GrantStatus, INTERRUPTED, type PaneGrant, type PaneSecrets, STALE_CONNECTION, StaleGrant } from "./pane-secrets.js";
 import { byteMask, commandMask, completedMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
@@ -45,7 +45,6 @@ const parse = (frame: string): Json | undefined => {
 export const GRANT_MS = 30_000;
 
 const expiredMessage = (ms: number) => `${SECRET_PROGRAM}: this pane's keys did not answer in ${ms < 1000 ? `${ms} ms` : `${ms / 1000} s`}; run the command again`;
-const staleConnection = "the 1Password connection changed or is unavailable";
 
 /** Where a shell command's script is in `argv` (`<shell> -c <script>`: `bash -lc` where the sandbox's shell is bash,
  *  `/bin/sh -c` where it is sh, as a hosted box's is; after `env -u NAME …`, as the front runs a view's command that
@@ -80,7 +79,7 @@ async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefi
  *  frame means the relay answered Codex directly, without starting a process in the sandbox. */
 export type QueuedFrame = {
   readonly check?: PaneGrant["recheck"];
-  deliver(current: boolean, reply?: (line: string) => void): string;
+  deliver(current: GrantStatus, reply?: (line: string) => void): string;
 };
 
 /** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
@@ -237,11 +236,11 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: got.env } });
       let recheckTimedOut = false;
       return {
-        async check(readKey) {
+        async check(readKey, settings) {
           const remaining = Math.ceil(deadline - performance.now());
           if (!got.recheck || remaining <= 0) return () => true; // deliver checks the clock again.
           const timeout = AbortSignal.timeout(remaining);
-          return until(got.recheck(readKey), timeout).catch((error: unknown) => {
+          return until(got.recheck(readKey, settings), timeout).catch((error: unknown) => {
             // The timer can fire just before the deadline on the performance clock.
             recheckTimedOut = timeout.aborted && error === timeout.reason;
             return () => false;
@@ -250,15 +249,17 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
         deliver(current, reply) {
           // The timer may still be queued, or a prior write may have held this frame past the deadline.
           const inTime = !recheckTimedOut && performance.now() < deadline;
-          if (current && inTime) {
+          if (current === true && inTime) {
             got.audit?.(got.env);
             return started;
           }
           const retryable = !inTime;
-          got.audit?.(undefined, retryable ? undefined : staleConnection);
-          const reason = retryable ? expired.refused : `${SECRET_PROGRAM}: ${staleConnection}. Reconnect in ${GRANTS_PAGE}.`;
+          const withdrawal = typeof current === "object" ? current : undefined;
+          if (withdrawal && inTime) withdrawal.audit();
+          else got.audit?.(undefined, retryable ? undefined : STALE_CONNECTION);
+          const reason = retryable ? expired.refused : withdrawal?.refused ?? `${SECRET_PROGRAM}: ${STALE_CONNECTION}. Reconnect in ${GRANTS_PAGE}.`;
           const processId = params.processId;
-          if (current || !reply) return refuse(reason);
+          if (current === true || !reply) return refuse(reason);
           const masked = streamMask(values)(reason);
           if (typeof processId !== "string") {
             reply(JSON.stringify({ id: message.id, error: { code: -32602, message: masked, data: { retryable } } }));
@@ -368,7 +369,7 @@ async function frontCommand(command: FrontCommand, run: StartFront, secrets: Pan
       timeLeft();
       const current = await guard?.(...args);
       return () => {
-        if (signal?.aborted) audit?.(undefined, "1Password answered after the command was interrupted");
+        if (signal?.aborted) audit?.(undefined, INTERRUPTED);
         const left = timeLeft();
         current?.();
         return left;

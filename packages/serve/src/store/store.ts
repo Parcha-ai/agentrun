@@ -1345,7 +1345,7 @@ export interface Triggers {
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 
-export type BridgeOperation<T> = (readKey: SealedKeys["get"], checkClaim: () => Promise<void>) => Promise<T>;
+export type BridgeOperation<T> = (readKey: SealedKeys["get"], checkClaim: () => Promise<void>, settings: Pick<Settings, "get">) => Promise<T>;
 
 export interface Runs {
   /** Runs without a claim whose open resources are still accruing time. */
@@ -1612,7 +1612,7 @@ export interface Runs {
   heldAt(runId: string): Promise<number | undefined>;
   /** Admit a short Codex bridge operation under the run's lock. Wait for start/write acknowledgements,
    *  never for provisioning, command execution or a long poll. No retries, even on an uncertain commit.
-   *  Read any queued grant's sealed key through this transaction so its revision stays locked through dispatch.
+   *  Read sealed keys and named grants through this transaction so both stay locked through dispatch.
    *  A lost connection or deadline can release the lock without undoing a request already sent. */
   withBridgeClaim<T>(claim: Claim, operation: BridgeOperation<T>): Promise<T>;
   /** The claims `runner` holds now (its name on the run's row, its lease not run out on the store's clock), each with the

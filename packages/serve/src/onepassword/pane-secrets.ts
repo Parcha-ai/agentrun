@@ -6,6 +6,7 @@ import type { SealedKeys, Settings } from "../store/index.js";
 import { grantedTo, readGrants } from "./grants.js";
 import type { Granted, VaultLease } from "./lease.js";
 import { resolveSlots, type SecretAudit } from "./resolve.js";
+import { SECRET_PROGRAM } from "./secret-command.js";
 import { TOKEN_ENV } from "./vault.js";
 
 /** A named setting combined with another or withheld during environment preparation. */
@@ -15,26 +16,33 @@ export type GrantChange = { outcome: "merged" } | { outcome: "refused"; reason: 
 export type PaneGrant = {
   readonly env: Record<string, string>;
   readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string, changes?: ReadonlyMap<string, GrantChange>) => void;
-  readonly recheck: (readKey?: SealedKeys["get"]) => Promise<() => boolean>;
+  readonly recheck: (readKey?: SealedKeys["get"], settings?: Pick<Settings, "get">) => Promise<() => GrantStatus>;
 };
 
+export type GrantStatus = boolean | { refused: string; audit: () => void };
+
 export class StaleGrant extends Error {
-  constructor() {
-    super("the 1Password connection could not be confirmed at dispatch");
+  constructor(message = "the 1Password connection could not be confirmed at dispatch") {
+    super(message);
   }
 }
 
 /** Read the saved row under the claim and check the in-memory lease synchronously at process start. */
-export type GrantGuard = (readKey?: SealedKeys["get"], checkClaim?: () => Promise<void>) => Promise<() => void>;
+export type GrantGuard = (readKey?: SealedKeys["get"], checkClaim?: () => Promise<void>, settings?: Pick<Settings, "get">) => Promise<() => void>;
 
 export function grantGuard(grant?: Partial<PaneGrant>): GrantGuard | undefined {
   if (!grant?.recheck) return undefined;
   const { recheck, audit } = grant;
-  return async (readKey, checkClaim) => {
-    const current = await recheck(readKey).catch(() => () => false);
+  return async (readKey, checkClaim, settings) => {
+    const current = await recheck(readKey, settings).catch(() => () => false);
     if (checkClaim) await checkClaim();
     return () => {
-      if (current()) return;
+      const status = current();
+      if (status === true) return;
+      if (status) {
+        status.audit();
+        throw new StaleGrant(status.refused);
+      }
       const error = new StaleGrant();
       audit?.(undefined, error.message);
       throw error;
@@ -84,9 +92,12 @@ export const GRANTS_PAGE = "Settings → API Keys → 1Password";
 
 /** Why a name is refused when 1Password answered after its command was refused at its deadline (codex-secrets.ts). */
 export const LATE = "1Password answered after its command was refused at its deadline";
+export const STALE_CONNECTION = "the 1Password connection changed or is unavailable";
+export const INTERRUPTED = "1Password answered after the command was interrupted";
 
 /** Why a name a command of the claim was given is refused once its grant is taken back. */
 export const WITHDRAWN = "its grant was taken back";
+const notGranted = (missing: string[]) => `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}`;
 
 /** Where the timeline says a pane's keys went. */
 export const PANE_TO = "pane";
@@ -104,8 +115,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       // An interrupted handoff can finish its read after a newer command has received this key.
       // Remember even repeat deliveries that need no new line on the timeline.
       const last = lastGrant.get(line.name) ?? 0;
-      // An older request can observe the owner taking the grant back after that delivery.
-      if (line.outcome === "refused" && line.reason !== WITHDRAWN && request < last) return false;
+      // An older request can observe a real refusal after delivery. Ignore only stale deliveries and cancellations.
+      if (request < last && (line.outcome !== "refused" || line.reason === LATE || line.reason === INTERRUPTED)) return false;
       if (line.outcome !== "refused" && request > last) lastGrant.set(line.name, request);
       const outcome = line.outcome === "refused" ? `refused:${line.reason}` : line.outcome;
       if (audited.get(line.name) === outcome) return false;
@@ -177,7 +188,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         // agent guessing names writes nothing there).
         const withdrawn = missing.filter((name) => audited.get(name) === "granted" || audited.get(name) === "merged");
         if (withdrawn.length) record(request, withdrawn.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: WITHDRAWN })));
-        return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
+        return { refused: notGranted(missing) };
       }
       // Generations are local to a lease. Keep the same one across the retry.
       const lease = retry?.lease ?? deps.lease();
@@ -235,9 +246,21 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
             return delivered[line.name] === got.values[line.name] ? [line] : [];
           }));
         },
-        async recheck(readKey) {
+        async recheck(readKey, settings = deps.settings) {
           const current = await lease.connectionCheck(issued, token, readKey);
-          return () => !tokenInBox?.aborted && deps.lease() === lease && current();
+          const valid = () => !tokenInBox?.aborted && deps.lease() === lease && current();
+          if (names.length) {
+            const latest = grantedTo(await readGrants(settings), deps.agentId);
+            const changed = names.filter((name) => latest.get(name) !== granted.get(name));
+            if (changed.length) return () => ({
+              refused: `${SECRET_PROGRAM}: ${notGranted(changed)}`,
+              audit: () => {
+                record(request, audit.filter((line) => changed.includes(line.name)), WITHDRAWN);
+                if (!valid()) record(request, audit.filter((line) => !changed.includes(line.name)), STALE_CONNECTION);
+              },
+            });
+          }
+          return valid;
         },
       };
     },

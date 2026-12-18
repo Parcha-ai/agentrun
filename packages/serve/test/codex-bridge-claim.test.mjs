@@ -39,12 +39,15 @@ test("the bridge reads a saved revision inside the claim and holds it against re
   const name = "EXAMPLE_KEY";
   const first = Uint8Array.of(1, 2, 3);
   await store.sealedKeys.put(name, first);
-  await owner.runs.withBridgeClaim(claim, async (readKey) => {
+  await store.settings.put(name, { grants: [] });
+  await owner.runs.withBridgeClaim(claim, async (readKey, _check, settings) => {
+    assert.deepEqual(await settings.get(name), { grants: [] });
     assert.deepEqual(await readKey(name), first);
     if (!onPostgres) return expectLocked(file);
     const other = await pgClient(schemaOf(file));
     try {
       // Updating just the sealed bytes takes this lock, even when the key's name stays the same.
+      await assert.rejects(other.query("SELECT value FROM settings WHERE key = $1 FOR NO KEY UPDATE NOWAIT", [name]), { code: "55P03" });
       await assert.rejects(other.query("SELECT sealed FROM sealed_keys WHERE name = $1 FOR NO KEY UPDATE NOWAIT", [name]), { code: "55P03" });
     } finally {
       await other.end();

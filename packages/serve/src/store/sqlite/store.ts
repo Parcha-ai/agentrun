@@ -422,6 +422,11 @@ async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly
   return rows.filter(row => filter?.connectorId === undefined || nativeCommandOwner(row.key, row.value) === filter.connectorId).map(settingOf);
 }
 
+async function readSetting(db: Pick<Tx, "get">, key: string, lock = ""): Promise<unknown> {
+  const row = await db.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${lock}`, key);
+  return row === undefined ? undefined : JSON.parse(row.value);
+}
+
 async function readSealedKey(db: Pick<Tx, "get">, name: string, lock = ""): Promise<Uint8Array | undefined> {
   const row = await db.get<{ sealed: Uint8Array }>(`SELECT sealed FROM sealed_keys WHERE name = ?${lock}`, name);
   return row === undefined ? undefined : Uint8Array.from(row.sealed);
@@ -2544,7 +2549,7 @@ class SqliteStore implements Store, LeaseStore {
           if (!held) throw new Fenced(claim.runId, claim.epoch);
         };
         await check();
-        const result = await operation((name) => readSealedKey(tx, name, d.shareValueLock), check);
+        const result = await operation((name) => readSealedKey(tx, name, d.shareValueLock), check, { get: (key) => readSetting(tx, key, d.shareValueLock) });
         // The lock excludes reassignment but time still passes while awaiting the computer.
         await check();
         return result;
@@ -2976,10 +2981,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.settings = {
-      get: async (key) => {
-        const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
-        return row === undefined ? undefined : JSON.parse(row.value);
-      },
+      get: (key) => readSetting(db, key),
       put: async (key, value) => {
         const encoded=json(value);
         await db.write([{ sql: PUT_SETTING, params: [key, encoded, nativeCommandOwner(key, encoded), now()] }]);

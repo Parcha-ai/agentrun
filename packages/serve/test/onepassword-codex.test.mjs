@@ -29,7 +29,7 @@ import { encodedOutput, onePasswordFixture, savedPaneConnection } from "./fixtur
 
 const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
-const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
+const { codexRelay, GRANT_MS, secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
 /** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
  *  and the pinned Codex is fetched from npm as the runner fetches it. */
@@ -58,7 +58,8 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0, tokenInBox, dist
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
-  const leaseOf = () => new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+  const leaseOf = () => new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env, maker: fakeMaker(fx.path) });
   let lease = leaseOf();
   // readMs(n): how long the nth read of the grants takes (n from 1), as a slow store would.
   let reads = 0;
@@ -68,7 +69,7 @@ async function paneKeys(t, grants = GRANTS, { readMs = () => 0, tokenInBox, dist
     return rows.get(key);
   };
   const secrets = paneSecrets({ agentId: "triage", settings: { get }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines), tokenInBox });
-  return { fx, secrets, carried, audit, next: () => void (lease = leaseOf()) };
+  return { fx, secrets, carried, audit, env, next: () => void (lease = leaseOf()) };
 }
 
 /** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them.
@@ -263,7 +264,6 @@ test("a Codex pane's key, its token revoked: the next claim's command that asks 
 });
 
 test("a Codex process/start gets the pane token only in env, including non-shell argv, with split notifications and reads masked", async (t) => {
-  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   const end = new AbortController();
   const { secrets, fx, carried } = await paneKeys(t, [], { tokenInBox: end.signal });
   const relay = codexRelay(secrets);
@@ -305,7 +305,6 @@ test("a Codex front command cannot expose the token when the front joins stdout 
 
 for (const streams of ["stdout and stderr", "stdout interrupted by stderr"]) {
   test(`Codex relay masks a token split across ${streams} in notifications and readbacks`, async (t) => {
-    const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
     const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
     const relay = codexRelay(secrets);
     await relay.inbound(JSON.stringify(startFrame(1, "job", "true", "/tmp")));
@@ -345,7 +344,6 @@ test("the Codex relay masks encoded tokens and named grants before the CLI keeps
 });
 
 test("a Codex command failure cannot reflect the connection into a view or a refusal's argv", async (t) => {
-  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   const { secrets, fx } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
   await secrets.prime();
   const relay = codexRelay(secrets);
@@ -375,7 +373,6 @@ function expireBeforeDelivery(t, secrets) {
 }
 
 test("the Codex relay refuses a token one millisecond past delivery time before its timer fires", async (t) => {
-  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   const { secrets, fx, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
   expireBeforeDelivery(t, secrets);
   const relay = codexRelay(secrets, 1_000);
@@ -410,7 +407,6 @@ test("the Codex front audits only the dispatched grant when a previous lookup ex
 });
 
 test("a late named grant gets the relay timeout refusal even when the lookup notices expiry first", async (t) => {
-  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   let now = 0;
   t.mock.method(performance, "now", () => now);
   const { secrets, audit } = await paneKeys(t, GRANTS, { readMs: (n) => {
@@ -440,7 +436,7 @@ test("the Codex front records a grant on handoff even if the reply is lost, neve
 });
 
 // Hold the first sandbox write until the next frame has its grant, then inspect what reaches each side.
-async function queuedGrant(t, secrets, beforeWrite, readKey, checkClaim) {
+async function queuedGrant(t, secrets, beforeWrite, readKey, checkClaim, command, settings) {
   const writing = Promise.withResolvers(), release = Promise.withResolvers(), sent = Promise.withResolvers();
   const ready = Promise.withResolvers();
   const grant = secrets.grant;
@@ -477,10 +473,10 @@ async function queuedGrant(t, secrets, beforeWrite, readKey, checkClaim) {
   };
   ws.once("close", () => sent.resolve());
   t.after(() => { ws.close(); release.resolve(); sent.resolve(); });
-  bridgeConnection(ws, { get: async () => ({ client, codex: "/codex" }) }, new Set(), { underClaim: (operation) => operation(readKey, checkClaim), clock: activityClock(), secrets });
+  bridgeConnection(ws, { get: async () => ({ client, codex: "/codex" }) }, new Set(), { underClaim: (operation) => operation(readKey, checkClaim, settings), clock: activityClock(), secrets });
   ws.emit("message", JSON.stringify({ id: 1, method: "initialize" }));
   await writing.promise;
-  ws.emit("message", JSON.stringify(startFrame(2, "p1", "pwd", "/tmp", [])));
+  ws.emit("message", JSON.stringify(startFrame(2, "p1", command ?? "pwd", "/tmp", command ? undefined : [])));
   await ready.promise;
   await new Promise(setImmediate);
   await beforeWrite();
@@ -491,7 +487,6 @@ async function queuedGrant(t, secrets, beforeWrite, readKey, checkClaim) {
 }
 
 test("the Codex relay expires a queued grant behind an earlier sandbox write", { timeout: 10_000 }, async (t) => {
-  const { GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
   const { secrets, fx, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -520,17 +515,21 @@ test("the Codex relay reports a recheck timeout even when the timer fires before
   assert.deepEqual(audit.map((line) => line.reason), [LATE]);
 });
 
+async function savedLease(t) {
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  const fx = onePasswordFixture(scratch(t));
+  const sealKey = randomBytes(32);
+  let row;
+  const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
+  const save = (token) => putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", token);
+  await save(fx.token);
+  const makeLease = () => new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+  return { fx, store, lease: makeLease(), makeLease, save, disconnect() { row = undefined; } };
+}
+
 for (const change of ["disconnect", "rotation", "same token saved again", "lease replacement", "read failure", "claim expiry", "lease drop at handoff", "no change"]) {
   test(`the Codex relay checks the queued connection before the sandbox write on ${change}`, { timeout: 10_000 }, async (t) => {
-    const { putSealedKey } = await import("../dist/server-keys.js");
-    const fx = onePasswordFixture(scratch(t));
-    const sealKey = randomBytes(32);
-    let row;
-    const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
-    const save = (token) => putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", token);
-    await save(fx.token);
-    const makeLease = () => new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
-    let lease = makeLease();
+    let { fx, store, lease, makeLease, save, disconnect } = await savedLease(t);
     const audit = [];
     const secrets = paneSecrets({
       agentId: "triage", tokenInBox: new AbortController().signal, settings: { get: async () => undefined },
@@ -538,7 +537,7 @@ for (const change of ["disconnect", "rotation", "same token saved again", "lease
     });
     let expired = false;
     const { writes, replies, closed } = await queuedGrant(t, secrets, async () => {
-      if (change === "disconnect") row = undefined;
+      if (change === "disconnect") disconnect();
       if (change === "rotation") await save(onePasswordFixture(scratch(t)).token);
       if (change === "same token saved again") await save(fx.token);
       if (change === "lease replacement") {
@@ -586,7 +585,6 @@ for (const change of ["disconnect", "rotation", "same token saved again", "lease
 }
 
 test("a default Codex pane can request a named key that happens to use the connection variable's name", async (t) => {
-  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   const { secrets, fx } = await paneKeys(t, [{ ...GRANTS[0], name: "OP_SERVICE_ACCOUNT_TOKEN" }]);
   const command = "agentrun-secret exec --keys OP_SERVICE_ACCOUNT_TOKEN -- true";
   const sent = JSON.parse(await codexRelay(secrets).inbound(JSON.stringify(startFrame(1, "p1", command, "/tmp"))));
@@ -619,24 +617,68 @@ for (const change of ["disconnect", "rotation", "no change"]) {
   });
 }
 
-test("an older Codex command awaiting names records a withdrawal observed after a newer grant", async (t) => {
-  const grants = GRANTS.slice(0, 1);
-  const { secrets, audit } = await paneKeys(t, grants, { readMs: (n) => n === 1 ? 100 : 0 });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const run = localFront(secrets);
-  const command = "agentrun-secret exec --keys GH_TOKEN -- true";
-  const older = run(command);
-  assert.equal((await run(command)).exitCode, 0);
-  grants.length = 0;
-  t.mock.timers.tick(100);
-  const refused = await older;
-  assert.equal(refused.exitCode, 2);
-  assert.match(refused.stdout, /GH_TOKEN is not granted/);
-  assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [
-    ["GH_TOKEN", "granted", undefined],
-    ["GH_TOKEN", "refused", "its grant was taken back"],
-  ]);
-});
+for (const route of ["front", "relay"]) for (const change of ["withdrawal", "replacement", "withdrawal and disconnect"]) {
+  test(`the Codex ${route} refuses a named grant after ${change} during the final connection check`, { timeout: 10_000 }, async (t) => {
+    const { fx, store, lease } = await savedLease(t);
+    const disconnect = change === "withdrawal and disconnect";
+    const grants = GRANTS.slice(0, 1), audit = [];
+    const settings = { get: async () => ({ grants }) };
+    const secrets = paneSecrets({
+      agentId: "triage", lease: () => lease, settings: { get: async () => ({ grants: GRANTS }) },
+      tokenInBox: disconnect ? new AbortController().signal : undefined,
+      carry() {}, audit: (lines) => audit.push(...lines),
+    });
+    const command = "agentrun-secret exec --keys GH_TOKEN -- true";
+    const readKey = async (name) => {
+      const sealed = await store.sealedKeys.get(name);
+      assert.ok(secrets.shown().includes(fx.values.github));
+      if (change !== "replacement") grants.length = 0;
+      else grants[0] = { ...grants[0], reference: GRANTS[1].reference };
+      return disconnect ? undefined : sealed;
+    };
+    if (route === "front") {
+      const run = secretRun(async (_cmd, _sent, guard) => {
+        (await guard(readKey, undefined, settings))();
+        assert.fail("the command reached the sandbox");
+      }, secrets);
+      const result = await run({ argv: ["bash", "-c", command], timeoutMs: 5_000 });
+      assert.equal(result.exitCode, 2);
+      assert.equal(result.timedOut, false);
+      assert.match(result.stdout, /GH_TOKEN is not granted/);
+    } else {
+      const { writes, replies } = await queuedGrant(t, secrets, () => {}, readKey, undefined, command, settings);
+      assert.equal(writes.length, 0);
+      assert.match(Buffer.from(replies[1].params.chunk, "base64").toString(), /GH_TOKEN is not granted/);
+      assert.equal(replies[2].params.retryable, false);
+      assert.equal(replies[4].result.exitCode, 2);
+    }
+    assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), disconnect
+      ? [["GH_TOKEN", "refused"], ["OP_SERVICE_ACCOUNT_TOKEN", "refused"]] : [["GH_TOKEN", "refused"]]);
+    assert.equal(audit[0].reason, "its grant was taken back");
+    if (disconnect) assert.match(audit[1].reason, /1Password connection/);
+  });
+}
+
+for (const change of ["withdrawal", "disconnect"]) {
+  test(`an older Codex command awaiting names records a ${change} observed after a newer grant`, async (t) => {
+    const grants = GRANTS.slice(0, 1);
+    const { secrets, audit, env } = await paneKeys(t, grants, { readMs: (n) => n === 1 ? 100 : 0 });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const run = localFront(secrets);
+    const command = "agentrun-secret exec --keys GH_TOKEN -- true";
+    const older = run(command);
+    assert.equal((await run(command)).exitCode, 0);
+    if (change === "disconnect") delete env.OP_SERVICE_ACCOUNT_TOKEN;
+    else grants.length = 0;
+    t.mock.timers.tick(100);
+    const refused = await older;
+    assert.equal(refused.exitCode, 2);
+    assert.match(refused.stdout, change === "disconnect" ? /no 1Password connected/ : /GH_TOKEN is not granted/);
+    assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["GH_TOKEN", "granted"], ["GH_TOKEN", "refused"]]);
+    assert.equal(audit[0].reason, undefined);
+    assert.match(audit[1].reason, change === "disconnect" ? /no 1Password connected/ : /^its grant was taken back$/);
+  });
+}
 
 for (const retry of ["rotation", "recheck"]) {
   test(`Codex grant order kept across the ${retry} retry`, async (t) => {
@@ -677,13 +719,7 @@ for (const retry of ["rotation", "recheck"]) {
 
 for (const wait of ["recheck", "name lookup"]) {
   test(`the Codex front keeps a newer grant and records its withdrawal after an interrupted ${wait} finishes`, { timeout: 10_000 }, async (t) => {
-    const { putSealedKey } = await import("../dist/server-keys.js");
-    const fx = onePasswordFixture(scratch(t));
-    const sealKey = randomBytes(32);
-    let row;
-    const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
-    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
-    const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+    const { fx, store, lease } = await savedLease(t);
     const grants = GRANTS.slice(0, 2), audit = [];
     const reading = Promise.withResolvers(), release = Promise.withResolvers(), finished = Promise.withResolvers();
     const block = () => { reading.resolve(); return release.promise; };
@@ -959,7 +995,6 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
 // The run's operator GitHub token (runner/operator-github.ts), as pane-bridge.ts hands it to pi's and Claude Code's
 // commands: here to each command Codex starts through exec-server and each a person runs through the front.
 const { GITHUB_CREDENTIAL_HELPER, operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
-const { codexRelay, GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
 const TOKEN = "not-a-secret-operator-token-0001";
 const MINUTE = 60_000;
 /** A claim's operator tokens over an ask that always gives TOKEN; `revoked` lists each token the release revoked. */

@@ -4120,9 +4120,9 @@ and checking the connection at dispatch. The sandbox gets only the time left. If
 the command never starts and `command/exec` reports exit code 124. The timeline records a prepared grant
 as refused. Interrupting a `!command` during these checks ends the turn even if a lookup answers later.
 For model commands, the Codex relay's 30-second grant deadline includes waiting for an earlier sandbox write.
-An expired grant returns exit code 2. The runner checks the connection again at dispatch, after preparing
-the environment and acquiring the sandbox. A disconnect or rotation during that wait returns exit code 2
-without starting the command. The timeline records a grant when the runner hands the value to the sandbox.
+After preparing the environment and acquiring the sandbox, the runner rechecks the connection and each
+requested name’s reference. An expired grant, withdrawal, changed reference, disconnect or rotation returns
+exit code 2 before the command starts. The timeline records a grant at dispatch.
 
 Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
 Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
