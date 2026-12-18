@@ -34,8 +34,8 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
-import { codexRelay, GRANT_MS, secretRun } from "../onepassword/codex-secrets.js";
-import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import { codexRelay, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
+import type { GrantGuard, PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { BridgeOperation } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
@@ -341,7 +341,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const stopped = new AbortController();
   let started = false;
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
-  const queued: string[] = [];
+  const queued: QueuedFrame[] = [];
   let writing = false;
   // Codex's requests still unanswered, by id.
   const waiting = new Set<string>();
@@ -372,10 +372,14 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const stop = () => end("session stopped");
   live.add(stop);
   // A close or a lost sandbox can arrive while waiting for the row. Never dispatch after it.
-  const guarded = <T>(operation: () => Promise<T>) => opts.underClaim(async () => {
+  const guarded = <T>(operation: BridgeOperation<T>) => opts.underClaim(async (...args) => {
     stopped.signal.throwIfAborted();
-    return operation();
+    return operation(...args);
   });
+  const reply = (frame: string) => {
+    answered(frame);
+    if (ws.readyState === ws.OPEN) ws.send(relay.outbound(frame));
+  };
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
   // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
   // each.
@@ -384,11 +388,23 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     writing = true;
     try {
       while (queued.length && !stopped.signal.aborted) {
-        const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        const batch = queued.splice(0);
         const target = client;
-        const encoded = b64(data);
-        await guarded(async () => {
-          await call(target, "process.write", { id, data: encoded }, { signal: stopped.signal });
+        await guarded(async (readKey, checkClaim) => {
+          // The pane may have ended while this write waited for the claim or an earlier frame.
+          opts.secrets?.tokenInBox?.throwIfAborted();
+          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey)));
+          // A key lock can wait behind an update until the claim expires on the store clock.
+          if (checks.some(Boolean)) await checkClaim?.();
+          stopped.signal.throwIfAborted();
+          opts.secrets?.tokenInBox?.throwIfAborted();
+          const data = batch.map((pending, i) => {
+            const frame = pending.deliver(checks[i]?.() ?? true, reply);
+            if (!frame) return "";
+            return frame.endsWith("\n") ? frame : `${frame}\n`;
+          }).join("");
+          if (!data) return;
+          await call(target, "process.write", { id, data: b64(data) }, { signal: stopped.signal });
         });
       }
     } catch (e) {
@@ -436,8 +452,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
             const line = pending.slice(0, at).replace(/\r$/, "");
             pending = pending.slice(at + 1);
             if (!line.trim()) continue;
-            answered(line);
-            if (ws.readyState === ws.OPEN) ws.send(relay.outbound(line));
+            reply(line);
           }
         });
         if (r.exited) return void (await end("exec-server exited"));
@@ -460,7 +475,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     asked(frame);
     inbound = inbound.then(async () => {
       if (stopped.signal.aborted) return;
-      queued.push(await relay.inbound(frame));
+      queued.push(await relay.prepare(frame));
       void flush();
     });
   });
@@ -613,11 +628,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     });
     // A computer may take minutes to arrive or finish a command. Serialize dispatch and
     // acceptance of the answer with ownership changes, leaving the database free in between.
-    const longCall = async <T>(send: (signal: AbortSignal) => Promise<T>, discard?: (value: T) => Promise<void>): Promise<T> => {
+    const longCall = async <T>(send: (signal: AbortSignal) => Promise<T>, discard?: (value: T) => Promise<void>, guard?: GrantGuard): Promise<T> => {
       const cancel = new AbortController();
       let pending: Promise<T> | undefined;
       try {
-        const { answer } = await underClaim(async () => {
+        const { answer } = await underClaim(async (readKey, checkClaim) => {
+          if (guard) (await guard(readKey, checkClaim))();
           const answer = send(AbortSignal.any([endingBridge, cancel.signal]));
           pending = answer;
           answer.catch(() => undefined);
@@ -840,17 +856,22 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
       // A command that uses `agentrun-secret` is granted or refused, a command not refused gets the run's operator GitHub
       // token in its environment, and both streams are cut of the pane's keys and every token handed.
-      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
+      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }, onDispatch, guard) => {
         const { client } = await box.get(() => undefined);
         let dispatched = false;
         try {
           const r = await longCall((held) => {
+            opts.secrets?.tokenInBox?.throwIfAborted();
+            const active = signal ? AbortSignal.any([held, signal]) : held;
+            active.throwIfAborted();
             dispatched = true;
-            return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
+            const answer = call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
               client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
-              { signal: signal ? AbortSignal.any([held, signal]) : held },
+              { signal: active },
             );
-          });
+            onDispatch();
+            return answer;
+          }, undefined, guard);
           return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
         } catch (error) {
           // Losing the claim after dispatch withholds the result, but cannot undo the command.

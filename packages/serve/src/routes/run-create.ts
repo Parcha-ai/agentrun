@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
-import { CODEX_CLI } from "../attach-clis.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
@@ -131,9 +130,6 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set AgentRun-OnePassword.");
       if (mode !== "token_in_box" || agent !== "saved" || !isObject(body) || body.pane === undefined) {
         throw invalid([{ field: "AgentRun-OnePassword", reason: "not_allowed", message: "Send AgentRun-OnePassword once with value token_in_box when starting a saved agent's pane." }]);
-      }
-      if (body.pane === CODEX_CLI) {
-        throw invalid([{ field: "AgentRun-OnePassword", reason: "not_allowed", message: "Codex panes do not support 1Password service account access." }]);
       }
     }
     // Reserve this name before looking up a replay. A body must never impersonate the host's fingerprint below.
