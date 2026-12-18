@@ -4,7 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as post } from "undici";
-import { imageBytesWithheld, unattachable } from "./attach-images.js";
+import { unattachable } from "./attach-images.js";
+import { bytesHold, type Redact } from "./runner/redact.js";
 import { signatureOf } from "./standard-webhooks.js";
 import type { LaunchHook } from "./trigger-launch-hook.js";
 
@@ -96,11 +97,13 @@ interface Deps {
   readonly env: NodeJS.ProcessEnv;
   readonly log?: (line: string) => void;
   readonly imageChannel?: ImageChannel;
-  readonly redact: (text: string) => string;
+  readonly redact: Redact;
 }
 
 export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, child = false): RunImages | undefined {
   if (deps.env.AGENTRUN_RUN_IMAGE_GUARD?.trim() !== "shadow") return;
+  // A text-only redactor cannot distinguish held values from long runs of binary padding.
+  const holds = deps.redact.heldValues ? bytesHold(deps.redact) : undefined;
   const relay = deps.imageChannel;
   const server = relay ? undefined : servers.get(key(deps.data));
   const channel = typeof relay === "function" ? "available" : relay ?? (!server ? "standalone" : server.hook ? "available" : "unsupported");
@@ -115,7 +118,7 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     }
   };
   const enqueue = (tool: Tool, image: Image) => {
-    if (channel !== "available") return record(tool, "unsupported");
+    if (channel !== "available" || !holds) return record(tool, "unsupported");
     if (stop.aborted) return record(tool, "cancelled");
     // Keep only the two immutable strings, even when a tool reuses its image object after returning.
     const { data, mimeType } = image;
@@ -124,8 +127,8 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     if (data.length > 4 * Math.ceil(MAX_IMAGE / 3)) return record(tool, "oversize");
     const size = Buffer.byteLength(data, "base64");
     if (size > MAX_IMAGE) return record(tool, "oversize");
-    // Check before either a child relay or a signed POST. The signing host applies its own cut too.
-    if (imageBytesWithheld(data, deps.redact)) return record(tool, "withheld");
+    // Check before either a child relay or a signed POST. The signing host checks its own held values too.
+    if (holds(Buffer.from(data, "base64").toString("latin1"))) return record(tool, "withheld");
     const release = reserve(runId, size);
     if (!release) return record(tool, "busy");
     setImmediate(async () => {

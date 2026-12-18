@@ -148,6 +148,17 @@ test("a held value after a valid PNG stays out of the image hook without changin
   }
 });
 
+test("a text-only redactor cannot authorize an image POST", async t => {
+  const { deps, observer, got, logs } = await beside(t);
+  let cuts = 0;
+  deps.redact = text => { cuts++; return text; };
+  await call(observer(), "read", [image()]);
+  await t.waitFor(() => assert.ok(logs.length));
+  assert.equal(cuts, 0);
+  assert.equal(got.length, 0);
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=unsupported count=1"]);
+});
+
 test("a standalone runner on the closed server's data finds no image hook", async t => {
   const { got, launchHook } = await receiver(t);
   const { runImagesFor } = await import("../dist/run-images.js");

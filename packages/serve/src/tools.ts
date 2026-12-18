@@ -49,7 +49,7 @@ import { browserNeeds, DEFAULT_BROWSER_VENDOR, explainsView, isUnavailable, NO_F
 import type { DenyFrom, SettingFrom } from "./tool-gate.js";
 import { fauxFetch, PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
-import { imageBytesWithheld, unattachable } from "./attach-images.js";
+import { unattachable } from "./attach-images.js";
 import { handedSignIn } from "./secrets.js";
 import { redactedAnswer, withheldWhole } from "./key-refusal.js";
 import { SIGN_IN_KEY, vendorsOver } from "./sign-ins.js";
@@ -466,7 +466,8 @@ export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: stri
  *  decoded bytes, read as text, hold nothing the cut takes out (a held value written after a valid header). */
 const wholeImage = (block: { readonly data?: unknown; readonly mimeType?: unknown }, cut: (text: string) => string): boolean => {
   if (unattachable(block) !== undefined) return false;
-  return !imageBytesWithheld(block.data as string, cut);
+  const bytes = Buffer.from(block.data as string, "base64").toString("latin1");
+  return cut(bytes) === bytes;
 };
 
 /** Every string in `value` (a tool's answer: its content, its details) passed through `cut`; anything else as it is. An
