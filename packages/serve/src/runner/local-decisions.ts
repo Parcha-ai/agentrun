@@ -45,7 +45,7 @@ export async function recoverLocalDecisions(store: Store, claim: Claim, launch: 
     const answer = answers.get(turn);
     if (answer) {
       // A crash after the journal sync can leave only the reservation correction outstanding.
-      if (answer.recoveredEntry !== entry || answer.usd !== usd) continue;
+      if (answer.usd !== usd || (answer.recoveredEntry !== undefined && answer.recoveredEntry !== entry)) continue;
     } else {
       missing.push({ kind: "runner.turn", data: { turn, usd, recoveredEntry: entry } });
       answers.set(turn, { usd });
