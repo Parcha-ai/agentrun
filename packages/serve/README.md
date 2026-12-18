@@ -4081,7 +4081,8 @@ Every command and its children can use **all** the service account's permissions
 grants above. Use a dedicated service account with only the vault access that these commands need.
 
 On a server and runner that support this option, start a saved agent's pane with a server token from
-`AGENTRUN_TOKENS`, without `AgentRun-Caller`. The request carries the opt-in and never the 1Password token.
+`AGENTRUN_TOKENS`. A backend can also send `AgentRun-Caller` to name the person it acts for.
+The request carries the opt-in and never the 1Password token.
 
 ```http
 POST /v2/agents/coder/runs
@@ -4096,7 +4097,8 @@ In TypeScript, set `params["AgentRun-OnePassword"]` to `token_in_box` in the thi
 `client.runs.start(agentId, body, params)`. In Python, set the `agent_run_one_password` keyword to `token_in_box` in
 `client.runs.start`. The CLI accepts `agentrun runs start` with `--agentrun-onepassword token_in_box`.
 
-Codex panes reject this option with HTTP 422. Console keys, browser sessions and delegated requests receive 403.
+Codex panes reject this option with HTTP 422. Console keys and browser sessions receive 403.
+Sending `AgentRun-Caller` with a console key fails earlier with 400.
 A non-pane start, an inline agent or a shell policy is incompatible with this option. A retry must request
 the same access. To change access, stop the live pane and start a new one. An attach or a wake continues
 the existing pane with its original setting.

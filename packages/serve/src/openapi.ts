@@ -200,7 +200,7 @@ const BROWSER_SENDS_NOTE_PARAMETER: Json = {
 /** Only a saved agent's pane can opt into this server's 1Password connection. */
 const PANE_ONEPASSWORD_PARAMETER: Json = {
   name: "AgentRun-OnePassword", in: "header", required: false,
-  description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.",
+  description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token and a saved agent's pane without a shell policy. The server token may name a person with AgentRun-Caller. Send only the mode here. Changing the mode requires a new pane.",
   schema: { type: "string", enum: ["token_in_box"] },
   "x-agentrun-serve": "op/1",
 };

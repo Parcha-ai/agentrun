@@ -1,4 +1,4 @@
-// Only a host starting a saved agent's pane may give that run's commands its 1Password connection.
+// A server token can opt a saved agent's pane into 1Password, including when it names the person it acts for.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
@@ -36,14 +36,24 @@ test("a Codex pane refuses the 1Password opt-in before creating a run and still 
   assert.equal((await api("POST", path, codex)).status, 202);
 });
 
-test("an operator opts one pane into 1Password, keeps only the flag on re-claim and cannot change a live pane by joining it", async (t) => {
-  const { api, store } = await panes(t);
+test("a server token with a caller opts a pane into 1Password and keeps the caller on the launch", async (t) => {
+  const { api, store, tokenIds } = await panes(t);
+  const started = await api("POST", path, pane, { ...optIn, "AgentRun-Caller": "user:writer" });
+  assert.equal(started.status, 202, JSON.stringify(started.body.error));
+  const launch = readLaunchBody((await store.runs.launch(started.body.run_id)).body);
+  assert.equal(launch.tokenInBox, true);
+  assert.equal(launch.caller, `token:${tokenIds[0]}/user:writer`);
+});
+
+test("a server token without a caller opts one pane into 1Password, keeps the flag on re-claim and cannot change a live pane by joining it", async (t) => {
+  const { api, store, tokenIds } = await panes(t);
   const replay = { "Idempotency-Key": "pane-onepassword" };
   const start = (headers, body = pane) => api("POST", path, body, headers);
   const first = await start({ ...optIn, ...replay });
   assert.equal(first.status, 202, JSON.stringify(first.body.error));
   const stored = (await store.runs.launch(first.body.run_id)).body;
   assert.deepEqual(stored.onepassword, { token_in_box: true });
+  assert.equal(readLaunchBody(stored).caller, `token:${tokenIds[0]}`);
   assert.deepEqual(launchBody(readLaunchBody(stored)).onepassword, stored.onepassword);
   for (const onepassword of [null, true, { token_in_box: "true" }, { token_in_box: true, other: true }]) {
     assert.equal(readLaunchBody({ ...stored, onepassword }), undefined);
@@ -79,7 +89,9 @@ test("a pane with both 1Password and MCP grants keeps both on replay and refuses
   assert.equal(launch.tokenInBox, true);
   assert.ok(launch.paneMcpPin);
   assert.equal((await api("POST", path, both, headers)).body.run_id, first.body.run_id);
-  assert.equal((await api("POST", path, both, { ...headers, "AgentRun-Caller": "writer" })).status, 403);
+  const replay = await api("POST", path, both, { ...headers, "AgentRun-Caller": "writer" });
+  assert.equal(replay.body.run_id, first.body.run_id);
+  assert.equal(replay.headers.get("idempotent-replayed"), "true");
   assert.equal((await api("POST", path, pane, optIn)).status, 409);
   assert.equal((await api("POST", path, both, optIn)).status, 409);
 });
@@ -119,7 +131,7 @@ test("a start that loses the pane race with the same 1Password opt-in joins the 
   assert.equal(reply.body.run_id, runId);
 });
 
-test("a console key, page session or delegated request cannot enable the pane token, even on a replay", async (t) => {
+test("a console key or owner session cannot enable the pane token, even on a replay", async (t) => {
   const server = await panes(t, { accounts: true, openSetup: true });
   const origin = `http://127.0.0.1:${server.port}`;
   const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
@@ -129,10 +141,27 @@ test("a console key, page session or delegated request cannot enable the pane to
   assert.equal(key.status, 201);
   const headers = { ...optIn, "Idempotency-Key": "authorized" };
   assert.equal((await server.api("POST", path, pane, headers)).status, 202);
-  for (const auth of [page, { authorization: `Bearer ${key.body.api_key}` }]) {
-    assert.equal((await session("POST", path, pane, { ...auth, ...headers })).status, 403);
+  const auth = { authorization: `Bearer ${key.body.api_key}` };
+  for (const credential of [auth, page]) {
+    const refused = await session("POST", path, pane, { ...credential, ...headers });
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.error.message, "Only a server token can set AgentRun-OnePassword.");
   }
-  assert.equal((await server.api("POST", path, pane, { ...headers, "AgentRun-Caller": "writer" })).status, 403);
+  const named = await session("POST", path, pane, { ...auth, ...headers, "AgentRun-Caller": "user:writer" });
+  assert.equal(named.status, 400);
+  assert.match(named.body.error.message, /AgentRun-Caller/);
+  assert.equal((await server.api("POST", path, pane, { ...headers, "AgentRun-Caller": "writer" })).status, 202);
+});
+
+test("a console launch session cannot enable the pane token", async (t) => {
+  const server = await panes(t);
+  const origin = `http://127.0.0.1:${server.port}`;
+  const opened = await call(server.port, { method: "GET", path: `/?launch=${server.launchCode}` });
+  const session = client(server.baseUrl, null);
+  const refused = await session("POST", path, pane, { ...optIn, origin, cookie: cookieOf(opened) });
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body.error.message, "Only a server token can set AgentRun-OnePassword.");
+  assert.equal((await server.store.runs.list({ agentId: "coder" })).length, 0);
 });
 
 test("1Password opt-in rejects non-panes, unknown header values and a flag smuggled into the body or definition", async (t) => {
