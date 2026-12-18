@@ -2208,6 +2208,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           note: takeNote,
           // On a run with rates, the booking keeps the cap's reading of its spend and holds beside its own (capSpentUsd):
           // the wrap-up's note counts it, as the cap does.
+          ...(spec.runCap?.recoverReservation && { recoverReservation: spec.runCap.recoverReservation }),
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),

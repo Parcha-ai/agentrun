@@ -17,13 +17,16 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   if (held()) throw new Error("An isolated runner cannot enforce a protected turn budget.");
   // An in-process claim owns just one ledger across all its sessions.
   let local: Promise<TurnReservations> | undefined;
-  return { rateOf, turnBudget: async () => {
+  const owner = () => local ??= import("./runner-ledger.js").then(({ protectedLedger }) => {
+    if (!("until" in claim)) throw new Error("Missing turn claim.");
+    return protectedLedger(store, claim, launch);
+  });
+  const recoverReservation = async (id: string, usd: number | null, servedBy?: string) =>
+    (await owner()).settleTurn(id, usd, servedBy, true);
+  return { rateOf, recoverReservation, turnBudget: async () => {
     const budget = await read();
     const reserve = async (ask: TurnAsk) => {
-      const ledger = await (local ??= import("./runner-ledger.js").then(({ protectedLedger }) => {
-        if (!("until" in claim)) throw new Error("Missing turn claim.");
-        return protectedLedger(store, claim, launch);
-      }));
+      const ledger = await owner();
       const answer = await ledger.reserveTurn(ask);
       if ("shared" in answer) return;
       if ("refuse" in answer) return answer;

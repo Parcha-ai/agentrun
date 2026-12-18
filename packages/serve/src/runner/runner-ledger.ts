@@ -51,11 +51,11 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
 type Pending = { ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
-type Open = { readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+type Open = { readonly meter?: Meter; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { turnId: string; micros: number }>;
+type Charges = Record<string, { turnId: string; micros: number; inherited?: { meter: Meter; rate?: number } }>;
 type Folded = { count: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
@@ -154,7 +154,7 @@ export interface TurnAsk {
 
 export interface TurnReservations {
   reserveTurn(ask: TurnAsk): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
-  settleTurn(id: string, usd: number | null, servedBy?: string): Promise<void>;
+  settleTurn(id: string, usd: number | null, servedBy?: string, recovered?: boolean): Promise<void>;
 }
 
 /** A claim's ledger of the runner's paid steps for its run. */
@@ -356,7 +356,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         if (turn) turn.compute = metered(turn.compute, step.computeEnd, step.usd);
       }
       if (turn) turn.settled += step.usd;
-      if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd };
+      if (step.ledgerId && turn) charges[step.ledgerId] = { turnId: turn.id, micros: step.usd,
+        ...(step.meter && { inherited: { meter: step.meter, ...(step.rate !== undefined && { rate: step.rate }) } }) };
       const { receipt, ...amount } = step;
       // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
       const kept = receipt?.ceilingUsd;
@@ -468,7 +469,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
     }
     const usd = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(meter && { meter }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -558,9 +559,27 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       kernel.set(id, ask.meter);
       return { id };
     },
-    async settleTurn(id, usd, servedBy) {
+    async settleTurn(id, usd, servedBy, recovered) {
       const meter = kernel.get(id);
-      if (!meter || !rateOf) return;
+      if (!rateOf) return;
+      if (!meter) {
+        // A replacement writer recorded the answer. Replace just the hold
+        // that load counted for this kernel reservation, once, under this claim.
+        if (!recovered || usd === null || !Number.isFinite(usd) || usd < 0) return;
+        return inTurn(async () => {
+          const at = row ?? await load();
+          const was = at.charges?.[id];
+          if (!was?.inherited) return;
+          const rate = servedBy ? rateOf(servedBy, was.inherited.meter) : was.inherited.rate;
+          const micros = reservationMicros(usd, rate);
+          const delta = micros - was.micros;
+          const charges = { ...at.charges, [id]: { turnId: was.turnId, micros } };
+          const next = { ...at, charges, settled: at.settled + delta,
+            ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
+          await persist(next);
+          row = next;
+        });
+      }
       const charge = usd !== null && Number.isFinite(usd) && usd >= 0 && servedBy
         ? reservationMicros(usd, rateOf(servedBy, meter)) : undefined;
       await close(id, usd, undefined, charge);

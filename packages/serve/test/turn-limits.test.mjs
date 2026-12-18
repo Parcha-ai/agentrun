@@ -829,6 +829,8 @@ for (const retry of [false, true]) test("the replacement claim prices a handed-o
   await next.bookCut();
   await next.bookCut();
   assert.equal((await sessions.read("root")).filter(r => r.kind === "runner.turn").length, 1);
+  assert.equal(next.spentUsd(), 0.04);
+  assert.equal(next.capSpentUsd(), 0.04);
   assert.equal(read().epoch, epoch);
   assert.equal(read().settled, 40_000);
   assert.equal(read().turn.settled, 40_000);
