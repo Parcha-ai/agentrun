@@ -20,6 +20,8 @@ import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const host = await import("../dist/runner/run-child-host.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { launchBody } = await import("../dist/run-launch.js");
 
 const RUN = "run-1";
@@ -373,20 +375,25 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
     assert.equal((await store.runs.get(RUN)).state, "ended");
     assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], "no commit waited out the flush's bound");
     const usage = await runUsageOverStore(store, RUN);
+    /** The kinds of the run's entries as its store keeps them, not the cap's copy. */
+    const durable = async () => (await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT)).map((entry) => entry.kind);
     if (order === "charge first") {
       assert.equal(amended, 1.5, "the report's charge is delivered");
       assert.deepEqual((await cap.records()).map((record) => record.kind), ["runner.request", "runner.turn", "runner.charge"]);
+      assert.ok((await durable()).includes("runner.charge"), "and in the store's journal");
       assert.deepEqual({ usd: usage.total.usd, billable: usage.lines[0].billable }, { usd: 1.5, billable: true }, "and billed");
     } else {
       // The end left the process before the charge could: the charge's commit is refused under the run's end, as it is
       // where the end's commit waits for nothing. What the process does about a charge still to come is its own.
       assert.match(amended.error, /no longer the run's/);
       assert.ok(!(await cap.records()).some((record) => record.kind === "runner.charge"));
+      assert.ok(!(await durable()).includes("runner.charge"), "nor in the store's journal");
       assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
     }
     if (queuedAmend) {
       if (remembered !== "written") assert.match(remembered, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
       assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered === "written", "and nothing of it is written when refused");
+      assert.equal((await durable()).includes("runner.pending"), remembered === "written", "nor in the store's journal");
       assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "the runner keeps B's receipt either way");
     }
   });
