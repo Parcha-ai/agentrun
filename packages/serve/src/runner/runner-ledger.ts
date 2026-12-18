@@ -204,11 +204,12 @@ export interface RunnerLedger {
   /** What of that its open steps still hold, in USD as spentUsd says it: each paid step and computer stretch admitted and
    *  not settled yet, at what it was admitted at. */
   heldUsd(): Promise<number>;
-  /** What of that it settled in its turn that the turn's cut doesn't count yet, in USD as admission reads it under the
-   *  turn's guard (turnSpendOf: its settled less what the cut proves of it by booking identity and a computer's sampled
+  /** What of that it settled that the turn's cut `turn` doesn't count yet, in USD as admission reads it (turnSpendOf, at
+   *  admission's own cap read: its settled less what the cut proves of it by booking identity and a computer's sampled
    *  time): a runner-only step (an operator decision, which books nothing in the run's journal) the cut hasn't caught up
-   *  with. Null on a ledger with no turn's read, or where it can't be read. */
-  settledSinceCutUsd?(): Promise<number | null>;
+   *  with. Read against the caller's cut, never one of its own, so what the cut counts and what this counts are one
+   *  read's two halves. Null with no cut given. */
+  settledSinceCutUsd?(turn: Budget | undefined): Promise<number | null>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -747,13 +748,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const at = row ?? (await load());
       return (spentOf(at) - at.settled) / 1e6;
     },
-    async settledSinceCutUsd() {
+    async settledSinceCutUsd(turn) {
+      if (!turn) return null;
       await queue;
       await writes;
       const at = row ?? (await load());
-      const turn = turnBudget ? await turnBudget().catch(() => undefined) : undefined;
-      if (!turn) return null;
-      const { own, credit } = turnSpendOf(at, turn, launchCapUsd);
+      // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
+      // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
+      // never changes which of the run's or the turn's spend this reads.
+      const { own, credit } = turnSpendOf(at, turn, await capNow(at));
       return Math.max(0, own - credit) / 1e6;
     },
     async flush(boundMs) {

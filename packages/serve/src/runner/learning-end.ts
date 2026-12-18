@@ -307,8 +307,10 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
  *  `openHoldsUsd`, what its paid steps and computers hold open now, in the host's USD. */
 export type RoomReads = {
   readonly turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>;
-  readonly openHoldsUsd?: () => Promise<number | null>;
+  /** Given the cut `turn` the room read, so what it reads beside the cut is read against that same cut. */
+  readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | null>;
 };
+type TurnCut = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
 
 /** The room reads of an in-process claim: its turn's counter as its admissions read it (turn-limits.ts turnAdmission),
  *  and the paid steps and computers its own ledger `ledger` (adapter-loop.ts RunLedger) holds open, as its cap reads
@@ -390,18 +392,18 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
  *  open, unchanged, from before that read to after it (`runnerStretches`, stretchHolds snapshot; heldThroughout). One
  *  admitted, held again or let go meanwhile is counted in full on the process's side, and never more is taken off than
  *  the runner's figure itself holds. Beside them, what the runner's ledger settled that the turn's cut doesn't count yet
- *  (`runnerSettled`, runner-ledger.ts settledSinceCutUsd): a runner-only step, an operator decision, books nothing in
- *  the run's journal, so until the cut catches up nothing else counts it. Unread: no room. Before it is handed, or where it
+ *  (`runnerSettled`, runner-ledger.ts settledSinceCutUsd, read against the room's own cut): a runner-only step, an
+ *  operator decision, books nothing in the run's journal, so until the cut catches up nothing else counts it. Unread: no room. Before it is handed, or where it
  *  can't be read: no room. */
-export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch>, runnerSettled: () => Promise<number | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch>, runnerSettled: (turn: TurnCut | undefined) => Promise<number | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
   let processHeld: (() => Promise<unknown>) | undefined;
   return {
     roomReads: {
       turnBudget,
-      openHoldsUsd: async () => {
+      openHoldsUsd: async (turn) => {
         if (!processHeld) return null;
         const before = runnerStretches();
-        const [own, handed, settled] = await Promise.all([runnerHeld(), processHeld(), runnerSettled()]);
+        const [own, handed, settled] = await Promise.all([runnerHeld(), processHeld(), runnerSettled(turn)]);
         const theirs = processHoldsOf(handed);
         if (theirs === null || settled === null) return null;
         const mine = heldThroughout(before, runnerStretches());
@@ -459,7 +461,8 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     if (beside === null) return 0;
     // What it holds open, read: with no reader of it, no room (never counted as nothing held).
     if (!reads?.openHoldsUsd) return 0;
-    const open = await reads.openHoldsUsd();
+    // Against the same cut as `turn.spentUsd`: a second read could count something the first didn't, and drop it from both.
+    const open = await reads.openHoldsUsd(turn);
     if (open === null || !Number.isFinite(open) || open < 0) return 0;
     // A computer's time the cut sampled (its `compute`, through its newest open computer's `through`) is in the turn's
     // spend, and the stretches it ran in are in `booked`, which no prefix proves: what both hold is taken off once, never

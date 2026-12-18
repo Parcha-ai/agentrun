@@ -587,7 +587,7 @@ test("an operator decision the runner settled alone, which books nothing in the 
   const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
   const { store } = storeOf();
   const room = () => {
-    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), () => ledger.settledSinceCutUsd());
+    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
     reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
     return guardRoomOf(store, "run-1", undefined, [], reads.roomReads);
   };
@@ -603,9 +603,74 @@ test("an operator decision the runner settled alone, which books nothing in the 
   // The cut counts it now (its spend, and the charge by the same booking): counted once, never twice.
   budget = { ...budget, spentUsd: 250, ledgerCharges: { [ledgerId]: { turnId: "turn-1", micros: 50_000_000 } } };
   assert.equal(await room(), 750);
-  // A turn that can't be read: no room.
-  budget = undefined;
-  assert.equal(await processRoomReads(async () => ({ ...BUDGET }), () => ledger.heldUsd(), () => new Map(), () => ledger.settledSinceCutUsd()).roomReads.openHoldsUsd(), null);
+  // No cut given: nothing read, no room.
+  const unread = processRoomReads(async () => ({ ...BUDGET }), () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+  unread.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  assert.equal(await unread.roomReads.openHoldsUsd(undefined), null);
+});
+
+test("the settled read is the room's own cut's: a cut that catches up on an operator decision between the room's read and it never drops the decision from both", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const before = { ...BUDGET, spentUsd: 200, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  let budget = before;
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  const paid = ledger.over(undefined);
+  const { ledgerId } = await paid.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 550, basis: "Jev input" });
+  await paid.settle("decision-1", 550);
+  // The cut counts it from just after the room's read: its spend, and the charge by the same booking.
+  const after = { ...before, spentUsd: 750, ledgerCharges: { [ledgerId]: { turnId: "turn-1", micros: 550_000_000 } } };
+  const reads = processRoomReads(async () => {
+    const read = budget;
+    budget = after;
+    return read;
+  }, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+  reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  const { store } = storeOf();
+  // Its cut spent $200 and doesn't count the decision; the settled read against that same cut does: $750, once.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, [], reads.roomReads), 1000 - 750);
+  // Read against the newer cut, it is counted once there too.
+  assert.equal(await ledger.settledSinceCutUsd(after), 0);
+  assert.equal(await ledger.settledSinceCutUsd(before), 550);
+});
+
+test("on a run with a cap, the settled read counts what admission counts: the run's spend, under the same cap read", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  let budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), 100, () => {}, undefined, async () => budget);
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 30, basis: "Jev input" });
+  await paid.settle("decision-1", 30);
+  // A later turn whose cut counts none of it: under the cap it is the run's spend still, $30; the turn's alone has none.
+  budget = { ...budget, turnId: "turn-2", baselineSequence: 2 };
+  assert.equal(await ledger.settledSinceCutUsd(budget), 30);
+  // Admission subtracts the same $30 from the $100 cap: $70 fits, and past it is refused.
+  await assert.rejects(paid.admit({ id: "step-2", name: "next step", chargedBy: "typesafe", holdUsd: 70.01, basis: "input" }), /spend_cap_reached|cap/);
+  await paid.admit({ id: "step-3", name: "next step", chargedBy: "typesafe", holdUsd: 70, basis: "input" });
+});
+
+test("an admission with no turn read leaves the ledger's computer stretches as stored: nothing compacted, nothing written but its hold", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const claim = await rows.claim("run-1", "runner-1", { leaseMs: 60_000 });
+  const stored = { epoch: claim.epoch, settled: 300_000_000, open: {}, compute: { 1000: 100_000_000, 2000: 200_000_000, 9000: 50_000_000 } };
+  await rows.settings.put(runnerLedgerKey("run-1"), stored);
+  const ledger = runnerLedger(rows, claim, undefined);
+  await ledger.over(undefined).admit({ id: "step-1", name: "a step", chargedBy: "parallel", holdUsd: 5, basis: "input" });
+  await ledger.flush(5000);
+  const row = await rows.settings.get(runnerLedgerKey("run-1"));
+  assert.deepEqual(row.compute, stored.compute);
+  assert.equal(row.turn, undefined);
+  assert.equal(row.settled, stored.settled);
+  assert.deepEqual(Object.keys(row.open), ["step-1"]);
 });
 
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
