@@ -290,6 +290,23 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
 });
 
+test("a file read whose content holds a value only in its JSON-escaped form (a quote and a newline escaped) is refused; a read of other content passes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = 'ghp_quote"and\nnewline0123456789';
+  const relay = codexRelay({ shown: () => [value] });
+  const file = JSON.stringify({ token: value });
+  assert.equal(file.includes(value), false, "the file holds only the escaped form");
+  const answer = async (id, content) => {
+    await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/settings.json" } }));
+    return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(content).toString("base64") } })));
+  };
+  const held = await answer(1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = await answer(2, JSON.stringify({ token: "other" }));
+  assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
+});
+
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
   const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
   let granting = 0;
