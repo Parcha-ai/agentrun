@@ -930,7 +930,7 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
   });
 }
 
-for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy"]) {
+for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settled copy", "pending first"]) {
   test(`a priced host ranking reconciles only its pending booking (${match})`, async t => {
     const { judgeRequest } = await import("@parcha/agentrun-web/server");
     const cost = match === "zero" ? 0 : 0.000005;
@@ -948,7 +948,10 @@ for (const match of ["same", "other tag", "other epoch", "zero", "copy", "settle
     assert.equal(f.gw.requests.length, 1);
     // A copied tag cannot use the same host settlement twice.
     if (match === "settled copy") await paid.settle("rank", cost);
-    if (match === "copy" || match === "settled copy") await paid.admit({ ...toolStep("copy", cost), chargedBy: "typesafe", tag });
+    if (match === "copy" || match === "settled copy" || match === "pending first") {
+      await paid.admit({ ...toolStep("copy", cost), chargedBy: "typesafe", tag });
+      if (match === "pending first") await paid.settle("copy", cost);
+    }
     let end = claim;
     if (match === "other epoch") {
       await f.store.release(claim);
