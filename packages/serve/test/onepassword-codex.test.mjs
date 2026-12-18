@@ -926,6 +926,33 @@ for (const path of ["relay", "front"]) {
   }
 }
 
+test("the Codex front records a withdrawn merged Git count alongside its withdrawn key and value", async (t) => {
+  const config = { GIT_CONFIG_COUNT: "00000001", GIT_CONFIG_KEY_0: "example.entry", GIT_CONFIG_VALUE_0: "fixture-value" };
+  const names = Object.keys(config);
+  const grants = names.map((name) => ({ agent: "triage", name, reference: `op-env://envpanes01/${name}` }));
+  const { fx, secrets, audit } = await paneKeys(t, grants);
+  fx.edit(({ environments }) => {
+    environments[0].variables = names.map((name) => ({ name, value: config[name] }));
+  });
+  let starts = 0;
+  const run = secretRun(async (ready, dispatched) => {
+    starts++;
+    assert.equal(ready.env.GIT_CONFIG_COUNT, "3");
+    dispatched();
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  }, secrets, operatorTokens().github);
+  const command = { argv: ["bash", "-lc", `agentrun-secret exec --keys ${names.join(",")} -- true`], cwd: "/tmp", timeoutMs: 10_000 };
+  assert.equal((await run(command)).exitCode, 0);
+  assert.deepEqual(audit.splice(0).map(({ name, outcome }) => [name, outcome]).sort(), [
+    ["GIT_CONFIG_COUNT", "merged"], ["GIT_CONFIG_KEY_0", "granted"], ["GIT_CONFIG_VALUE_0", "granted"],
+  ]);
+  grants.length = 0;
+  assert.equal((await run(command)).exitCode, 2);
+  assert.equal(starts, 1);
+  assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]).sort(),
+    names.map((name) => [name, "refused", "its grant was taken back"]).sort());
+});
+
 test("the Codex relay keeps a counted Git value and refuses the adjacent one only when the helper is present", async (t) => {
   const names = ["GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1"];
   const { fx, secrets, audit } = await paneKeys(t, names.map((name) => ({ agent: "triage", name, reference: `op-env://envpanes01/${name}` })));

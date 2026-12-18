@@ -118,6 +118,26 @@ test("completed streams mask every three-part split and leave a missing middle a
   assert.deepEqual(completedMask([value], other.stdout, other.stderr), other);
 });
 
+test("completed streams withhold both outputs when repeated prefixes exhaust the search budget", () => {
+  const prefix = "abcdefghijklmnopqrstuvwxyz012345";
+  const first = prefix + "!", middle = "M".repeat(15), last = "L".repeat(15) + "?";
+  const value = first + middle + last;
+  // Each 32-byte near miss costs 32 checks of this 64-byte value and adds 32 units per byte to the budget.
+  const limit = Math.floor(8_000_000 / (prefix.length * (value.length - 32)));
+  for (const count of [limit - 1, limit, limit + 1, limit + 2]) {
+    const filler = prefix.repeat(count);
+    const stdout = `${filler}[${first}${last}]`, stderr = `<${middle}>`;
+    const shown = completedMask([value], stdout, stderr);
+    if (count <= limit) {
+      assert.ok(shown.stdout === `${filler}[${stars(first + last)}]`, `only the edges are hidden at ${count}`);
+      assert.equal(shown.stderr, `<${stars(middle)}>`);
+    } else {
+      assert.ok(shown.stdout === stars(stdout), `all of stdout is hidden at ${count}`);
+      assert.equal(shown.stderr, stars(stderr));
+    }
+  }
+});
+
 test("completed streams keep repeated benign lines that lack the middle of a value", () => {
   const stdout = "error\n".repeat(1_000), stderr = "3456\n" + "warning\n".repeat(2_000);
   const shown = completedMask(["o0123456789r"], stdout, stderr);
