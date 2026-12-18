@@ -124,6 +124,9 @@ export type CodexAttachOptions = {
    *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
    *  how work leaves it. */
   readonly instructions?: string;
+  /** The run's computer has open egress (its launch's `egress`, or one this server does not read): the session reads no
+   *  instructions or settings from the box's folder (sessionConfig `openEgress`). */
+  readonly openEgress?: boolean;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
   readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
@@ -480,8 +483,12 @@ const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
 
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
- *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+ *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
+ *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
+ *  as instructions or settings: no project doc (AGENTS.md, AGENTS.override.md, a nested one, a fallback name) and the
+ *  folder untrusted, so no project config (.codex/config.toml) loads either, as Claude Code's, pi's and agy's panes read
+ *  none. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly openEgress?: boolean; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -493,6 +500,7 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'sandbox_mode = "danger-full-access"',
     'web_search = "disabled"',
     "check_for_update_on_startup = false",
+    ...(opts.openEgress ? ["project_doc_max_bytes = 0", "project_doc_fallback_filenames = []"] : []),
     // app-server runs on the runner: nothing of it may run a program there. No notify command (the front refuses a
     // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
     // daemon, dependency installs.
@@ -526,7 +534,9 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "supports_websockets = false",
     "",
     `[projects.${toml(BOX_CWD)}]`,
-    'trust_level = "trusted"',
+    // A trusted folder's .codex/config.toml loads over this file (its project_doc_max_bytes among its keys): an open
+    // pane's folder is untrusted, which loads none, and leaves the approval and sandbox set above as they are.
+    `trust_level = ${opts.openEgress ? '"untrusted"' : '"trusted"'}`,
     "",
     // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
     // The agent's own servers the pane serves, each under its name, on the same token.
@@ -636,7 +646,7 @@ function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentD
 /** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
  *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
  *  reaches both here. */
-export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "openEgress" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
   // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
   const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
   // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
@@ -644,7 +654,7 @@ export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort"
   const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
   return {
     policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
-    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.openEgress ? { openEgress: true } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
   };
 }
 

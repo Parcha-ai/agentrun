@@ -1337,6 +1337,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether its start asked its operator's launch hook for its shell commands' GitHub token (RunCreate `github`);
     // absent when it did not. Never the token.
     ...(launch?.github ? { github: launch.github } : {}),
+    // Whether its start opened its computer's egress (RunCreate `egress`, a server token's alone); absent when it did not.
+    ...(launch?.egress ? { egress: launch.egress } : {}),
     // Cut by the run's one cut (the pointers it was handed among them), and none for a withheld run, as its words.
     learning: unshown ? null : learningViewOf(run.learningEnd, secretsShown(values)),
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a

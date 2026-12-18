@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
-export const RUN_FIELDS = ["input", "host_scope", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program", "github", "subagents"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;

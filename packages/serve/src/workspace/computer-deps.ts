@@ -41,6 +41,7 @@ import { computerProviderFactories, computerProviderMakers, type ProviderLoad, p
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork } from "../computer-network.js";
+import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -266,6 +267,11 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
+  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open in place of a list, where
+  // its provider makes an open network; a provider that makes none keeps the list, which reaches less, never more. Under
+  // "none" the operator's no network stands, as the start's check (computerReadiness) and the host's addresses (read for
+  // a list alone) do. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
+  if (boxAllow !== "none" && run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
   return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
@@ -363,9 +369,15 @@ export const claimComputer = async (
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
-  const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
+  const kept = (await store.runs.launch(launch.runId)).body;
+  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
+  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
+  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
+  const body = readLaunchBody(kept);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
+  const egress = body?.egress ? { egress: body.egress } : {};
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
