@@ -26,7 +26,7 @@ function png(padding = 0) {
   return Buffer.concat([
     Buffer.from("89504e470d0a1a0a", "hex"),
     chunk("IHDR", Buffer.from("00000001000000010800000000", "hex")),
-    chunk("teSt", Buffer.alloc(padding)),
+    chunk("teSt", Buffer.isBuffer(padding) ? padding : Buffer.alloc(padding)),
     chunk("IDAT", deflateSync(Buffer.from([0, 123]))),
     chunk("IEND", Buffer.alloc(0)),
   ]);
@@ -146,6 +146,39 @@ test("a held value after a valid PNG stays out of the image hook without changin
     assert.equal(got.length, 0);
     assert.deepEqual(logs.splice(0), ["run_image_observation runner=local source=read outcome=withheld count=1"]);
   }
+});
+
+test("an unheld credential shape inside a PNG is withheld before the image hook", async t => {
+  const { observer, got, logs } = await beside(t);
+  const formatted = Buffer.from(`\nghp_${"a".repeat(36)}\n`);
+  await call(observer(), "read", [image(png(formatted))]);
+  await t.waitFor(() => assert.ok(logs.length || got.length));
+  assert.equal(got.length, 0);
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+});
+
+test("a held value split into three pieces inside a PNG is withheld before the image hook", async t => {
+  const { deps, observer, got, logs } = await beside(t);
+  const pieces = Array.from({ length: 3 }, () => randomBytes(11).toString("hex"));
+  deps.redact.hold([pieces.join("")]);
+  await call(observer(), "read", [image(png(Buffer.from(pieces.join(" "))))]);
+  await t.waitFor(() => assert.ok(logs.length || got.length));
+  assert.equal(got.length, 0);
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+});
+
+test("the loop turns during the worker check of an admitted multi-MiB image", async t => {
+  const { deps, observer, got, logs } = await beside(t);
+  const key = "synthetic-" + randomBytes(32).toString("hex");
+  deps.redact.hold([key]);
+  const bytes = Buffer.concat([Buffer.alloc(2 * 1024 * 1024), Buffer.from(key)]);
+  observer().observe("read", [image(png(bytes))]);
+  // This turn is queued after the deferred check starts. A synchronous scan would already have logged withheld.
+  await tick();
+  assert.equal(logs.length, 0);
+  await t.waitFor(() => assert.ok(logs.length), { timeout: 120_000 });
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+  assert.equal(got.length, 0);
 });
 
 test("a text-only redactor cannot authorize an image POST", async t => {
@@ -277,7 +310,7 @@ test("withheld images release their slots for the next read", async t => {
   const seen = observer();
   const held = image(Buffer.concat([pixel, Buffer.from(key)]));
   await call(seen, "read", Array(4).fill(held));
-  await tick();
+  await t.waitFor(() => assert.equal(logs.length, 4));
   assert.deepEqual(logs, Array(4).fill("run_image_observation runner=local source=read outcome=withheld count=1"));
   assert.equal(got.length, 0);
   await call(seen, "read", [image()]);
