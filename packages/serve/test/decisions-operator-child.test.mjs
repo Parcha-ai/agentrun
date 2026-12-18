@@ -868,3 +868,44 @@ test("an operator ranking without a host handle refuses before admission and can
   });
   assert.deepEqual(events, []);
 });
+
+// A server that absorbs typesafe, behind a runner that does not: the decision's line leaves the cap's figures, and its
+// host booking carries the same mark, so the runner's own settlement of it stays on the cap, counted once, never zero.
+test("an operator decision the server absorbs and the runner does not: its host booking is marked as its line is, and the cap counts it once", async t => {
+  const f = await fixture(t, { live: true, cap: 1, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const turn = decisionTurn(f, claim, 1);
+  const { sessions, harness, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const writer = await sessions.open(DECISION_SESSION);
+  // A journal-only model call as much as the decision: billable spend in the cut that a wrong credit could cancel against.
+  const reader = await sessions.open("harness");
+  await reader.append([
+    { kind: "runner.request", data: { turn: 1, model: "reader", heldUsd: 0.01 } },
+    { kind: "runner.turn", data: { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" } },
+  ]);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined });
+  const decisions = await cap.decisions(writer);
+  const model = { id: "jev", api: "openrouter", price: { input: 1, output: 0 }, outputCeiling: null };
+  await decisions.admit({ kind: "decision", id: "ask", model, inputTokens: 10000 });
+  await turn.decide();
+  await appendDecision(harness, { decision_id: "ask", provider: "jev", model: model.id, cost_usd: 0.01,
+    cost_basis: "reported", usage: { input_tokens: 120, output_tokens: 0 } });
+  await decisions.settle("ask", { end: "charged", usd: 0.01 });
+  assert.equal(await turn.spent(), 10_000, "the runner's own settlement, before a sample");
+
+  const head = await f.store.usageSnapshots.head("run");
+  const previous = await f.store.usageSnapshots.cut("run", head.sequence);
+  const sample = await usageJournalSample(f.store, "run", Date.parse(previous.observedThrough), new Set(["typesafe"]));
+  assert.equal(await f.store.usageSnapshots.recordSource(sample), "stored");
+  const cut = await f.store.usageSnapshots.cut("run", (await f.store.usageSnapshots.head("run")).sequence);
+  assert.deepEqual(cut.lines.filter(line => line.provider === "jev").map(line => [line.meter, line.charged_by, line.providerMicros, line.hostAbsorbed]),
+    [["tokens", "typesafe", 10_000, true]], "the server absorbs the decision's line");
+  const budget = await f.store.runs.turnBudget(claim);
+  assert.deepEqual(budget.absorbed, ["typesafe"]);
+  assert.equal(budget.billable?.spentUsd, 0.01, "the cap's figures hold the reader's call and leave the absorbed line out");
+  assert.equal(await turn.spent(), 20_000, "each once: the reader's call from the cut, the decision from the runner's settlement, which its booking earns no credit against");
+  const [booking] = (await f.operator()).decisions[claim.epoch].bookings;
+  assert.deepEqual(cut.ledgerCharges.map(c => [c.id, c.providerMicros, c.hostAbsorbed]), [[booking.id, 10_000, true]],
+    "its host booking carries the line's mark");
+});

@@ -1093,8 +1093,10 @@ function reportedTools(entries: EntryLike[], mismatches: ReceiptReports["mismatc
  *  ranking records a paid call. Keep those details and supply only the missing calls from the
  *  same attempt's host total. Only priced, billable settlements carry booking evidence. */
 function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { absorbedRanks: ReadonlyMap<number, ReadonlySet<string>> }, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
-  attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
+  attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[], hostAbsorbed?: ReadonlySet<string>) {
   if (!decisions) return;
+  // What the sampling server absorbs, by the rule usageLinesOf marks its own lines with: a billable charge of typesafe's.
+  const absorbs = (billable: boolean) => billable && hostAbsorbed?.has("typesafe") === true;
   const charges: LedgerCharge[] = [];
   const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; unpriced: number; tools?: RunUsageLine }>();
   const byEpoch = new Map(attempts.map(row => [row.epoch, row.attempt]));
@@ -1106,7 +1108,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
       let left = actualMicros(cost.usd) ?? 0;
       for (const { id, usd } of cost.bookings) {
         const providerMicros = Math.min(left, actualMicros(usd) ?? 0);
-        if (providerMicros > 0) charges.push({ entry: -1, id, turnId, provider: "typesafe", providerMicros });
+        if (providerMicros > 0) charges.push({ entry: -1, id, turnId, provider: "typesafe", providerMicros, ...(absorbs(true) && { hostAbsorbed: true as const }) });
         left -= providerMicros;
       }
     }
@@ -1141,7 +1143,8 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
       Object.assign(tools, costWordsOf([usageParts(tools), part]));
     } else {
       booked.lines.push({ ...tag, meter: "tools", model: null, provider: "typesafe", charged_by: "typesafe",
-        quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
+        quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]),
+        ...(absorbs(tag.billable) && { hostAbsorbed: true as const }) });
     }
   }
   return charges;
@@ -1190,7 +1193,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
       unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap);
     }
   }
-  const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
+  const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries, hostAbsorbed);
   if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
