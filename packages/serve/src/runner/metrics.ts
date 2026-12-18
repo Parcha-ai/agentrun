@@ -395,6 +395,7 @@ export function costIsBooked(entries: readonly EntryLike[], cli: boolean): boole
  *  ratedRecords), as its cap reads them. */
 export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf, byMicros?: Map<string, number>): number | null {
   let spent = 0;
+  const sessions = byMicros && sessionConversations(entries);
   // Every conversation that holds booking records, keyed or not, as bookedSpend reads them.
   const booking = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn).map((e) => Number(e.conversationId)));
   for (const conversation of booking) {
@@ -403,9 +404,12 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf, b
     if (read.spentUsd === null) return null;
     spent += read.spentUsd;
     if (byMicros) {
-      // Attribute exactly the figures in this cap read, including outstanding holds.
+      // Tools and decisions have fixed payers. An open model hold counts in spent,
+      // but its deployment can still change which provider pays.
+      const fixed = conversation === sessions?.get(TOOL_SESSION) || conversation === sessions?.get(DECISION_SESSION);
       const chargers = chargersOf(records, servedProviderOfHost);
       for (const { turn, usd } of read.figures) {
+        if (!fixed && !read.answered.has(turn)) continue;
         const provider = chargers.get(turn);
         if (provider && usd !== null) byMicros.set(provider, (byMicros.get(provider) ?? 0) + usd * 1e6);
       }
