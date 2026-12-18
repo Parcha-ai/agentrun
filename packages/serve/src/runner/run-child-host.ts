@@ -1128,11 +1128,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const binding = hostedJev(claimed);
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits),
     undefined,
-    binding?.provider ? launch.limits : undefined, binding?.provider ? async () => {
+    binding?.provider ? launch.limits : undefined, binding?.provider ? async byMicros => {
       const journal = deps.store.readJournal(claim.runId);
       try {
         const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
-        return besideHostSpend(entries as never, absorbedProviders(deps.env), rateOfLimits(launch.limits));
+        return besideHostSpend(entries as never, absorbedProviders(deps.env), rateOfLimits(launch.limits), byMicros);
       } finally {
         await journal.close(BACKGROUND_CONTEXT);
       }
