@@ -4,16 +4,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { readAheadOf } from "../dist/read-ahead.js";
+import { sendCommand } from "../dist/runner/commands.js";
 import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { listRuns, readRun, readRunReads } from "../dist/store-reads/runs.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 async function working(t) {
-  const { store } = await storeOn(t);
+  const { store, clock } = await storeOn(t);
   const id = "working";
   await queued(store, id);
   const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
@@ -29,7 +31,7 @@ async function working(t) {
     entry(1, "agentrun.session.key", { key: "root", conversation: 2 }),
   ]);
   const { runRead } = runReadRoutes({
-    ctx: context, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    ctx: context, readSources: { store }, runReadDepsFor: () => ({ now: () => clock.now, origin: "", serverSecrets: () => [] }),
     learning: "off", learningShown: async () => ({ name: x => x }),
   });
   const list = () => listRuns(store, {}, context);
@@ -56,6 +58,41 @@ async function working(t) {
       await append([user, entry(1, "agentrun.request_started", {}), { type: "submission", value: { ...input, status: "placed" } }]);
       return () => append([{ type: "submission", value: { ...input, status: "unanswered", reason: "aborted" } }]);
     },
+    async side(data) {
+      const conversation = ++next;
+      await append([
+        { type: "conversation", value: { id: conversation } },
+        entry(1, "agentrun.session.key", { key: "secondary", conversation }),
+        entry(conversation, "runner.request", { turn: 1, model: "other", heldUsd: 0.5, ...data }),
+      ]);
+      return usd => append([entry(conversation, "runner.turn", { turn: 1, usd, bookedUsd: usd, rule: "answered" })]);
+    },
+    stop: () => sendCommand(store, id, { kind: "stop", body: {} }),
+    async stopReads(book) {
+      const open = await runRead(id, "");
+      // Finish after GET snapshots the view but before it reads the bill.
+      const snapshot = store.snapshot.bind(store);
+      const gate = t.mock.method(store, "snapshot", async read => {
+        const result = await snapshot(read);
+        await book(0.125);
+        await store.runs.update(claim, { state: "stopped", outcome: "stopped", endedAt: clock.now, costUsd: 0.375 });
+        return result;
+      }, { times: 1 });
+      const landing = await runRead(id, "");
+      assert.equal(gate.mock.callCount(), 1);
+      return [open, landing, await runRead(id, "")];
+    },
+    async tool() {
+      const conversation = ++next;
+      await append([
+        { type: "conversation", value: { id: conversation } },
+        entry(1, "agentrun.session.key", { key: TOOL_SESSION, conversation }),
+      ]);
+      return (turn, usd, replay = false) => append([
+        ...(replay ? [] : [entry(conversation, "runner.request", { turn, model: "paid:lookup", heldUsd: 0.5 })]),
+        entry(conversation, "runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }),
+      ]);
+    },
     async request(turn) {
       await append([entry(2, "runner.request", { turn, model: "example", heldUsd: 0.5 })]);
     },
@@ -81,15 +118,16 @@ async function working(t) {
       const { cost: served } = await runRead(id, "");
       const report = await usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09"));
       assert.deepEqual({
-        listed: listed.costUsd ?? null, single: read.costUsd ?? null, detail: cost.usd,
+        listed: listed.costUsd ?? null, single: read.costUsd ?? null, detail: cost.usd, get: served.usd,
         billable: served.billable_usd, usage: report.total_usd, unpriced: report.unpriced_runs,
-      }, { listed: usd, single: usd, detail: usd, billable: usd, usage: known, unpriced: Number(usd === null) });
+      }, { listed: usd, single: usd, detail: usd, get: usd, billable: usd, usage: known, unpriced: Number(usd === null) });
       if (usd === null) {
         assert.deepEqual([served.usd, cost.so_far_usd, cost.unpriced], [null, known, 1]);
         assert.equal(report.lines.find(line => line.meter === "tokens")?.unpriced_runs, 1);
       }
       const row = await store.runs.get(id);
       assert.deepEqual([row.state, row.costUsd], ["running", null]);
+      return Object.fromEntries(report.lines.map(line => [line.meter, line.usd]));
     },
   };
 }
@@ -167,4 +205,36 @@ test("replaying one booking does not erase a different turn at the same price", 
   await run.request(2);
   await run.book(2, 0.125);
   await run.check(0.25);
+});
+
+for (const side of [{ side: true }, { host: "web_search" }]) {
+  test("a stopped turn cannot bill an earlier subtotal while a late " + (side.host ? "host" : "side") + " booking lands", async t => {
+    const run = await working(t);
+    const abort = await run.startTurn();
+    await run.request(1);
+    await run.book(1, 0.25);
+    const book = await run.side(side);
+    await run.stop();
+    await abort();
+    const [open, landing, closed] = await run.stopReads(book);
+    const prices = ({ cost }) => [cost.usd, cost.billable_usd, cost.learning_spend.bill_usd];
+    assert.deepEqual([landing.status, landing.state, landing.pending?.kind], ["input_required", "idle", "stopped"]);
+    for (const price of prices(landing)) assert.ok(price === null || price === 0.375, `unexpected cut price ${price}`);
+    assert.deepEqual(prices(open), [null, null, null]);
+    assert.deepEqual([open.cost.so_far_usd, open.cost.unpriced], [0.25, 1]);
+    assert.deepEqual(prices(closed), [0.375, 0.375, 0.375]);
+  });
+}
+
+test("a replayed tool booking cannot take spend from the tokens meter", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, 0.1);
+  const book = await run.tool();
+  await book(1, 0.2);
+  assert.deepEqual(await run.check(0.3), { tokens: 0.1, tools: 0.2 });
+  await book(1, 0.2, true);
+  assert.deepEqual(await run.check(0.3), { tokens: 0.1, tools: 0.2 });
+  await book(2, 0.2);
+  assert.deepEqual(await run.check(0.5), { tokens: 0.1, tools: 0.4 });
 });
