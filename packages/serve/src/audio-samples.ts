@@ -17,7 +17,7 @@ export async function audioSamples(input: Uint8Array, signal: AbortSignal, { bin
         env: {}, timeout, signal, killSignal: "SIGKILL", maxBuffer: 64, encoding: "utf8",
       }, (error, stdout) => {
         const seconds = !error && !signal.aborted && /^\d{1,4}\.\d{6}\n$/.test(stdout) ? Number(stdout) : 0;
-        resolve(seconds > 0 && seconds <= 1800 ? seconds : undefined);
+        resolve(seconds > 0 && seconds <= 180 ? seconds : undefined);
       });
       // A refused file or an early exit can close the pipe before the write finishes.
       child.stdin?.on("error", () => child.kill("SIGKILL"));

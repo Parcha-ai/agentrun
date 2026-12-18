@@ -4948,7 +4948,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
   // Its server settings too, as the claim's registry reads them (settingOptions): a provider whose machines dial this
   // server offers no caller image (descriptor.ts dialImages), so no start of one is made to be refused at its claim.
-  const heldComputers: ComputersDeps = { maxSeconds: maxHeldSeconds, providers: async () => {
+  const heldComputers: ComputersDeps = { maxSeconds: maxHeldSeconds, capacityProvider: (provider) => computersOf().providerFor(provider, undefined), providers: async () => {
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
   }, ready: async (setting) => {

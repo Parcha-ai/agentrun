@@ -20,6 +20,8 @@ import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const host = await import("../dist/runner/run-child-host.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { launchBody } = await import("../dist/run-launch.js");
 
 const RUN = "run-1";
@@ -145,9 +147,44 @@ test("a computer's time its meter settles as the claim's release lets it go is c
 });
 
 /** The journal the run's process commits through, as its claim's channel exposes it (journalTarget), the claim's end
- *  commit flushing `side`'s ledger first as the claim wires it. */
-const processJournal = (store, claim, side, boundMs = LEASE_MS) =>
-  host.journalTarget(store.journal(claim), heldRedactor((text) => text), () => undefined, undefined, () => side.ledger.flush(boundMs));
+ *  commit flushing `side`'s ledger first as the claim wires it; `then`, when given, is awaited after the flush. */
+const processJournal = (store, claim, side, boundMs = LEASE_MS, then = undefined) =>
+  host.journalTarget(store.journal(claim), heldRedactor((text) => text), () => undefined, undefined, async () => {
+    const flushed = await side.ledger.flush(boundMs);
+    await then?.();
+    return flushed;
+  });
+
+/** `store` that tells (`landed`) when a write of the runner's ledger row records A's reported amount has answered. */
+function watchReported(store) {
+  let told;
+  const landed = new Promise((resolve) => (told = resolve));
+  const settings = new Proxy(store.settings, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      const bound = value.bind(target);
+      if (key !== "replaceIf" && key !== "putIfAbsent") return bound;
+      const at = key === "replaceIf" ? 2 : 1;
+      return async (...args) => {
+        const reported = args[0] === runnerLedgerKey(RUN) && args[at]?.awaiting?.[A]?.reported !== undefined;
+        try {
+          return await bound(...args);
+        } finally {
+          if (reported) told();
+        }
+      };
+    },
+  });
+  const watched = new Proxy(store, {
+    get(target, key) {
+      if (key === "settings") return settings;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { watched, landed };
+}
 
 /** `write` committed through `journal` as one batch; rejects with the store's refusal. */
 async function commit(journal, write) {
@@ -278,13 +315,22 @@ const AMEND_FLUSH_MS = 8_765;
 
 /** The run's process's paid booking as its cap keeps it (runCap), its tool session's records committed through `journal`
  *  (the claim's journal as its channel exposes it) as entries of a session conversation, as the process's sessions append
- *  them (sessions.ts). A runner.charge append waits for `charge.let` when `charge.held`. */
-async function journalCap(journal) {
-  await commit(journal, { type: "conversation", value: { id: 1 } });
-  const conversation = await journal("mintId", []);
-  const { result } = await journal("commit", [[[{ type: "conversation", value: { id: conversation } }, { type: "entry", value: { id: await journal("mintId", []), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }]]]);
-  assert.equal(result.kind, "stored");
+ *  them (sessions.ts). A runner.charge append waits for `charge.let` when `charge.held`. With `stored` (the run's
+ *  entries as its store keeps them), the session is the one they hold, restored as a process on the run's next claim
+ *  restores it. */
+async function journalCap(journal, stored = undefined) {
   const memory = memorySessionStore();
+  let conversation;
+  if (stored) {
+    conversation = stored.find((entry) => entry.kind === "agentrun.session.key" && entry.data?.key === TOOL_SESSION).data.conversation;
+    const kept = stored.filter((entry) => entry.conversationId === conversation).sort((x, y) => Number(x.id) - Number(y.id));
+    await (await memory.open(TOOL_SESSION)).append(kept.map(({ id: _id, conversationId: _conversation, ...record }) => record));
+  } else {
+    await commit(journal, { type: "conversation", value: { id: 1 } });
+    conversation = await journal("mintId", []);
+    const { result } = await journal("commit", [[[{ type: "conversation", value: { id: conversation } }, { type: "entry", value: { id: await journal("mintId", []), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }]]]);
+    assert.equal(result.kind, "stored");
+  }
   const charge = { held: false };
   charge.asked = new Promise((resolve) => (charge.reached = resolve));
   charge.lets = new Promise((resolve) => (charge.let = resolve));
@@ -316,71 +362,150 @@ async function journalCap(journal) {
 // A report's charge amended while the run's process ends its run: the runner's amend waits on the process, whose charge
 // record lands only through its own next commit. The end commit's flush does not wait on that amend (it could be the very
 // commit the amend's record waits behind), so neither commit waits for the flush's bound. Nor when the amend begins only
-// once that flush waits: queued behind a change, its write held until the flush has armed its bound.
+// once that flush waits: queued behind a change, its write held until the flush has armed its bound. That change (a
+// receipt remembered on step B) is the runner's row, which the flush waits for, and the process's record of it, which the
+// flush does not: that record lands before the end commit or is refused under it, and either way the runner keeps the receipt.
+/** Run RUN's process ends the run with A's report's charge amended at `price` in `order` (above); answers what each part
+ *  answered. */
+async function endWithAmendOpen(t, order, price) {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const lines = [];
+  const queuedAmend = order.endsWith("queued");
+  // The queued order's change ahead of the amend: a receipt remembered on open step B, its write held.
+  const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
+  t.after(() => gate.open());
+  // The queued order's flush ends once the amend begins, before the amend's price is written (runner-ledger.ts flush):
+  // its end commit waits for that write's answer, so the end lands after the committed amount, as in the other orders,
+  // and refuses only its delivery. A hang guard, not a wait the row depends on, bounds it.
+  const { watched, landed } = watchReported(gated);
+  const reportedAnswered = () => Promise.race([landed, new Promise((resolve) => setTimeout(resolve, GUARD_MS * 25).unref?.())]);
+  const side = claimSide(t, queuedAmend ? watched : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
+  const journal = processJournal(store, first, side, AMEND_FLUSH_MS, queuedAmend ? reportedAnswered : undefined);
+  const cap = await journalCap(journal);
+  const booking = side.ledger.over(cap.paid);
+  await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await booking.settle(A, null, { awaitingCharge: { key: A } });
+  assert.equal(await side.ledger.flush(5_000), true);
+  const end = await journal("mintId", []);
+  const endCommit = () => journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
+  let amended;
+  let ended;
+  let remembered;
+  if (order === "charge first") {
+    await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+    amended = await booking.amend(A, price);
+    assert.equal((await store.runs.get(RUN)).state, "running", "the charge landed before the end");
+    ended = await endCommit();
+  } else {
+    let remembering;
+    if (queuedAmend) {
+      await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+      // A refusal notes the run's state as it lands: only the run's end may refuse it.
+      remembering = booking.rememberCharge("B", { key: "B" }).then(
+        () => ({ written: true }),
+        async (error) => ({ written: false, error: String(error?.message ?? error), state: (await store.runs.get(RUN)).state }),
+      );
+      await gate.reached;
+      // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
+      const realSetTimeout = globalThis.setTimeout;
+      const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+        if (ms === AMEND_FLUSH_MS) gate.open();
+        return realSetTimeout(fn, ms, ...rest);
+      });
+      t.after(() => timers.mock.restore());
+    }
+    cap.charge.held = true;
+    const amending = booking.amend(A, price).then((usd) => ({ usd }), (error) => ({ error: String(error?.message ?? error) }));
+    if (!queuedAmend) await cap.charge.asked;
+    await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+    ended = await endCommit();
+    remembered = await remembering;
+    cap.charge.let();
+    amended = await amending;
+  }
+  return { store, lines, cap, ended, amended, remembered, queuedAmend };
+}
+
 for (const order of ["charge first", "end first", "end first, the amend queued"]) {
   test(`an amend open as the run's end is staged holds no commit for the flush's bound (${order})`, { timeout: 60_000 }, async (t) => {
-    const { store } = await storeOn(t);
-    await queued(store, RUN);
-    const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
-    const lines = [];
-    const queuedAmend = order.endsWith("queued");
-    // The queued order's change ahead of the amend: a receipt remembered on open step B, its write held.
-    const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
-    t.after(() => gate.open());
-    const side = claimSide(t, queuedAmend ? gated : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
-    const journal = processJournal(store, first, side, AMEND_FLUSH_MS);
-    const cap = await journalCap(journal);
-    const booking = side.ledger.over(cap.paid);
-    await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
-    await booking.settle(A, null, { awaitingCharge: { key: A } });
-    assert.equal(await side.ledger.flush(5_000), true);
-    const end = await journal("mintId", []);
-    const endCommit = () => journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
-    let amended;
-    let ended;
-    if (order === "charge first") {
-      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
-      amended = await booking.amend(A, () => 1.5);
-      assert.equal((await store.runs.get(RUN)).state, "running", "the charge landed before the end");
-      ended = await endCommit();
-    } else {
-      let remembering;
-      if (queuedAmend) {
-        await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-        remembering = booking.rememberCharge("B", { key: "B" });
-        await gate.reached;
-        // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
-        const realSetTimeout = globalThis.setTimeout;
-        const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
-          if (ms === AMEND_FLUSH_MS) gate.open();
-          return realSetTimeout(fn, ms, ...rest);
-        });
-        t.after(() => timers.mock.restore());
-      }
-      cap.charge.held = true;
-      const amending = booking.amend(A, () => 1.5).then((usd) => ({ usd }), (error) => ({ error: String(error?.message ?? error) }));
-      if (!queuedAmend) await cap.charge.asked;
-      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
-      ended = await endCommit();
-      await remembering;
-      cap.charge.let();
-      amended = await amending;
-    }
+    const { store, lines, cap, ended, amended, remembered, queuedAmend } = await endWithAmendOpen(t, order, () => 1.5);
     assert.equal(ended.result.kind, "stored");
     assert.equal((await store.runs.get(RUN)).state, "ended");
     assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], "no commit waited out the flush's bound");
     const usage = await runUsageOverStore(store, RUN);
+    /** The kinds of the run's entries as its store keeps them, not the cap's copy. */
+    const durable = async () => (await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT)).map((entry) => entry.kind);
     if (order === "charge first") {
       assert.equal(amended, 1.5, "the report's charge is delivered");
       assert.deepEqual((await cap.records()).map((record) => record.kind), ["runner.request", "runner.turn", "runner.charge"]);
+      assert.ok((await durable()).includes("runner.charge"), "and in the store's journal");
       assert.deepEqual({ usd: usage.total.usd, billable: usage.lines[0].billable }, { usd: 1.5, billable: true }, "and billed");
     } else {
       // The end left the process before the charge could: the charge's commit is refused under the run's end, as it is
       // where the end's commit waits for nothing. What the process does about a charge still to come is its own.
       assert.match(amended.error, /no longer the run's/);
       assert.ok(!(await cap.records()).some((record) => record.kind === "runner.charge"));
-      if (!queuedAmend) assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
+      assert.ok(!(await durable()).includes("runner.charge"), "nor in the store's journal");
+      assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
     }
+    if (queuedAmend) {
+      if (!remembered.written) {
+        assert.match(remembered.error, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
+        assert.equal(remembered.state, "ended", "and only once the run's end has landed");
+      }
+      assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered.written, "and nothing of it is written when refused");
+      assert.equal((await durable()).includes("runner.pending"), remembered.written, "nor in the store's journal");
+      assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "the runner keeps B's receipt either way");
+    }
+  });
+}
+
+// A report's charge the run's end refused (above) is delivered by a later report, once: the runner committed its amount
+// before the delivery (runner-ledger.ts amend), so the run's next claim delivers that amount without pricing it again, and
+// a second report finds nothing awaiting. A claim with no report delivers nothing.
+for (const order of ["end first", "end first, the amend queued"]) {
+  test(`a report's charge refused under the run's end is delivered once, by a later report on the run's next claim (${order})`, { timeout: 60_000 }, async (t) => {
+    let priced = 0;
+    const price = () => {
+      priced += 1;
+      return 1.5;
+    };
+    const { store, amended } = await endWithAmendOpen(t, order, price);
+    assert.match(amended.error, /no longer the run's/);
+    assert.equal(priced, 1);
+    const charges = async () => (await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "runner.charge").map((entry) => entry.data);
+    const ended = await store.settings.get(runnerLedgerKey(RUN));
+    assert.equal(ended.awaiting[A].reported, 1.5, "its amount committed before the end refused its delivery");
+    assert.deepEqual(await charges(), []);
+
+    /** A claim of the run on `runner`, its process restored from the run's journal as the store keeps it. */
+    const claimAgain = async (runner) => {
+      const claim = await store.claim(RUN, runner, { leaseMs: LEASE_MS });
+      const side = claimSide(t, store, claim, [], { ledgerFlushMs: AMEND_FLUSH_MS });
+      const cap = await journalCap(processJournal(store, claim, side, AMEND_FLUSH_MS), await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT));
+      assert.equal(await side.ledger.flush(5_000), true);
+      return { claim, booking: side.ledger.over(cap.paid) };
+    };
+    await store.runs.reopen(RUN, { kind: "steer", body: { text: "Go on." } });
+    const next = await claimAgain("runner-2");
+    assert.deepEqual(await charges(), [], "a claim with no report delivers nothing");
+
+    assert.equal(await next.booking.amend(A, price), 1.5, "the next report delivers the committed amount");
+    assert.equal(await next.booking.amend(A, price), undefined, "and a second report nothing");
+    assert.deepEqual(await charges(), [{ turn: 1, key: A, usd: 1.5 }], "one charge");
+    assert.equal(priced, 1, "never priced again");
+    const delivered = await store.settings.get(runnerLedgerKey(RUN));
+    assert.equal(delivered.awaiting?.[A], undefined);
+    // A counted once, at 1.5, as the end left it; the queued order's open step B at its hold once the next claim reads it.
+    assert.equal(delivered.settled, ended.settled + (order.endsWith("queued") ? 1_000_000 : 0), "and counted once");
+
+    await store.release(next.claim, { state: "queued" });
+    const third = await claimAgain("runner-3");
+    assert.equal(await third.booking.amend(A, price), undefined);
+    assert.deepEqual(await charges(), [{ turn: 1, key: A, usd: 1.5 }], "nor does a claim after it");
+    assert.equal((await store.settings.get(runnerLedgerKey(RUN))).settled, delivered.settled);
   });
 }
 

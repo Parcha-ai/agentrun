@@ -861,7 +861,7 @@ test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever C
   const bound = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }] });
   const one = await piPaneOf(bound.base, [], env, git);
   assert.equal(one.code, 0, one.said);
-  assert.deepEqual(one.pane, { runId: "run-7", open: "new" });
+  assert.deepEqual(one.pane, { runId: "run-7", agent: "widget", open: "new" });
   assert.deepEqual(bound.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
   assert.deepEqual(bound.seen.runs, [{ agent: "widget", body: { input: { content: "pi · acme/widget" }, pane: "pi" } }]);
   assert.match(one.said, /agentrun pi: agent widget, bound to acme\/widget\n/);
@@ -880,9 +880,9 @@ test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever C
   const live = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });
   const joined = await piPaneOf(live.base, [], env, git);
   assert.equal(joined.code, 0, joined.said);
-  assert.deepEqual(joined.pane, { runId: "run-7", open: undefined }, "no new session for a join");
+  assert.deepEqual(joined.pane, { runId: "run-7", agent: "widget", open: undefined }, "no new session for a join");
   assert.match(joined.said, /agentrun pi: joining run run-7, the agent's live pi\n/);
-  assert.deepEqual((await piPaneOf(live.base, ["resume"], env, git)).pane, { runId: "run-7", open: "resume" });
+  assert.deepEqual((await piPaneOf(live.base, ["resume"], env, git)).pane, { runId: "run-7", agent: "widget", open: "resume" });
 
   // --run: no request; the session as it was left, or resume's pick.
   const quiet = await projectServer(t);
