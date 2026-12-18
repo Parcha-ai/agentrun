@@ -503,10 +503,12 @@ const turnFacts = (row) => ({ turn: row.turn ? { id: row.turn.id, settled: row.t
 
 test("an outstanding fal source prevents buying a redirect destination", async t => {
   const r = await turned(t);
-  const both = r.make().over(await r.open());
+  const ledger = r.make();
+  const both = ledger.over(await r.open());
   await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
   await both.settle(A, null, { awaitingCharge: { key: A } });
   await assert.rejects(both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true }), /still unknown/);
+  await ledger.spentUsd();
   assert.deepEqual(turnFacts(await r.row()), { turn: { id: "turn-1", settled: 2000000 }, charges: [2000000], settled: 2000000 });
 });
 
