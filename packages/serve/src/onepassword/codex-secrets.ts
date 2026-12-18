@@ -235,15 +235,21 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
         return { deliver: () => refuse(reason) };
       }
       const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: got.env } });
+      let recheckTimedOut = false;
       return {
         async check(readKey) {
           const remaining = Math.ceil(deadline - performance.now());
           if (!got.recheck || remaining <= 0) return () => true; // deliver checks the clock again.
-          return until(got.recheck(readKey), AbortSignal.timeout(remaining)).catch(() => () => false);
+          const timeout = AbortSignal.timeout(remaining);
+          return until(got.recheck(readKey), timeout).catch((error: unknown) => {
+            // The timer can fire just before the deadline on the performance clock.
+            recheckTimedOut = timeout.aborted && error === timeout.reason;
+            return () => false;
+          });
         },
         deliver(current, reply) {
           // The timer may still be queued, or a prior write may have held this frame past the deadline.
-          const inTime = performance.now() < deadline;
+          const inTime = !recheckTimedOut && performance.now() < deadline;
           if (current && inTime) {
             got.audit?.(got.env);
             return started;

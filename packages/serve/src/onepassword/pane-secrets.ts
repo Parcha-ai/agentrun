@@ -103,7 +103,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       // An interrupted handoff can finish its read after a newer command has received this key.
       // Remember even repeat deliveries that need no new line on the timeline.
       const last = lastGrant.get(line.name) ?? 0;
-      if (line.outcome === "refused" && request < last) return false;
+      // An older request can observe the owner taking the grant back after that delivery.
+      if (line.outcome === "refused" && line.reason !== WITHDRAWN && request < last) return false;
       if (line.outcome !== "refused" && request > last) lastGrant.set(line.name, request);
       const outcome = line.outcome === "refused" ? `refused:${line.reason}` : line.outcome;
       if (audited.get(line.name) === outcome) return false;

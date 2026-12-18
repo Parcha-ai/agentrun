@@ -501,6 +501,25 @@ test("the Codex relay expires a queued grant behind an earlier sandbox write", {
   assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
 });
 
+test("the Codex relay reports a recheck timeout even when the timer fires before the clock reaches the deadline", { timeout: 10_000 }, async (t) => {
+  const { secrets, audit } = await savedPaneConnection();
+  const timer = new AbortController();
+  t.mock.method(performance, "now", () => 0);
+  t.mock.method(AbortSignal, "timeout", () => timer.signal);
+  const { writes, replies } = await queuedGrant(t, secrets, () => {}, () => {
+    queueMicrotask(() => timer.abort(new DOMException("Timed out", "TimeoutError")));
+    return new Promise(() => {});
+  });
+  assert.deepEqual(writes, []);
+  const refusal = Buffer.from(replies[1].params.chunk, "base64").toString();
+  assert.match(refusal, /keys did not answer in 30 s/);
+  assert.doesNotMatch(refusal, /connection changed|Reconnect/);
+  assert.equal(replies[2].params.retryable, true);
+  assert.equal(replies[4].result.retryable, true);
+  assert.equal(replies[4].result.chunks[0].chunk, replies[1].params.chunk);
+  assert.deepEqual(audit.map((line) => line.reason), [LATE]);
+});
+
 for (const change of ["disconnect", "rotation", "same token saved again", "lease replacement", "read failure", "claim expiry", "lease drop at handoff", "no change"]) {
   test(`the Codex relay checks the queued connection before the sandbox write on ${change}`, { timeout: 10_000 }, async (t) => {
     const { putSealedKey } = await import("../dist/server-keys.js");
@@ -597,6 +616,62 @@ for (const change of ["disconnect", "rotation", "no change"]) {
     assert.deepEqual(starts, current ? [token] : []);
     assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
     if (!current) assert.match(result.stdout, /1Password connection/);
+  });
+}
+
+test("an older Codex command awaiting names records a withdrawal observed after a newer grant", async (t) => {
+  const grants = GRANTS.slice(0, 1);
+  const { secrets, audit } = await paneKeys(t, grants, { readMs: (n) => n === 1 ? 100 : 0 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const run = localFront(secrets);
+  const command = "agentrun-secret exec --keys GH_TOKEN -- true";
+  const older = run(command);
+  assert.equal((await run(command)).exitCode, 0);
+  grants.length = 0;
+  t.mock.timers.tick(100);
+  const refused = await older;
+  assert.equal(refused.exitCode, 2);
+  assert.match(refused.stdout, /GH_TOKEN is not granted/);
+  assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [
+    ["GH_TOKEN", "granted", undefined],
+    ["GH_TOKEN", "refused", "its grant was taken back"],
+  ]);
+});
+
+for (const retry of ["rotation", "recheck"]) {
+  test(`Codex grant order kept across the ${retry} retry`, async (t) => {
+    const first = onePasswordFixture(scratch(t)), next = onePasswordFixture(scratch(t));
+    const env = { OP_SERVICE_ACCOUNT_TOKEN: first.token };
+    const maker = async (token) => {
+      const client = await fakeMaker(token === first.token ? first.path : next.path)(token);
+      return { ...client, secrets: { async resolveAll(refs) {
+        const answer = await client.secrets.resolveAll(refs);
+        if (token === first.token) {
+          env.OP_SERVICE_ACCOUNT_TOKEN = next.token;
+          // Another command notices rotation during the read, or this one discovers it at the token recheck.
+          if (retry === "rotation") await lease.paneToken();
+        }
+        return answer;
+      } } };
+    };
+    const lease = new VaultLease({ env, store: { sealedKeys: { get: async () => undefined } }, maker });
+    const audit = [];
+    const secrets = paneSecrets({
+      agentId: "triage", tokenInBox: new AbortController().signal, settings: { get: async () => ({ grants: GRANTS }) },
+      lease: () => lease, carry() {}, audit: (lines) => audit.push(...lines),
+    });
+    // Both commands have begun their name lookups before the older command has to retry.
+    const older = secrets.beginGrant(), newer = secrets.beginGrant();
+    const grant = (order) => secrets.grant(["GH_TOKEN"], undefined, undefined, order);
+    const pending = await grant(older);
+    assert.equal(pending.env.GH_TOKEN, next.values.github);
+    const delivered = await grant(newer);
+    assert.equal(delivered.env.GH_TOKEN, next.values.github);
+    delivered.audit(delivered.env);
+    pending.audit(undefined, LATE);
+    assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [
+      ["GH_TOKEN", "granted"], ["OP_SERVICE_ACCOUNT_TOKEN", "granted"],
+    ]);
   });
 }
 
