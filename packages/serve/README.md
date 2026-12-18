@@ -305,6 +305,14 @@ line (`runner_gauge`) is a record at INFO, one a minute per runner, and `AGENTRU
 of the records as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
+has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
+<n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
+off (or when no collector took its record within the bound: not sent in time, dropped by a full queue, or refused) that note is written once to the other stream instead, when that
+stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
+write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
+and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that
+was not sent took the rest of it. The template eval's runner never writes it to stdout, which is the eval's report.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
 https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
 lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
@@ -1860,9 +1868,20 @@ agentrun computers release "$ID"
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **Live capacity.** Try `GET /v2/computers/providers?kind=sandbox&live=true&gpu_type=H100&gpu_count=1`
+  or `computers_providers` with `live: true`. Ordinary discovery reads no vendor capacity.
+  Eligible picks and skips include `availability` with a source, evidence, read time and rows.
+  A row with `startable: false` describes a vendor shape this adapter cannot launch. Ordered
+  starts skip it. An omitted flag means the shape is supported.
+  Only `vendor` observations with `capacity` evidence describe current supply. A declared shape,
+  catalog or quota supplies no stock information. Empty regions mean none observed, null means
+  unknown. Reads run in parallel with 2.5 seconds per vendor and 3 seconds overall. A failed or
+  expired check leaves other results intact. A successful check reserves nothing.
 - **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
   (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
-  tries eight first. Within each choice the usual provider ranking applies. Unsupported choices and
+  tries eight first. A list checks capacity again for this start, skipping failed checks and
+  shapes with no capacity. Providers without live checks stay eligible from their declarations.
+  Within each choice the usual provider ranking applies with any observed prices. Unsupported choices and
   duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
   Retry the same list in the same order with the same key. The order and matching providers must fit
   the saved run labels (256 characters each). Each attempted run requests just one
@@ -2513,42 +2532,9 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
 | An owner's replay, an SDK run's compile turn | Tied to no run's key | 409 or skipped, in words |
 | A trigger's firing | Starts a run with no key | 422 `model_key_required` for the firing |
 
-### Jev on a model gateway
-
-For LiteLLM with a TypeSafe pass-through, set `AGENT_MODEL_BASE_URL` to the gateway at startup on the server
-and every runner. Use HTTPS or a trusted loopback forwarder. Serve drops a trailing `/v1` and sends Jev requests
-to `/typesafe/v1/systemone`. Supply a separate virtual key restricted to this route as
-`AGENTRUN_JEV_OPERATOR_KEY`. The runner keeps the key and admits each isolated run's request before sending it.
-For page checks the run sends only bounded text. The runner supplies the questions and returns the verdict.
-
-| AGENTRUN_JEV_ROUTE | Workflow decisions and web ranking | Page, browser and MCP result checks |
-| --- | --- | --- |
-| `operator_gateway` | Operator account, including runs without a model key | Operator account |
-| `run_gateway` | Run's own model key. Without one, decisions fail and ranking is skipped. | Operator account |
-
-On `operator_gateway`, omit the workflow node's `model` or name the pinned Jev version listed in capabilities.
-Serve rejects any other model before sending a request. On `run_gateway`, the run may choose its decision model.
-
-Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
-ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.
-Guard checks never draw on the run's budget.
-
-`AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per isolated run. It defaults to
-USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
-`0` turns off operator Jev calls; with guards in gate mode, guarded pages are then withheld (fail closed); set the guard mode to off to skip guards instead.
-An empty or malformed value prevents the server and runner from starting. Both routes count operator
-guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
-The runner reserves the input bound before sending, rounds spend up to a microdollar and retains the hold
-for an unknown outcome across restarts. Raising the run budget cannot raise the operator ceiling.
-When a check cannot fit, gate withholds the content. Shadow and warn record the check as unjudged with
-reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
-
-A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
-Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
-configuration. To verify access, make a test decision and check the account on the gateway.
-
-Leave the selector unset to use the automatic routes, including a direct `TYPESAFE_API_KEY` or OpenRouter.
-Parallel and OpenRouter retain their own provider keys.
+Jev and the other decision providers run on their own keys (`TYPESAFE_API_KEY`, `PARALLEL_API_KEY`,
+`OPENROUTER_API_KEY`), which are not model keys and which a run's key does not replace. On a run that brings its own
+key, no model key is on the env its decision nodes run under, so Jev's route on an openrouter.ai gateway's key is off.
 
 ### Per-run tool keys
 
@@ -3389,13 +3375,12 @@ body stays available. In page shadow mode, each `browser_read` or `snapshot` log
 and delivered before inline clipping, whether gate would truncate, cache status, the check's failure code as `guard_error` (`none` when the check ran) and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
-The operator pays for page checks. See [Jev on a model gateway](#jev-on-a-model-gateway).
+The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
 Page checks never use a run's gateway key or enter its ledger. The startup log `page_guard_config` and
-`GET /capabilities` field `page_guard` report the mode and configured route without a probe.
-The route is `operator_gateway` on either configured gateway selection, `direct` with a set or saved
-`TYPESAFE_API_KEY` on automatic routing, or `unavailable` without the required credentials or with web Jev off.
+`GET /capabilities` field `page_guard` report the mode and configured route. The route is `direct` with the
+key and web Jev enabled, otherwise `unavailable`. This reports configuration without probing TypeSafe.
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
-A server without an operator judge logs each unavailable decision.
+A gateway-only server logs each unavailable decision.
 
 With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
@@ -3405,7 +3390,7 @@ for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, f
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
-On automatic routing, where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
+Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
@@ -6151,8 +6136,12 @@ key for it and hands the operator no compute provider key.
      `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
 
    This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
-   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
-   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a
+   person's own `!command` in a Codex pane), Archil's serverless exec and a computer's `process.start` and `exec.run`
+   (computerd puts a call's environment over the image's). In a Codex pane the variables are added to each
+   `process/start` on its way from Codex to the exec server, after any keys the command asked for with
+   `agentrun-secret`, so Codex, its rollout and the TUI never see them, and what each command prints reaches them cut of
+   the token. A computer with no shell gets nothing. A kept or
    persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
    command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
    remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
@@ -6175,14 +6164,15 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
   past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
   give it a fresh token.
-- A background process and a computer's shell op are given their entries counted from the call's own environment, not
-  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A background process, a computer's shell op and a Codex pane's command are given their entries counted from the
+  call's own environment, not the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries
+  replaced for those calls.
 - A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
-  which is handed no token.
+- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
+  variable instead, as a pi or Claude Code pane's does.
 
 ## Uploads
 
@@ -6646,12 +6636,9 @@ The built-in harnesses promise `exact`, `every_call` and `proxy`. These fields a
 
 ## Decision workflows
 
-A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider.
-Each node makes one request for typed answers and their probabilities.
-
-For hosted Jev, [choose the model gateway account](#jev-on-a-model-gateway). Use the `jev` provider for
-Jev models on that route. Explicit Jev requests through the OpenRouter provider are refused before sending.
-With automatic routing the server uses the following provider keys.
+A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nodes) run on a decision provider when
+this server's environment sets the provider's key. They are fast decisions, not agent turns: one request per node, with
+typed answers and their probabilities.
 
 - Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider.
   Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version.

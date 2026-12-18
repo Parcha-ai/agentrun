@@ -16,7 +16,7 @@ const unbilled = new Set(["configuration", "auth", "payment_required", "rate_lim
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
   ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page") => Promise<boolean>, stop?: AbortSignal) {
-  const reserve = jevAllowance(store, claim, env, log);
+  const reserve = jevAllowance(store, claim, binding ? env : {}, log);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {

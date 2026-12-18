@@ -74,7 +74,7 @@ function imageUses(input: PricedInput, ref: string): number {
   const questions = Object.values(input.questions ?? {}) as { instructions?: unknown; criteria?: unknown }[];
   return Math.max(1, questions.reduce((n, q) => n + count(q?.instructions) + count(q?.criteria), count(input.state)));
 }
-export function decisionImages(params: PricedInput, jev: boolean) {
+function decisionImages(params: PricedInput, jev: boolean) {
   const refs = Object.keys(params.images ?? {});
   return jev ? refs.reduce((n, ref) => n + imageUses(params, ref), 0) : refs.length;
 }
@@ -85,7 +85,7 @@ const inputOf = (params: PricedInput, jev = false): { tokens: number; images: nu
 
 /** The hold of `params`'s request to `provider` under a cap: its worst case. */
 export async function holdOf(provider: DecisionProvider, params: JudgeParams): Promise<DecisionHold> {
-  const { tokens, images } = inputOf(params, provider.id === "jev");
+  const { tokens, images } = inputOf(params);
   if (provider.id === "parallel") return { usd: PARALLEL_DECISION_USD, basis: "Parallel's list price for one decision request" };
   if (provider.id === "jev") return { usd: jevPrice(tokens), basis: `TypeSafe's published price for Jev, ${money(JEV_INPUT_USD * 1e6)} a million input tokens, for ${tokens} tokens at most` };
   const priced = provider as DecisionProvider & { priceOf?(model: string): Promise<DecisionModelPrice | null> };

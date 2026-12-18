@@ -1,3 +1,5 @@
+import type { FalGateRefusal } from "../fal-gateway.js";
+
 // Only host-defined reasons and ledger figures cross the public run boundary. Rebuild
 // the message on read, even if a stored end also carries a summary.
 export const MEDIA_FAILED = "media_failed";
@@ -6,7 +8,8 @@ export type MediaFailure =
   | { kind: "budget"; hold: number; available: number }
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
-  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" | "prompt_empty" }
+  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "prompt_empty" }
+  | { kind: "submission"; gate?: FalGateRefusal }
   // The gateway's answer about a named model the catalog had no row for: fal does not serve it (not listed, or retired).
   | { kind: "model_unserved" }
   // A named model with no catalog row and no input schema fal states, whose input names a file field: which of its fields
@@ -74,6 +77,9 @@ export function mediaRunError(reason: MediaFailure | undefined) {
     case "model_input":
       return refused("fal rejected this model's input (422): a required field is missing or a value is not one it accepts. Check its input schema with media.search({ id }) and run again." + ENDS);
     case "submission":
+      if (reason.gate === "moderation_blocked") return refused("Grep's content policy refused this input. Do not reword or retry it. Tell the user what was refused. Nothing was sent or charged for this call." + ENDS);
+      if (reason.gate === "input_media_unreadable") return refused("Use an https link to a supported image or video. Nothing was sent or charged for this call." + ENDS);
+      if (reason.gate === "moderation_unavailable") return { code: MEDIA_FAILED, retryable: true, message: "This input could not be checked right now. Nothing was sent or charged. Try again in a minute." + RERUN + ENDS };
       return refused("Media submission refused. No job was made for that step." + ENDS);
     case "prompt_empty":
       return refused("This model needs a prompt, and the prompt is empty. Nothing was sent: give it a prompt that says what to make, and run again." + ENDS);

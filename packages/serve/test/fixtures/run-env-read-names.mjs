@@ -160,8 +160,6 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   ["serve/src/claude-login.ts claudeLoginOf (env as Record<symbol, RunLogin | undefined>)[LOGIN]", 1],
   ["serve/src/model-gateway.ts savedGatewayIn (env as Record<symbol, unknown>)[SAVED]", 1],
   ["serve/src/decisions.ts jevRunKeyOf (env as Record<symbol, unknown>)[JEV_RUN_KEY]", 1],
-  ["serve/src/jev-operator.ts hostedJev (env as Bound)[BOUND]", 1],
-  ["serve/src/jev-operator.ts hostDecisionCharger (env as Bound)[BOUND]", 1],
   ["serve/src/gateway-run-key.ts gatewayRunKeyOf (env as Record<symbol, unknown>)[GATEWAY_RUN_KEY]", 1],
   // Redactors enumerate the supplied environment or registered secret names.
   ["serve/src/secret-cut.ts secretCut env[name]", 1],

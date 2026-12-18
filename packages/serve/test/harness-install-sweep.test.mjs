@@ -373,3 +373,31 @@ test("startup checks again under the hold when another link appears during clean
   assert.ok(lstatSync(real).isDirectory());
   assert.ok(lstatSync(unrelated).isSymbolicLink());
 });
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), a first use's install and the harnesses folder it makes hold no group or other write", { timeout: 60_000 }, async (t) => {
+  const { dir, entry, env, installs } = setup(t, "umask");
+  const harnesses = join(dir, "fresh", "harnesses");
+  const install = join(harnesses, "probe");
+  await underUmask(0o002, () => npmInstall(entry, install, { version: VERSION, platform: "any" }, { env: env(installs) }));
+  assert.equal(installed(install), VERSION);
+  for (const at of [join(dir, "fresh"), harnesses, install, join(install, "node_modules")]) assert.equal(statSync(at).mode & 0o022, 0, `${at}: ${(statSync(at).mode & 0o777).toString(8)}`);
+});
+
+test("under a umask that leaves group write on (0o002), a server's first use on a data folder not yet made makes the data folder, the harnesses folder and the install with no group or other write", { timeout: 60_000 }, async (t) => {
+  const { dir, entry, env, installs } = setup(t, "umask-claim");
+  const data = join(dir, "fresh-data");
+  const install = join(data, "harnesses", "probe");
+  await underUmask(0o002, () => installer(entry, install, env(installs)).ensure());
+  assert.equal(installed(install), VERSION);
+  for (const at of [data, join(data, "harnesses"), install]) assert.equal(statSync(at).mode & 0o022, 0, `${at}: ${(statSync(at).mode & 0o777).toString(8)}`);
+});

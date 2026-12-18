@@ -16,7 +16,9 @@ import { runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
-import { billableUsdOf, knownLinesOverStore, paidPartsOverStore } from "../dist/store-view.js";
+import { billableOfRead, billableUsdOf, knownLinesOverStore, paidPartsOverStore, runCostOverStore } from "../dist/store-view.js";
+import { learningSpendOf } from "../dist/learning-cost.js";
+import { call } from "./tool-admission-support.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
@@ -26,9 +28,15 @@ const A = "source-receipt";
 const C = "unknown-receipt";
 
 /** A run with source A (held `hold`) and, unless `known` is false, another step C (held 2) awaiting its own report. */
-async function setup(t, { hold = 2, known = true } = {}) {
+async function setup(t, { hold = 2, known = true, live = false } = {}) {
   const { store } = await storeOn(t);
-  await queued(store);
+  if (live) {
+    await store.runs.createInline({
+      agent: { id: "agent", name: "Example", ref: "example:program:42" },
+      revision: { id: "revision", version: "1", kind: "agentic", body: { instructions: "Render." }, skills: {} },
+      run: { id: runId }, launch: { body: { host_scope: call.host_scope, turn_id: call.turn_id, place: { mode: "runner" }, features: { live_usage_v1: true } } },
+    });
+  } else await queued(store);
   const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
   const sessions = memorySessionStore();
   const paid = await runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
@@ -211,6 +219,63 @@ test("a source held at 1 whose own 1.5 report was committed but not acknowledged
   assert.equal(await run.both.amend(A, () => 0.4), 1.5, "its own report delivers the committed amount");
   near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: nothing more for the delivery");
   near(run.paid.spentUsd(), 3.5, "the run's cap: the same");
+});
+
+// The run read beside /usage once the run ended, for a source whose redirect was refused. Its journal turn has no figure
+// (the redirect was refused), so the read would leave it out as a call with none (`cut_unpriced`); /usage bills it at the
+// runner's recorded amount, and so does the read: its known lines, `tools_usd` and `billable_usd` never below /usage.
+const readOf = async (run) => {
+  const parts = await paidPartsOverStore(run.store, runId);
+  const lines = await knownLinesOverStore(run.store, runId);
+  return { tools_usd: parts.tools_usd, lines, billable: billableOfRead(null, null, parts.absorbed_usd, lines).billable_usd };
+};
+for (const hold of [1, 2]) {
+  test(`the run read, source held ${hold} redirected at 1.5 and refused, C's own report 0.4: the read bills 1.9, as /usage`, async (t) => {
+    const run = await setup(t, { hold });
+    assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined, "refused");
+    assert.equal(await run.own(0.4), 0.4);
+    const { line, total } = await run.usage();
+    assert.deepEqual([line("fal").usd, line("other").usd, total.usd], [1.5, 0.4, 1.9], "/usage");
+    assert.deepEqual(await readOf(run), { tools_usd: 1.9, lines: { usd: 1.9, billable_usd: 1.9 }, billable: 1.9 }, "the read, at /usage's figures");
+  });
+  test(`the run read, source held ${hold} redirected at 1.5 and refused, C never reports: the read bills 1.5, C absorbed, as /usage`, async (t) => {
+    const run = await setup(t, { hold });
+    assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined, "refused");
+    const { line } = await run.usage();
+    assert.equal(line("fal").usd, 1.5, "/usage: the source at the runner's amount");
+    assert.equal(line("other").absorbed, "cut_unpriced", "/usage: C with no figure, absorbed");
+    assert.deepEqual(await readOf(run), { tools_usd: 1.5, lines: { usd: 1.5, billable_usd: 1.5 }, billable: 1.5 }, "the read, at /usage's figures");
+  });
+}
+
+test("the run read's learning room, source redirected at 1.5 and refused, C's own report 0.4: the job is read at 1.9, so a $5 cap leaves learning $3.10 of room", async (t) => {
+  const run = await setup(t, { hold: 1 });
+  assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined, "refused");
+  assert.equal(await run.own(0.4), 0.4);
+  await run.usage();
+  // As the run read reads it (run-read.ts allInViewOf): its cost unknown, its known lines, the job's figure from them.
+  const { all, absorbed_usd, known_lines } = await runCostOverStore(run.store, runId, null, undefined, true);
+  assert.deepEqual(known_lines, { usd: 1.9, billable_usd: 1.9 });
+  const { billable_usd, usd } = billableOfRead(null, all?.usd ?? null, absorbed_usd, known_lines);
+  assert.deepEqual({ billable_usd, usd }, { billable_usd: 1.9, usd: 1.9 }, "the job the room is read against");
+  const spend = learningSpendOf({ capUsd: 5, usd, billableUsd: billable_usd, lines: { compile: 4, followup: 0, check: 0, shadow: 0 } });
+  assert.deepEqual({ room: spend.room_usd, billable: spend.billable_usd, absorbed: spend.absorbed_usd, bill: spend.bill_usd }, { room: 3.1, billable: 3.1, absorbed: 0.9, bill: 5 }, "the room past the job's 1.9, the rest of learning absorbed");
+});
+
+test("the run read, controls: the source's own report committed after the refusal, and no redirect at all, read as before", async (t) => {
+  // The source's own report commits the recorded 1.5 (B2): nothing in the journal is left with no figure but C, if unreported.
+  const own = await setup(t, { hold: 1 });
+  assert.equal(await own.redirect(1.5).amend(A, () => 1.5), undefined);
+  assert.equal(await own.both.amend(A, () => 0.4), 1.5);
+  assert.equal(await own.own(0.4), 0.4);
+  await own.usage();
+  assert.deepEqual(await readOf(own), { tools_usd: 1.9, lines: undefined, billable: null }, "every call has a figure: no known lines, the read's usd is the journal's own");
+  // No redirect (B4): the source reports on its own receipt, C never does: C alone is absorbed, as before.
+  const plain = await setup(t, { hold: 1 });
+  assert.equal(await plain.both.amend(A, () => 0.9), 0.9);
+  const { line } = await plain.usage();
+  assert.equal(line("other").absorbed, "cut_unpriced");
+  assert.deepEqual(await readOf(plain), { tools_usd: 0.9, lines: { usd: 0.9, billable_usd: 0.9 }, billable: 0.9 });
 });
 
 // Several sources each redirected with a report above its hold: the runner's ledger counts every one at the amount usage
@@ -586,3 +651,20 @@ test("with a turn budget, a source held at 1 whose own 1.5 report was committed 
   near(await ledger.spentUsd(), 3.5, "the runner counts the source at 1.5 once");
   near(paid.spentUsd(), 3.5, "the run's cap counts it once");
 });
+
+for (const priced of [true, false]) {
+  test("live report after a refused redirect, other receipt priced " + priced, async t => {
+    const run = await setup(t, { hold: 1, live: true });
+    assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined);
+    if (priced) assert.equal(await run.own(0.4), 0.4);
+    const { line } = await run.usage();
+    assert.equal(line("fal").usd, 1.5);
+    assert.equal(line("other").usd, priced ? 0.4 : null);
+    const expected = priced ? { usd: 1.9, billable_usd: 1.9 } : undefined;
+    const read = await readOf(run);
+    assert.equal(read.tools_usd, priced ? 1.9 : null);
+    assert.deepEqual(read.lines, expected);
+    const result = await runCostOverStore(run.store, runId, null, undefined, true);
+    assert.deepEqual(result.known_lines, expected);
+  });
+}

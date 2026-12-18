@@ -2505,12 +2505,34 @@ A live run must show:
 `packages/envd/internal/services/process/start.go`, `.../process/handler/handler.go:395-420`), and E2B's docs
 (network/restrict-public-access and network/internet-access, read 2026-11-07). Each is cited where it is used above and in `src/e2b.ts`.
 
+## Capacity checks
+
+A provider can implement `available({signal, deadline, cpus, memoryGb, size})`. The deadline
+is an absolute Unix time in milliseconds. A successful check returns rows for the shapes checked.
+An empty `regions_with_capacity` means no supply was observed. A null list means unknown.
+A check neither starts nor reserves a machine.
+
+* [Lambda](https://docs.lambda.com/api/cloud) lists every GPU instance type, its whole-instance
+  price and available regions in one `GET /instance-types`. A row with `startable: false` is
+  visible for discovery only. An omitted flag means the adapter supports the shape. A fresh
+  selection can carry over to that start once.
+* [Daytona](https://www.daytona.io/docs/en/gpu-sandboxes/#gpu-capacity) exposes on-demand GPU
+  availability for `earth` at `GET /organizations/{organizationId}/gpu-capacity`. The provider
+  uses `DAYTONA_ORGANIZATION_ID` if configured. Otherwise it reads `organizationId` once per
+  provider from `GET /api-keys/current` with the same key. Each check lists every GPU type and
+  count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
+  and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
+  totals do not determine sandbox availability. This check does not measure remaining quota.
+* [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
+  regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
+  is two shared CPUs. A sized request checks the smallest supported shape that fits.
+
 ## Lambda Cloud
 
 Use a sandbox with provider `lambda` and an explicit GPU request, for example
 `{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
-Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 15 minutes
-to boot, within the run's own limit. Read the returned computer id while it is starting.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 30 minutes
+for startup, within the run's own limit. Read the returned computer id while it is starting.
 The provider uses the default Lambda Stack image. Files use the normal computer file operations.
 
 [Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
@@ -2854,6 +2876,9 @@ computer.
     scroll, and `hold`;
   - on macOS, a right-button double click or drag;
   - `+` as a key, since it joins Orgo's combinations.
+- **Scrolling.** Each Windows or macOS connection accepts up to 100 scroll calls across running and queued
+  batches. Each call covers up to 50 wheel clicks. A 120-click scroll uses three calls. If a batch would exceed
+  the limit, it returns `limit` with `done: 0`. Wait for earlier input to finish or split the batch.
 - **down and up.** Orgo has no separate press and release. A `down` is held in the client, across batches as the
   protocol says. Its `up` becomes one click (the pointer did not move) or one drag (from where it went down). A batch
   that fails releases a press it holds.

@@ -23,13 +23,32 @@
 // run is billed for more than either ledger counted: the run's cap can be passed by at most that amount less the hold.
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { evidenceOf, limitsOf, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
 import { computeStretchOf } from "../compute-cost.js";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
 import { limitsNowOf, type RunLimits } from "../run-limits.js";
 import type { LedgerCharge, LedgerProof } from "../store/usage-snapshots.js";
 import type { Claim } from "./loop-contract.js";
+
+/** Announce the report before it waits behind another amendment. Keep the
+ *  price callback behind all the existing receipt and claim checks. A stale
+ *  or duplicate report releases its place without opening a child session. */
+function beforeQueue(child: PaidBooking | undefined, apply: (key: string, price: Parameters<AmendCharge>[1], deliver: AmendCharge) => ReturnType<AmendCharge>): AmendCharge {
+  return (key, price) => {
+    if (typeof child?.amend !== "function") return Promise.resolve(undefined);
+    if (typeof child.queuedAmend !== "function") return apply(key, price, child.amend.bind(child));
+    type Price = Parameters<AmendCharge>[1];
+    let release!: (fn?: Price) => void;
+    const ready = new Promise<Price | undefined>(resolve => { release = resolve; });
+    const accepted = child.queuedAmend(key, () => ready);
+    accepted.catch(() => {}); // observed in turn, possibly after a channel loss
+    return apply(key, price, (_, fn) => {
+      release(fn);
+      return accepted;
+    }).finally(() => release());
+  };
+}
 
 /** The store row of the runner's ledger of run `runId`. */
 export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId}`;
@@ -138,6 +157,12 @@ export async function chargeMismatches(store: Pick<Store, "settings">, runId: st
   return row?.mismatches ?? [];
 }
 
+/** Prices committed before delivery and still awaiting acknowledgement. */
+export async function committedReports(settings: Store["settings"] | undefined, runId: string) {
+  const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
+  return Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
+}
+
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
@@ -242,11 +267,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   // The receipt is durable before local settlement. A crash or a failed
   // settle can leave it ahead of this ledger, even within the same claim.
   // Only open steps can change, so concurrent or repeated closes are inert.
-  const replayMcp = async (at: Row): Promise<Row> => {
+  const replayMeters = async (at: Row): Promise<Row> => {
     if (!store.toolAdmissions) return at;
     const keyed = Object.keys(at.open).filter(id => at.open[id]!.admittedUsd !== undefined);
     if (!keyed.length) return at;
-    const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
+    const meters = await store.toolAdmissions.bookingMeters(claim.runId, keyed, "all");
     let open: Record<string, Open> | undefined;
     let charges: Charges | undefined;
     const turn = at.turn && { ...at.turn };
@@ -255,7 +280,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     for (const [id, step] of Object.entries(at.open)) {
       const meter = meters.get(id);
       if (step.admittedUsd === undefined || !meter) continue;
-      const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+      const charge = meter.uncertain ? undefined : meter.free ? 0 : meter.quote === null || meter.actual > meter.quote
         ? measuredCharge(step, meter.actual) : step.usd;
       if (charge === undefined) { unpricedMeter = true; continue; }
       open ??= { ...at.open };
@@ -308,7 +333,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh = await replayMcp({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh = await replayMeters({ ...(Object.keys(by).length && { by }), ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -339,7 +364,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const owed = request.owed === true;
     let at: Row;
     try {
-      at = row ? await replayMcp(row) : await load();
+      at = row ? await replayMeters(row) : await load();
       if (at !== row) {
         await persist(at);
         row = at;
@@ -498,8 +523,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         },
         // Only a receipt kept by this runner and a price read by this runner
         // can change its spend. Ignore any rate supplied by the child.
-        amend: (key, price) => inTurn(async () => {
-          if (typeof child?.amend !== "function") return;
+        amend: beforeQueue(child, (key, price, deliver) => inTurn(async () => {
           const at = row ?? await load();
           const held = at.awaiting?.[key];
           if (!held) return;
@@ -515,7 +539,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           for (const begun of amendBegun) begun();
           let waiting = true;
           try {
-            const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
+            const accepted = await chargeWithin(deliver(key, async (_, receipt) => {
               if (!live || matched !== undefined) return;
               matched = typeof receipt === "string" ? receipt : key;
               // Another receipt this runner holds beside a known charge (priced, its ceiling that charge) takes no other
@@ -627,7 +651,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             live = false;
             await writing;
           }
-        }),
+        })),
         async admit(request) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };

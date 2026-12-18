@@ -18,6 +18,9 @@ import { FAUX_ENV } from "../dist/model.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { searchFor } from "../dist/web-search.js";
+import { gatewayJevProvider } from "../dist/decisions.js";
+import { jevProvider, JEV_PUBLISHED_PRICING } from "@parcha/agentrun-jev";
+import { deciderFrom } from "@parcha/agentrun-web/server";
 import { bindJev, hostedJev } from "../dist/jev-operator.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
@@ -39,8 +42,11 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
   const lines = [];
-  const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
-    AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
+  const base = gw.url + "/typesafe";
+  const provider = gatewayJevProvider(jevProvider, base, () => "operator-test");
+  const { guard } = deciderFrom(provider, { price: JEV_PUBLISHED_PRICING });
+  const env = bindJev({ AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling },
+    { route, base, guard, ...(route === "operator_gateway" && { provider }) });
   const firstClaim = async () => {
     const claim = await store.claim("run", "runner", { leaseMs: 180_000 });
     if (turnRoom !== undefined) {
