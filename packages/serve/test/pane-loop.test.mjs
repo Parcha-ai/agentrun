@@ -44,14 +44,16 @@ const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { createPaneLoop, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { createPaneLoop, LAYER_READ_RETRIES, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 clockHook.deregister();
 const { bridgeConnection, codexOnRunner, sharedBox, startCodexAttach } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
-const { KINDS, PANE_LAYERS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
+const { KINDS, PANE_LAYERS, PANE_LAYERS_UNREAD, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
+const { RUN_SELF_CLOSE_RESUMES } = await import("../dist/runner/run-death.js");
+const { raw } = await import("./store-target.mjs");
 const { SECRET_GRANTS_KEY } = await import("../dist/onepassword/grants.js");
 const { onePasswordFixture } = await import("./fixtures/onepassword.mjs");
 const { createHash } = await import("node:crypto");
@@ -2908,27 +2910,45 @@ for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} 
 
 /** An open-egress pane on its workspace's disk, desk/AGENTS.md written first, parking after 1.5 s idle; `told()`: what each
  *  of its CLI's starts was told, in order. */
-async function openLayersPane(t, disk, desk, { grants, ...extra } = {}) {
+async function openLayersPane(t, disk, desk, { grants, noDisk = false, ...extra } = {}) {
   const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
-  await disk.putObject("desk/AGENTS.md", Buffer.from(desk));
+  // `desk` undefined: desk/ holds a file, but no AGENTS.md or CLAUDE.md.
+  await disk.putObject(desk === undefined ? "desk/notes.md" : "desk/AGENTS.md", Buffer.from(desk ?? "Notes, not instructions."));
   const control = archilControlFetch();
-  const setup = async (server) => {
+  // `noDisk`: the pane starts on no workspace disk (no Archil settings); `diskNow(server)` makes it one later.
+  const diskNow = async (server) => {
     await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
     await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
     await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
+  };
+  const setup = async (server) => {
+    if (!noDisk) await diskNow(server);
     if (grants) await server.settings.put(SECRET_GRANTS_KEY, { grants });
   };
   const run = await paneRun(t, { setup, idleMs: 1_500, turnSettleMs: 100, launched: { egress: "open" }, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } }, ...extra });
   const told = async () => (await run.entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined).map((line) => line.instructions);
-  return { ...run, told, said: () => run.logged.join("\n") };
+  // The run's self-closed Sessions, as the store counts them for its budget (Claim.selfCloses: cut retry, no death, no fault).
+  const selfCloses = async () => {
+    const db = await raw(join(run.dir, "store.sqlite"), { timeout: 30_000 });
+    try {
+      return Number((await db.get("SELECT count(*) AS n FROM run_attempts WHERE run_id = ? AND cut = 'retry' AND died IS NULL AND fault IS NULL", RUN)).n);
+    } finally {
+      await db.close();
+    }
+  };
+  return { ...run, told, selfCloses, diskNow: () => diskNow(run.server), said: () => run.logged.join("\n") };
 }
 
 // An open pane keeps its start's layers for good, so whole or not at all: a layer its first claim could not read, or not
 // within its time (layerMs), keeps none and starts no CLI, the claim handed back to be tried again; the next claim, the
 // disk answering, reads them whole.
-for (const how of ["fails", "hangs"]) test(`an open-egress pane whose first claim's read of a workspace disk instruction ${how} keeps none and starts no CLI; the next claim reads them whole, keeps them and starts on them`, { timeout: 120_000 }, async (t) => {
+// Missed more times than the runner's self-close budget allows (RUN_SELF_CLOSE_RESUMES), and fewer than LAYER_READ_RETRIES:
+// each claim handed back as unstarted, never counted as a self-close.
+const MISSES = RUN_SELF_CLOSE_RESUMES + 1;
+for (const how of ["fails", "hangs"]) test(`an open-egress pane whose first claims' reads of a workspace disk instruction ${how} keep none and start no CLI, handed back without spending the self-close budget; once the disk answers, a claim reads them whole, keeps them and starts on them`, { timeout: 120_000 }, async (t) => {
+  assert.ok(LAYER_READ_RETRIES >= 3 && LAYER_READ_RETRIES !== RUN_SELF_CLOSE_RESUMES && MISSES <= LAYER_READ_RETRIES, `LAYER_READ_RETRIES ${LAYER_READ_RETRIES}`);
   class FlakyDisk extends FakeArchilDisk {
-    misses = 1;
+    misses = MISSES;
     async getRange(key, range) {
       if (key === "desk/AGENTS.md" && this.misses > 0) {
         this.misses -= 1;
@@ -2939,15 +2959,70 @@ for (const how of ["fails", "hangs"]) test(`an open-egress pane whose first clai
     }
   }
   const disk = new FlakyDisk();
-  const { server, entries, told, said } = await openLayersPane(t, disk, "Say MARK-FIRST.", { layerMs: 1_000 });
+  const { server, entries, told, said, selfCloses } = await openLayersPane(t, disk, "Say MARK-FIRST.", { layerMs: 1_000 });
   await until(async () => (await told()).length === 1, `a claim's CLI told its instructions: ${said()}`);
-  assert.equal(disk.misses, 0, "the first read missed");
+  assert.equal(disk.misses, 0, `the first ${MISSES} reads missed`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, MISSES, "each claim whose read missed is counted on the pane's own count");
+  assert.equal(await selfCloses(), 0, "none of them spent the self-close budget");
   const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
-  assert.equal(kept.length, 1, "one snapshot: the claim whose read missed kept none");
+  assert.equal(kept.length, 1, "one snapshot: the claims whose read missed kept none");
   assert.match(kept[0].data.workspace, /MARK-FIRST/, "the snapshot is whole");
   assert.match((await told())[0], /MARK-FIRST/, "the one CLI start is told the whole layers");
   assert.notEqual((await server.runs.get(RUN)).state, "failed", "the missed read was a retry, not the run's end");
   assert.match(said(), /desk\/ on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim/, "the claim whose read missed says why it handed the pane back");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// Past LAYER_READ_RETRIES claims handed back, the next miss ends the run, in words that say why, never a self-close's.
+for (const how of ["fails", "hangs"]) test(`an open-egress pane whose workspace disk instruction read ${how} on every claim is handed back LAYER_READ_RETRIES times, then fails saying its instruction layers could not be read, with no snapshot, no CLI and no self-close spent`, { timeout: 120_000 }, async (t) => {
+  class DownDisk extends FakeArchilDisk {
+    async getRange(key, range) {
+      if (key === "desk/AGENTS.md") {
+        if (how === "hangs") return new Promise(() => {});
+        throw Object.assign(new Error("the disk did not answer"), { status: 503 });
+      }
+      return super.getRange(key, range);
+    }
+  }
+  const { server, entries, told, said, selfCloses } = await openLayersPane(t, new DownDisk(), "Say MARK-FIRST.", { layerMs: 500 });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now;
+  }, `the pane fails: ${said()}`, 60_000);
+  assert.match(JSON.stringify(row), /instruction layers could not be read/, JSON.stringify(row));
+  assert.doesNotMatch(JSON.stringify(row), /session-closed|closed itself/, "not the self-close budget's end");
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, LAYER_READ_RETRIES, "LAYER_READ_RETRIES claims handed back");
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "no snapshot, partial or whole");
+  assert.equal(await selfCloses(), 0, "the self-close count is untouched");
+  assert.deepEqual(await told(), [], "no CLI started");
+});
+
+// A desk/ folder with no AGENTS.md (or CLAUDE.md) is no layer, not a layer that could not be read: the pane starts.
+test("an open-egress pane whose desk/ holds no AGENTS.md keeps a snapshot without a workspace layer and starts at once", { timeout: 120_000 }, async (t) => {
+  const { server, entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), undefined);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.ok(kept.length === 1 && !("workspace" in kept[0].data), JSON.stringify(kept.map((e) => e.data)));
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, 0, "nothing counted as unread");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// A pane that starts on no workspace disk keeps an empty snapshot, so a disk made and written while it is parked is never
+// read for it.
+test("an open-egress pane started on no workspace disk keeps an empty snapshot: woken after a disk with desk/AGENTS.md is made, it is told no workspace layer", { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const { server, entries, told, said, diskNow } = await openLayersPane(t, disk, "Say MARK-LATER.", { noDisk: true });
+  await until(async () => (await told()).length === 1, `the first claim's instructions mirrored: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.deepEqual(kept.map((e) => e.data), [{}], "an empty snapshot: no disk layers");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  await diskNow();
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
+  await until(async () => (await told()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
+  assert.match(said(), /the workspace disk's instructions as this pane's start read them|no workspace disk/, said());
+  assert.ok(!(await told())[1].includes("MARK-LATER"), `the woken claim is told no workspace layer: ${(await told())[1]}`);
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });

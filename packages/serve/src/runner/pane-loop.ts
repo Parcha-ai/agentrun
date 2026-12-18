@@ -59,7 +59,7 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_LAYERS_UNREAD, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
@@ -200,6 +200,12 @@ export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refus
   };
 }
 
+
+/** How many claims of an open-egress pane may be handed back because its start could not read a workspace disk
+ *  instruction layer (PANE_LAYERS_UNREAD), each before its CLI starts: the miss after them ends the run failed, in words
+ *  that say the instruction layers could not be read. Its own count, apart from the runner's self-close budget
+ *  (run-death.ts RUN_SELF_CLOSE_RESUMES), which such a hand-back never spends (LoopEnd `unstarted`). */
+export const LAYER_READ_RETRIES = 4;
 
 /** The layers an open pane's journal kept (PANE_LAYERS), or undefined where it kept none or what it kept isn't theirs. */
 function layersKept(data: unknown): { workspace?: string; agent?: string } | undefined {
@@ -1020,18 +1026,25 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             holds.hold({ github: operatorGithub });
             const read = layersRead === undefined ? undefined : await layersRead;
             let layers = read?.layers;
-            if (openPane && read !== undefined && keptLayers === undefined) {
+            if (openPane && keptLayers === undefined) {
               // An open pane's start keeps its layers for good, so it keeps them whole or not at all: a layer that could not
               // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
-              // (no turn has run), so the next claim reads the disk again as this pane's start.
-              if (read.unread.length) {
-                paneLog(`open egress: the instructions in ${read.unread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim; the next claim reads them again`);
+              // (no turn has run), so the next claim reads the disk again as this pane's start. Handed back as unstarted (the
+              // interrupted backoff, never a self-close), LAYER_READ_RETRIES times; the miss after them ends the run.
+              if (read?.unread.length) {
+                const missed = previous.filter((e) => e.kind === PANE_LAYERS_UNREAD && atRoot(e)).length + 1;
+                if (missed > LAYER_READ_RETRIES) {
+                  throw new PaneUnstarted(new Error(`The pane's instruction layers could not be read on the workspace disk (${read.unread.join(" and ")}) on ${missed} claims in a row. A pane with open egress keeps the instructions its start read for good, so it does not start without them.`));
+                }
+                await append(PANE_LAYERS_UNREAD, { unread: read.unread });
+                paneLog(`open egress: the instructions in ${read.unread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`);
                 await paneSlot?.release();
-                return { state: "interrupted" as const };
+                return { state: "interrupted" as const, unstarted: true as const };
               }
               // Kept before the CLI starts (a claim that can't keep them ends here, before its first turn), and told as kept:
-              // the journal cuts what the run's redactor carries, so this claim is told what every later one will be.
-              await append(PANE_LAYERS, read.layers);
+              // the journal cuts what the run's redactor carries, so this claim is told what every later one will be. A pane
+              // with no workspace disk at its start keeps none, so a disk made later is never read for it either.
+              await append(PANE_LAYERS, read?.layers ?? {});
               layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
             }
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
