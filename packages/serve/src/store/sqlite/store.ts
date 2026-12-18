@@ -316,8 +316,14 @@ const keptElsewhere = (d: Dialect, n: StoreNow, claimer: string): { sql: string;
  *  run's row shared (dialect shareLock), so a write that moves the epoch waits for it and a renew never does, then checks
  *  the claim's fence on the store's clock read once the row is held. Fenced when the claim no longer holds the run.
  *  Returns that clock reading. */
-async function underClaim(tx: Tx, claim: Claim, now: () => number): Promise<number> {
+async function underClaim(tx: Tx, claim: Claim & { journalNextSeq?: number }, now: () => number): Promise<number> {
   await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, claim.runId);
+  if (claim.journalNextSeq !== undefined) {
+    // Same lock order as an append. Recheck expiry after both waits.
+    await tx.dialect.lockKey(tx, `journal:${claim.runId}`);
+    const current = await tx.get<{ next_seq: number }>(`SELECT next_seq FROM ${PI_TABLE.metadata} WHERE run_id = ?`, claim.runId);
+    if (Number(current?.next_seq ?? 1) !== claim.journalNextSeq) throw new Error("The journal changed during admission.");
+  }
   const at = now();
   const fence = claimFence(claim, storeNow(tx.dialect, () => at));
   if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(claim.runId, claim.epoch);

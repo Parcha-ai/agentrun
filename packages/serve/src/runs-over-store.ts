@@ -375,6 +375,14 @@ export async function message(
       return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
       if (error instanceof UsageCutUnavailable) {
+        if (completed.expectedTurnId && await (await import("./runner/runner-ledger.js"))
+            .lostFalReceipt(store, moment.id, completed.expectedTurnId).catch(() => false)) {
+          throw new ApiError("not_continuable",
+            "This run ended before the cost of a fal job could be confirmed. Start a new run to continue.", {
+              details: { reason: "fal_receipt_lost" },
+              next_action: { type: "request", method: "POST", path: `/agents/${moment.agentId}/runs`, caller_supplies: ["input", "Idempotency-Key"] },
+            });
+        }
         if (error.reason === "fal_cost_unknown") {
           throw new ApiError("not_continuable",
             "This run cannot continue while its fal cost is unknown. Start a new run or wait for the cost to be confirmed.",

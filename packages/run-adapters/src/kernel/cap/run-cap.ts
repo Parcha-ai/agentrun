@@ -420,13 +420,15 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     },
     // A receipt stays available to a later claim if this one stops while the
     // runner is returning its price over the channel.
-    async amend(key, price) {
+    async amend(key, price, delivery) {
       if (options.stopped?.aborted) return;
       return reports.track(() => steps.amend(key, async (unitUsd, _receipt, ceilingUsd, evidence, limits) => {
         if (options.stopped?.aborted) return;
         const amount = await chargeWithin(Promise.resolve(price(unitUsd, key, ceilingUsd, evidence, limits)));
         return options.stopped?.aborted ? undefined : amount;
-      }));
+      }, delivery?.acknowledge ? { ...delivery, acknowledge: async (receipt, usd) =>
+        !options.stopped?.aborted && await delivery.acknowledge!(receipt, usd, options.stopped) && !options.stopped?.aborted,
+      } : delivery));
     },
     rememberCharge: steps.rememberCharge,
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),

@@ -26,6 +26,7 @@ import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-dura
 import { type Charge, type Fee, PaidRefused, type Sent } from "@parcha/agentrun-web";
 import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
 import { unraisedRefusal } from "@parcha/agentrun-kernel/kernel/cap";
+import { FalCostLost } from "./runner/paid-receipts.js";
 import { SPEND_CAP_REACHED } from "./cap.js";
 
 /** Where a paid request is booked: the call it is booked under, and the run's one ledger. */
@@ -87,7 +88,9 @@ const refusedOf = (error: unknown, call: string, by: string): PaidCallRefused =>
 export type PaidBooking = {
   amend?: AmendCharge;
   /** Register at queue entry. Only the runner's turn can supply the price callback. */
-  queuedAmend?(key: string, ready: () => Promise<Parameters<AmendCharge>[1] | undefined>): ReturnType<AmendCharge>;
+  queuedAmend?(key: string, ready: (request?: { options: true }) => Promise<Parameters<AmendCharge>[1] | {
+    price: Parameters<AmendCharge>[1]; options: Parameters<AmendCharge>[2];
+  } | undefined>): ReturnType<AmendCharge>;
   rememberCharge?(id: string, receipt: AwaitingCharge): Promise<void>;
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
@@ -109,7 +112,7 @@ export type PaidBooking = {
 export function trackOverage(paid: PaidBooking): PaidBooking {
   return {
     ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
-    amend: async (key, price) => paid.amend?.(key, price),
+    amend: async (key, price, delivery) => paid.amend?.(key, price, delivery),
     rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     admit: (request) => paid.admit(request),
     settle: (id, usd, options) => paid.settle(id, usd, { ...options, trackOverage: true }),
@@ -203,7 +206,7 @@ export const carriedLedger = (): Ledger | undefined => {
     ...(paid ? { paid: {
       admit: (request) => paid.admit(request),
       settle: (id, usd, options) => paid.settle(id, usd, options),
-      amend: async (key, price) => paid.amend?.(key, price),
+      amend: async (key, price, delivery) => paid.amend?.(key, price, delivery),
       ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
       rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     } } : {}),
@@ -428,6 +431,11 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
 export async function bookingRefusal(error: unknown, call: string | undefined,
   fee: { name: string; by: string; owed?: true; ref?: string }, pause?: Ledger["pause"],
   raises = ledgers.getStore()?.raises, refused = ledgers.getStore()?.refused) {
+  if (error instanceof FalCostLost) {
+    const stop = pause ?? ledgers.getStore()?.pause;
+    if (stop) await stopRunWith(stop)(error.message, "platform");
+    return { refused: error.message };
+  }
   // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
   // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
   const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;

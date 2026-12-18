@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -1278,7 +1278,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // Claims fence writers. Within a claim, serialize two collectors of the same receipt
   // and read the durable answer before changing the running totals.
   let reporting = Promise.resolve();
-  const amend: AmendCharge = (key, price) => {
+  const amend: AmendCharge = (key, price, delivery) => {
     const report = reporting.then(async () => {
       const records = reportedTurns(await writer.read());
       for (const record of records) {
@@ -1294,9 +1294,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const id = data.reservationId;
         if (data.usd !== null && !priced) {
           // After a sync or ledger failure, retry only the journaled amount without repricing.
-          if (id && options.amendReservation && typeof data.usd === "number") {
+          const acknowledge = wasAmended(record) && delivery?.acknowledge;
+          if (typeof data.usd === "number" && (acknowledge || (id && options.amendReservation))) {
             await writer.sync();
-            await options.amendReservation(id, data.usd, data.unpricedReservation);
+            if (id && options.amendReservation) await options.amendReservation(id, data.usd, data.unpricedReservation);
+            if (acknowledge && await acknowledge(key, data.usd)) return data.usd;
           }
           return;
         }

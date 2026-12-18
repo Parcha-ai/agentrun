@@ -13,8 +13,9 @@ export function drainReportsFor(features: RunFeatures | undefined): boolean {
  *  Only open the session once the runner has checked its own receipt. */
 export function queuedReport(reports: EndReports, amend: AmendCharge): NonNullable<PaidBooking["queuedAmend"]> {
   return (key, ready) => reports.collect(async () => {
-    const price = await ready();
-    if (price && !reports.signal.aborted) return amend(key, price);
+    const delivery = await ready({ options: true });
+    if (delivery && !reports.signal.aborted) return typeof delivery === "function"
+      ? amend(key, delivery) : amend(key, delivery.price, delivery.options);
     return undefined;
   });
 }
