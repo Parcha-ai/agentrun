@@ -196,6 +196,7 @@ export interface AdapterRunSpec {
    *  none. Always given: what codemode and tool search read, so a caller names them. */
   readonly facts: AdapterFacts | undefined;
   readonly session: SessionSpec;
+  readonly runImages?: import("../run-images.js").RunImages;
   /** The person's first message, sent once, on the run's first claim. */
   readonly input: string;
   /** Who wrote the first message when the person did not: a trigger's (its launch's inputOrigin, with the launch's own
@@ -2516,6 +2517,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           tools: () => [...own, ...native],
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: codemodeOffer,
+          ...(spec.runImages ? { runImages: spec.runImages } : {}),
           discovery: { search: offered, call: offered },
           ...(facts?.hostName ? { hostName: facts.hostName } : {}),
           ...(spec.scriptComputer ? { computer: spec.scriptComputer } : {}),

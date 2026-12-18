@@ -1,3 +1,4 @@
+import { besideRunImages } from "./run-images.js";
 import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
@@ -1626,6 +1627,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // use: a server secret (its secret stores, below), so nothing this server writes or serves carries it.
   const operatorTokens = new Map<string, number>();
   const seenOperatorToken = (token: string, expiresAt: number) => void operatorTokens.set(token, expiresAt);
+  stops.unshift(besideRunImages(data, options.launchHook));
   if (options.launchHook || options.emailHook) {
     const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken);
     const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, sealKey: seal.key, seen: seenOperatorToken, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });

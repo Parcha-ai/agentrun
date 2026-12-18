@@ -12,6 +12,7 @@
 // another run's folder nor, being another uid, its memory. A slot is reaped at each run's end (every process of its uid
 // killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
 // next run reaches nothing of them.
+import { imageFromChild, runImagesFor } from "../run-images.js";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readlink, rm } from "node:fs/promises";
@@ -2534,6 +2535,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
           const resultCheck = await webCheckFor(deps);
+          const runImages = runImagesFor({ ...deps, log }, claim.runId, loopDeps.signal, true);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;
@@ -2584,6 +2586,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "runImage":
+                return imageFromChild(runImages, args[0], args[1]);
               case "resultCheck":
                 if (!resultCheck) throw new ClaimRefused("web result check unavailable");
                 return resultCheck(checkedResultOf(args[0], runRow, claim.runId), args[1] instanceof AbortSignal ? args[1] : undefined);
@@ -2606,6 +2610,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
             ...(resultCheck ? { resultCheck: true } : {}),
+            ...(runImages ? { runImages: runImages.channel } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).

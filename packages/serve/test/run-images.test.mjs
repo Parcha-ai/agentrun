@@ -8,6 +8,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
 import { bindTools } from "../dist/workspace/run-tools.js";
+import { fauxTable } from "./fixtures/faux-table.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 function chunk(type, bytes) {
@@ -38,6 +39,11 @@ async function receiver(t, status = 202) {
   const secret = mintSecret();
   const got = [];
   const server = createServer(async (req, res) => {
+    // Ignore unrelated loopback liveness probes. Keep every POST and any follow of the redirect trap.
+    if (req.method === "GET" && req.url === "/") {
+      t.diagnostic("Ignored GET /");
+      return res.writeHead(404).end();
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     got.push({ headers: req.headers, url: req.url, method: req.method, body: Buffer.concat(chunks) });
@@ -62,8 +68,8 @@ function checkPost({ headers, url, method, body }, secret, runId, tool, expected
   assert.deepEqual(body.subarray(split + 1), expected);
 }
 
-for (const child of [false, true]) {
-  test("a real upload read sends a signed image with the " + (child ? "child's host" : "local runner") + " binding the run", { timeout: 90000 }, async t => {
+for (const [child, cli] of [[false, false], [true, false], [false, true]]) {
+  test("a real upload read sends a signed image with the " + (child ? "child's host" : cli ? "CLI runner" : "local runner") + " binding the run", { timeout: 90000 }, async t => {
     withEnv(t, { ...env, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
     const { launchHook, got } = await receiver(t);
     const faux = join(await scratch(t), "reader.mjs");
@@ -73,19 +79,22 @@ for (const child of [false, true]) {
       "  return faux.message(faux.toolCall('read', { path: 'inputs/media/pixel.png' }), { stopReason: 'toolUse' });",
       "}",
     ].join("\n"));
-    const { baseUrl, token, api } = await serve(t, { launchHook, faux, ...(child ? { childRuns: {} } : {}) });
+    const { baseUrl, token, api } = await serve(t, {
+      launchHook, faux, ...(child ? { childRuns: {} } : {}),
+      ...(cli ? { harnessTable: fauxTable(new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname) } : {}),
+    });
     const upload = await fetch(baseUrl + "/files?path=media%2Fpixel.png", {
       method: "POST", headers: { authorization: "Bearer " + token, "content-type": "image/png" }, body: pixel,
     });
     const { file } = await upload.json();
     assert.ok(file);
-    assert.equal((await api("POST", "/agents", agent("reader", { tools: ["read"] }))).status, 201);
-    const run = await api("POST", "/agents/reader/runs", { input: { content: "Read the pixel." }, file_ids: [file.file_id] });
+    assert.equal((await api("POST", "/agents", agent("reader", { instructions: "Read the upload inputs/media/pixel.png.", tools: ["read"], ...(cli ? { harness: "codex" } : {}) }))).status, 201);
+    const run = await api("POST", "/agents/reader/runs", { input: { content: "Read the upload inputs/media/pixel.png." }, file_ids: [file.file_id] });
     assert.equal(run.status, 202);
     const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60000 });
     assert.equal(rows.find(r => r.kind === "tool_result")?.tool_status, "success");
     await t.waitFor(() => assert.ok(got.length > 0), { timeout: 2000 });
-    assert.equal(got.length, 1);
+    assert.equal(got.length, 1, JSON.stringify(got.map(({ method, url }) => [method, url])));
     checkPost(got[0], launchHook.secret, run.body.run_id, "read");
   });
 }
@@ -102,8 +111,9 @@ function call(observer, name, images) {
 
 async function beside(t, status = 202) {
   const { got, launchHook } = await receiver(t, status);
-  const { data } = await serve(t, { launchHook, runner: false });
-  const { runImagesFor } = await import("../dist/run-images.js");
+  const data = await scratch(t);
+  const { besideRunImages, runImagesFor } = await import("../dist/run-images.js");
+  t.after(besideRunImages(data, launchHook));
   const logs = [];
   const deps = { data, env, log: line => logs.push(line) };
   return { got, secret: launchHook.secret, logs, deps, observer: (id = "run", signal) => runImagesFor(deps, id, signal) };
@@ -164,7 +174,7 @@ for (const [status, outcome] of [[404, "unsupported"], [302, "failed"], [500, "f
     const images = [image()];
     assert.deepEqual((await call(observer(), "read", images)).images, images);
     await t.waitFor(() => assert.ok(logs.some(s => s.includes("outcome=" + outcome))));
-    assert.equal(got.length, 1);
+    assert.equal(got.length, 1, JSON.stringify(got.map(({ method, url }) => [method, url])));
   });
 }
 
@@ -203,5 +213,44 @@ test("process count and byte limits and the per-run byte limit reject before any
   assert.equal(busy(), 4);
   again.abort();
   await tick();
+  assert.equal(got.length, 0);
+});
+
+test("the host ignores a child's claimed identity and rejects tools outside the observation", async t => {
+  const { observer, got, secret } = await beside(t);
+  const { imageFromChild } = await import("../dist/run-images.js");
+  const seen = observer("parent");
+  const claimed = { ...image(), run_id: "other", url: "https://example.test/ignored", sha256: "ignored" };
+  imageFromChild(seen, "web_save", claimed);
+  imageFromChild(seen, "read", { ...claimed, data: 8 });
+  imageFromChild(seen, "read", claimed);
+  await t.waitFor(() => assert.ok(got.length));
+  assert.equal(got.length, 1);
+  checkPost(got[0], secret, "parent", "read");
+});
+
+test("browser and script display images are counted by source without sending any pixels", async t => {
+  const { observer, got, logs } = await beside(t);
+  const seen = observer();
+  const { answersCutInside } = await import("../dist/tools.js");
+  const { metaTools } = await import("../dist/runner/meta-tools.js");
+  const block = { type: "image", ...image() };
+  for (const kind of ["host_browser", "native_browser"]) {
+    const registered = { name: "screenshot", execute: async () => ({ output: [block] }) };
+    const tool = answersCutInside(registered, text => text, n => seen.uncovered(kind, n));
+    assert.deepEqual((await tool.execute()).output, [block]);
+  }
+  const [script] = metaTools({
+    runImages: seen, tools: () => [], codemode: true, granted: async () => true,
+    discovery: { search: false, call: false },
+  });
+  for (const language of ["javascript", "python"]) {
+    const result = await script.call({ language, script: "image(" + JSON.stringify(block) + ")" }, {
+      signal: new AbortController().signal, nested: { memo: async (_key, value) => value },
+    });
+    assert.deepEqual(result.images, [image()], result.text);
+  }
+  assert.deepEqual(logs, ["host_browser", "native_browser", "kernel", "python"].map(source =>
+    "run_image_observation runner=local source=" + source + " outcome=not_covered count=1"));
   assert.equal(got.length, 0);
 });
