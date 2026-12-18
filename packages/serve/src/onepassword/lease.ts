@@ -102,10 +102,15 @@ export class VaultLease {
 
   /** A default pane can display a token saved in the workspace. Read it only for masking, without opening a
    *  vault client or making named grants wait behind this lookup. */
-  async maskPaneToken(mask: (value: string) => void): Promise<void> {
+  async maskPaneToken(mask: (value: string) => void, deadline: number): Promise<void> {
     if (this.dropped) return;
     const { env, store, sealKey } = this.deps;
-    const token = env[TOKEN_ENV] || (sealKey && await getSealedKey(store, sealKey, TOKEN_ENV));
+    const token = env[TOKEN_ENV] || (sealKey && await getSealedKey(store, sealKey, TOKEN_ENV).catch(async (error: unknown) => {
+      // Retry one failed read within the pane's original startup budget.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (this.dropped || performance.now() >= deadline) throw error;
+      return getSealedKey(store, sealKey, TOKEN_ENV);
+    }));
     if (!this.dropped && token && maskableToken(token)) mask(token);
   }
 

@@ -57,7 +57,7 @@ export interface PaneSecrets {
    *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
    *  rejects: what it could not read is named in `unread`. A missing connection alone refuses commands. Missing
    *  named masks also prevent an opted-in pane from starting. */
-  prime(): Promise<{ held: string[]; unread: string[]; missingGrants?: boolean }>;
+  prime(deadline?: number): Promise<{ held: string[]; unread: string[]; missingGrants?: boolean }>;
 }
 
 export type PaneSecretsDeps = {
@@ -118,7 +118,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   return {
     ...(tokenInBox ? { tokenInBox } : {}),
     shown: () => [...new Set([...given, ...held])],
-    async prime() {
+    async prime(deadline = Infinity) {
       const heldNames: string[] = [];
       const unread: string[] = [];
       const primeNamed = async () => {
@@ -139,10 +139,10 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         }
       };
       // Both reads share one startup deadline. Each carries its values as they arrive.
-      const primeConnection = async () => tokenInBox ? connection(deps.lease()) : deps.lease().maskPaneToken(maskConnection);
+      const primeConnection = async () => tokenInBox ? connection(deps.lease()) : deps.lease().maskPaneToken(maskConnection, deadline);
       const [, token] = await Promise.all([
         primeNamed().catch(() => unread.push("(the grants could not be read)")),
-        primeConnection().catch(() => undefined),
+        primeConnection().catch(() => { if (!tokenInBox) unread.push("(the 1Password connection, to mask)"); }),
       ]);
       const missingGrants = unread.length > 0;
       if (tokenInBox) (token && "value" in token ? heldNames : unread).push(TOKEN_ENV);

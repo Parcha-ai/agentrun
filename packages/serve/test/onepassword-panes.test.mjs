@@ -13,7 +13,9 @@ import { fakeMaker } from "../dist/onepassword/fake.js";
 import { checkGrants, grantedTo, readGrants, SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
+import { lineMask } from "../dist/onepassword/screen-mask.js";
 import { SECRET_USAGE, secretAsk } from "../dist/onepassword/secret-command.js";
+import { sealColumn, sealedAt } from "../dist/store/seal.js";
 import { encodedOutput, onePasswordFixture, savedPaneConnection } from "./fixtures/onepassword.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -115,15 +117,19 @@ const GRANTS = [
   { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
 ];
 
+function savedConnection(fx, beforeRead) {
+  const sealKey = randomBytes(32);
+  const row = sealColumn(sealKey, sealedAt.sealedKey("OP_SERVICE_ACCOUNT_TOKEN"), fx.token);
+  let reads = 0;
+  const store = { sealedKeys: { async get() { await beforeRead?.(++reads); return row; } } };
+  return { store, sealKey, env: {}, maker: fakeMaker(fx.path) };
+}
+
 for (const source of ["saved", "environment"]) {
   test(`a later default pane masks the ${source} connection left in the workspace by an opted-in command`, async (t) => {
-    const { putSealedKey } = await import("../dist/server-keys.js");
-    const fx = onePasswordFixture(await scratch(t)), sealKey = randomBytes(32);
-    let row;
-    const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
-    const env = source === "environment" ? { OP_SERVICE_ACCOUNT_TOKEN: fx.token } : {};
-    if (source === "saved") await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
-    const lease = () => new VaultLease({ store, env, sealKey, maker: fakeMaker(fx.path) });
+    const fx = onePasswordFixture(await scratch(t));
+    const deps = source === "saved" ? savedConnection(fx) : { env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) };
+    const lease = () => new VaultLease(deps);
     const earlier = lease(), end = new AbortController();
     const { secrets: opted } = await paneKeys(t, [], [], { lease: () => earlier, tokenInBox: end.signal });
     const { sh, root } = await bridged(t, opted);
@@ -150,26 +156,20 @@ for (const source of ["saved", "environment"]) {
 }
 
 test("a default pane uses masks from named reads during a slow token lookup and ignores late results after drop", async (t) => {
-  const { putSealedKey } = await import("../dist/server-keys.js");
-  for (const outcome of ["late", "dropped", "unavailable", "named"]) {
+  for (const outcome of ["late", "dropped", "unavailable", "expired", "named"]) {
     const named = outcome === "named";
+    const failed = outcome === "unavailable" || outcome === "expired";
     const { secrets, fx, carried, audit } = await paneKeys(t, named ? [GRANTS[0]] : [], [], { lease: () => lease });
-    const sealKey = randomBytes(32), pending = Promise.withResolvers();
-    let row, reads = 0;
-    const store = { sealedKeys: {
-      put: async (_name, value) => { row = value; },
-      get: async () => ++reads === 1 ? pending.promise : row,
-    } };
-    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
-    const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
-    const priming = secrets.prime();
+    const pending = Promise.withResolvers();
+    const lease = new VaultLease(savedConnection(fx, (read) => read === 1 || outcome === "unavailable" ? pending.promise : undefined));
+    const priming = secrets.prime(outcome === "expired" ? 0 : undefined);
     await new Promise(setImmediate);
     assert.equal(secrets.shown().includes(fx.values.github), named);
     assert.equal(secrets.shown().includes(fx.token), named);
     if (outcome === "dropped") lease.drop();
-    if (outcome === "unavailable" || named) pending.reject(new Error("store unavailable"));
-    else pending.resolve(row);
-    assert.deepEqual(await priming, { held: named ? ["GH_TOKEN"] : [], unread: [] });
+    if (failed || named) pending.reject(new Error("store unavailable"));
+    else pending.resolve();
+    assert.deepEqual(await priming, { held: named ? ["GH_TOKEN"] : [], unread: failed ? ["(the 1Password connection, to mask)"] : [] });
     assert.equal(secrets.shown().includes(fx.token), named || outcome === "late");
     assert.equal(carried.includes(fx.token), named || outcome === "late");
     assert.deepEqual(audit, []);
@@ -417,24 +417,18 @@ test("the runner rechecks its connection at each command, keeps masking rotated 
 });
 
 test("a connection read that finishes after pane or claim release can no longer dispatch a command", async (t) => {
-  const { putSealedKey } = await import("../dist/server-keys.js");
   for (const release of ["pane", "claim"]) {
     const end = new AbortController();
     const started = Promise.withResolvers();
     const answer = Promise.withResolvers();
-    const sealKey = randomBytes(32);
-    const store = { sealedKeys: {
-      get: async () => { started.resolve(); return answer.promise; },
-      put: async (_name, sealed) => answer.resolve(sealed),
-    } };
-    const lease = new VaultLease({ env: {}, store, sealKey });
     const { secrets, fx, carried } = await paneKeys(t, [], [], { lease: () => lease, tokenInBox: end.signal });
+    const lease = new VaultLease(savedConnection(fx, () => { started.resolve(); return answer.promise; }));
     const { sh, made } = await bridged(t, secrets);
     const pending = sh("true");
     await started.promise;
     if (release === "pane") end.abort();
     else lease.drop();
-    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+    answer.resolve();
     assert.equal((await pending).code, 2);
     assert.deepEqual(carried, []);
     assert.equal(made(), 0);
@@ -798,7 +792,6 @@ test("an opted-in pane distinguishes an unavailable connection from a missing na
 });
 
 test("an opted-in pane masks a saved key on its first line while the connection lookup is stalled", async (t) => {
-  const { lineMask } = await import("../dist/onepassword/screen-mask.js");
   const pending = Promise.withResolvers();
   const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
     tokenInBox: new AbortController().signal, lease: () => lease,
@@ -818,21 +811,12 @@ test("an opted-in pane masks a saved key on its first line while the connection 
 });
 
 test("an opted-in pane masks a saved key on its first line when the connection and grants each take six seconds", async (t) => {
-  const { putSealedKey } = await import("../dist/server-keys.js");
-  const { lineMask } = await import("../dist/onepassword/screen-mask.js");
   const delay = () => new Promise((resolve) => setTimeout(resolve, 6_000));
   const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
     tokenInBox: new AbortController().signal, lease: () => lease,
     settings: { async get() { await delay(); return { grants: GRANTS }; } },
   });
-  const sealKey = randomBytes(32);
-  let row, reads = 0;
-  const store = { sealedKeys: {
-    put: async (_name, value) => { row = value; },
-    async get() { if (++reads === 1) await delay(); return row; },
-  } };
-  await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
-  const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+  const lease = new VaultLease(savedConnection(fx, (read) => read === 1 ? delay() : undefined));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const priming = secrets.prime();
   t.mock.timers.tick(6_000);
