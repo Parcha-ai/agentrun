@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { turnRate, type Meter, type Rate } from "../turn-rates.js";
+import { turnRate, UsageCutUnavailable, type Meter, type Rate } from "../turn-rates.js";
 // The runner's own ledger of the paid steps it makes for a claimed run's process: an MCP tool's priced call (mcp-gateway.ts)
 // and the claim's computers' time (compute-cost.ts). The run's one ledger (the kernel cap's RunTools) lives in the run's
 // process, which hands it across the channel with each call (paid-calls.ts carriedLedger) and with its ask for a computer
@@ -23,14 +23,14 @@ import { turnRate, type Meter, type Rate } from "../turn-rates.js";
 // the runner commits nothing, and the run's ledger books nothing on that receipt, so both keep the step at its hold.
 // Usage reads the step at the runner's amount (run-usage.ts reportedTools), so where that amount is above the hold the
 // run is billed for more than either ledger counted: the run's cap can be passed by at most that amount less the hold.
-import { batchMembers, receiptBarrier, FalCostLost } from "./paid-receipts.js";
+import { batchMembers, receiptBarrier, receiptsChanged, FalCostLost } from "./paid-receipts.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
 import { SERVED_PROVIDERS } from "../model-charger.js";
 import { computeStretchOf } from "../compute-cost.js";
 import type { PaidBooking } from "../paid-calls.js";
-import type { Command, Store } from "../store/store.js";
+import { JournalPositionChanged, type Command, type Store } from "../store/store.js";
 import { limitsNowOf, type RunLimits } from "../run-limits.js";
 import type { LedgerCharge, LedgerProof } from "../store/usage-snapshots.js";
 import type { Claim } from "./loop-contract.js";
@@ -270,6 +270,8 @@ function protectedMicros(usd: number, rate = 1): number {
   return value;
 }
 
+class AdmissionBusy extends Error { readonly forGood = false; }
+
 const ratedCeiling = (row: Row) => (amount: number, key: string) => {
   const held = row.awaiting?.[key];
   return !!held && amount > 0 && protectedMicros(amount, held.rate) === held.usd;
@@ -461,6 +463,24 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     return receiptBarrier(store, claim.runId, at, exempt, ratedCeiling(at));
   };
 
+  // Only a journal conflict proves the write never started. Keep the same
+  // ledger comparison and claim, without repeating admission or dispatch.
+  const persistAdmission = async (at: Row, next: Row, scan: Awaited<ReturnType<typeof checkReceipts>>, own?: string) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await persist(next, scan?.position);
+        return;
+      } catch (error) {
+        if (!(error instanceof JournalPositionChanged) || !scan || !store.readJournal || error.nextSeq <= scan.position) throw error;
+        if (attempt === 5) throw new AdmissionBusy("The journal changed during admission. Nothing was sent.");
+        if (await receiptsChanged(store.readJournal(claim.runId), scan, error.nextSeq)) {
+          scan = await checkReceipts(at, own);
+          if (!scan || scan.position < error.nextSeq) throw error;
+        } else scan.position = error.nextSeq;
+      }
+    }
+  };
+
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
@@ -478,7 +498,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       at = row ?? { epoch: claim.epoch, settled: 0, open: {} };
       row = at;
     }
-    const position = turnBudget && !owed ? await checkReceipts(at) : undefined;
+    const scan = turnBudget && !owed ? await checkReceipts(at) : undefined;
     let held = askedUsd;
     // On a run with rates, the host's dollars one of its provider's dollars counts at against the cap.
     if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
@@ -575,10 +595,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     } else {
       // A step that is sent only once its hold is kept: written before it is let through.
       try {
-        await persist(next, position);
+        await persistAdmission(at, next, scan);
       } catch (error) {
         // Nothing else ran meanwhile (this turn holds the ledger): the row goes back to what it was.
         row = at;
+        if (error instanceof FalCostLost || error instanceof UsageCutUnavailable || error instanceof AdmissionBusy) throw error;
         throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
       }
     }
@@ -922,11 +943,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               await inTurn(async () => {
                 const at = row!;
                 if (at.open[request.id]?.ledgerId !== booking.ledgerId) throw new Error("The reservation changed.");
-                await persist(at, await checkReceipts(at, request.id));
+                await persistAdmission(at, at, await checkReceipts(at, request.id), request.id);
               });
             } catch (error) {
-              await child!.settle(request.id, 0, { givenBack: true });
-              await close(request.id, 0, { givenBack: true });
+              try { await child!.settle(request.id, 0, { givenBack: true }); }
+              finally { await close(request.id, 0, { givenBack: true }); }
               throw error;
             }
           }

@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
-import { bookedIn } from "../dist/paid-calls.js";
+import { bookedIn, paidStep } from "../dist/paid-calls.js";
 import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
@@ -3090,6 +3090,136 @@ async function competingReceipt(run) {
   ]);
   await run.writer.sync();
 }
+
+// Append through the real journal after a scan and before the settings CAS.
+// Count whole scans separately from reads of only the newly committed tail.
+function onAdmission(t, run, inject) {
+  const counts = { attempts: 0, scans: 0 };
+  const { settings } = run.store;
+  const replace = settings.replaceIf.bind(settings), read = run.store.readJournal.bind(run.store);
+  t.mock.method(run.store, "readJournal", (...args) => {
+    const journal = read(...args);
+    const scan = journal.scanConversations.bind(journal);
+    t.mock.method(journal, "scanConversations", (...a) => { counts.scans++; return scan(...a); });
+    return journal;
+  });
+  t.mock.method(settings, "replaceIf", async (...args) => {
+    if (args[3]?.journalNextSeq !== undefined) await inject(++counts.attempts);
+    return replace(...args);
+  });
+  return counts;
+}
+
+async function appendTail(run, kind = "mirror", data = {}) {
+  await run.writer.append([{ kind, data }]);
+  await run.writer.sync();
+}
+
+for (const priced of [false, true]) test(`a mirror tail permits one take without rescanning history (priced=${priced})`, async t => {
+  const run = await protectedRun(t);
+  if (priced) await pricedFirst(run.paid);
+  const counts = onAdmission(t, run, n => n <= 4 && appendTail(run));
+  let sent = 0;
+  const answer = await paidStep(run.ledger.over(), "step", { name: "next", holdUsd: 1, basis: "estimate", by: "example" },
+    async () => ++sent, () => 1);
+  assert.deepEqual(answer, { result: 1 });
+  assert.equal(sent, 1);
+  assert.deepEqual(counts, { attempts: 5, scans: 1 });
+  assert.equal((await run.snapshot(false)).row.settled, priced ? 1250000 : 1000000);
+});
+
+for (const cause of ["first receipt", "duplicate id", "second start", "second turn"]) {
+  test(`a competing journal tail forces a full check on a ${cause}`, async t => {
+    const run = await protectedRun(t);
+    if (cause !== "first receipt") await pricedFirst(run.paid);
+    const start = (await run.writer.read()).find(e => e.kind === "runner.request");
+    assert.equal(!!start, cause !== "first receipt");
+    const counts = onAdmission(t, run, async n => {
+      if (n !== 1) return;
+      if (!start) return competingReceipt(run);
+      if (cause === "duplicate id") return appendTail(run, "runner.request", { turn: 101, ledgerId: start.data.ledgerId });
+      return appendTail(run, cause === "second start" ? "runner.request" : "runner.turn", { turn: start.data.turn });
+    });
+    await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+    assert.deepEqual(counts, { attempts: 1, scans: 2 });
+    const after = await run.snapshot(false);
+    assert.deepEqual(after.row.open, {});
+    assert.equal(after.row.settled, start ? 250000 : 0);
+    await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  });
+}
+
+for (const kind of ["runner.pending", "runner.charge"]) test(`a fal ${kind} tail rechecks the matching paid turn`, async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.paid);
+  const { turn } = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, kind, kind === "runner.pending"
+    ? { turn, awaitingCharge: { key: "priced" } } : { turn, key: "priced", usd: 0.1 }));
+  // A child-only correction no longer matches the original runner ceiling.
+  if (kind === "runner.charge") await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  else await spend(run.ledger.over(), 1);
+  assert.deepEqual(counts, { attempts: kind === "runner.charge" ? 1 : 2, scans: 2 });
+});
+
+for (const fault of ["lost answer", "changed ledger", "expired claim"]) {
+  test(`an admission write is never retried after a failure (${fault})`, async t => {
+    const run = await protectedRun(t);
+    const { settings } = run.store;
+    const replace = settings.replaceIf.bind(settings);
+    let attempts = 0;
+    t.mock.method(settings, "replaceIf", async (key, before, next, claim) => {
+      if (claim?.journalNextSeq === undefined) return replace(key, before, next, claim);
+      attempts++;
+      if (fault === "expired claim") {
+        await appendTail(run);
+        run.clock.now += 251;
+      }
+      if (fault === "changed ledger") assert.ok(await replace(key, before, { ...before, settled: 9 }, run.claim));
+      const result = await replace(key, before, next, claim);
+      if (fault === "lost answer") throw new Error("The journal changed during admission.");
+      return result;
+    });
+    await assert.rejects(spend(run.ledger.over(), 1), /its booking could not be kept/);
+    assert.equal(attempts, 1);
+    const saved = await settings.get(runnerLedgerKey(runId));
+    assert.equal(Object.keys(saved.open).length, fault === "lost answer" ? 1 : 0);
+    assert.equal(saved.settled, fault === "changed ledger" ? 9 : 0);
+  });
+}
+
+test("a continuously moving journal tail refuses the fifth attempt without a hold", async t => {
+  const run = await protectedRun(t);
+  const counts = onAdmission(t, run, () => appendTail(run));
+  await assert.rejects(spend(run.ledger.over(), 1), { forGood: false, message: /Nothing was sent\.$/ });
+  assert.deepEqual(counts, { attempts: 5, scans: 1 });
+  const { row } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+});
+
+for (const conflict of [false, true]) test(`a binding tail never repeats child admission or strands a hold (settle throws=${conflict})`, async t => {
+  const run = await protectedRun(t);
+  let admitted = 0;
+  const paid = run.ledger.over({ ...run.child,
+    async admit(request) { admitted++; return run.child.admit(request); },
+    async settle(...args) {
+      if (conflict) throw new Error("child unavailable");
+      return run.child.settle(...args);
+    },
+  });
+  const counts = onAdmission(t, run, n => n === 2 && (conflict ? competingReceipt(run) : appendTail(run)));
+  let sent = 0;
+  const answer = await paidStep(paid, "step", { name: "first", holdUsd: 1, basis: "estimate", by: "fal" },
+    async () => ++sent, () => 1);
+  if (conflict) assert.match(answer.refused, /child unavailable/);
+  else assert.deepEqual(answer, { result: 1 });
+  assert.equal(sent, conflict ? 0 : 1);
+  assert.equal(admitted, 1);
+  assert.deepEqual(counts, conflict ? { attempts: 2, scans: 3 } : { attempts: 3, scans: 2 });
+  const { row } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, conflict ? 0 : 1000000);
+});
 
 for (const before of [true, false]) test(`a receipt arriving between parent take and dispatch blocks the send (before child=${before})`, async t => {
   const run = await protectedRun(t);

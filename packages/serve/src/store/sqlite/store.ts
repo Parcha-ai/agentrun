@@ -18,7 +18,7 @@ import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
-import { TurnConflict } from "../store.js";
+import { JournalPositionChanged, TurnConflict } from "../store.js";
 import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
@@ -318,15 +318,18 @@ const keptElsewhere = (d: Dialect, n: StoreNow, claimer: string): { sql: string;
  *  Returns that clock reading. */
 async function underClaim(tx: Tx, claim: Claim & { journalNextSeq?: number }, now: () => number): Promise<number> {
   await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, claim.runId);
+  let changed: JournalPositionChanged | undefined;
   if (claim.journalNextSeq !== undefined) {
     // Same lock order as an append. Recheck expiry after both waits.
     await tx.dialect.lockKey(tx, `journal:${claim.runId}`);
     const current = await tx.get<{ next_seq: number }>(`SELECT next_seq FROM ${PI_TABLE.metadata} WHERE run_id = ?`, claim.runId);
-    if (Number(current?.next_seq ?? 1) !== claim.journalNextSeq) throw new Error("The journal changed during admission.");
+    const next = Number(current?.next_seq ?? 1);
+    if (next !== claim.journalNextSeq) changed = new JournalPositionChanged(next);
   }
   const at = now();
   const fence = claimFence(claim, storeNow(tx.dialect, () => at));
   if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(claim.runId, claim.epoch);
+  if (changed) throw changed;
   return at;
 }
 

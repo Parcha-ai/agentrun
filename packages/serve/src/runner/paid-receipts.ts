@@ -2,7 +2,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import type { Store } from "../store/store.js";
+import type { JournalReads, Store } from "../store/store.js";
 import { journalEntries } from "./journal-reader.js";
 import { UsageCutUnavailable } from "../turn-rates.js";
 
@@ -67,10 +67,12 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     group.push(e);
     steps.set(key, group);
   }
-  for (const group of steps.values()) {
+  const falTurns = new Set<string>();
+  for (const [turnKey, group] of steps) {
     const starts = group.filter(e => e.kind === "runner.request");
     const start = starts.find(e => data(e).paid && data(e).charged_by === "fal" && !data(e).hold);
     if (!start) continue;
+    falTurns.add(turnKey);
     const request = data(start);
     const id = request.ledgerId;
     if (starts.length !== 1 || !id || duplicate.has(id)) { pending = true; continue; }
@@ -112,5 +114,23 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
   }
   for (const [id, charge] of Object.entries(row.charges ?? {})) if (charge.fal && !falIds.has(id)) throw pendingCost(runId);
   if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
-  return position;
+  return { position, falTurns };
+}
+
+// A mirror append does not affect a receipt. An untagged start or turn can:
+// the barrier checks ledger ids globally and turn uniqueness per conversation.
+export async function receiptsChanged(journal: JournalReads, scan: { position: number; falTurns: ReadonlySet<string> }, next: number) {
+  const count = next - scan.position;
+  try {
+    const { commits } = await journal.commitsAfter(scan.position - 1, count, BACKGROUND_CONTEXT);
+    if (commits.length !== count || commits.some((c, i) => c.seq !== scan.position + i)) throw pendingCost(journal.runId);
+    return commits.some(c => c.entries.some(e => {
+      const d = data(e);
+      if (e.kind === "runner.request" && (d.ledgerId || (d.paid && d.charged_by === "fal"))) return true;
+      if (e.kind !== "runner.request" && e.kind !== "runner.turn" && e.kind !== "runner.pending" && e.kind !== "runner.charge") return false;
+      return d.charged_by === "fal" || scan.falTurns.has(e.conversationId + ":" + d.turn);
+    }));
+  } finally {
+    await journal.close(BACKGROUND_CONTEXT);
+  }
 }
