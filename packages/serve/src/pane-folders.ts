@@ -1,24 +1,9 @@
 // EXPERIMENTAL (pane-names.ts paneFoldersOn): the folders of an agent's named panes, wt/<agent>/<name> (paths.ts
-// paneFolderKey), on the disk its panes work on: under this machine's data directory in Mode 1, on its workspace's disk
-// (else its own) in Mode 2 (archil-routes.ts paneFolders). A folder outlives its pane, so the next pane of the name finds
-// its checkout and branch. It goes in two ways, never while a pane of its name has not ended, nor while its sandbox (which
-// mounts the folder) is still being let go after its end:
-// - DELETE /agents/{agent_id}/panes/{name} (deleteAgentPane): 409 pane_not_deletable while that pane is live or stopping
-//   (its sandbox's release among it), and for main, whose folder is the agent's own workspace; else the folder and the
-//   store's row of the name go.
-// - the janitor (sweepPaneFolders, jobs/pane-folder-janitor.ts): a folder whose pane has ended, or that has none, and that
-//   neither its pane nor anything else changed for the days the operator keeps them (AGENTRUN_PANE_FOLDER_DAYS); a
-//   sync.json left beside no folder, and a tombstone no remover holds, the same way.
-// Each removes the name's folder with its exec spill folder and its sync.json beside it (removeFolder: each renamed to the
-// remover's own tombstone, its hold checked again, and only the tombstone removed), and takes the name
-// only while its row is the run whose end and release it checked. A link where the folders are (Mode 1's wt or wt/<agent>)
-// is never followed: both refuse it (localPaneFolders).
-// Both take the name in the store first (Runs.forgetPane, under the agent's pane lock, only once its run has ended): a
-// mark that refuses every start of the name while the folder and its exec spill folder beside it (archil.ts
-// spillFolderOf) are removed, so no pane mounts a folder under removal. The mark goes once both are (Runs.releasePane). A
-// removal cut short keeps it: the name's next DELETE, or the janitor's next sweep, finishes the removal. One remover at a
-// time holds a name (removerOf): another that finds it held refuses (DELETE, retryable) or passes it by (the janitor),
-// so no remover lets the mark go while another still removes.
+// paneFolderKey), on the disk its panes work on (archil-routes.ts paneFolders). A folder outlives its pane, so the next
+// pane of the name finds its checkout and branch. It goes by DELETE /agents/{agent_id}/panes/{name} (deleteAgentPane) or
+// the janitor (sweepPaneFolders), never while a pane of the name has not ended or its sandbox is not let go. Both take the
+// name in the store first (Runs.forgetPane: a mark refusing every start of it), remove under one remover's hold
+// (removerOf, removeFolder), then let the mark go (Runs.releasePane); a removal cut short keeps it until one finishes.
 import { randomUUID } from "node:crypto";
 import { lstat, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";

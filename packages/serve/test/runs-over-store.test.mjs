@@ -1133,19 +1133,15 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000aa"), entryOf(), { input: { content: "hi" }, archil_disk: named }));
 });
 
-// Named pane folders on (AGENTRUN_PANES_PER_AGENT above 1), a pane whose start names its own archil_disk gets no folder of
-// its own (pane_folders): it mounts the agent's one folder on that disk, which one box holds at a time. A second such start
-// on the same disk is refused at admission, nothing reserved or held; another disk, or the same once the first has ended,
-// is admitted.
+/** startDeps with named pane folders (`env`, or a function of it) for an e2b sandbox agent: a disk a start names is its
+ *  launch disk, and its panes keep none of their own. */
+const paneDeps = (env, more = {}) => startDeps({ planeEnv: typeof env === "function" ? env : () => env, pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }), launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }), paneDiskOf: async () => undefined, ...more });
+
 test("named pane folders on: a second named pane on the same explicit archil_disk is refused (409 pane_limit) before any reservation or hold; another disk, or the same disk once the first has ended, starts", async () => {
   const store = await freshStore();
   const held = [];
   let next = 0;
-  const deps = startDeps({
-    planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "2" }),
-    pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }),
-    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
-    paneDiskOf: async () => undefined,
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "2" }, {
     readyFiles: async (ids) => ids,
     files: { hold: async (runId) => void held.push(runId), release: async () => {} },
     callerRunId: true,
@@ -1172,12 +1168,7 @@ test("named pane folders on: a second named pane on the same explicit archil_dis
 
 test("named pane folders on: a start that names a live pane joins it whatever disk it names; a new name on a disk another live pane's agent folder is on is still refused", async () => {
   const store = await freshStore();
-  const deps = startDeps({
-    planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "4" }),
-    pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }),
-    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
-    paneDiskOf: async () => undefined,
-  });
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
   const start = (name, disk) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name, archil_disk: { disk_id: disk } });
   const featA = await start("feat-a", "dsk-00000000000000d1");
   const featB = await start("feat-b", "dsk-00000000000000d2");
@@ -1198,12 +1189,7 @@ test("named pane folders on: a start that names a live pane joins it whatever di
 test("named pane folders on, a local agent (no disk named): a pane started while one pane at most was live works in the agent's one folder, so main started once more are let live is refused (409 pane_limit); a new name, with a folder of its own, starts", async () => {
   const store = await freshStore();
   let env = {};
-  const deps = startDeps({
-    planeEnv: () => env,
-    pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }),
-    launchDiskOf: async () => undefined,
-    paneDiskOf: async () => undefined,
-  });
+  const deps = paneDeps(() => env);
   const start = (name) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name });
   const featX = await start("feat-x");
   assert.equal((await store.runs.launch(featX.id)).body.pane_folders, undefined, "started at one live pane: the agent's one folder");
@@ -1217,7 +1203,7 @@ test("named pane folders on, a local agent (no disk named): a pane started while
 
 test("a reserved pane name (work, exec-out) makes no new pane (422), and a live pane an earlier build made in it is still joined; once it is asked to stop, its name makes no new pane", async () => {
   const store = await freshStore();
-  const deps = startDeps({ planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "4" }), pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }) });
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
   const start = (name) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name });
   const reserved = (e) => e.code === "input_invalid" && e.status === 422 && e.extra.fields?.[0]?.field === "pane_name" && e.extra.fields[0].reason === "not_allowed";
   for (const name of ["work", "exec-out"]) await assert.rejects(start(name), reserved);
@@ -1234,7 +1220,7 @@ test("a reserved pane name (work, exec-out) makes no new pane (422), and a live 
 
 test("a reserved pane name is checked again under create's pane lock: a live legacy work pane that ends between the start's read and the lock makes no new pane of the name (422)", async () => {
   const store = await freshStore();
-  const deps = startDeps({ planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "4" }), pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }) });
+  const deps = paneDeps({ AGENTRUN_PANES_PER_AGENT: "4" });
   await store.runs.create({ id: "run-w", agentId: "a1", revisionId: "r1", pane: { name: "work", max: 8 } }, { body: { input: { content: "" }, pane: "codex", pane_folders: true } });
   // The pane ends after every read of the start, just before its create takes the lock.
   const runs = new Proxy(store.runs, { get(target, key) {

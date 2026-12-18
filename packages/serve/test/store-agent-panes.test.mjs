@@ -292,17 +292,3 @@ test("a join-only start (joinOnly) joins its name's live pane (PaneLive) and mak
   await assert.rejects(joinOnly("w-3"), (error) => error instanceof PaneJoinOnly);
   assert.deepEqual([(await store.runs.get("w-0")).state, await store.runs.get("w-3")], ["queued", undefined], "the stopping pane is left as it was");
 });
-
-test("a removal's mark (forgetPane) turned back (restorePane) is the ended pane's row again, listed as kept; only a mark is turned back", async (t) => {
-  const { store } = await storeOn(t);
-  await agentWithRevision(store);
-  await named(store, "x-0", "feat-x", 4);
-  await end(store, "x-0");
-  const kept = async () => [(await store.runs.keptPanes("agent-1")).map((one) => [one.name, one.runId]), await store.runs.removingPanes("agent-1")];
-  assert.equal(await store.runs.forgetPane("agent-1", "feat-x", "x-0"), "taken");
-  assert.deepEqual(await kept(), [[], ["feat-x"]]);
-  await store.runs.restorePane("agent-1", "feat-x", "x-0");
-  assert.deepEqual(await kept(), [[["feat-x", "x-0"]], []]);
-  await store.runs.restorePane("agent-1", "feat-x", "x-9");
-  assert.deepEqual(await kept(), [[["feat-x", "x-0"]], []], "a row that is no mark stays");
-});
