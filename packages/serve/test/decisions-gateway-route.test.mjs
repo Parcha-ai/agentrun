@@ -357,6 +357,25 @@ for (const [name, base, forwards = false, direct] of [
   if (!forwards) assert.equal(binding.guard, undefined);
 });
 
+for (const host of ["openrouter.ai", "OpenRouter.ai", "openrouter.ai.", "openrouter.ai..", "OPENROUTER.AI.", "openrouter.ai.example"]) {
+  test(`hosted Jev refuses an OpenRouter gateway at ${host}`, async t => {
+    const { hostedJev } = await import("../dist/jev-operator.js");
+    const { withRunModelKey } = await import("../dist/run-model-key.js");
+    const { gw, transport } = await captureGateway(t);
+    const origin = new URL("https://" + host).origin;
+    const key = t.mock.fn(() => RUN_KEY);
+    const env = withRunModelKey(hosted({ url: "https://" + host }), { origin, key });
+    const binding = hostedJev(env);
+    await binding.provider?.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
+    assert.deepEqual(gw.requests.map(r => r.bearer), [], "the gateway received no credentials");
+    assert.equal(transport.mock.callCount(), 0);
+    assert.equal(binding.route, "unavailable");
+    assert.equal(binding.guard, undefined);
+    assert.equal(key.mock.callCount(), 0);
+    assert.equal(env.AGENT_MODEL_API_KEY, RUN_KEY);
+  });
+}
+
 test("hosted Jev gateway host: web ranking cannot fall through a refused binding", async t => {
   const { jevWebOf } = await import("../dist/web-run.js");
   const { transport } = await captureGateway(t);
