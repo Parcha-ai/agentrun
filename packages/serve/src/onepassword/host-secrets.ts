@@ -3,7 +3,7 @@
 // 1Password token and no grant of its own here: Settings' grants are never read. The same PaneSecrets as pane-secrets.ts
 // (secret-command.ts, pane-bridge.ts and codex-secrets.ts use either), and the same timeline: each command's keys on the
 // run's root by name when its command starts (`delivered`), a refusal when it is refused, LATE and WITHDRAWN as there.
-import { askHost, type HostAnswer, type SecretClaim, type SecretHook, valuesOf } from "../secret-hook.js";
+import { askHost, type HostAnswer, hostKeysOn, type SecretClaim, type SecretHook, valuesOf } from "../secret-hook.js";
 import { SECRET_NAME } from "./grants.js";
 import { deliveredLines, LATE, PANE_TO, type PaneSecrets, WITHDRAWN } from "./pane-secrets.js";
 import type { SecretAudit } from "./resolve.js";
@@ -37,6 +37,24 @@ const namesOf = (answer: HostAnswer): string[] => {
 
 /** The names the host grants the claim's run's agent (`secret_names`), as namesOf reads them. */
 export const hostNames = async (ask: typeof askHost, hook: SecretHook, claim: SecretClaim): Promise<string[]> => namesOf(await ask(hook, claim, { kind: "secret_names" }));
+
+/** Why a pane gets no keys when host-keys mode is on (its hook URL set) but no hook parses: a start checks the pair first
+ *  (cli.ts, runner/main.ts), so this is a process whose environment changed after it. */
+export const NO_HOOK = "this server's secret hook URL is set but its hook does not parse (a URL, and its secret beside it), so no command is given keys and this runner's own 1Password grants are not read in its place: its operator fixes the hook";
+
+/** A pane's keys in host-keys mode with no hook that parses: every command that asks for keys is refused, each key on
+ *  the timeline as refused, and nothing is read anywhere else. */
+export function hooklessSecrets(audit: (lines: readonly SecretAudit[]) => void): PaneSecrets {
+  return {
+    shown: () => [],
+    names: () => Promise.reject(new Error(NO_HOOK)),
+    prime: async () => ({ held: [], unread: ["(the secret hook does not parse)"] }),
+    async grant(names) {
+      audit(names.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: NO_HOOK })));
+      return { refused: `${names.join(", ")} not given: ${NO_HOOK}` };
+    },
+  };
+}
 
 export function hostSecrets(deps: HostSecretsDeps): PaneSecrets {
   const ask = deps.ask ?? askHost;
@@ -97,4 +115,12 @@ export function hostSecrets(deps: HostSecretsDeps): PaneSecrets {
       return { env: read.values, delivered: (env) => deliveredLines(read.values, env, deps.audit) };
     },
   };
+}
+
+/** A pane's keys: in host-keys mode (`env`'s hook URL set, hostKeysOn) the host's through `hook`, or, with no hook that
+ *  parses, none (hooklessSecrets); else `own()`, this runner's grants (pane-secrets.ts), never called in host-keys mode. */
+export function paneKeys(env: NodeJS.ProcessEnv, hook: SecretHook | undefined, host: Omit<HostSecretsDeps, "hook">, own: () => PaneSecrets | undefined): PaneSecrets | undefined {
+  if (hook) return hostSecrets({ ...host, hook });
+  if (hostKeysOn(env)) return hooklessSecrets(host.audit);
+  return own();
 }

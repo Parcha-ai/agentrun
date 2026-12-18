@@ -6,7 +6,7 @@
 import { AGY_CLI, CLAUDE_CLI, CODEX_CLI, PI_CLI } from "../attach-clis.js";
 import type { Settings } from "../store/index.js";
 import { type GeneratedSection, SECTION_BYTES, type SectionContext, type SectionSource } from "../runner/pane-instructions.js";
-import { askHost, type SecretHook } from "../secret-hook.js";
+import { askHost, hostKeysOn, type SecretHook } from "../secret-hook.js";
 import { grantedTo, readGrants } from "./grants.js";
 import { hostNames } from "./host-secrets.js";
 
@@ -45,12 +45,14 @@ export function keysBody(names: readonly string[], bytes = SECTION_BYTES): strin
 }
 
 /** The source of the "Keys" section, reading the grants in `settings` at each claim; with `hook`, asking its host for the
- *  names granted to the claim's run (a host that does not answer: no section). */
-export function keysSection(settings: Pick<Settings, "get">, hook?: SecretHook, ask: typeof askHost = askHost): SectionSource {
+ *  names granted to the claim's run (a host that does not answer: no section). In host-keys mode (`env`'s hook URL set)
+ *  with no hook that parses: no section, and Settings' grants are not read. */
+export function keysSection(settings: Pick<Settings, "get">, hook?: SecretHook, ask: typeof askHost = askHost, env: NodeJS.ProcessEnv = process.env): SectionSource {
   return {
     ids: [KEYS_SECTION],
     async sections(context: SectionContext): Promise<readonly GeneratedSection[]> {
       if (!SECRET_CLIS.has(context.cli)) return [];
+      if (!hook && hostKeysOn(env)) return [];
       const names = hook
         ? await hostNames(ask, hook, { runId: context.runId, epoch: context.epoch, agentId: context.agentId }).catch((): string[] => [])
         : [...grantedTo(await readGrants(settings), context.agentId).keys()].sort();

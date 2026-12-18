@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { codexRelay, secretRun } from "../dist/onepassword/codex-secrets.js";
-import { hostSecrets, RESERVED_NAME } from "../dist/onepassword/host-secrets.js";
+import { hostSecrets, NO_HOOK, paneKeys, RESERVED_NAME } from "../dist/onepassword/host-secrets.js";
 import { keysSection } from "../dist/onepassword/keys-section.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { withEnv } from "./support.mjs";
@@ -25,6 +25,7 @@ const { runInBox } = await import("../dist/runner/pane-sh.js");
 const { sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { spawnPane } = await import("../dist/runner/pane-jail.js");
+const { ProcessStartTimeout } = await import("../dist/runner/pi-box.js");
 
 const fresh = (prefix) => `${prefix}${Buffer.from(crypto.getRandomValues(new Uint8Array(18))).toString("base64url")}`;
 /** A 1Password service account token's shape, made here: never a real one. */
@@ -39,7 +40,7 @@ const json = { "content-type": "application/json", "cache-control": "no-store" }
 /** Claude Code's whole invocation around the model's command, as its shell prefix is handed it. */
 const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null`;
 
-/** The host on loopback: GOOD granted with its value, LEAK granted with the planted token as its value, OP_SERVICE_ACCOUNT_TOKEN
+/** The host on loopback: GOOD granted with its value, PLANTED granted with the planted token as its value, OP_SERVICE_ACCOUNT_TOKEN
  *  listed (the install drops it), everything else not granted; `epoch` the live claim's. Each ask kept. */
 async function host(t, { epoch = 1, extra = {} } = {}) {
   const asks = [];
@@ -49,8 +50,8 @@ async function host(t, { epoch = 1, extra = {} } = {}) {
     const ask = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     asks.push(ask);
     if (ask.claim_epoch !== epoch) return void res.writeHead(409, json).end(JSON.stringify({ code: "run_not_live" }));
-    if (ask.kind === "secret_names") return void res.writeHead(200, json).end(JSON.stringify({ names: ["GH_TOKEN", "GOOD", "LEAK", "OP_SERVICE_ACCOUNT_TOKEN"] }));
-    const granted = { GOOD, LEAK: TOKEN, GH_TOKEN: GOOD, ...extra };
+    if (ask.kind === "secret_names") return void res.writeHead(200, json).end(JSON.stringify({ names: ["GH_TOKEN", "GOOD", "PLANTED", "OP_SERVICE_ACCOUNT_TOKEN"] }));
+    const granted = { GOOD, PLANTED: TOKEN, GH_TOKEN: GOOD, ...extra };
     const values = {};
     const refused = {};
     for (const name of ask.names) Object.hasOwn(granted, name) ? (values[name] = granted[name]) : (refused[name] = "not_granted");
@@ -71,14 +72,15 @@ async function keys(t, more = {}) {
   return { secrets, carried, audit, asks };
 }
 
-/** A bridge over a sandbox of real processes, each process.start's params kept. */
-async function bridged(t, secrets, github) {
+/** A bridge over a sandbox of real processes, each process.start's params kept; `start`, when given, answers each
+ *  process.start in the sandbox's place. */
+async function bridged(t, secrets, github, start) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-pane-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-pane-private-"));
   t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
   const computer = realProcesses(fakeComputer(root), root);
   const starts = [];
-  const client = { ...computer.client, call: (method, params) => (method === "process.start" && starts.push(params), computer.client.call(method, params)) };
+  const client = { ...computer.client, call: (method, params) => (method === "process.start" && starts.push(params), method === "process.start" && start ? start(params) : computer.client.call(method, params)) };
   const clock = activityClock();
   const box = sharedBox(async () => ({ client, release: async () => undefined }), 60_000, clock);
   const bridge = await startPaneBridge({ box, dir, clock, secrets, ...(github ? { github } : {}) });
@@ -102,20 +104,20 @@ const holdsNone = (text, where) => {
   for (const name of ["OP_SERVICE_ACCOUNT_TOKEN", "AGENTRUN_SECRET_HOOK_SECRET", "AGENTRUN_SECRET_HOOK_URL"]) assert.ok(!String(text).includes(`${name}=`), `${where} sets ${name}`);
 };
 
-test("A-T4 (Claude Code and pi panes, the tool bridge): the host's values reach a command that asks, a planted service account token reaches nothing, and LEAK is refused value_refused", async (t) => {
+test("A-T4 (Claude Code and pi panes, the tool bridge): the host's values reach a command that asks, a planted service account token reaches nothing, and PLANTED is refused value_refused", async (t) => {
   withEnv(t, RUNNER_ENV);
   const { secrets, carried, audit, asks } = await keys(t);
   const { sh, starts, screen, root } = await bridged(t, secrets);
   // pi sends the model's command as written; Claude Code its whole wrapped invocation.
   for (const wrap of [(command) => command, claudeWrapped]) {
-    const both = await sh(wrap("agentrun-secret exec --keys GOOD,LEAK -- env"));
+    const both = await sh(wrap("agentrun-secret exec --keys GOOD,PLANTED -- env"));
     assert.equal(both.code, 2);
-    assert.match(both.out, /^agentrun-secret: the host refused LEAK: its value was refused .*\(value_refused\)\. its owner checks/);
+    assert.match(both.out, /^agentrun-secret: the host refused PLANTED: its value was refused .*\(value_refused\)\. its owner checks/);
     const good = await sh(wrap("agentrun-secret exec --keys GOOD -- sh -c 'printf %s \"$GOOD\" | wc -c; printenv GOOD; env'"));
     assert.equal(good.code, 0, good.out);
     assert.equal(good.out.split("\n")[0].trim(), String(GOOD.length), "the command had the value");
     assert.ok(good.out.includes(stars(GOOD)) && !good.out.includes(GOOD), "the screen got *s");
-    assert.equal((await sh(wrap("agentrun-secret ls"))).out, "GH_TOKEN\nGOOD\nLEAK\n", "the host's names, a reserved one dropped");
+    assert.equal((await sh(wrap("agentrun-secret ls"))).out, "GH_TOKEN\nGOOD\nPLANTED\n", "the host's names, a reserved one dropped");
     assert.equal((await sh(wrap("env; echo plain > plain.txt"))).code, 0, "a plain command");
   }
   assert.ok(RESERVED_NAME.test("OP_SERVICE_ACCOUNT_TOKEN"));
@@ -128,8 +130,8 @@ test("A-T4 (Claude Code and pi panes, the tool bridge): the host's values reach 
   holdsNone(JSON.stringify(asks), "an ask");
   assert.deepEqual([...new Set(carried)], [GOOD], "only GOOD carried");
   assert.deepEqual(audit.map((line) => [line.name, line.outcome, line.reason ?? ""]).filter(([, outcome]) => outcome === "refused"), [
-    ["LEAK", "refused", "its value was refused (too short, too long, or shaped like a credential no command is given) (value_refused)"],
-    ["LEAK", "refused", "its value was refused (too short, too long, or shaped like a credential no command is given) (value_refused)"],
+    ["PLANTED", "refused", "its value was refused (too short, too long, or shaped like a credential no command is given) (value_refused)"],
+    ["PLANTED", "refused", "its value was refused (too short, too long, or shaped like a credential no command is given) (value_refused)"],
   ]);
 });
 
@@ -143,9 +145,9 @@ test("A-T5 (a Codex pane: the exec-server relay and the front's run): the same, 
     frames.push(frame);
     return frame.params;
   };
-  const leak = await start(1, "agentrun-secret exec --keys GOOD,LEAK -- env");
-  assert.equal(leak.argv[0], "/bin/sh", "refused: it runs its refusal alone");
-  assert.match(leak.argv[2], /the host refused LEAK: .*\(value_refused\)/);
+  const planted = await start(1, "agentrun-secret exec --keys GOOD,PLANTED -- env");
+  assert.equal(planted.argv[0], "/bin/sh", "refused: it runs its refusal alone");
+  assert.match(planted.argv[2], /the host refused PLANTED: .*\(value_refused\)/);
   const good = await start(2, "agentrun-secret exec --keys GOOD -- env");
   assert.equal(good.env.GOOD, GOOD);
   assert.deepEqual(Object.keys(good.env).sort(), ["GOOD", "PATH"], "Codex's env and the asked key, nothing of the runner's");
@@ -157,7 +159,7 @@ test("A-T5 (a Codex pane: the exec-server relay and the front's run): the same, 
   const run = secretRun(async (command) => (ran.push(command), { exitCode: 0, stdout: `GOOD=${command.env?.GOOD}\n`, stderr: "", timedOut: false }), secrets);
   const front = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys GOOD -- env"], cwd: "/workspace", timeoutMs: 1000, env: { PATH: "/usr/bin:/bin" } });
   assert.deepEqual([front.exitCode, front.stdout], [0, `GOOD=${stars(GOOD)}\n`]);
-  const refused = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys LEAK -- env"], cwd: "/workspace", timeoutMs: 1000 });
+  const refused = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys PLANTED -- env"], cwd: "/workspace", timeoutMs: 1000 });
   assert.equal(refused.exitCode, 2);
   assert.equal(ran.length, 1, "the refused one never ran");
   holdsNone(JSON.stringify(frames), "a frame sent on to exec-server");
@@ -195,7 +197,7 @@ test("A-T10: each ask names the run, its agent and the claim's epoch; a claim of
   assert.equal(next.asks.length, 1);
 });
 
-test("each command's keys are on the timeline when it starts, with the environment it starts with: every command, never one that never starts, never a key the operator's token replaced", async (t) => {
+test("each command's keys are on the timeline once the sandbox answers its start, with the environment it starts with: every command, never one whose start was refused or never answered, never a key the operator's token replaced", async (t) => {
   const { secrets, audit } = await keys(t);
   const lines = () => audit.map((line) => [line.name, line.outcome]);
   // The bridge: two commands, two lines.
@@ -212,16 +214,35 @@ test("each command's keys are on the timeline when it starts, with the environme
   const out = [];
   await runInBox("agentrun-secret exec --keys GOOD -- true", down.env, (data) => out.push(data), () => undefined, new AbortController().signal).catch(() => undefined);
   assert.deepEqual(lines(), [], "a start that never ran records no delivery");
+  // A start the sandbox never answers (ProcessStartTimeout): it may have run, and nothing is said given; a start it
+  // refuses, the same.
+  for (const start of [() => Promise.reject(new ProcessStartTimeout("Sandbox process start timed out.")), async () => ({ ok: false, error: { code: "refused", message: "no" } })]) {
+    const stuck = await bridged(t, secrets, undefined, start);
+    const ran = await stuck.sh("agentrun-secret exec --keys GOOD -- true");
+    assert.notEqual(ran.code, 0, ran.out);
+    assert.equal(stuck.starts.length, 1, "the start was sent");
+  }
+  assert.deepEqual(lines(), [], "a start the sandbox never acknowledged records no delivery");
   // The run's operator GitHub token replaces GH_TOKEN in the command's environment: the host's GH_TOKEN was not given.
   const github = { commandEnv: async (env) => ({ ...env, GH_TOKEN: "operator-token-value-0123456789" }), shown: () => ["operator-token-value-0123456789"] };
   const relay = codexRelay(secrets, 5_000, github);
   const frame = JSON.parse(await relay.inbound(JSON.stringify({ id: 9, method: "process/start", params: { processId: "p9", argv: ["/bin/bash", "-lc", "agentrun-secret exec --keys GH_TOKEN,GOOD -- true"], env: {} } })));
   assert.equal(frame.params.env.GH_TOKEN, "operator-token-value-0123456789");
+  assert.deepEqual(lines(), [], "not before exec-server answers the start");
+  await relay.inbound(JSON.stringify({ id: 10, method: "process/start", params: { processId: "p10", argv: ["/bin/bash", "-lc", "agentrun-secret exec --keys GOOD -- true"], env: {} } }));
+  relay.outbound(JSON.stringify({ id: 10, error: { code: -32000, message: "the process could not start" } }));
+  assert.deepEqual(lines(), [], "a start exec-server refused records no delivery");
+  relay.outbound(JSON.stringify({ id: 9, result: { processId: "p9" } }));
   assert.deepEqual(lines(), [["GOOD", "granted"]], "GOOD given; GH_TOKEN, replaced, not");
+  relay.outbound(JSON.stringify({ id: 9, result: { processId: "p9" } }));
+  assert.deepEqual(lines(), [["GOOD", "granted"]], "one answer, one line");
   const ran = [];
   const run = secretRun(async (command) => (ran.push(command), { exitCode: 0, stdout: "", stderr: "", timedOut: false }), secrets, github);
   await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys GH_TOKEN,GOOD -- true"], cwd: "/workspace", timeoutMs: 1000 });
-  assert.deepEqual(lines(), [["GOOD", "granted"], ["GOOD", "granted"]], "the front the same");
+  assert.deepEqual(lines(), [["GOOD", "granted"], ["GOOD", "granted"]], "the front the same, once exec.run answers");
+  const lost = secretRun(async () => { throw new Error("the command's outcome is unknown"); }, secrets, github);
+  await assert.rejects(lost({ argv: ["bash", "-lc", "agentrun-secret exec --keys GOOD -- true"], cwd: "/workspace", timeoutMs: 1000 }));
+  assert.equal(lines().length, 2, "a front run with no answer records no delivery");
 });
 
 test("the secret hook's secret and URL reach no pane CLI and no sandbox process, on the tool bridge (Claude Code, pi) and on Codex's relay and front", async (t) => {
@@ -254,8 +275,34 @@ test("the Keys section of a pane's instructions names the host's keys in host-ke
   const settings = { get: async () => assert.fail("Settings are not read in host-keys mode") };
   const sections = await keysSection(settings, hook).sections({ runId: "run_1", agentId: "triage", cli: "claude", epoch: 1 });
   assert.equal(sections.length, 1);
-  assert.match(sections[0].body, /^Keys: GH_TOKEN, GOOD, LEAK\./);
+  assert.match(sections[0].body, /^Keys: GH_TOKEN, GOOD, PLANTED\./);
   assert.deepEqual(asks.map((ask) => [ask.kind, ask.run_id, ask.claim_epoch]), [["secret_names", "run_1", 1]]);
   const down = keysSection(settings, { url: "http://127.0.0.1:9/secret-hook", secret: mintSecret() });
   assert.deepEqual(await down.sections({ runId: "run_1", agentId: "triage", cli: "claude", epoch: 1 }), [], "a host that does not answer: no section");
+});
+
+test("host-keys mode with a hook URL that does not parse: no command is given keys, and this runner's own grants are not read in its place", async (t) => {
+  const env = { AGENTRUN_SECRET_HOOK_URL: "not a url", AGENTRUN_SECRET_HOOK_SECRET: mintSecret() };
+  const audit = [];
+  const carried = [];
+  const secrets = paneKeys(env, undefined, { claim: { runId: "run_1", epoch: 1, agentId: "triage" }, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines) }, () => assert.fail("this runner's grants are not read in host-keys mode"));
+  assert.ok(secrets, "the pane has keys that refuse, not none");
+  const { sh, starts } = await bridged(t, secrets);
+  const asked = await sh("agentrun-secret exec --keys GOOD -- true");
+  assert.equal(asked.code, 2);
+  assert.equal(asked.out, `agentrun-secret: the keys granted to this agent could not be listed (${NO_HOOK})\n`);
+  const listed = await sh("agentrun-secret ls");
+  assert.deepEqual([listed.code, listed.out], [2, asked.out]);
+  assert.equal(starts.length, 0, "nothing ran");
+  // A grant asked straight (a caller that skips the names) is refused too, and on the timeline.
+  assert.deepEqual(await secrets.grant(["GOOD"]), { refused: `GOOD not given: ${NO_HOOK}` });
+  assert.deepEqual(await secrets.prime(), { held: [], unread: ["(the secret hook does not parse)"] });
+  assert.deepEqual(carried, []);
+  assert.deepEqual(audit.map((line) => [line.name, line.outcome, line.reason]), [["GOOD", "refused", NO_HOOK]]);
+  // The Keys section: none, and Settings' grants are not read.
+  const settings = { get: async () => assert.fail("Settings are not read in host-keys mode") };
+  assert.deepEqual(await keysSection(settings, undefined, undefined, env).sections({ runId: "run_1", agentId: "triage", cli: "claude", epoch: 1 }), []);
+  // Off host-keys mode, the runner's own grants.
+  const own = { names: async () => [], grant: async () => ({ refused: "own" }), shown: () => [], prime: async () => ({ held: [], unread: [] }) };
+  assert.equal(paneKeys({}, undefined, { claim: { runId: "run_1", epoch: 1, agentId: "triage" }, carry: () => undefined, audit: () => undefined }, () => own), own);
 });

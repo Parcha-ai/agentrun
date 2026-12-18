@@ -95,6 +95,9 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
   };
   // Replies carry only the request ID. A file read has no process.
   const reads = new Map<string, string | null>();
+  // A granted command's start, by its request ID, until exec-server answers it: put on the run's timeline as given when
+  // the answer is a result (it started), never when it is an error or never comes.
+  const starts = new Map<string, () => void>();
   // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
   // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
   const streams = new Map<string, { mask: (chunk: Buffer) => Buffer; last: number; cut: Map<number, string> }>();
@@ -154,8 +157,8 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       // A refused command runs only its refusal: no key, and no operator token.
       if ("refused" in got) return JSON.stringify({ ...message, params: { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] } });
       const env = await envOf(params.env, got.env);
-      // On the run's timeline as given as its start goes on to exec-server, with the environment it starts with.
-      got.delivered?.(env);
+      // On the run's timeline as given, with the environment it starts with, once exec-server answers its start.
+      if (got.delivered && message.id !== undefined) starts.set(JSON.stringify(message.id), () => got.delivered!(env));
       return JSON.stringify({ ...message, params: { ...params, argv: got.argv, env } });
     },
     outbound(frame) {
@@ -171,6 +174,12 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       }
       if (message.method !== undefined || message.id === undefined) return frame;
       const read = JSON.stringify(message.id);
+      const start = starts.get(read);
+      if (start) {
+        starts.delete(read);
+        if (message.result !== undefined && message.error === undefined) start();
+        return frame;
+      }
       const processId = reads.get(read);
       reads.delete(read);
       const result = objectOf(message.result);
@@ -205,8 +214,10 @@ export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined, githu
     const asked = got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command;
     const env = asked.env ?? {};
     const handed = github ? await github.commandEnv(env) : env;
-    got?.delivered?.(handed);
     const ran = await run(handed === env ? asked : { ...asked, env: handed });
+    // exec.run answers once, when the command ends: its answer is the box's word that it ran. A command whose run threw
+    // (never dispatched, or its outcome unknown) is not on the run's timeline as given.
+    got?.delivered?.(handed);
     if (!values().length) return ran;
     const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");
     return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };

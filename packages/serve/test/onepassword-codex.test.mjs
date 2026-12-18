@@ -333,8 +333,11 @@ test("a grant answered only after the relay's deadline is on the timeline as ref
   assert.deepEqual(audit.map((line) => [line.name, line.outcome, line.reason]), [["GH_TOKEN", "refused", LATE]], "the late answer: refused, never granted");
   assert.deepEqual(secrets.shown(), [], "the late value was given to no command (only carried into the run's redactor)");
   assert.equal(carried.length, 1);
-  const inTime = JSON.parse(await codexRelay(secrets, 5_000).inbound(asking));
+  const relay = codexRelay(secrets, 5_000);
+  const inTime = JSON.parse(await relay.inbound(asking));
   assert.equal(inTime.params.argv[0], "/bin/bash", "granted");
+  // On the timeline as given once exec-server answers the start.
+  relay.outbound(JSON.stringify({ id: 1, result: { processId: "p1" } }));
   assert.deepEqual(audit.map((line) => [line.name, line.outcome]), [["GH_TOKEN", "refused"], ["GH_TOKEN", "granted"]]);
 });
 

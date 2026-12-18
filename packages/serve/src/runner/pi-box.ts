@@ -34,6 +34,9 @@ export type BoxRunOptions = {
   readonly onDropped?: (stream: "stdout" | "stderr", bytes: number) => void;
   /** Its abort sends the program KILL; the run then throws the signal's reason. */
   readonly signal?: AbortSignal;
+  /** Told once the sandbox answers the start with the program's ID: it started. A start refused or never answered
+   *  (ProcessStartTimeout) tells nothing. */
+  readonly onStarted?: () => void;
 };
 
 const value = <T>(result: Result<T>, what: string): T => {
@@ -71,6 +74,7 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
   let stderr = "";
   try {
     const { id } = value(await waitForStart(started, signal), "process.start");
+    options.onStarted?.();
     if (signal?.aborted) throw abortError(signal);
     const feed = async (bytes: Uint8Array) => {
       for (let at = 0; ; at += MAX_CHUNK_BYTES) {
@@ -160,7 +164,7 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
 
 /** A shell command (pi's bash, a person's `!command`) in `cwd`, its stdout and stderr to `onData` as they come; its exit
  *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
-export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
+export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>, onStarted?: () => void): Promise<number | null> {
   const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
+  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}), ...(onStarted ? { onStarted } : {}) })).exitCode;
 }

@@ -126,11 +126,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       // The run's operator GitHub token, when it has one, in this command's environment alone (operator-github.ts).
       const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
       try {
-        return await inBox(async (client) => {
-          // On the run's timeline as given only now, with the environment it starts with (pane-secrets.ts Granted).
-          asked?.delivered?.(env ?? {});
-          return { exitCode: await boxExec(client, command, cwd, cut(output), signal, env) };
-        });
+        // On the run's timeline as given once the sandbox answers its start, with the environment it starts with
+        // (pane-secrets.ts Granted): a start refused or never answered is not on it.
+        const started = asked?.delivered ? () => asked.delivered!(env ?? {}) : undefined;
+        return await inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env, started) }));
       } catch (error) {
         if (!(error instanceof ProcessStartTimeout)) throw error;
         output(Buffer.from(`${error.message}\n`));

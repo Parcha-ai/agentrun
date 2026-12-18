@@ -27,9 +27,9 @@ export interface PaneSecrets {
 }
 
 /** A command's keys, granted: `env`, for its own process's environment, and `delivered`, called with the environment it
- *  starts with as it starts (pane-bridge.ts /exec, codex-secrets.ts): each name whose value that environment still holds
- *  is on the timeline as given. A command that never starts calls none; a name a later step replaced there (the run's
- *  operator GitHub token over GH_TOKEN) is not on it. */
+ *  starts with once the sandbox answers its start (pane-bridge.ts /exec, codex-secrets.ts): each name whose value that
+ *  environment still holds is on the timeline as given. A start the sandbox refused or never answered calls none; a
+ *  name a later step replaced there (the run's operator GitHub token over GH_TOKEN) is not on it. */
 export type Granted = { readonly env: Record<string, string>; readonly delivered: (env: Readonly<Record<string, string | undefined>>) => void };
 
 /** The timeline's lines for a command that starts with `env`: each of `values` it holds as given. */

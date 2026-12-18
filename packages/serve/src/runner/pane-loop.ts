@@ -23,7 +23,7 @@ import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
-import { hostSecrets } from "../onepassword/host-secrets.js";
+import { paneKeys } from "../onepassword/host-secrets.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
 import type { SecretAudit } from "../onepassword/resolve.js";
 import { processSecretHook } from "../secret-hook.js";
@@ -1053,18 +1053,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command saved
             // there is cut from this pane's views too.
             const seesOtherAgents = paneDisk !== undefined ? { seesOtherAgents: true } : {};
-            const secrets = secretHook
-              ? hostSecrets({ hook: secretHook, claim: { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId }, carry, audit, ...seesOtherAgents })
-              : sealKey
-                ? paneSecrets({
-                    agentId: run.agentId,
-                    settings: host.store.settings,
-                    lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env, agentId: run.agentId }),
-                    carry,
-                    audit,
-                    ...seesOtherAgents,
-                  })
-                : undefined;
+            // Host-keys mode is its hook URL set: one that does not parse gives the pane no keys at all, never this runner's
+            // own grants in its place (host-secrets.ts paneKeys).
+            const secrets = paneKeys(host.env, secretHook, { claim: { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId }, carry, audit, ...seesOtherAgents }, () => sealKey
+              ? paneSecrets({
+                  agentId: run.agentId,
+                  settings: host.store.settings,
+                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env, agentId: run.agentId }),
+                  carry,
+                  audit,
+                  ...seesOtherAgents,
+                })
+              : undefined);
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
             // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
             // slow 1Password never holds the pane back. `keysUnread`: what this read left uncut, which an open pane's start
