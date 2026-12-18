@@ -392,7 +392,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -702,7 +702,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       }
     }
   }
-  lines.push(...computeLinesOf(computers.rows, computers.at, computeBooked, tags.spans));
+  // The full bound checks every interval. Its job subset still uses measured
+  // attempts above, but only its own bookings contribute computer charges.
+  lines.push(...computeLinesOf(computers.bookedOnly ? [] : computers.rows, computers.at, computeBooked, tags.spans));
   // Each meter by its name (a model, a charger, a browser provider; none first), `tokens` then by its route's provider,
   // `compute_time` then by its resource in compute-cost.ts's order and a GPU's type.
   const sortKey = (line: RunUsageLine) =>

@@ -973,13 +973,18 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const operator = checkBound ? await operatorDecisions(store, runId) : undefined;
   const rows = checkBound && store.computerIntervals ? await store.computerIntervals.forRun(runId) : [];
   const computers = { rows, at: Date.now() };
-  const book = (journal: EntryLike[]) => {
+  const book = (journal: EntryLike[], bookedOnly = false) => {
     const absorbedRanks = new Map<number, Set<string>>();
-    return { absorbedRanks, ...usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator, absorbedRanks }) };
+    return { absorbedRanks, ...usageLinesOf(journal, launch, receipts, { ...computers, bookedOnly }, attempts, full, { ended, operator, absorbedRanks }) };
   };
-  const booked = checkBound ? book(paid) : undefined;
   const split = entries.length !== full.length;
-  const whole = booked && split ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
+  // Price the bound once, then remove learning. A missing learning price can
+  // select runner amounts even for a job whose own receipts all have prices.
+  const fullGap = checkBound && split ? unpricedPaidCalls(full).size > 0 : rawGap;
+  const pricedFull = checkBound && split ? await priced(full, fullGap) : undefined;
+  const job = pricedFull ? jobEntriesOf(records, pricedFull) : paid;
+  const booked = checkBound ? book(job, split) : undefined;
+  const whole = pricedFull ? book(pricedFull) : booked;
   // The host settles a whole claim, including learning. Only the full journal can
   // match that total. Without a booking we cannot assign the excess to either part.
   const before = whole && { usd: whole.total.usd, unpriced: whole.total.unpriced };
@@ -1000,7 +1005,7 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // A fully priced journal's gross cost applies committed ceiling reductions only.
   // Check redirects for the bound above, but keep this split on the same basis as gross.
   const tools = !rawGap && reports && hasRedirect(reports) ? receiptProjection(entries)?.(reports) ?? entries : paid;
-  const billable = withoutAbsorbed(tools, true, pending);
+  const billable = withoutAbsorbed(exactBill && fullGap ? job : tools, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}) };
@@ -1008,9 +1013,9 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
 
 /** A run's job and follow-up turns (each round's end-of-run turn left out), as its `usd` reads them (learn/ledger.ts
  *  roundsLooked). */
-function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): EntryLike[] {
+function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>, entries = records.entries as unknown as EntryLike[]): EntryLike[] {
   const turns = reflectRanges(records.submissions ?? [], records.entries);
-  return records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as unknown as EntryLike[];
+  return entries.filter((entry) => !inReflect(turns, Number(entry.id)));
 }
 
 /** Read the attempts in the same snapshot as the job entries. A later attempt on the same turn

@@ -969,6 +969,30 @@ test("a job with an unpriced tool keeps its journal split for a same-receipt mis
   assert.equal(parts.absorbed_usd, null, "a same-receipt amount cannot complete the journal's absorbed split");
 });
 
+test("a retry bound priced by reports uses the same lookup price for the job and its tools", async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const lookup = paid(1, "lookup", "tools", 0.25);
+  const late = paid(2, "late", "tools", null);
+  lookup[1].data.awaitingCharge = { key: "lookup" };
+  late[1].data.awaitingCharge = { key: "late" };
+  const { store, runId, parts: cost, usage } = await retryBill(t, 0.25, async (store, claim) => {
+    const mismatches = ["lookup", "late"].map(key => ({
+      intended: receiptDigest(key), observed: receiptDigest(key), usd: 0.125,
+    }));
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return lookup;
+  }, late);
+  const bound = { usd: 2, upper_bound: true, so_far_usd: 1, unpriced: 1 };
+  const atBound = await store.snapshot(s => paidPartsOverStore(s, runId, undefined, bound));
+  assert.equal(usage.total.usd, 1.375);
+  for (const read of [atBound, cost]) {
+    assert.deepEqual(read.exactBill, { usd: 1.375, billable_usd: 0.375 });
+    assert.equal(read.tools_usd, 0.125);
+  }
+  assert.equal((await store.snapshot(s => paidPartsOverStore(s, runId))).tools_usd, 0.25);
+});
+
 for (const learning of [true, false]) test(`a retry bound checks the only missing tool price in the ${learning ? "learning turn" : "job"}`, async t => {
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
   const tool = paid(1, "lookup", "tools", null);
@@ -1019,6 +1043,20 @@ for (const split of [true, false]) test(`a matching bound assigns a host-only de
   }, split ? [] : null);
   assert.equal(usage.lines.find(l => l.charged_by === "typesafe").usd, 0.125);
   assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
+});
+
+test("a computer booked during learning belongs only to the full retry bound", async t => {
+  const { T0 } = await import("./store-helpers.mjs");
+  const learning = ["vcpu", "memory"].flatMap((tag, i) =>
+    paid(i + 1, "compute", "e2b", 0.0625, { tool: "compute", tag, owed: true }));
+  const { parts } = await retryBill(t, 0.125, async (store, claim) => {
+    await store.computerIntervals.opened({ runId: claim.runId, provider: "e2b", providerId: "box", kind: "sandbox",
+      gpuType: null, gpuCount: null, cpus: 2, memoryMb: 1024, diskGb: null, startedAt: T0 });
+    await store.computerIntervals.ended("e2b", "box", T0 + 1_000);
+    await store.computerIntervals.booked("e2b", "box", 1_000);
+    return [];
+  }, learning);
+  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
 });
 
 for (const booked of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked})`, async t => {
