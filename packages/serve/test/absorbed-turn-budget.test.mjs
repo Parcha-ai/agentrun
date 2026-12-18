@@ -1,0 +1,274 @@
+// A provider this server absorbs (AGENTRUN_ABSORBED_PROVIDERS, read once at its start) on a run with a turn budget:
+// the server's journal sample marks its lines admission-only, so the turn's guard counts them (gross) and the run's cap
+// never does (billable). The public usage lines are unchanged. An absorbed step reserves the guard's room through the
+// runner's ledger, never the cap's, so two processes cannot both pass the guard. No key, no network.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION, CapRefused } from "@parcha/agentrun-kernel/kernel/cap";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
+import { usageJournalSample, liveUsageOverStore } from "../dist/run-usage.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { turnBudget } from "../dist/turn-budget.js";
+
+const id = "run-1";
+const scope = { source: "example", kind: "session", id: "scope-42", version: "1" };
+const iso = (ms) => new Date(ms).toISOString();
+
+async function protectedRun(t, capUsd, features = {}) {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    input: { content: "Start." }, title: "First", place: { mode: "runner" }, ...(capUsd !== undefined && { max_cost_usd: capUsd }),
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features },
+  } });
+  const claim = await store.claim(id, "runner", { leaseMs: 30_000 });
+  return { store, clock, claim };
+}
+
+/** The run's paid calls, as its runner books them: each a request and its answer in the paid-tools session. */
+async function paidCalls(store, claim, calls) {
+  const log = store.journal(claim);
+  const paid = await log.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await log.mintId(), conversationId, kind, data } });
+  const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: paid } },
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: paid })];
+  for (const [n, { by, usd }] of calls.entries()) {
+    writes.push(await entry(paid, "runner.request", { turn: n + 1, heldUsd: usd, model: "paid:Test search", paid: true, charged_by: by, tool: "web_search", call: `c${n + 1}` }));
+    writes.push(await entry(paid, "runner.turn", { turn: n + 1, usd, bookedUsd: usd }));
+  }
+  await commitWrites(log, writes, BACKGROUND_CONTEXT);
+}
+
+/** A complete cut: every side source empty and complete, then the server's journal sample over `absorbed`. */
+async function sampled(store, clock, absorbed) {
+  const usage = store.usageSnapshots;
+  const { epoch: claimEpoch } = await store.runs.get(id);
+  for (const source of ["compute_time", "browser_time", "tools", "gateway"]) {
+    const { turnId, sequence } = await usage.head(id);
+    const sample = { runId: id, turnId, claimEpoch, revision: sequence + 1, source, observedThrough: iso(clock.now - 1), complete: true, lines: [] };
+    assert.equal(source.endsWith("_time") ? await usage.recordTimeSample(sample) : await usage.recordSource({ ...sample, unmatched: [] }), "stored");
+  }
+  const observation = await usageJournalSample(store, id, clock.now, absorbed);
+  assert.equal(await usage.recordSource(observation), "stored");
+  return usage.cut(id, observation.revision);
+}
+
+test("the server's sample leaves an absorbed provider's lines out of the cap's figures and in the guard's", async (t) => {
+  const { store, clock, claim } = await protectedRun(t, 5);
+  await paidCalls(store, claim, [{ by: "openai", usd: 495 }, { by: "openai", usd: 495 }, { by: "parallel", usd: 3 }]);
+  const cut = await sampled(store, clock, new Set(["openai"]));
+  const budget = await store.runs.turnBudget(claim);
+  assert.equal(budget.spentUsd, 993, "the guard's figure is gross");
+  assert.deepEqual(budget.absorbed, ["openai"], "the server's own set, from its cut");
+  assert.equal(budget.billable?.spentUsd, 3, "the cap's figure is billable only");
+  const read = turnBudget(cut, 5, undefined).turn_budget;
+  assert.equal(read.cap_remaining_micros, 2_000_000, "the cap has $2 left, not $0");
+  assert.equal(read.guard_remaining_micros, 1_000_000_000 - 993_000_000);
+  // The public lines say what they said before: billable, not absorbed, and no admission mark.
+  const live = await liveUsageOverStore(store, id, clock.now);
+  for (const line of live.lines) {
+    assert.equal(line.billable, true);
+    assert.equal(line.absorbed, undefined);
+    assert.deepEqual(Object.keys(line).filter((key) => /admission/i.test(key)), []);
+  }
+});
+
+test("with no absorbed set the cap's figure is the guard's, as today", async (t) => {
+  const { store, clock, claim } = await protectedRun(t, 5);
+  await paidCalls(store, claim, [{ by: "openai", usd: 2 }, { by: "parallel", usd: 1 }]);
+  await sampled(store, clock, new Set());
+  const budget = await store.runs.turnBudget(claim);
+  assert.equal(budget.spentUsd, 3);
+  assert.equal(budget.billable?.spentUsd ?? budget.spentUsd, 3);
+  assert.deepEqual(budget.absorbed ?? [], []);
+});
+
+/** The runner's ledger of a claim, over a settings row two processes share, reading `turn` as the server's budget. */
+function ledgers(cap, turn, initial) {
+  let row = initial;
+  const writes = [];
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => { row ??= value; writes.push(row); return row; },
+    replaceIf: async (_, old, value) => { if (row !== old) return false; row = value; writes.push(row); return true; },
+  };
+  const open = () => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch: 1 }, cap, undefined, () => 1, async () => turn());
+  return { open, read: () => row, writes };
+}
+const zero = { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+const reading = (gross = {}, billable = {}) => ({ guardUsd: 1000, turnId: "one", baselineSequence: 0, ...zero, ...gross, billable: { ...zero, ...billable }, absorbed: ["openai"] });
+
+test("under a cap, an absorbed step reserves the guard's room and never the cap's", async () => {
+  let turn = reading();
+  const { open } = ledgers(5, () => turn);
+  const ledger = open();
+  const absorbed = await ledger.reserveTurn({ meter: "tools", provider: "openai", holdUsd: 400, absorbed: true });
+  assert.ok("id" in absorbed, `a $400 absorbed step is reserved under a $5 cap: ${JSON.stringify(absorbed)}`);
+  const billable = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 3 });
+  assert.ok("id" in billable, `$3 billable fits the $5 cap beside $400 absorbed: ${JSON.stringify(billable)}`);
+  const past = await ledger.reserveTurn({ meter: "tools", provider: "openai", holdUsd: 598, absorbed: true });
+  assert.ok("refuse" in past, `$598 more absorbed passes the guard beside $403 held: ${JSON.stringify(past)}`);
+  const capped = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
+  assert.ok("refuse" in capped, `$2.50 more billable passes the $5 cap beside $3: ${JSON.stringify(capped)}`);
+  assert.match(capped.refuse, /\$5 cap/);
+});
+
+test("two processes' absorbed steps at the guard's edge: one is reserved, the other refused", async () => {
+  const turn = reading();
+  const { open, read } = ledgers(undefined, () => turn);
+  const one = open(), two = open();
+  const process = (ledger) => {
+    const sessions = memorySessionStore();
+    const run = runCap({ sessions, capUsd: () => undefined, modelOf: () => undefined, absorbs: (provider) => provider === "openai",
+      turnBudget: async () => ({ ...turn, reserve: async (ask) => {
+        const answer = await ledger.reserveTurn(ask);
+        if ("refuse" in answer) return answer;
+        return { id: answer.id, settle: (usd, by) => ledger.settleTurn(answer.id, usd, by) };
+      } }) });
+    return { tools: async () => run.tools(await sessions.open(TOOL_SESSION)) };
+  };
+  const first = await (await process(one).tools()).admit({ id: "a", name: "absorbed a", holdUsd: 600, basis: "quoted", call: "c1", chargedBy: "openai" });
+  assert.equal(first.heldUsd, 600);
+  const second = await (await process(two).tools()).admit({ id: "b", name: "absorbed b", holdUsd: 600, basis: "quoted", call: "c1", chargedBy: "openai" }).then(() => undefined, (error) => error);
+  assert.ok(second, `both $600 absorbed steps passed the $1,000 guard: ${JSON.stringify(read())}`);
+  assert.ok(second instanceof CapRefused || /turn reservation changed/.test(second.message), String(second));
+});
+
+for (const absorbed of [[], ["parallel"], ["openai"]]) test(`the admission proof carries the cap's billable prefix through the overlap write, absorbed ${JSON.stringify(absorbed)}`, async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock, claim } = await protectedRun(t, 5);
+  const { turnId } = await store.usageSnapshots.head(id);
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  // A priced answer of openai's, then a lost request its kept reservation bounds: only the overlap write proves the prefix.
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "root", conversation }, 1),
+    await entry("runner.request", { turn: 1, model: "openai/gpt-5.4-mini", charged_by: "openai", ledgerId: "stream", heldUsd: 0.01 }),
+    await entry("runner.turn", { turn: 1, usd: null, bookedUsd: 0.002, rule: "stopped", streamed: true }),
+    await entry("runner.request", { turn: 2, model: "openai/gpt-5.4-mini", charged_by: "openai", ledgerId: "lost", heldUsd: 25 / 1e6 }),
+    await entry("runner.turn", { turn: 2, usd: null }),
+  ], BACKGROUND_CONTEXT);
+  await store.settings.putIfAbsent(runnerLedgerKey(id), { charges: { stream: { turnId, micros: 2000 }, lost: { turnId, micros: 25 } } });
+  const sample = await usageJournalSample(store, id, clock.now, new Set(absorbed));
+  const proof = sample.admissionJournal?.journalThrough?.root;
+  assert.ok(proof, `the admission proof names the session's prefix: ${JSON.stringify(sample.admissionJournal)}`);
+  // A server that absorbs nothing writes the proof as before: the cap credits `rated`.
+  if (!absorbed.length) return assert.equal(proof.billableRated, undefined, `no absorbed set, no cap part: ${JSON.stringify(proof)}`);
+  // One that absorbs any provider always writes the cap's part, through the overlap write too, even where it is `rated`.
+  assert.equal(typeof proof.billableRated, "number", `the overlap write keeps the cap's part: ${JSON.stringify(proof)}`);
+  assert.ok(proof.billableRated <= proof.rated);
+  assert.equal(proof.billableRated, absorbed.includes("openai") ? proof.rated - 2000 : proof.rated, "openai's priced answer is the guard's alone");
+});
+
+/** Each row image the ledger wrote keeps its absorbed part within `settled` (run and turn), and moves it only with it. */
+function splitKept(writes) {
+  let before;
+  for (const image of writes) {
+    for (const part of [image, image.turn ?? {}]) {
+      assert.ok((part.absorbed ?? 0) <= (part.settled ?? 0), `absorbed past settled: ${JSON.stringify(image)}`);
+    }
+    if (before) {
+      const absorbed = (image.absorbed ?? 0) - (before.absorbed ?? 0), settled = image.settled - before.settled;
+      assert.ok(absorbed === 0 || (Math.sign(absorbed) === Math.sign(settled) && Math.abs(absorbed) <= Math.abs(settled)),
+        `the absorbed part moved apart from settled: ${JSON.stringify(before)} -> ${JSON.stringify(image)}`);
+    }
+    before = image;
+  }
+}
+
+test("the ledger's absorbed part is written with settled, never apart, and survives a fold with the cap's credit split", async () => {
+  let turn = reading();
+  const { open, read, writes } = ledgers(5, () => turn);
+  const ledger = open();
+  const absorbed = await ledger.reserveTurn({ meter: "tools", provider: "openai", holdUsd: 400, absorbed: true });
+  await ledger.settleTurn(absorbed.id, 300, "openai");
+  const billable = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 3 });
+  await ledger.settleTurn(billable.id, 3, "parallel");
+  await ledger.flush(5000);
+  assert.equal(read().settled, 303_000_000);
+  assert.equal(read().absorbed, 300_000_000, "the absorbed part of what settled");
+  assert.equal(read().turn.absorbed, 300_000_000);
+  // The server's sample bills both bookings (the absorbed one on a line it marked) and proves the ledger's prefix.
+  turn = { ...reading({ spentUsd: 303 }, { spentUsd: 3 }), ledgerProof: { count: 2, hash: "both" }, ledgerCharges: {
+    [absorbed.id]: { turnId: "one", micros: 300_000_000, hostAbsorbed: true }, [billable.id]: { turnId: "one", micros: 3_000_000 } } };
+  const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
+  assert.ok("refuse" in over, `$2.50 passes the $5 cap beside the billable $3: ${JSON.stringify(over)}`);
+  assert.equal(over.figures.spentUsd, 3, "the cap counts the billable $3 once, never the absorbed $300");
+  const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 1.9 });
+  assert.ok("id" in fits, JSON.stringify(fits));
+  await ledger.flush(5000);
+  const folded = read();
+  assert.equal(folded.folded?.run, 303_000_000, `the fold credits both bookings: ${JSON.stringify(folded.folded)}`);
+  assert.equal(folded.folded?.billableRun, 3_000_000, "and keeps the cap's part apart");
+  assert.equal(folded.settled, 303_000_000, "the fold leaves settled whole");
+  assert.equal(folded.absorbed, 300_000_000, "and its absorbed part");
+  splitKept(writes);
+});
+
+test("a ledger row written before the absorbed part (none on it) counts every settled charge on the cap", async () => {
+  const turn = reading();
+  const { open } = ledgers(5, () => turn, { epoch: 1, settled: 3_000_000, turn: { id: "one", settled: 3_000_000 }, open: {} });
+  const over = await open().reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
+  assert.ok("refuse" in over, `$2.50 passes the $5 cap beside $3 an older runner settled: ${JSON.stringify(over)}`);
+  assert.equal(over.figures.spentUsd, 3);
+});
+
+test("the server reads its absorbed providers once at its start: a later change of its environment marks nothing", async (t) => {
+  const { startUsageCoverage } = await import("../dist/usage-coverage.js");
+  const { withEnv } = await import("./support.mjs");
+  const { store, claim } = await protectedRun(t, 5, { live_usage_v1: true });
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "openai" });
+  const controller = new AbortController();
+  const monitor = startUsageCoverage(store, { gateway() {}, tools() {}, async usageChanged() {} }, controller.signal, () => {});
+  t.after(async () => { controller.abort(); await monitor.stop(); });
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = "parallel";
+  await paidCalls(store, claim, [{ by: "openai", usd: 2 }, { by: "parallel", usd: 1 }]);
+  monitor.changed(id);
+  let cut;
+  for (let i = 0; i < 100 && !cut?.absorbedProviders; i++) {
+    const { sequence } = await store.usageSnapshots.head(id);
+    if (sequence) cut = await store.usageSnapshots.cut(id, sequence);
+    if (!cut?.absorbedProviders) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(cut?.absorbedProviders, ["openai"], "the set its start read");
+  assert.deepEqual(cut.lines.filter((line) => line.hostAbsorbed).map((line) => line.charged_by), ["openai"]);
+});
+
+// The server's set changed between samples (a restart with another AGENTRUN_ABSORBED_PROVIDERS): the earlier sample
+// absorbed openai, the next absorbs nothing. Each view keeps the set of the sample whose lines it reads, so the next cut
+// marks nothing and proves its prefix gross; the cap then counts every line, the earlier absorbed one included, once.
+test("a server whose absorbed set empties between samples: the cap counts every line once, and its credit never passes the billable lines", async (t) => {
+  const { store, clock, claim } = await protectedRun(t, 405);
+  await paidCalls(store, claim, [{ by: "openai", usd: 400 }, { by: "parallel", usd: 3 }]);
+  await sampled(store, clock, new Set(["openai"]));
+  const before = await store.runs.turnBudget(claim);
+  assert.equal(before.billable?.spentUsd, 3, "under the earlier set, openai's $400 is the guard's alone");
+  assert.equal(before.journalThrough?.["paid-tools"]?.billableRated, 3_000_000);
+  await sampled(store, clock, new Set());
+  const after = await store.runs.turnBudget(claim);
+  assert.deepEqual(after.absorbed, [], "the cut carries the later sample's set");
+  assert.equal(after.spentUsd, 403);
+  assert.equal(after.billable?.spentUsd, 403, "every line is the cap's now");
+  assert.deepEqual({ ...after.journalThrough?.["paid-tools"] }, { through: 2, rated: 403_000_000 }, "a gross proof, no cap part");
+
+  // The runner's ledger booked openai's $400 as absorbed under the earlier set; the server now bills both bookings.
+  let turn = reading();
+  const { open, read } = ledgers(405, () => turn);
+  const ledger = open();
+  const absorbed = await ledger.reserveTurn({ meter: "tools", provider: "openai", holdUsd: 400, absorbed: true });
+  await ledger.settleTurn(absorbed.id, 400, "openai");
+  const billed = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 3 });
+  await ledger.settleTurn(billed.id, 3, "parallel");
+  assert.equal(read().absorbed, 400_000_000);
+  turn = { ...reading({ spentUsd: 403 }, { spentUsd: 403 }), absorbed: [],
+    ledgerCharges: { [absorbed.id]: { turnId: "one", micros: 400_000_000 }, [billed.id]: { turnId: "one", micros: 3_000_000 } } };
+  const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
+  assert.ok("refuse" in over, `$2.50 beside $403 passes the $405 cap: ${JSON.stringify(over)}`);
+  const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 1.5 });
+  assert.ok("id" in fits, `$1.50 beside $403, counted once, fits the $405 cap: ${JSON.stringify(fits)}`);
+});

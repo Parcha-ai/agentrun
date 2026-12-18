@@ -1,0 +1,147 @@
+// A provider the host absorbs on a run with a turn budget: what it spends and holds counts against the turn's guard
+// (gross: the guard stops a loop, whoever pays for it) and never against the run's cap (billable only). The server's
+// cut says which of its figures are billable (TurnBudget.billable) and which providers it absorbed (TurnBudget.absorbed);
+// a runner's own set never widens the server's. No key, no network.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION, CapRefused } from "../dist/kernel/cap/index.js";
+
+const MODEL = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "openai" };
+const step = (id, holdUsd, chargedBy) => ({ id, name: id, holdUsd, basis: "quoted", call: "c1", chargedBy });
+const refusal = (promise) => promise.then(() => undefined, (error) => error);
+const zero = { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+/** The server's reading: `gross` its guard's figures, `billable` its cap's, `absorbed` the providers it left out of the cap. */
+const reading = (gross, billable, absorbed = ["openai"]) => ({ guardUsd: 1000, ...zero, ...gross, billable: { ...zero, ...billable }, absorbed });
+/** The server's proof that the paid-tools session's first `through` bookings are in its figures: `rated` gross, `billable` the cap's part. */
+const proved = (through, rated, billable) => ({ journalThrough: { [TOOL_SESSION]: { through, rated: rated * 1e6, billableRated: billable * 1e6 } } });
+
+function capped(capUsd, turn, absorbs = (provider) => provider === "openai") {
+  const sessions = memorySessionStore();
+  const run = runCap({ sessions, capUsd: () => capUsd, modelOf: (id) => (id === MODEL.id ? MODEL : undefined), absorbs, turnBudget: async () => turn() });
+  return { run, tools: async () => run.tools(await sessions.open(TOOL_SESSION)) };
+}
+
+test("an absorbed step on a guard-only run is asked of the guard: a loop of absorbed steps stops at it", async () => {
+  let turn = reading({}, {});
+  const { tools } = capped(undefined, () => turn);
+  const paid = await tools();
+  for (const n of [1, 2]) {
+    await paid.admit(step(`absorbed-${n}`, 400, "openai"));
+    await paid.settle(`absorbed-${n}`, 400);
+  }
+  turn = { ...reading({ spentUsd: 800 }, {}), ...proved(2, 800, 0) };
+  const third = await refusal(paid.admit(step("absorbed-3", 400, "openai")));
+  assert.ok(third instanceof CapRefused, `the third $400 absorbed step passes the $1,000 guard: ${third ?? "admitted"}`);
+  assert.equal(third.figures.spentUsd, 800, "the guard counts the absorbed $800");
+});
+
+test("an absorbed model request on a guard-only run is asked of the guard", async () => {
+  const { run } = capped(undefined, () => reading({ spentUsd: 999.99 }, {}));
+  const answer = await run.before({ key: "main", turn: 1, model: "m", inputTokensMax: 100_000, outputTokensAsked: 10 });
+  assert.ok(answer && "refuse" in answer, `a $0.10 absorbed request passes a guard with $0.01 left: ${JSON.stringify(answer)}`);
+});
+
+test("under a cap, absorbed spend near the guard leaves the cap's room whole, and the guard still counts it", async () => {
+  let turn = reading({}, {});
+  const { tools } = capped(5, () => turn);
+  const paid = await tools();
+  for (const n of [1, 2]) {
+    await paid.admit(step(`absorbed-${n}`, 495, "openai"));
+    await paid.settle(`absorbed-${n}`, 495);
+  }
+  turn = { ...reading({ spentUsd: 990 }, {}), ...proved(2, 990, 0) };
+  await paid.admit(step("billable-3", 3, "parallel"));
+  await paid.settle("billable-3", 3);
+  turn = { ...reading({ spentUsd: 993 }, { spentUsd: 3 }), ...proved(3, 993, 3) };
+  const over = await refusal(paid.admit(step("billable-4", 2.5, "parallel")));
+  assert.ok(over instanceof CapRefused, `$2.50 more passes the $5 cap: ${over ?? "admitted"}`);
+  assert.equal(over.figures.spentUsd, 3, "the cap's figure is the billable $3, never the absorbed $990");
+  assert.match(over.message, /\$5 cap/);
+});
+
+test("under a cap, a billable step that fits the cap but not the guard is refused by the guard", async () => {
+  let turn = reading({}, {});
+  const { tools } = capped(5, () => turn);
+  const paid = await tools();
+  for (const n of [1, 2]) {
+    await paid.admit(step(`absorbed-${n}`, 499, "openai"));
+    await paid.settle(`absorbed-${n}`, 499);
+  }
+  turn = { ...reading({ spentUsd: 998 }, {}), ...proved(2, 998, 0) };
+  const over = await refusal(paid.admit(step("billable-3", 3, "parallel")));
+  assert.ok(over instanceof CapRefused, `$3 billable passes the guard beside $998 absorbed: ${over ?? "admitted"}`);
+  assert.match(over.message, /\$1000/, "refused in the guard's figures");
+});
+
+test("a runner's own absorbed set never widens the server's: a provider the server does not absorb is the cap's", async () => {
+  const { tools } = capped(5, () => reading({}, {}, []));
+  const over = await refusal((await tools()).admit(step("absorbed-1", 400, "openai")));
+  assert.ok(over instanceof CapRefused, `a $400 step the server bills passes the $5 cap: ${over ?? "admitted"}`);
+});
+
+test("a server that names no absorbed set (an older one) leaves the runner's as today", async () => {
+  const { tools } = capped(5, () => ({ guardUsd: 1000, ...zero }));
+  await (await tools()).admit(step("absorbed-1", 4, "openai"));
+});
+
+test("a server that absorbs and proves no billable prefix (no billableRated) earns the cap no prefix credit: what was billed stays spent", async () => {
+  // The server absorbs parallel and openai; this runner only openai. Its $1 parallel booking is in the server's gross
+  // figure and prefix, never in its billable one, so the runner's own record of it is the only count the cap has.
+  let turn = reading({}, {}, ["openai", "parallel"]);
+  const { tools } = capped(5, () => turn);
+  const paid = await tools();
+  await paid.admit(step("billable-1", 1, "parallel"));
+  await paid.settle("billable-1", 1);
+  turn = { ...reading({ spentUsd: 1 }, {}, ["openai", "parallel"]), journalThrough: { [TOOL_SESSION]: { through: 1, rated: 1_000_000 } } };
+  const over = await refusal(paid.admit(step("billable-2", 4.5, "parallel")));
+  assert.ok(over instanceof CapRefused, `$4.50 beside the $1 billed passes the $5 cap: ${over ?? "admitted"}`);
+  assert.equal(over.figures.spentUsd, 1);
+});
+
+test("an absorbed request in flight holds the guard's room, never the cap's", async () => {
+  const sessions = memorySessionStore();
+  let turn = reading({}, {});
+  const run = runCap({ sessions, capUsd: () => 5, modelOf: (id) => (id === MODEL.id ? MODEL : undefined), absorbs: (provider) => provider === "openai", turnBudget: async () => turn });
+  const model = await run.before({ key: "main", turn: 1, model: "m", inputTokensMax: 3_000_000, outputTokensAsked: 10 });
+  assert.ok(!(model && "refuse" in model), JSON.stringify(model));
+  // The gateway's reservation for that request is in the server's gross held figure, not its billable one.
+  turn = { ...reading({ heldUsd: 3 }, {}), heldByFlight: { [JSON.stringify(["main", 1])]: 3 } };
+  const tools = await run.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit(step("billable-1", 3, "parallel"));
+  // The guard still counts it: beside $999.50 spent (absorbed), $1 more does not fit even once both flights settle.
+  turn = { ...reading({ spentUsd: 999.5, heldUsd: 3 }, { spentUsd: 0 }), heldByFlight: { [JSON.stringify(["main", 1])]: 3 } };
+  const over = await refusal(tools.admit(step("billable-2", 1, "parallel")));
+  assert.ok(over instanceof CapRefused, `$1 passes the guard beside $999.50 spent: ${over ?? "admitted"}`);
+  assert.match(over.message, /\$1000/, "refused by the guard; the cap had room");
+});
+
+test("a line the server absorbed under another provider's name than the runner's earns the cap no credit past what the server proved billable", async () => {
+  // The server absorbs azure and marked the line by its fallback provider; the runner booked the same request as openai,
+  // which it does not absorb. The server's billable figure never held it (billableRated 0), so the runner's own count stands.
+  let turn = reading({}, {}, ["azure"]);
+  const { tools } = capped(5, () => turn, (provider) => provider === "azure");
+  const paid = await tools();
+  await paid.admit(step("billed-1", 1, "openai"));
+  await paid.settle("billed-1", 1);
+  turn = { ...reading({ spentUsd: 1 }, {}, ["azure"]), ...proved(1, 1, 0) };
+  const over = await refusal(paid.admit(step("billed-2", 4.5, "openai")));
+  assert.ok(over instanceof CapRefused, `$4.50 beside the $1 billed passes the $5 cap: ${over ?? "admitted"}`);
+  assert.equal(over.figures.spentUsd, 1, "the cap's figure keeps the $1");
+});
+
+test("a server whose absorbed set empties between samples: the runner's prefix credit never passes the billable lines", async () => {
+  // Booked while the server absorbed openai; its next sample absorbs nothing, so every line is billable and its proof gross.
+  let turn = reading({}, {}, ["openai"]);
+  const { tools } = capped(405, () => turn);
+  const paid = await tools();
+  await paid.admit(step("absorbed-1", 400, "openai"));
+  await paid.settle("absorbed-1", 400);
+  await paid.admit(step("billed-1", 3, "parallel"));
+  await paid.settle("billed-1", 3);
+  turn = { ...reading({ spentUsd: 403 }, { spentUsd: 403 }, []), journalThrough: { [TOOL_SESSION]: { through: 2, rated: 403e6 } } };
+  const over = await refusal(paid.admit(step("billed-2", 2.5, "parallel")));
+  assert.ok(over instanceof CapRefused, `$2.50 beside $403 passes the $405 cap: ${over ?? "admitted"}`);
+  assert.equal(over.figures.spentUsd, 403, "every line once: the server's $403, none of the runner's own on top");
+  assert.equal(await refusal(paid.admit(step("billed-3", 1.5, "parallel"))), undefined, "$1.50 fits beside $403");
+});

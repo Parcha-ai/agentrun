@@ -186,7 +186,7 @@ test("a journal observation uses the same snapshot for the turn, attempt and seq
   const sample = await usageJournalSample(store, runId, T0);
   assert.deepEqual(sample, {
     runId, turnId, source: "journal", revision: 1, claimEpoch: 0, observedThrough: iso(T0),
-    complete: true, lines: [], unmatched: [],
+    complete: true, lines: [], unmatched: [], absorbedProviders: [],
   });
   assert.equal(await usage.recordSource(sample), "stored");
   const fresh = await liveUsageOverStore(store, runId, T0);

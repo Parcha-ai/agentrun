@@ -4062,3 +4062,106 @@ for (const [lost, host, rate] of [
   assert.equal((await row()).settled, 420);
   assert.equal(turn.servedHost, "example.openai.azure.com");
 });
+
+// A provider the server absorbs (its own AGENTRUN_ABSORBED_PROVIDERS, read at its start) on a pane held to a turn budget:
+// what it charges counts against the turn's guard and never against the run's cap. The runner's word (host.env) is
+// narrowed to the server's set, never widened. Each row's model answer is charged by openai; its paid calls by `by`.
+const absorbedPaneRows = [
+  // An absorbed $3 answer, sampled before it was asked for (a valid prior cut), then a $3 billable call on a $5 cap.
+  { name: "an absorbed answer leaves a $5 cap's room for a $3 call", cap: 5, server: ["openai"], steps: [{ ask: 3, admitted: true }] },
+  { name: "a runner's absorbed set the server does not share counts on the cap", cap: 5, server: [], steps: [{ ask: 3, admitted: false, words: /\$3 of its \$5 cap/ }] },
+  { name: "with no cap, a $997.50 call beside the absorbed answer passes the guard", cap: undefined, server: ["openai"], steps: [{ ask: 997.5, admitted: false, words: /of its \$1000 cap/ }] },
+  // Absorbed-only loop, no cap: the guard stops it at the third $400 step, with $0 billable.
+  { name: "an absorbed-only loop stops at the guard with nothing billable", cap: undefined, server: ["openai"], tokens: 1_000, steps: [
+    { ask: 400, by: "openai", admitted: true }, { ask: 400, by: "openai", admitted: true },
+    { ask: 400, by: "openai", admitted: false, words: /\$800 of its \$1000 cap/, gross: 800.001, billable: 0 }] },
+  { name: "$990 absorbed near the guard leaves a $5 cap's room whole", cap: 5, server: ["openai"], tokens: 1_000, steps: [
+    { ask: 495, by: "openai", admitted: true }, { ask: 495, by: "openai", admitted: true }, { ask: 3, admitted: true, gross: 990.001, billable: 0 }] },
+  { name: "a billable call that fits the cap but not the guard beside $998 absorbed is refused by the guard", cap: 5, server: ["openai"], tokens: 1_000, steps: [
+    { ask: 499, by: "openai", admitted: true }, { ask: 499, by: "openai", admitted: true }, { ask: 3, admitted: false, words: /\$998 of its \$1000 cap/ }] },
+];
+for (const row of absorbedPaneRows) test(`absorbed on a pane's turn budget: ${row.name}`, { timeout: 120_000 }, async (t) => {
+  const { withEnv } = await import("./support.mjs");
+  const { usageDelivery } = await import("../dist/usage-coverage.js");
+  withEnv(t, {}, ["AGENTRUN_ABSORBED_PROVIDERS"]);
+  let server, opened, paused = false, answered = false, queue = Promise.resolve();
+  const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
+  let feed = async () => {};
+  const outcomes = [];
+  const sample = async () => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await serial(() => feed(true)).catch(() => {});
+      const { cut } = await server.usageSnapshots.latest(RUN, Date.now());
+      if (cut?.complete && cut.lines.some((line) => line.meter === "tokens" && line.providerMicros !== null)) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error("the journal was never sampled");
+  };
+  const stub = {
+    web_search: async () => {
+      for (let i = 0; i < 200 && !server; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      paused = true;
+      await queue;
+      for (const step of row.steps) {
+        if (row.tokens) await sample();
+        let outcome;
+        try { await paidRequest({ name: "Test search", by: step.by ?? "parallel", usd: step.ask, basis: "a test's price" }, async () => ({ billed: true })); outcome = { admitted: true }; }
+        catch (error) { outcome = { admitted: false, words: String(error?.message ?? error) }; }
+        const run = await server.runs.get(RUN);
+        outcomes.push({ ...outcome, budget: await server.runs.turnBudget({ runId: RUN, epoch: run.epoch }).catch(() => undefined) });
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const storeOpen = async (options) => {
+    const store = await openSqliteStore(options);
+    if (options.role !== "server") return store;
+    opened = store;
+    // The server's own sampler, over the set its start resolved.
+    const delivery = usageDelivery(store, async () => {}, undefined, new Set(row.server));
+    feed = async (journal) => {
+      const run = await opened.runs.get(RUN);
+      if (!run || !(await opened.usageSnapshots.head(RUN))) return;
+      const now = Date.now();
+      if (typeof journal === "function" ? await journal() : journal) await delivery.refresh(RUN, now);
+      for (const source of ["compute_time", "browser_time", "tools", "gateway"]) {
+        const head = await opened.usageSnapshots.head(RUN);
+        const base = { runId: RUN, turnId: head.turnId, revision: head.sequence + 1, claimEpoch: run.epoch, observedThrough: new Date(now - 1).toISOString(), validUntil: new Date(now + 60_000).toISOString(), complete: true, lines: [] };
+        await (source.endsWith("_time") ? opened.usageSnapshots.recordTimeSample({ ...base, source }) : opened.usageSnapshots.recordSource({ ...base, source, unmatched: [] })).catch(() => {});
+      }
+    };
+    // A valid prior cut: the journal sampled with the side sources while no model request is booked.
+    let ticking = false;
+    const timer = setInterval(() => {
+      if (paused || ticking) return;
+      ticking = true;
+      serial(() => feed(async () => !answered && !(await journalEntries(opened.readJournal(RUN), BACKGROUND_CONTEXT)).some((e) => e.kind === RUNNER_RECORDS.request))).catch(() => {}).finally(() => { ticking = false; });
+    }, 150);
+    t.after(() => clearInterval(timer));
+    return store;
+  };
+  const tokens = row.tokens ?? 3_000_000;
+  const answer = (res) => {
+    answered = true;
+    const events = [
+      { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: tokens, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  };
+  const launched = { ...(row.cap !== undefined && { max_cost_usd: row.cap }), host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
+  const run = await paneRun(t, { storeOpen, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer, hostEnv: { AGENTRUN_ABSORBED_PROVIDERS: "openai" }, hosted: { paneWeb: () => stub } });
+  server = run.server;
+  await until(async () => (await run.entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the call answered: ${run.logged.join("\n")}`);
+  assert.equal(outcomes.length, row.steps.length);
+  for (const [n, step] of row.steps.entries()) {
+    const got = outcomes[n];
+    assert.equal(got.admitted, step.admitted, `step ${n + 1}: ${got.words ?? "admitted"}`);
+    if (step.words) assert.match(got.words, step.words);
+    if (step.gross !== undefined) assert.equal(got.budget?.spentUsd, step.gross, "the guard's figure counts what the server absorbed");
+    if (step.billable !== undefined) assert.equal(got.budget?.billable?.spentUsd, step.billable, "the cap's figure leaves it out");
+  }
+  await sendCommand(server, RUN, { kind: "stop" });
+});

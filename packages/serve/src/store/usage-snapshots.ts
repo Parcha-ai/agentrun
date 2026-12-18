@@ -8,7 +8,9 @@ import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
 
 export type UsageSequence = number;
-export type JournalThrough = Record<string, { through: number; rated: number }>;
+/** A session's proven prefix: its bookings through `through`, at `rated` micros as the guard counts them and
+ *  `billableRated` as the cap does (less the lines the server absorbs). An older server writes no `billableRated`. */
+export type JournalThrough = Record<string, { through: number; rated: number; billableRated?: number }>;
 export type TimeSource = "compute_time" | "browser_time";
 
 export interface UsageTimeLine {
@@ -85,6 +87,8 @@ export type UsageCutLine = Readonly<Pick<RunUsageLine,
   readonly quantity: string | null;
   readonly unheldQuantity?: string | null;
   readonly providerMicros: number | null;
+  /** Private: the server's journal sample absorbs this line's provider (RunUsageLine.hostAbsorbed). Never served. */
+  readonly hostAbsorbed?: true;
 };
 
 export interface UsageExposure {
@@ -100,7 +104,8 @@ export interface UsageExposure {
 /** Private evidence attached only to the journal replacement that booked it. */
 export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
 /** Negative entry numbers belong to host settlements, in their own append order. */
-export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+/** `hostAbsorbed`: billed on a line the server absorbs (UsageCutLine.hostAbsorbed): no credit against the cap. */
+export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number; hostAbsorbed?: true };
 
 // Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
 export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
@@ -124,6 +129,8 @@ export interface PinnedUsageCut extends UsageHead {
   readonly journalThrough?: JournalThrough;
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
+  /** The providers the server that sampled the journal absorbs, sorted; absent from an older server's sample. */
+  readonly absorbedProviders?: readonly string[];
 }
 
 export interface UsageTurnBoundary {
@@ -138,6 +145,8 @@ type Source = typeof sources[number];
 export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly source: Exclude<Source, TimeSource>;
   readonly admissionJournal?: AdmissionJournal;
+  /** On a journal sample: the providers its server absorbs (usageJournalSample). */
+  readonly absorbedProviders?: readonly string[];
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
@@ -166,7 +175,9 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
-  admissionJournal?: AdmissionJournal;
+  admissionJournal?: AdmissionJournal & { absorbedProviders?: readonly string[] };
+  /** Beside `lines`: the set the server marked them by. */
+  absorbedProviders?: readonly string[];
   openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
@@ -298,6 +309,7 @@ function pinned(value: Saved): PinnedUsageCut {
     unmatched: parts.flatMap(p => p.unmatched),
     ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
+    ...(value.evidence.journal?.absorbedProviders && { absorbedProviders: value.evidence.journal.absorbedProviders }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
@@ -331,6 +343,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
         ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
         ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
         ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
+        ...(sample.absorbedProviders && { absorbedProviders: sample.absorbedProviders }),
       } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
@@ -341,6 +354,9 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.
     ...(keep && sample.source === "journal" && { falCostUnknown: lines.some(missingFalCost) }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
+    // The set goes with the lines it marked: kept lines keep the set they were sampled under.
+    ...(keep ? keep.absorbedProviders && { absorbedProviders: keep.absorbedProviders }
+      : sample.source === "journal" && sample.absorbedProviders && { absorbedProviders: sample.absorbedProviders }),
   };
 }
 

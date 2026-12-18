@@ -114,6 +114,9 @@ export type RunUsageLine = {
    *  (released at its let-go, or by a release by a session's tag beside its own); `cut_unpriced`, on `tools`, the paid
    *  calls of an ended run with no figure (unpricedPaidCalls). Absent on every other line. */
   absorbed?: Absorbed;
+  /** Only on the server's journal sample (usageJournalSample), never served: a billable line whose provider this server
+   *  absorbs (AGENTRUN_ABSORBED_PROVIDERS, read once at its start). Its turn's guard counts it, the run's cap never does. */
+  hostAbsorbed?: true;
   /** On a `cut_unpriced` line: what the run's cap held for its calls, the sum of their holds; null when one was held at
    *  none (a run with no cap). Shown beside the line, never its cost: a hold is no charge. */
   held_usd?: number | null;
@@ -390,7 +393,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; hostAbsorbed?: ReadonlySet<string>; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -602,13 +605,17 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const part = [...sessionKeys, ...requests];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
     const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
+    const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
+    // One decision for the line's mark and its prefix's billable figure: the cap's figure and the prefix the runner may
+    // credit against it are then the same lines.
+    const hostAbsorbed = !!options.hostAbsorbed && (group.meter === "tools" || group.meter === "tokens") && group.at.billable &&
+      !group.absorbed && !!provider && options.hostAbsorbed.has(provider);
     if ((options.prefixes || options.ledgerCharges) && (group.meter === "tools" || group.meter === "tokens")) {
       const words = costWordsOf(booked.parts);
-      const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
       // Even beside a reserved unknown, priced siblings still prove their own overlap.
       const billed = group.at.billable && !group.absorbed
         ? (words.upper_bound ? null : words.usd) ?? (options.unknowns ? words.so_far_usd ?? null : null) : null;
-      options.prefixes?.include(requests, provider ?? undefined, billed, group.meter);
+      options.prefixes?.include(requests, provider ?? undefined, billed, group.meter, hostAbsorbed);
       // Only matching settled turns can overlap, up to the amount billed on this line.
       if (options.ledgerCharges && billed !== null) {
         const ids = new Map<string, string>();
@@ -624,7 +631,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           const amount = cost ? cost.atMost ? null : cost.usd : data.usd;
           if (typeof amount !== "number") continue;
           const providerMicros = Math.min(left, actualMicros(amount) ?? 0);
-          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }) });
+          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }), ...(hostAbsorbed && { hostAbsorbed: true as const }) });
           left -= providerMicros;
         }
       }
@@ -648,7 +655,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const unmetered = Math.max(0, booked.unmetered - told.filter((turn) => noUsage.has(turn)).length);
       // A decision's booking keeps no price table's mark: its receipt says how its cost was reached.
       const priced = { reported: booked.priced.reported + turns.filter((turn) => reported.has(turn)).length, estimated: booked.priced.estimated + turns.filter((turn) => estimated.has(turn)).length };
-      lines.push({ meter: "tokens", model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
+      lines.push({ meter: "tokens", model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(hostAbsorbed && { hostAbsorbed: true as const }), ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
     } else if (group.meter === "tools") {
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
@@ -664,7 +671,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const calls = batches.get(batchKey) ?? new Set<string>();
       if (pendingReports?.size && group.at.billable) batches.set(batchKey, calls);
       const pending = options.boundaries && group.pendingReport ? { pendingReport: true } : {};
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part, calls), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...(hostAbsorbed && { hostAbsorbed: true as const }), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -1063,7 +1070,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
-async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[], journalThrough?: JournalThrough, unknowns?: Map<RunUsageLine, string[]>): Promise<RunUsage | undefined> {
+async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[], journalThrough?: JournalThrough, unknowns?: Map<RunUsageLine, string[]>, hostAbsorbed?: ReadonlySet<string>): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
@@ -1092,8 +1099,9 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
+  if (prefixes && hostAbsorbed?.size) prefixes.absorbing = true;
   const absorbedRanks = new Map<number, Set<string>>();
-  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, absorbedRanks }) };
+  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, ...(hostAbsorbed && { hostAbsorbed }), ...(unknowns && { unknowns }), operator, absorbedRanks }) };
   if (prefixes) {
     prefixes.write(entries, journalThrough!);
     if (unknowns instanceof AdmissionSteps && unknowns.size) {
@@ -1206,10 +1214,14 @@ class AdmissionSteps extends Map<RunUsageLine, string[]> {
 }
 
 class JournalPrefixes {
-  private readonly figures = new Map<number, Map<number, number>>();
+  /** Each booking's rated micros, and the part of them the run's cap counts (none for a line the server absorbs). */
+  private readonly figures = new Map<number, Map<number, { rated: number; billable: number }>>();
   constructor(private readonly rateOf: Rate | undefined) {}
+  /** Whether the sampling server absorbs any provider. Only then does a prefix carry `billableRated`, even where it equals
+   *  `rated`; absent, the cap credits `rated`, as from an older server, and every other proof keeps its shape. */
+  absorbing = false;
 
-  include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools") {
+  include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools", hostAbsorbed = false) {
     // A line is rounded once. Never grant more overlap than the line proves.
     const rate = this.rateOf?.(provider, meter) ?? 1;
     let remaining = Math.floor((billed === null ? 0 : actualMicros(billed) ?? 0) * rate);
@@ -1225,9 +1237,9 @@ class JournalPrefixes {
       if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
       const rated = Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
       if (!Number.isSafeInteger(rated) || rated < 0) continue;
-      const figures = this.figures.get(id) ?? new Map<number, number>();
+      const figures = this.figures.get(id) ?? new Map<number, { rated: number; billable: number }>();
       if (figures.has(n)) continue;
-      figures.set(n, rated);
+      figures.set(n, { rated, billable: hostAbsorbed ? 0 : rated });
       this.figures.set(id, figures);
       remaining -= rated;
     }
@@ -1243,8 +1255,9 @@ class JournalPrefixes {
       numbers.push(turn ?? NaN);
       // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown.
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
-        const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
-        if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
+        const figures = this.figures.get(e.conversationId) ?? new Map<number, { rated: number; billable: number }>();
+        // A kept reservation is held on the cap as well as the guard (ratedTurn's reservations).
+        if (!figures.has(turn)) figures.set(turn, { rated: overlap[ledgerId]!, billable: overlap[ledgerId]! });
         this.figures.set(e.conversationId, figures);
       }
       requests.set(e.conversationId, numbers);
@@ -1253,9 +1266,14 @@ class JournalPrefixes {
       const figures = this.figures.get(id);
       if (seen.has(id) || !bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
       seen.add(id);
-      let through = 0, rated = 0;
-      while (figures.has(through + 1)) rated += figures.get(++through)!;
-      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
+      let through = 0, rated = 0, billableRated = 0;
+      while (figures.has(through + 1)) {
+        const figure = figures.get(++through)!;
+        rated += figure.rated;
+        billableRated += figure.billable;
+      }
+      // `rated` bounds the guard's credit (gross); `billableRated` the cap's, leaving out the lines the server absorbs.
+      if (through && Number.isSafeInteger(rated) && Number.isSafeInteger(billableRated)) result[key] = { through, rated, ...(this.absorbing && { billableRated }) };
     }
     return result;
   }
@@ -1325,8 +1343,10 @@ async function decisionRoom(store: Store, runId: string, turnId: string, boundar
 }
 
 /** Full journal replacement. Time comes only from the two interval producers. An upper
- * bound is unresolved evidence, never measured cost. A later amendment keeps its original turn. */
-export async function usageJournalSample(store: Store, runId: string, now = Date.now()): Promise<UsageSourceSample | undefined> {
+ * bound is unresolved evidence, never measured cost. A later amendment keeps its original turn. `absorbed`: the
+ * providers this server pays for itself, resolved once at its start (startUsageCoverage), never a runner's; their lines
+ * are marked for admission only (the guard counts them, the cap never does), and the set goes on the sample. */
+export async function usageJournalSample(store: Store, runId: string, now = Date.now(), absorbed: ReadonlySet<string> = new Set()): Promise<UsageSourceSample | undefined> {
   return store.snapshot(async snapshot => {
     const head = await snapshot.usageSnapshots.head(runId);
     const run = await snapshot.runs.get(runId);
@@ -1336,7 +1356,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const journalThrough: JournalThrough = Object.create(null);
     const pending: string[] = [];
     const unknowns = head.turnBudgetV1 && run.endedAt === null ? new AdmissionSteps() : undefined;
-    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough, unknowns);
+    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough, unknowns, absorbed);
     let complete = !!usage?.lines;
     if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId, pending)) complete = false;
     const lines: UsageCutLine[] = [];
@@ -1344,7 +1364,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     for (const line of usage?.lines ?? []) {
       if (line.meter !== "tokens" && line.meter !== "tools") continue;
       const { meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,
-        absorbed, tokens, not_metered_calls, on_model_key } = line;
+        absorbed, tokens, not_metered_calls, on_model_key, hostAbsorbed } = line;
       originals.push(line);
       const { turnId: attributed, pendingReport } = line as RunUsageLine & { turnId?: string; pendingReport?: boolean };
       if (!attributed && boundaries.length > 1) complete = false;
@@ -1358,13 +1378,14 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       const sourceLineId = createHash("sha256").update(JSON.stringify(group)).digest("hex");
       lines.push({
         sourceLineId, turnId, meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,
-        absorbed, tokens, not_metered_calls, on_model_key, providerMicros,
+        absorbed, tokens, not_metered_calls, on_model_key, providerMicros, ...(hostAbsorbed && { hostAbsorbed }),
         quantity: line.quantity === null ? null : String(line.quantity),
       });
     }
     const admissionJournal = unknowns && !complete && usage?.lines
       ? await boundedJournal(snapshot, runId, head.turnId, boundaries, lines, originals, unknowns) : undefined;
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
+      absorbedProviders: [...absorbed].sort(),
       ...(admissionJournal && { admissionJournal: { ...admissionJournal,
         ...(unknowns?.through && { journalThrough: unknowns.through(admissionJournal.overlap) }) } }),
       observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }), ...await journalBookings(snapshot, runId, ledgerCharges) };
@@ -1389,7 +1410,7 @@ export async function liveUsageOverStore(store: Store, runId: string, now = Date
       covered_call_ids: complete ? calls : [], covered_gateway_request_ids: complete ? gateway : [],
       complete, missing_sources: final ? [] : missing, final, coverage,
       pending_call_ids: cut.unmatched.map(item => item.callId),
-      lines: cut.lines.map(({ sourceLineId, turnId, providerMicros, unheldQuantity, ...line }) => ({
+      lines: cut.lines.map(({ sourceLineId, turnId, providerMicros, unheldQuantity, hostAbsorbed: _private, ...line }) => ({
         ...line, source_line_id: sourceLineId, turn_id: turnId, provider_micros: providerMicros,
         ...(unheldQuantity !== undefined ? { unheld_quantity: unheldQuantity } : {}),
       })),

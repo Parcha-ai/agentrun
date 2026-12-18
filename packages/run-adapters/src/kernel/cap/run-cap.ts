@@ -14,7 +14,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
+import { type Allowance, type TurnBudget, absorbedOn, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -247,9 +247,13 @@ export function runCap(options: RunCapOptions): RunCap {
     const by = host && deciding.get(request.model)?.chargedBy === host ? host
       : !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
-    if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
+    if (!free && turn?.reserve) {
       const provider = request.paid?.charged_by ?? by;
+      // A step the host absorbs reserves too, against the turn's guard only (never the cap): a second process then sees
+      // it, so two absorbed steps cannot each pass the guard.
+      const absorbed = absorbedOn(options.absorbs, turn)(provider);
       const reservation = await turn.reserve({
+        ...(absorbed && { absorbed: true as const }),
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
         ...(!request.paid && options.servedBy && !request.model.startsWith(DECISION_KEY) && { routed: true as const }),

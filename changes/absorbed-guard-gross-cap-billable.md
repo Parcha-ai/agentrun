@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
+kind: fix
+---
+On a run held to a turn budget, a step charged by a provider the server absorbs (`AGENTRUN_ABSORBED_PROVIDERS`) now counts against the turn's guard and never against the run's cap. Before, such a step was never asked of either: a loop of absorbed calls could run past the guard, and the cap's room was judged on figures that still held what absorbed providers charged. The server now marks what it absorbs in its usage sample, reading its set once at startup. A runner's own `AGENTRUN_ABSORBED_PROVIDERS` is narrowed to the server's set and can never widen it. The run's ledger keeps the absorbed part of what it settled beside the total. An absorbed step reserves the guard's room like any other step, so two processes of one run cannot both pass the guard with absorbed steps. A server that absorbs nothing is unchanged. An older runner reads only the guard's (gross) figures, so it counts absorbed spend on its cap too, which can refuse sooner but never admits more.

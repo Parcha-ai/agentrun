@@ -201,8 +201,10 @@ async function keyedBudget(error: unknown, tools: NonNullable<MediaHost["tools"]
   if (decision.rated_cost_micros <= room) return;
   const cut = await host.store.usageSnapshots.cut(candidate.run_id, candidate.usage_sequence);
   if (!cut.complete || cut.turnId !== candidate.turn_id) throw new Error("Media turn binding changed.");
-  const rated = ratedTurn(cut, launch.limits);
   const guard = launch.maxCostUsd === undefined;
+  // The guard's figures are gross; a cap's leave out what the server absorbs.
+  const all = ratedTurn(cut, launch.limits);
+  const rated = guard ? all : all.billable;
   const spent = rated.spentMicros + (guard ? 0 : rated.earlierMicros);
   const held = (guard ? rated.turnMicros : rated.runMicros) - spent;
   const needs = decision.rated_cost_micros / 1e6;

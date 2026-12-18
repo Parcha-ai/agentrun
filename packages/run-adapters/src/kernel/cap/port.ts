@@ -24,16 +24,30 @@ const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.c
 export interface TurnBudget {
   raiseUnavailable?(): Error;
   /** Host admission after key and allowance checks. A null price needs the remaining room exclusively. */
-  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
+  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string; absorbed?: true }): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;
   readonly earlierUsd: number;
   readonly earlierHeldUsd: number;
-  /** Last contiguous booking and its cumulative rated micros in the pinned journal. */
-  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number }>>;
+  /** Last contiguous booking and its cumulative rated micros in the pinned journal: `rated` as the guard counts them,
+   *  `billableRated` as the cap does (less the lines the server absorbs; absent from an older server). */
+  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number; billableRated?: number }>>;
   /** Only exposures from the active logical turn, by journal request identity. */
   readonly heldByFlight?: Readonly<Record<string, number>>;
+  /** Additive, from a server that marks what it absorbs: the run cap's figures, less the providers it absorbs. The
+   *  figures above are then the guard's (gross). Absent (an older server): both read the figures above. */
+  readonly billable?: { readonly spentUsd: number; readonly heldUsd: number; readonly earlierUsd: number; readonly earlierHeldUsd: number };
+  /** The providers that server absorbs: the runner's own set (BeforeRequestOptions.absorbs) is narrowed to these, never
+   *  widened. Absent (an older server): the runner's own set, as before. */
+  readonly absorbed?: readonly string[];
+}
+
+/** Whether `by` is absorbed on this admission: the runner's own word (`absorbs`), narrowed to the server's set when its
+ *  turn budget names one. A runner-supplied provider the server bills is the cap's. */
+export function absorbedOn(absorbs: ((provider: string) => boolean) | undefined, turn: TurnBudget | undefined) {
+  const served = turn?.absorbed ? new Set(turn.absorbed) : undefined;
+  return (by: string | undefined): boolean => by !== undefined && absorbs?.(by) === true && (served === undefined || served.has(by));
 }
 
 export interface BeforeRequestOptions {
@@ -153,7 +167,10 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
 
 export function admissionLimit(options: Pick<BeforeRequestOptions, "capUsd" | "learningCeilingUsd">, turn?: TurnBudget) {
   const explicit = options.capUsd();
+  const billable = turn?.billable;
   if (turn && (![turn.guardUsd, turn.spentUsd, turn.heldUsd, turn.earlierUsd, turn.earlierHeldUsd].every(isFigure) ||
+      (billable && ![billable.spentUsd, billable.heldUsd, billable.earlierUsd, billable.earlierHeldUsd].every(isFigure)) ||
+      (turn.absorbed !== undefined && (!Array.isArray(turn.absorbed) || !turn.absorbed.every((one) => typeof one === "string"))) ||
       turn.guardUsd <= 0 || (explicit !== undefined && (!isFigure(explicit) || explicit > turn.guardUsd)))) {
     throw new Error("Invalid turn budget.");
   }
@@ -169,17 +186,34 @@ export function admissionLimit(options: Pick<BeforeRequestOptions, "capUsd" | "l
 export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
   return (request) => {
     const turn = options.turn;
-    const { capUsd, guard } = admissionLimit(options, turn);
-    if (capUsd === undefined) return undefined;
+    const limit = admissionLimit(options, turn);
+    if (limit.capUsd === undefined) return undefined;
     // `owed`: money already owed at the provider: booked and held, never asked of the rule; only for charges incurred
     // outside a call (a browser session's release, the time a person used). It counts in the run's spend and holds like
     // any paid step, so every refusable step after it sees it. Only a figure is money: one that is not goes to the rule.
     if (request.paid?.owed && isFigure(request.feeUsd ?? 0)) return { holdUsd: request.feeUsd ?? 0 };
     const asked = capRequestOf(`turn-${request.turn}`, request, options);
-    const absorbed = (by: string | undefined): boolean => by !== undefined && options.absorbs?.(by) === true;
-    // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
+    const absorbed = absorbedOn(options.absorbs, turn);
     const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
-    if (absorbed(provider)) return isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined;
+    const stepAbsorbed = absorbed(provider);
+    // With no turn budget, a step the host absorbs is never asked of the rule: held at its fee when it has one, else at
+    // nothing. Under one, the turn's guard counts it (gross) and the run's cap never does (billable).
+    if (!turn) return stepAbsorbed ? (isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined) : judgeIn(limit.capUsd, limit.guard, false, true);
+    if (limit.guard) return judgeIn(limit.capUsd, true, true, true);
+    if (stepAbsorbed) return judgeIn(turn.guardUsd, true, true, false);
+    const capped = judgeIn(limit.capUsd, false, false, true);
+    if (capped && "refuse" in capped) return capped;
+    // The cap admits it; the guard, over the turn's gross figures, must too.
+    const guarded = judgeIn(turn.guardUsd, true, true, false);
+    if (guarded && "refuse" in guarded) return guarded;
+    return guarded && capped && "holdUsd" in guarded && "holdUsd" in capped && isFigure(guarded.holdUsd) && isFigure(capped.holdUsd) && guarded.holdUsd < capped.holdUsd ? guarded : capped;
+
+  /** `request` judged against `capUsd`: on the turn's guard (`guard`: its current turn only) or the run's whole cap;
+   *  over every charge (`gross`) or the cap's alone (absorbed providers left out); `primary`, the run's own limit
+   *  (allowances, model key and keep-back apply), else only the guard's second check. */
+  function judgeIn(capUsd: number, guard: boolean, gross: boolean, primary: boolean) {
+    const skip = (by: string | undefined): boolean => !gross && absorbed(by);
+    const server = turn && (gross ? turn : turn.billable ?? turn);
     // On a run with rates, what the step's provider's dollars count at (its model's, as `asked` is priced; a paid call's
     // charged_by), and a figure the host gives that names no provider at the rate of one that names none.
     const rateOf = options.rateOf;
@@ -192,7 +226,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     let overlap = 0;
     const flights: { chargedBy?: string; figure: number; held: number }[] = [];
     for (const flight of request.inFlight) {
-      if (absorbed(flight.chargedBy)) continue;
+      if (skip(flight.chargedBy)) continue;
       const held = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       const figure = rateOf ? held * rateOf(flight.chargedBy, flight.meter ?? "tokens") : held;
@@ -211,35 +245,44 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const toolSpent = unnamed(options.spentUsd ? options.spentUsd() : 0);
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
-    const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
-    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
+    const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !skip(by)));
+    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - (gross ? 0 : absorbedUsd) + toolSpent : null;
     const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
     let heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
-    if (turn && spentUsd !== null && heldUsd !== null) {
+    if (turn && server && spentUsd !== null && heldUsd !== null) {
       // Earlier spend can include unrelated charges. Only the same session's
       // contiguous prefix proves overlap. This leaves later requests and
       // increases in that prefix fully charged until the next observation.
       const proof = turn.journalThrough;
       const prefixes = new Map<string, number>();
       if (proof && request.journal) for (const { key, turn: n, usd, by } of request.journal) {
-        if (!Object.hasOwn(proof, key) || absorbed(by)) continue;
-        const { through, rated } = proof[key]!;
-        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0) throw new Error("Invalid journal prefix.");
+        if (!Object.hasOwn(proof, key) || skip(by)) continue;
+        const { through, rated, billableRated } = proof[key]!;
+        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0 ||
+            (billableRated !== undefined && (!Number.isSafeInteger(billableRated) || billableRated < 0 || billableRated > rated))) throw new Error("Invalid journal prefix.");
         if (n > 0 && n <= through) prefixes.set(key, (prefixes.get(key) ?? 0) + usd);
       }
+      // The cap's credit is at most what the server proved billable in that prefix, so an entry the server absorbed that
+      // this runner counts as its own stays counted here. A server that absorbs and proves no billable part earns none.
+      const absorbing = (turn.absorbed?.length ?? 0) > 0;
+      const bound = (key: string): number => {
+        const { rated, billableRated } = proof![key]!;
+        if (gross) return rated;
+        return billableRated ?? (absorbing ? 0 : rated);
+      };
       let included = 0;
-      for (const [key, current] of prefixes) included += Math.min(current, proof![key]!.rated / 1e6);
-      const measured = turn.spentUsd + (guard ? 0 : turn.earlierUsd);
+      for (const [key, current] of prefixes) included += Math.min(current, bound(key) / 1e6);
+      const measured = server.spentUsd + (guard ? 0 : server.earlierUsd);
       spentUsd = measured + Math.max(0, spentUsd - included);
       // Equal figures do not prove two holds identify the same request.
-      heldUsd += Math.max(0, turn.heldUsd - overlap) + (guard ? 0 : turn.earlierHeldUsd);
+      heldUsd += Math.max(0, server.heldUsd - overlap) + (guard ? 0 : server.earlierHeldUsd);
       // A missing price alone need not stop a model. It cannot restore room
       // that known spend or outstanding holds have already exhausted.
       if (!request.paid && asked.model.price === null && (request.feeUsd ?? 0) === 0 && spentUsd + heldUsd < capUsd) return undefined;
     }
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
-    const allowances = options.allowances?.();
+    const allowances = primary ? options.allowances?.() : undefined;
     const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
     const within = room ? { room } : {};
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
@@ -265,7 +308,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // than its model key has left (modelKeyUsd: the key's spend is the runner's, its model requests'). Any model request
     // is judged against that key as well as the cap.
     // A decision (DECISION_KEY) or paid call is billed on its own provider's credentials, never on the run's model key.
-    const keyUsd = request.model.startsWith(DECISION_KEY) ? undefined : options.modelKeyUsd?.();
+    const keyUsd = !primary || request.model.startsWith(DECISION_KEY) ? undefined : options.modelKeyUsd?.();
     // What a provider billed off the key spent or holds is not the key's (offModelKey): a monid call never spends it.
     const offKey = (by: string | undefined): boolean => by !== undefined && !absorbed(by) && options.offModelKey?.(by) === true;
     const offKeySpent = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (offKey(by) ? sum + usd : sum), 0);
@@ -294,7 +337,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const judgeAt = (input: number | undefined) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
-        const keepUsd = options.keepBackUsd?.(request, sized);
+        const keepUsd = primary ? options.keepBackUsd?.(request, sized) : undefined;
         const capped = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
         // Under a model key's own budget, judged against it too (its spend, its requests in flight): the less output of
         // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
@@ -369,6 +412,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       return "refuse" in full ? { ...plain, withoutNote: true as const } : full;
     }
     return judge(request.inputTokensMax);
+  }
   };
 }
 
