@@ -1347,6 +1347,29 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
+for (const [subtotal, stripped] of [[0, false], [0.01, false], [0, true]]) {
+  test(`a free workflow answer before job end preserves the subtotal only with payer evidence (subtotal=${subtotal}, stripped=${stripped})`, async t => {
+    const f = await fixture(t, { gateway: { cost: 0 } });
+    const claim = await f.firstClaim();
+    const id = await workflowBooking(f, claim, { legacy: stripped });
+    if (subtotal) {
+      const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+      try {
+        await paid.admit(toolStep("search", subtotal));
+        await paid.settle("search", subtotal, {});
+      } finally { await close(); }
+    }
+    const { recovery, close } = await workflowStore(f, claim);
+    const receipt = await recovery.decision(id);
+    await close();
+    await f.store.runs.update(claim, { state: "ended", costUsd: subtotal });
+    const expected = stripped ? null : subtotal;
+    assert.equal((await f.store.runs.get("run")).costUsd, expected);
+    assert.equal((await runUsageOverStore(f.store, "run")).total.usd, expected);
+    assert.deepEqual([receipt.cost_usd, receipt.cost_basis, receipt.operator_paid], [0, "reported", stripped ? undefined : true]);
+  });
+}
+
 test("an operator decision priced at zero during learning keeps its payer in the receipt and usage", async t => {
   const f = await fixture(t, { gateway: { cost: 0 } });
   const claim = await f.firstClaim();
