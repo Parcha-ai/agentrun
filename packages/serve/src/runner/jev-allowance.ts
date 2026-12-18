@@ -52,7 +52,9 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       const refused = reserve && spent + delta > limit;
       const next: Row = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
       // Keep exact provider dollars beside the rounded safety ceiling, grouped by the claim that spent them.
-      if (local) next.local = [...(prior?.local ?? []), local];
+      // Recovery precedes the new claim’s first reservation. A crash during recovery must leave its evidence intact.
+      if (prior?.epoch !== claim.epoch) delete next.local;
+      if (local) next.local = [...(next.local ?? []), local];
       if (decision) {
         const prev = prior?.decisions?.[claim.epoch];
         const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
