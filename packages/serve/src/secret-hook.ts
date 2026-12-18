@@ -72,8 +72,9 @@ export const refusalWords = (code: string): string => (Object.hasOwn(REFUSAL_WOR
 
 /** A 1Password service account token anywhere in a value: never held, whatever the host answers. */
 const ACCOUNT_TOKEN = /ops_[A-Za-z0-9_-]{20,}/;
-/** The inference credentials (a model provider's key) no command is given. */
-const INFERENCE = /^(?:sk-(?:ant-|proj-|svcacct-)|sk-[A-Za-z0-9_-]{40,}|AIza|xai-|gsk_|r8_|hf_|pplx-|fw_)/;
+/** The inference credentials (a model provider's key) no command is given: at a value's start, or after a scheme or a
+ *  separator (`Bearer sk-ant-…`, `key=sk-proj-…`), where a header or a variable carries one. */
+const INFERENCE = /(?:^|[^A-Za-z0-9_-])(?:sk-(?:ant-|proj-|svcacct-)|sk-[A-Za-z0-9_-]{40,}|AIza|xai-|gsk_|r8_|hf_|pplx-|fw_)/;
 
 /** Why this install refuses `value` (a code of REFUSAL_WORDS), or undefined when it is kept. `forMask`: a value held only
  *  to mask it, never given to a command, so an inference credential's shape is kept (masked) there. */

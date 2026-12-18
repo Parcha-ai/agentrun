@@ -171,15 +171,15 @@ test("a 200 whose body is cut part way is tried once more within the ask's time,
 
 test("an answer gives only what was asked: a value shaped like an account token or an inference key is refused, one not answered is refused", () => {
   const answer = {
-    values: { GOOD: GOOD_VALUE, TOKEN: ACCOUNT_TOKEN, MODEL: `sk-ant-${made("api03")}`, SHORT: "abc", EXTRA: OTHER_VALUE },
+    values: { GOOD: GOOD_VALUE, TOKEN: ACCOUNT_TOKEN, MODEL: `sk-ant-${made("api03")}`, BEARER: `Bearer sk-ant-${made("api03")}`, KEYED: `key=sk-proj-${made("key")}`, SHORT: "abc", EXTRA: OTHER_VALUE },
     refs: { [REF]: `prefix ${ACCOUNT_TOKEN}` },
     mask: [ACCOUNT_TOKEN, `sk-proj-${made("key")}`],
     refused: { DENIED: "not_granted", [OTHER_REF]: "unresolved" },
   };
-  const read = valuesOf(answer, { names: ["GOOD", "TOKEN", "MODEL", "SHORT", "DENIED", "MISSING"], refs: [REF, OTHER_REF] });
+  const read = valuesOf(answer, { names: ["GOOD", "TOKEN", "MODEL", "BEARER", "KEYED", "SHORT", "DENIED", "MISSING"], refs: [REF, OTHER_REF] });
   assert.deepEqual({ ...read.values }, { GOOD: GOOD_VALUE }, "EXTRA was not asked, so it is dropped");
   assert.deepEqual({ ...read.refs }, {});
-  assert.deepEqual(Object.keys(read.refused).sort(), ["DENIED", "MISSING", "MODEL", "SHORT", "TOKEN", REF, OTHER_REF].sort());
+  assert.deepEqual(Object.keys(read.refused).sort(), ["BEARER", "DENIED", "KEYED", "MISSING", "MODEL", "SHORT", "TOKEN", REF, OTHER_REF].sort());
   assert.equal(read.refused[OTHER_REF], "1Password did not find it (its item or field was renamed or deleted) (unresolved)");
   assert.equal(read.refused.DENIED, "it is not granted to this agent (not_granted)");
   assert.match(read.refused.TOKEN, /its value was refused .*\(value_refused\)$/);
