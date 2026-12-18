@@ -3802,3 +3802,184 @@ for (const server of ["fal", "images"]) for (const tool of singleTools) for (con
   assert.deepEqual(rows.map(row => [row.tool_name, row.tool_use_id, row.usage.usd, row.summary]),
     names.map(name => [name, "c1", 0.03, `Tool cost: ${server} charged $0.0300 for ${name}`]));
 });
+
+// A successful append can lose its reply. Only the journal write retries.
+for (const mode of ["ack", "lost ack", "retry on next page", "conflict on next page"]) {
+  test(`fal turn replay admits exactly the remaining dollar after a priced send (${mode})`, async t => {
+    const run = await protectedRun(t, 2);
+    const fee = { name: "priced", by: "fal", holdUsd: 1, basis: "estimate" };
+    const page = mode.endsWith("next page");
+    const append = run.writer.append.bind(run.writer);
+    let replies = 0, sends = 0;
+    t.mock.method(run.writer, "append", async records => {
+      if (!records.some(e => e.kind === "runner.turn")) return append(records);
+      if (++replies === 1 && page) {
+        const count = (await run.writer.read()).length + records.length;
+        await append(Array.from({ length: 500 - count }, () => ({ kind: "mirror", data: {} })));
+      }
+      await append(records.map(e => e.kind === "runner.turn" && replies === 2 && mode.startsWith("conflict")
+        ? { ...e, data: { ...e.data, usd: 0 } } : e));
+      if (replies === 1 && mode !== "ack") throw new Error("append committed but reply lost");
+    });
+    assert.deepEqual(await paidStep(run.paid, "job", fee, async () => ++sends, () => 1), { result: 1 });
+    const before = await run.snapshot(false);
+    assert.equal(before.row.settled, 1000000);
+    assert.equal(before.child, 1);
+    const records = await run.writer.read();
+    const turns = records.filter(e => e.kind === "runner.turn");
+    assert.deepEqual(turns.map(e => e.data.turn), mode === "ack" ? [1] : [1, 1]);
+    if (page) assert.deepEqual(turns.map(e => records.indexOf(e)), [499, 500]);
+    const next = await paidStep(run.paid, "next", { ...fee, by: "example" }, async () => ++sends, () => 1);
+    if (mode.startsWith("conflict")) {
+      assert.match(next.refused, /still unknown/);
+      assert.equal(sends, 1);
+      assert.deepEqual(await run.snapshot(false), before);
+    } else {
+      assert.deepEqual(next, { result: 2 });
+      assert.equal(sends, 2);
+      const after = await run.snapshot(false);
+      assert.equal(after.row.settled, 2000000);
+      assert.equal(after.child, 2);
+    }
+  });
+}
+
+const falStart = { kind: "runner.request", data: { turn: 1, paid: true, charged_by: "fal", ledgerId: "original" } };
+const rawTurn = data => ({ kind: "runner.turn", data: { turn: 1, usd: 1, ...data } });
+const padNote = ch => "a".repeat(5000) + ch + "a".repeat(5000);
+
+for (const [name, first, last, fits = false] of [
+  ["root timestamp", { at: 1 }, { at: 2 }, true],
+  ["object field order", { future: { a: 1, b: 2 } }, { future: { b: 2, a: 1 } }, true],
+  ["nested timestamp", { evidence: { at: 1 } }, { evidence: { at: 2 } }],
+  ["receipt", { awaitingCharge: { key: "a" } }, { awaitingCharge: { key: "b" } }],
+  ["null versus zero", { usd: 0 }, { usd: null }],
+  ["identical give-back", { usd: 0, givenBack: true }, { usd: 0, givenBack: true }, true],
+  ["missing give-back", { usd: 0, givenBack: true }, { usd: 0 }],
+  ["absent versus null", {}, { unknown: null }],
+  ["provider order", { providerIds: ["p", "q"] }, { providerIds: ["q", "p"] }],
+  ["long field", { note: padNote("x") }, { note: padNote("y") }],
+]) test(`fal turn replay compares every raw copy including the third (${name})`, async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn(first), rawTurn(first), rawTurn(last)]);
+  const take = spend(run.ledger.over(), 1);
+  if (fits) await assert.doesNotReject(take);
+  else await assert.rejects(take, /still unknown/);
+});
+
+for (const mode of ["between", "after", "equal only after fold", "unreported"]) {
+  test(`fal turn replay compares before applying a charge (${mode})`, async t => {
+    const run = await protectedRun(t);
+    const original = rawTurn({ usd: null, awaitingCharge: { key: "job" } });
+    const charge = { kind: "runner.charge", data: { turn: 1, key: "job", usd: 1 } };
+    const retry = mode === "equal only after fold" ? rawTurn({ awaitingCharge: { key: "job" } }) : original;
+    await run.writer.append([falStart, original, ...(mode === "between" || retry !== original ? [charge] : []), retry,
+      ...(mode === "after" ? [charge] : [])]);
+    const take = spend(run.ledger.over(), 1);
+    if (mode === "after" || mode === "between") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+for (const scope of ["one conversation", "different conversations"]) {
+  test(`fal turn replay keeps two real obligations in ${scope}`, async t => {
+    const run = await protectedRun(t, 3);
+    const book = async (paid, id) => {
+      await paid.admit({ ...another(id, 1), call: "same", chargedBy: "fal" });
+      await paid.settle(id, 1);
+    };
+    await book(run.paid, "first");
+    const writer = scope === "one conversation" ? run.writer : await run.sessions.open("other");
+    const paid = writer === run.writer ? run.paid : run.ledger.over(await run.local.tools(writer));
+    await book(paid, "second");
+    const writers = [...new Set([run.writer, writer])];
+    let total = 0;
+    for (const w of writers) {
+      const records = await w.read();
+      total += sessionSpendOf(records).spentUsd;
+      const turns = records.filter(e => e.kind === "runner.turn");
+      assert.deepEqual(turns.map(e => e.data.turn), writers.length === 1 ? [1, 2] : [1]);
+      await w.append(turns);
+    }
+    const { row } = await run.snapshot(false);
+    assert.equal(total, 2);
+    assert.equal(row.settled, 2000000);
+    assert.equal(Object.keys(row.charges).length, 2);
+    await assert.doesNotReject(spend(run.paid, 1));
+    assert.equal((await run.snapshot(false)).row.settled, 3000000);
+    await assert.rejects(spend(run.paid, 0.01));
+  });
+}
+
+for (const mode of ["second start", "another conversation", "late start", "no id", "no owner", "later writer", "later reader"]) {
+  test(`fal turn replay needs a unique start and its original writer (${mode})`, async t => {
+    const run = await protectedRun(t);
+    const start = mode === "no id" ? { ...falStart, data: { turn: 1, paid: true, charged_by: "fal" } } : falStart;
+    await run.writer.append([start, rawTurn()]);
+    if (mode === "second start") await appendTail(run, "runner.request", { turn: 1, ledgerId: "other" });
+    if (mode === "another conversation") {
+      const other = await run.sessions.open("other");
+      await other.append([{ kind: "runner.request", data: { turn: 2, ledgerId: "original" } }]);
+    }
+    if (mode === "no owner") t.mock.method(run.store.runAttempts, "forRun", async () => []);
+    if (mode !== "later writer") await appendTail(run, "runner.turn", rawTurn().data);
+    if (mode === "late start") {
+      await run.writer.append(Array.from({ length: 500 }, () => ({ kind: "mirror", data: {} })));
+      await appendTail(run, "runner.request", { turn: 2, ledgerId: "original" });
+    }
+    let reader = run;
+    if (mode.startsWith("later")) {
+      run.clock.now += 251;
+      const owner = await run.store.claim(runId, "successor", { leaseMs: 60000 });
+      reader = await run.open(owner);
+      if (mode === "later writer") await appendTail(reader, "runner.turn", rawTurn().data);
+    }
+    const take = spend(reader.ledger.over(), 1);
+    if (mode === "later reader") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+test("fal turn replay rechecks a third copy that wins the admission race", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([falStart, rawTurn(), rawTurn()]);
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, "runner.turn", { turn: 1, usd: 2 }));
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.deepEqual(counts, { attempts: 1, scans: 2 });
+  assert.equal((await run.snapshot(false)).row.settled, 0);
+});
+
+for (const mode of ["empty claims", "start split", "boundary regression"]) {
+  test(`fal turn replay checks all claim boundaries including the start (${mode})`, async t => {
+    const run = await protectedRun(t);
+    await run.writer.append([falStart, rawTurn(), rawTurn()]);
+    const [first] = await run.store.runAttempts.forRun(runId);
+    const { journalEntries } = await import("../dist/runner/journal-reader.js");
+    const entries = await journalEntries(run.store.readJournal(runId), ctx);
+    const start = entries.find(e => e.kind === "runner.request");
+    const firstTurn = entries.find(e => e.kind === "runner.turn");
+    const at = mode === "start split" ? firstTurn.id : start.id;
+    const attempts = [first, { ...first, epoch: first.epoch + 1, journalFrom: at },
+      { ...first, epoch: first.epoch + 2, journalFrom: mode === "boundary regression" ? at - 1 : at }];
+    t.mock.method(run.store.runAttempts, "forRun", async () => attempts);
+    const take = spend(run.ledger.over(), 1);
+    if (mode === "empty claims") await assert.doesNotReject(take);
+    else await assert.rejects(take, /still unknown/);
+  });
+}
+
+test("fal turn replay leaves an unknown receipt blocked until its one real report", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("pending", 3), chargedBy: "fal" });
+  await run.paid.settle("pending", null, { awaitingCharge: { key: "pending" } });
+  const original = (await run.writer.read()).find(e => e.kind === "runner.turn");
+  await run.writer.append([original]);
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  await run.paid.amend("pending", () => 4);
+  await run.paid.amend("pending", () => assert.fail("already corrected"));
+  const before = await run.snapshot(false);
+  assert.equal(before.row.settled, 4000000);
+  assert.equal(before.child, 4);
+  await assert.doesNotReject(spend(run.paid, 1));
+  assert.equal((await run.snapshot(false)).row.settled, 5000000);
+});
