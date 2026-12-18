@@ -929,3 +929,40 @@ for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["
     assert.equal(sample.lines.reduce((sum, l) => sum + Number(l.quantity), 0), unknown);
   });
 }
+
+for (const match of ["same", "other tag", "other epoch", "zero"]) {
+  test(`a priced host ranking reconciles only its pending booking (${match})`, async t => {
+    const { judgeRequest } = await import("@parcha/agentrun-web/server");
+    const cost = match === "zero" ? 0 : 0.000005;
+    const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, tools: ["web_search"], gateway: { cost } });
+    const claim = await f.firstClaim();
+    const turn = decisionTurn(f, claim);
+    const rank = await turn.held.child.ranking();
+    const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+    t.after(close);
+    const tag = match === "other tag" ? (await turn.held.child.ranking()).tag : rank.tag;
+    if (match !== "other epoch") await paid.admit({ ...toolStep("rank", 0.000005), chargedBy: "typesafe", tag });
+    const request = judgeRequest("https://example.test", "find it", ["one"]);
+    await rank.decide(request, { decisionId: "rank", signal: t.signal, deadlineMs: 5000 });
+    await turn.ledger.flush(5000);
+    assert.equal(f.gw.requests.length, 1);
+    // The host settled, but the child never wrote the answer to its paid session.
+    let end = claim;
+    if (match === "other epoch") {
+      await f.store.release(claim);
+      end = await f.store.claim("run", "runner");
+      const next = await openToolSession(f.store, "run", end.epoch);
+      t.after(next.close);
+      await next.paid.admit({ ...toolStep("other", cost), chargedBy: "typesafe", tag });
+    }
+    await f.store.runs.update(end, { state: "ended" });
+    const usage = await runUsageOverStore(f.store, "run");
+    const pending = match === "other tag" || match === "other epoch";
+    assert.deepEqual(usage.total, pending ? { usd: null, so_far_usd: cost, unpriced: 1 } : { usd: cost });
+    assert.equal(usage.lines.reduce((sum, line) => sum + line.quantity, 0), pending ? 2 : 1);
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.complete, !pending);
+    assert.deepEqual(sample.lines.map(line => line.providerMicros).sort(), pending ? [5, null] : [cost * 1e6]);
+    assert.equal((await f.operator()).spent, cost * 1e6);
+  });
+}
