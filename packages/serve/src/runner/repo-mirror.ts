@@ -131,7 +131,8 @@ export const MIRROR_GROWTH = 2;
 /** Generation `gen` of repository `repo`'s mirror, as a key from the disk's root. */
 export const generationKey = (repo: string, gen: number): string => `repos/${repo}.git${gen === 0 ? "" : `@${gen}`}`;
 
-/** What keepMirrors did: the newest whole generation (a clone borrows from it), and what it did, in words. */
+/** What keepMirrors did: the generation this keep fetched (a clone borrows from it; none when the keep failed), and what it
+ *  did, in words. */
 export type MirrorsKept = { readonly current?: string; readonly said: readonly string[] };
 
 /** The mirror's generations kept, made or removed (above), on the disk whose folders `open` opens as Workspaces (a key from
@@ -147,7 +148,6 @@ export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "work
     const found = entry.kind === "dir" ? new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.git(?:@([1-9][0-9]{0,5}))?$`).exec(entry.name) : null;
     return found ? [Number(found[1] ?? 0)] : [];
   }).sort((a, b) => a - b);
-  const whole = async (gen: number): Promise<boolean> => /madekib\s*=/.test(await open(generationKey(repo, gen)).read("config").then((bytes) => Buffer.from(bytes).toString("utf8"), () => ""));
   const keep = async (gen: number): Promise<MirrorKept> => {
     const kept = await keepRepoMirror({ ...options, workspace: open(generationKey(repo, gen)) });
     said.push(kept.ok ? `${kept.made ? "made" : "fetched"} ${generationKey(repo, gen)} (${kept.branch}, ${kept.kib} KiB in ${kept.packs} packs, ${kept.madeKib} KiB when made)` : `${generationKey(repo, gen)} not kept: ${kept.why}`);
@@ -160,9 +160,10 @@ export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "work
     const next = await keep(newest + 1);
     if (next.ok) current = newest + 1;
   }
-  if (current === undefined) {
-    for (const gen of [...gens].reverse()) if (gen < newest && (await whole(gen))) { current = gen; break; }
-  }
+  // A keep that failed falls back to no older generation: the run borrows only a mirror its own fetch reached just now.
+  // A run with no token, or one whose token can't read the repository, fails here, and an older generation another
+  // run's token fetched must not hand it the repository's objects. So nothing is borrowed, as with one generation, and
+  // the clone goes to GitHub with whatever access the run has.
   if (current !== undefined) {
     const old = gens.filter((gen) => gen < current! - 1);
     if (old.length > 0) {

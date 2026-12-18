@@ -440,3 +440,147 @@ test("open_pull_request: POST /repos/{repo}/pulls with a token for the one repos
   assert.match(refused.text, /No pull request was opened/);
   assert.ok(!refused.text.includes(token));
 });
+
+// GitHub's token for a run in a workspace (runner/repo-token.ts). The server's App is withheld from every workspace
+// (runner/github-app.ts); a workspace's run started with `github: "operator"` reaches its repository with the run's
+// operator token instead (runner/operator-github.ts), used on the server's side alone and never revoked after one use.
+const { NO_OPERATOR_TOKEN, operatorMint, repoMintOf } = await import("../dist/runner/repo-token.js");
+const { operatorGithubTokens } = await import("../dist/runner/operator-github.js");
+const { githubAppAccess } = await import("../dist/runner/github-app.js");
+
+/** The App's access for a run in workspace `workspace` (null: in none) on a server whose store holds no App rows. */
+const appAccessIn = (workspace) => githubAppAccess({ triggerSettings: { get: async () => [] }, runs: { workspace: async () => workspace } }, Buffer.alloc(32, 1), "", { run: "run_1", repo: "acme/private" });
+
+/** A claim's operator tokens that give `token` (none: give no token), counting each ask and each token held. */
+function operatorTokens(token) {
+  const asks = [];
+  const held = [];
+  const tokens = operatorGithubTokens({ ask: async () => (asks.push(1), token === undefined ? undefined : { token, expiresAt: Date.now() + 3600_000 }), hold: (one) => held.push(one) });
+  return { tokens, asks, held };
+}
+
+/** A fake GitHub REST API for open_pull_request: 201 for a pull request from `head`, each request kept. */
+async function pullsApi(t, head) {
+  const seen = [];
+  const api = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
+      if (req.method === "POST" && req.url === "/repos/acme/private/pulls" && JSON.parse(body).head === head) res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ number: 7, html_url: "https://github.com/acme/private/pull/7", state: "open" }));
+      else res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "Not Found" }));
+    });
+  });
+  await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => api.close(resolve)));
+  return { url: `http://127.0.0.1:${api.address().port}`, seen };
+}
+
+test("a run in a workspace started with github operator: the clone, the push and the pull request use the run's operator token, held before use and never revoked after one; a push to the default branch is still refused", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = await privateRepo(t, dir);
+  const app = await appAccessIn("team:acme");
+  assert.match(app.withheld, /workspace/, "the server's App is withheld from the workspace's run");
+  const operator = operatorTokens(gh.token);
+  const chosen = repoMintOf(app, operator.tokens);
+  assert.equal(chosen.from, "operator");
+  assert.equal(chosen.revoke, undefined, "the claim's operator tokens are revoked once, at its release, never after one use");
+  const access = { repo: "acme/private", mint: chosen.mint, hold: gh.access.hold, web: gh.url };
+  const { folder, workspace } = await agentWorkspace(dir);
+  const made = await cloneAgentRepo({ workspace, ...access });
+  assert.equal(made.cloned, true, made.note);
+  assert.ok(gh.seen.some((request) => request.authorization === gh.authorization), "the clone sent the operator's token");
+  git(folder, "switch", "-q", "-c", "fix-build");
+  writeFileSync(join(folder, "change.txt"), "the agent's change\n");
+  git(folder, "add", "change.txt");
+  git(folder, "commit", "-q", "-m", "the agent's change");
+  const sha = git(folder, "rev-parse", "HEAD");
+  const pushed = await pushBranch({ workspace, ...access, where: "copy" });
+  assert.equal(pushed.ok, true, pushed.text);
+  assert.equal(git(gh.pull.bare, "rev-parse", "refs/heads/fix-build"), sha, "pushed with the operator's token");
+  const onDefault = await pushBranch({ workspace, ...access, where: "copy", branch: "main" });
+  assert.equal(onDefault.ok, false);
+  assert.match(onDefault.text, /default branch/, "never to the repository's default branch");
+  const api = await pullsApi(t, "fix-build");
+  const opened = await openPullRequest({ repo: "acme/private", api: api.url, mint: chosen.mint, hold: gh.access.hold }, { branch: "fix-build", base: "main", title: "Fix the build", body: "" });
+  assert.equal(opened.ok, true, opened.text);
+  assert.equal(api.seen[0].authorization, `Bearer ${gh.token}`, "the pull request was opened with the operator's token");
+  assert.deepEqual(gh.revoked, [], "nothing revoked after a use");
+  assert.equal(operator.asks.length, 1, "one token, shared by the clone, the pushes and the pull request");
+  assert.deepEqual(operator.held, [gh.token], "the token was held by the run's redactor as it arrived");
+  assert.ok(gh.held.includes(gh.token) && gh.held.includes(`Authorization: ${gh.authorization}`) && gh.held.includes(gh.authorization.slice("Basic ".length)), "and every form of it before each use");
+  assert.ok(!(await everyFile(folder)).includes(gh.token), "nothing of the token is in the workspace");
+});
+
+test("a run the server's App serves keeps the App, github operator or not: the operator's tokens are never asked for its repository", async () => {
+  const appMint = async () => ({ ok: true, token: "ghs_app", expires_at: Date.now() + 3600_000 });
+  const appRevoke = async () => {};
+  const app = { mint: appMint, revoke: appRevoke, target: { repo: "acme/private" } };
+  const operator = operatorTokens(`not-a-secret-${"operator-token-0002"}`);
+  const chosen = repoMintOf(app, operator.tokens);
+  assert.equal(chosen.from, "app");
+  assert.equal(chosen.mint, appMint);
+  assert.equal(chosen.revoke, appRevoke, "the App's own tokens are still revoked after each use");
+  assert.equal(operator.asks.length, 0);
+  // A run in no workspace on a server with no App: nothing to mint with, whatever its start said.
+  assert.equal(await appAccessIn(null), undefined);
+  assert.deepEqual(repoMintOf(undefined, operator.tokens), { from: "none" });
+  assert.equal(operator.asks.length, 0);
+});
+
+test("a run in a workspace with no operator token: the workspace's refusal stands in its words; an operator that gives none is told in words; nothing is pushed", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const { gh, workspace } = await clonedWithCommit(t, dir, { branch: "work" });
+  const app = await appAccessIn("team:acme");
+  const withheld = repoMintOf(app, undefined);
+  assert.equal(withheld.from, "app");
+  const refused = await pushBranch({ workspace, repo: "acme/private", mint: withheld.mint, where: "copy", web: gh.url });
+  assert.equal(refused.ok, false);
+  assert.match(refused.text, /a workspace doesn't use this server's GitHub App/);
+  const none = operatorTokens(undefined);
+  const silent = await pushBranch({ workspace, repo: "acme/private", mint: repoMintOf(app, none.tokens).mint, where: "copy", web: gh.url });
+  assert.equal(silent.ok, false);
+  assert.ok(silent.text.includes(NO_OPERATOR_TOKEN), silent.text);
+  assert.deepEqual(await operatorMint(none.tokens)({ repo: "acme/private" }, { contents: "write" }), { ok: false, reason: "github_failed", message: NO_OPERATOR_TOKEN });
+  assert.throws(() => git(gh.pull.bare, "rev-parse", "--verify", "-q", "refs/heads/work"), "nothing was pushed");
+});
+
+test("on Archil, an operator token whose Basic header is past the exec line's secret stdin limit is refused before any exec is sent: the clone and the mirror keep fail closed, and no fragment of the token is in their words, the log or the disk", { timeout: 60_000 }, async () => {
+  const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+  const { archilWorkspace } = await import("../dist/workspace/archil.js");
+  const { keepRepoMirror } = await import("../dist/runner/repo-mirror.js");
+  const { INLINE_STDIN_MAX } = await import("../dist/workspace/archil-exec.js");
+  const { randomBytes } = await import("node:crypto");
+  // A token the operator path takes (printable, at most 1024 characters) whose header is too long for the exec's line.
+  const token = `ghu_${randomBytes(600).toString("base64url").slice(0, 796)}`;
+  const header = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  assert.ok(token.length <= 1024 && header.length + 1 > INLINE_STDIN_MAX, `the token is taken (${token.length}) and its header does not fit (${header.length + 1} > ${INLINE_STDIN_MAX})`);
+  const app = await appAccessIn("team:acme");
+  const operator = operatorTokens(token);
+  const chosen = repoMintOf(app, operator.tokens);
+  assert.equal(chosen.from, "operator");
+  const disk = new FakeArchilDisk();
+  const lines = [];
+  const tell = { runId: "run_1", log: (line) => lines.push(line) };
+  const held = [];
+  const access = { repo: "acme/private", mint: chosen.mint, hold: (secrets) => held.push(...secrets), web: "http://127.0.0.1:9" };
+  const made = await cloneAgentRepo({ ...access, workspace: archilWorkspace(disk, "agents/a/workspace", { tell }) });
+  assert.equal(made.cloned, false, made.note);
+  const kept = await keepRepoMirror({ ...access, workspace: archilWorkspace(disk, "repos/acme/private.git", { tell }) });
+  assert.equal(kept.ok, false);
+  assert.deepEqual(disk.calls.filter((call) => call.op === "exec"), [], "no exec was sent to Archil");
+  assert.deepEqual(disk.spawned, [], "nothing ran");
+  assert.ok(held.includes(token) && held.includes(header), "the token and its header were held by the run's redactor before the exec was asked");
+  // Every 12-character piece of the token and of its header's base64: none in the clone's or the keep's words, the log, the
+  // disk's calls or its files.
+  const encoded = header.slice("Authorization: Basic ".length);
+  const pieces = new Set();
+  for (const secret of [token, encoded]) for (let i = 0; i + 12 <= secret.length; i += 6) pieces.add(secret.slice(i, i + 12));
+  const said = [made.note, kept.why, ...lines].join("\n");
+  const onDisk = JSON.stringify(disk.calls) + [...disk.files.values()].map((bytes) => Buffer.from(bytes).toString("utf8")).join("\n");
+  for (const piece of pieces) {
+    assert.ok(!said.includes(piece), `no fragment of the token in the words or the log: ${said}`);
+    assert.ok(!onDisk.includes(piece), "no fragment of the token on the disk");
+  }
+  assert.match(kept.why, /secret stdin rides in an Archil exec's line/, kept.why);
+});
