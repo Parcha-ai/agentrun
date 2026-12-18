@@ -190,7 +190,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const rateOf = options.rateOf;
     const routed = modelCall && options.routedRate;
     const rate = routed ? routed(provider) : rateOf?.(provider, request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider));
-    if (routed && (!isFigure(rate) || rate <= 0)) throw new Error("Unknown routed model rate.");
+    if (routed && (!isFigure(rate) || rate <= 0)) {
+      return { refuse: "Not sent. This run needs positive, finite turn rates. Start a new run.", code: SPEND_CAP_REACHED, forGood: true };
+    }
     const asked = routed ? { ...primary, rate } : primary;
     const unnamed = (usd: number | null): number | null => (rateOf && isFigure(usd) ? usd * rateOf(undefined) : usd);
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
