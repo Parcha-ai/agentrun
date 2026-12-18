@@ -66,7 +66,7 @@ export const DECIDE_MS = 30_000;
 export type StepOptions = { task?: string | undefined; signal?: AbortSignal | undefined; ms?: number | undefined; pay?: DecisionPay | undefined };
 
 export type Sifted<A> = { answer: A; classifier: DecisionRecord };
-type Failure = { code: string; message: string; cost: Cost };
+type Failure = { code: string; message: string; cost: Cost; retryable?: true };
 
 /** The line a request answered at `cost` (its provider's figure, reported or estimated) is charged on under `fee`: that
  *  cost, never above the hold, the line saying which; `fee`'s own line (the hold) when it gave none. */
@@ -82,10 +82,10 @@ const chargedLine = (fee: Fee, cost: Cost | undefined): Fee => {
  *  its answer reports (`costOf`; chargedLine), capped at its hold, or at the hold when it reports none; one refused
  *  unbilled is never billed, its line $0 saying why. The line says what the cap booked once its settle is written; a
  *  settle that failed leaves it at the hold, saying the charge it would have had. */
-export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
+export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost, request?: Parameters<Pay>[2]): Promise<T> => {
   let done: { value: T } | undefined;
   let failed: { error: unknown } | undefined;
-  await fees.pay(pay, fee, async () => {
+  await fees.pay((price, go) => pay(price, go, request), fee, async () => {
     try {
       done = { value: await send() };
     } catch (error) {
@@ -93,8 +93,10 @@ export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>
       failed = { error };
       return { unbilled: codeOf(error) };
     }
-    const line = chargedLine(fee, costOf?.(done.value));
-    return line === fee ? { billed: true } : { billed: true, cost: { usd: line.usd, basis: line.basis } };
+    const cost = costOf?.(done.value);
+    const line = chargedLine(fee, cost);
+    return { billed: true, ...(cost?.basis === "reported" && cost.usd !== null ? { providerUsd: cost.usd } : {}),
+      ...(line === fee ? {} : { cost: { usd: line.usd, basis: line.basis } }) };
   }, "decision");
   if (done) return done.value;
   throw failed ? failed.error : new PaidRefused(`${fee.name} was not sent`);
@@ -104,12 +106,11 @@ export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>
  *  refused too, so heldOnRefusal holds the decider after one. An outage is not among them. */
 const KEY_REFUSALS = new Set(["auth", "payment_required"]);
 
-/** `decider`, held once it refuses its key or its account (KEY_REFUSALS): every later step asks it nothing and fails
- *  as `held`, unsent and so unbilled, its sift saying "not run (held)". One per Web: serve's is the run's. */
-export function heldOnRefusal(decider: WebDecider): WebDecider {
+/** One refusal state per account in a Web. */
+export function refusalWatch(id: string) {
   let refused: string | undefined;
-  const watched = <A extends unknown[], R>(ask: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
-    if (refused) throw Object.assign(new DecideError("held", `${decider.id} is held: it refused this Web earlier (${refused})`), { unsent: true });
+  return <A extends unknown[], R>(ask: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    if (refused) throw Object.assign(new DecideError("held", `${id} is held: it refused this Web earlier (${refused})`), { unsent: true });
     try {
       return await ask(...args);
     } catch (error) {
@@ -117,6 +118,12 @@ export function heldOnRefusal(decider: WebDecider): WebDecider {
       throw error;
     }
   };
+}
+
+/** `decider`, held once it refuses its key or its account (KEY_REFUSALS): every later step asks it nothing and fails
+ *  as `held`, unsent and so unbilled, its sift saying "not run (held)". One per Web: serve's is the run's. */
+export function heldOnRefusal(decider: WebDecider): WebDecider {
+  const watched = refusalWatch(decider.id);
   // Each step the decider has, watched (a decider made for one step may lack the others).
   return { ...decider, id: decider.id, ...(decider.sift ? { sift: watched(decider.sift.bind(decider)) } : {}), ...(decider.judge ? { judge: watched(decider.judge.bind(decider)) } : {}), ...(decider.guard ? { guard: watched(decider.guard.bind(decider)) } : {}) };
 }
@@ -126,7 +133,7 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
   const ms = options.ms ?? DECIDE_MS;
   let requests = 0;
   const pay = options.pay;
-  const counted: DecisionPay = (fee, send, costOf) => (pay ?? ((_, go) => go()))(fee, () => (requests++, send()), costOf);
+  const counted: DecisionPay = (fee, send, costOf, request) => (pay ?? ((_, go) => go()))(fee, () => (requests++, send()), costOf, request);
   const deadline = AbortSignal.timeout(ms);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   let stop!: (reason: unknown) => void;
@@ -140,7 +147,8 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
     const code = options.signal?.aborted ? "aborted" : deadline.aborted ? "timeout" : codeOf(thrown);
     const message = String(thrown instanceof Error ? thrown.message : thrown).slice(0, 500);
     const cost = code === "aborted" || code === "timeout" ? { usd: null, basis: "unknown" as const } : costOf(thrown);
-    return { got: { code, message, cost }, requests };
+    const retryable = code === "operator_jev_ceiling" && (thrown as { retryable?: unknown })?.retryable === true;
+    return { got: { code, message, cost, ...(retryable && { retryable: true as const }) }, requests };
   } finally {
     signal.removeEventListener("abort", onAbort);
   }

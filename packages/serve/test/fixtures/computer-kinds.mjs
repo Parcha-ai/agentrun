@@ -5,7 +5,7 @@ import { KINDS, PROVIDERS, SETTING_KINDS, servingRefusals } from "../workspace-k
 
 export { KINDS, PROVIDERS, SETTING_KINDS, servingRefusals };
 
-const TOOLS = { none: [], sandbox: ["bash_background"], desktop: ["computer_observe", "computer_act"], phone: ["computer_observe", "computer_act"], browser: ["browser"] };
+const TOOLS = { none: [], sandbox: ["bash_background"], desktop: ["computer_observe", "computer_act"], phone: ["computer_observe", "computer_act"], browser: ["browser"], embedded: ["computer_wasm_run"] };
 export const tools = (kind) => TOOLS[kind];
 
 /**
