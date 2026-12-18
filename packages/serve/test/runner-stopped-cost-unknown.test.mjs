@@ -6,9 +6,16 @@
 // reports it, so unknown would bill it $0.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { modelPortFor, sessionSpendOf } from "@parcha/agentrun-kernel";
+import { journalEntries } from "../dist/runner/journal-reader.js";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { queued, storeOn } from "./store-helpers.mjs";
 
 const { bookedSpend } = await import("../dist/runner/metrics.js");
-const { sessionSpendOf } = await import("@parcha/agentrun-kernel");
 
 const e = (conversationId, id, kind, data) => ({ conversationId, id, kind, data });
 const root = [e(1, 1, "agentrun.session.key", { key: "harness", conversation: 7 })];
@@ -84,4 +91,90 @@ test("a stopped request booked at its hold prices it on the usage row as at most
   assert.deepEqual(usageRow([user("go"), started(), paidAnswer(), started(), abortedAnswer(), heldEnd()]), bound, "end after the entry");
   assert.deepEqual(usageRow([user("go"), started(), paidAnswer(), started(), heldEnd(), abortedAnswer()]), bound, "end before the entry");
   assert.deepEqual(usageRow([user("go"), started(), paidAnswer(), started(), heldEnd()]), bound, "no entry");
+});
+
+// The model port can price an interrupted answer even when no byte count
+// came back. A later reader needs the stop marker independently of how the
+// price was found. A person's stop and the next request are both billable.
+async function writeModels(store, claim, write) {
+  const harness = await Harness.open(store.journal(claim), { registry: createRegistry(), models: createModels() }, context);
+  try {
+    const writer = await journalSessions(harness, context, store).open("harness");
+    const { models } = await modelPortFor(writer, {
+      key: writer.key, beforeRequest: () => ({ holdUsd: 1, stoppedUsd: tokens => tokens / 10 }),
+    });
+    await write(async (usage, end) => {
+      const ticket = await models.beforeRequest({ model: "m" });
+      await models.afterRequest({ input: 0, output: 0, cacheRead: 0, ...usage }, ticket, end);
+    });
+    await writer.sync();
+  } finally {
+    await harness.close(context);
+  }
+}
+
+async function ordinaryStop(t, firstUsage, { streamedTokens = 4, drain = false } = {}) {
+  const { store } = await storeOn(t);
+  const id = "run-1";
+  await queued(store, id);
+  let claim = await store.claim(id, "runner", { leaseMs: 60000 });
+  const answer = send => send({ usd: 1 }, { end: "answered", usd: 1 });
+  await writeModels(store, claim, async send => {
+    await send(firstUsage, { end: "stopped", streamedTokens });
+    if (!drain) await answer(send);
+  });
+  if (drain) {
+    await store.release(claim, { state: "running", cut: "drain" });
+    claim = await store.claim(id, "successor", { leaseMs: 60000 });
+    assert.equal(claim.attempt, 2);
+    await writeModels(store, claim, answer);
+  }
+  await store.runs.update(claim, { state: "ended" });
+  const entries = await journalEntries(store.readJournal(id), context);
+  const turns = entries.filter(e => e.kind === "runner.turn").map(e => e.data);
+  return { turns, usage: await runUsageOverStore(store, id) };
+}
+
+test("a priced stop persists its marker without borrowing the unmetered stop's hold", async t => {
+  const { turns: [stop, answer] } = await ordinaryStop(t, { usd: 0.4 });
+  assert.equal(stop.rule, "stopped");
+  assert.equal(stop.usd, 0.4);
+  assert.equal(stop.bookedUsd, 0.4);
+  assert.equal(stop.streamed, true);
+  assert.equal(stop.heldUsd, undefined);
+  assert.equal(stop.stopped, true);
+  assert.equal(answer.rule, "answered");
+  assert.equal(answer.stopped, undefined);
+});
+
+for (const [name, first] of [
+  ["priced", { usd: 0.4 }],
+  ["unmetered", { usd: null, stoppedAfterBytes: 4 }],
+]) test(`a person's ${name} stop and the next answer stay billable without a retry`, async t => {
+  const { usage, turns: [stop] } = await ordinaryStop(t, first);
+  if (first.usd === null) {
+    assert.equal(stop.heldUsd, 0.4);
+    assert.equal(stop.stopped, true);
+  }
+  assert.equal(usage.total.usd, 1.4);
+  assert.equal(usage.infra_usd, 0);
+  assert.deepEqual(usage.lines.map(l => [l.billable, l.requests, l.usd, l.stopped_requests, l.stopped_usd]),
+    [[true, 2, 1.4, 1, 0.4]]);
+});
+
+test("an ordinary drain after a priced stop keeps both attempts billable", async t => {
+  const { usage } = await ordinaryStop(t, { usd: 0.4 }, { drain: true });
+  assert.deepEqual(usage.lines.map(l => [l.attempt, l.billable, l.usd]), [[1, true, 0.4], [2, true, 1]]);
+  assert.equal(usage.total.usd, 1.4);
+  assert.equal(usage.infra_usd, 0);
+});
+
+for (const [name, streamedTokens, usd, mark] of [
+  ["priced at zero", 0, 0, "streamed"],
+  ["limited by the hold", 12, 1, "atMost"],
+]) test(`a stop ${name} keeps its price marker alongside the stop marker`, async t => {
+  const { turns: [stop] } = await ordinaryStop(t, { usd }, { streamedTokens });
+  assert.equal(stop.bookedUsd, usd);
+  assert.equal(stop[mark], true);
+  assert.equal(stop.stopped, true);
 });
