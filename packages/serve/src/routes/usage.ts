@@ -34,7 +34,7 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
       // folded back from the paid-tools session (store-reads/journal withPaidCosts).
       meters = await metersOverStore(store, row.id, ctx, { ended });
       // A live run's known subtotal can change while its total stays null.
-      if (row.endedAt) endedMeters.set(key, meters);
+      if (row.endedAt && !meters.keyMetered) endedMeters.set(key, meters); // a marked call's figure may be priced since
     }
     return meters;
   };

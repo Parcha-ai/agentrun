@@ -932,7 +932,7 @@ test("rule: of a close's marks, only a paid call's first booking still unknown s
 /** A CLI run closed with its lost fal job marked (as seededCli), whose charge came after the close (its receipt amended to
  *  $0.30), beside a direct fal job whose $1 receipt still carries its ceiling. `unread`: its receipt reports cannot be read.
  *  Returns its usage total and its view's cost. */
-async function amendedAfterMark(t, { unread }) {
+async function amendedAfterMark(t, { unread, charge = 0.3 }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-amended-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -958,7 +958,7 @@ async function amendedAfterMark(t, { unread }) {
     await entry(TOOLS, "runner.turn", { turn: 2, usd: 1, bookedUsd: 1, awaitingCharge: { key: "k2", ceilingUsd: 1 } }),
     await entry(1, "agentrun.message", { role: "model", text: "Done." }),
     await entry(1, "agentrun.end", { state: "ended", summary: "done", costUsd: 1.31, keyMetered: { rule: KEY_METERED_RULE, turns: [`${TOOLS}:1`] } }),
-    await entry(TOOLS, "runner.charge", { turn: 1, key: "k1", usd: 0.3 }),
+    await entry(TOOLS, "runner.charge", { turn: 1, key: "k1", usd: charge }),
   ], ctx);
   // Stored at its booking with the ceiling (healed since the charge), which only the receipt check can lower.
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd: 1.31, endedAt: Date.now() });
@@ -967,7 +967,7 @@ async function amendedAfterMark(t, { unread }) {
   // The usage total as its ended run's read reaches it (run-usage.ts usageIn: an unread report checks no receipt).
   const entries = await journalEntries(store.journal({ runId: "run-1", runner: "reader", epoch: claim.epoch, until: 0, from: "ended" }), ctx);
   const { total } = usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, [], entries, { ended: true, uncheckedReceipts: unread });
-  return { total, view: (await viewOverStore(store, "run-1", DEPS)).cost };
+  return { store, total, view: (await viewOverStore(store, "run-1", DEPS)).cost };
 }
 
 test("a marked call whose charge came after its close, its reports unread: both the usage total and the view read it unknown beside the ceiling's, never at the mark's $0", async (t) => {
@@ -980,6 +980,15 @@ test("a marked call whose charge came after its close, its reports unread: both 
   const read = await amendedAfterMark(t, { unread: false });
   near(read.total.usd, 1.31, `usage: ${JSON.stringify(read.total)}`);
   near(read.view.usd, 1.31, `view: ${JSON.stringify(read.view)}`);
+});
+
+test("GET /usage keeps no meters that count a marked call: its charge amended to $0 (injected at the read: no writer appends to a final run's journal), read again it counts none", async (t) => {
+  const { store } = await amendedAfterMark(t, { unread: false, charge: 0 });
+  let hidden = true; // Each journal read, with no charge in it until the amendment.
+  const reading = new Proxy(store, { get: (s, key) => (key !== "readJournal" ? Reflect.get(s, key, s) : (...args) => new Proxy(s.readJournal(...args), { get: (j, k) => (k === "scanEntries" && hidden ? async (...a) => { const page = await j.scanEntries(...a); return { ...page, items: page.items.filter((e) => e.kind !== "runner.charge") }; } : typeof j[k] === "function" ? j[k].bind(j) : j[k]) })) });
+  const read = usageRoute({ store: reading, ctx, agents: { request: (fn) => fn(), store: { listRuns: () => listRuns(store, {}, ctx) } } });
+  const calls = async () => (await read(new URL("http://agentrun.invalid/usage?group_by=meter&from=2000-01-01T00:00:00Z"))).lines.find((line) => line.meter === "tools")?.key_metered_unknown_calls;
+  assert.deepEqual([await calls(), ((hidden = false), await calls())], [1, undefined]);
 });
 
 for (const [what, stated, known] of [["marked only", false, 0.01], ["mixed: a stated job beside the marked one", true, 0.43]]) test(`a CLI run closed marked, ${what}: its view reads the job at $0 by its mark; its timeline keeps it unresolved on the run's key beside the known subtotal; closed unmarked, both unknown`, async (t) => {
