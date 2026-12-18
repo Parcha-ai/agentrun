@@ -54,7 +54,7 @@ test("a link, a folder or anything not a regular file is refused, never read; a 
 });
 
 test("a workflow.json over CAPS.file or a README over CAPS.readme is refused as too_large; at the cap it is read", () => {
-  assert.deepEqual([CAPS.file, CAPS.readme], [16_384, 1_024]);
+  assert.deepEqual([CAPS.file, CAPS.readme], [49_152, 1_024]);
   assert.deepEqual(check([added(DRAFT_PATH, "x".repeat(CAPS.file + 1))]), [{ rule: "too_large", path: DRAFT_PATH, detail: `${CAPS.file + 1} bytes; the cap is ${CAPS.file}` }]);
   assert.deepEqual(rules(check([added(README_PATH, `${readme}${"x".repeat(CAPS.readme)}`)])), ["too_large"]);
   const atCap = `${readme}${"x".repeat(CAPS.readme - Buffer.byteLength(readme))}`;

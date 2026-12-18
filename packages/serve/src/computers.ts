@@ -304,7 +304,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
         const offered = kind === "none" || serving.some((provider) => unusable(kind, provider) === undefined);
         const why = offered ? undefined
           : serving.length && serving.every(refusedOpen) ? `every provider of a ${kind} computer needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network)`
-          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : `no provider serves a ${kind} computer`;
+          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : kind === "embedded" ? "no embedded computer is paired" : `no provider serves a ${kind} computer`;
         return { kind, offered, ...(why ? { why } : {}), groups: [...spec.required, ...spec.optional], tools: [...tools(kind)], settings: kindSettings(kind), record: recordOf(kind, options.env?.PATH), providers, ...(kind === "none" ? choice({ kind: "none" }) : {}) };
       }),
       paired,
@@ -403,7 +403,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   /** The provider an agent's own computer lives on (workspace/agent-computer.ts reconcileAgentComputer deletes it
    *  through it), or a named volume (computers-held.ts deleteVolumeAnswer, through its deleteVolume): made from its saved keys and the server's settings, with the create() options of the configuration
    *  `image` selects, and the store's ledger (the factories'). Throws, in words, when it cannot be made here. */
-  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume">> {
+  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume" | "available">> {
     const entry = providerOf(providerId);
     if (!entry) throw new Error(`this server has no computer provider ${JSON.stringify(providerId)}`);
     const options = providerOptions(providerId, await keysOf(entry), await settingsNow(), keyTable);
@@ -411,9 +411,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const make = Object.hasOwn(factories, providerId) ? factories[providerId] : undefined;
     if (typeof make !== "function") throw new Error(`this server cannot make ${aLabel(entry.label)} provider`);
     const configuration = image === undefined ? undefined : entry.capabilities.find((one) => one.image === image);
-    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume">>;
+    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume" | "available">>;
     if (typeof made.release !== "function") throw new Error(`this server's ${entry.label} provider cannot release a computer`);
-    return made as Pick<ComputerProvider, "release" | "deleteVolume">;
+    return made as Pick<ComputerProvider, "release" | "deleteVolume" | "available">;
   }
 
   return { view, saveKeys, test, choices, providerFor };

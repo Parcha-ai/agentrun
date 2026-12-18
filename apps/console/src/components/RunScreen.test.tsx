@@ -677,6 +677,14 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     expect(p.button("Take over")).toBeUndefined();
   });
 
+  it("an embedded run points to its receipt without offering screen control", async () => {
+    const board = { ...working, computer: { kind: "embedded", provider: "cmp-board", state: "ready" } } as Run;
+    const p = await screen(async () => ({ state: "off", hold: "agent", why: "no viewer" }), board, { tab: "screen" });
+    expect(p.panel()!.textContent).toContain("device receipts on the Timeline");
+    expect(p.panel()!.querySelector("iframe")).toBeNull();
+    expect(p.button("Take over")).toBeUndefined();
+  });
+
   it("a sandbox has the tab too, saying it has no screen; its metered provider's line shows", async () => {
     const sandbox = { ...working, computer: { kind: "sandbox", provider: "e2b", state: "ready" } } as Run;
     const read = async () => ({ kinds: [{ kind: "sandbox", offered: true, groups: [], tools: [], providers: [{ id: "e2b", name: "E2B", metered: true, secrets: [], required: [], ready: true }] }] });

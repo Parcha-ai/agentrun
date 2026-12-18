@@ -25,7 +25,7 @@
 // only those after the reset (learn/compile.ts sinceReset).
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
+import { type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
@@ -35,7 +35,7 @@ import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Probl
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
-import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
+import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
@@ -515,18 +515,25 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   if (problems.length) return refused(problems);
   // With learning.repick on, what is committed is the draft with its answer's re-pick reading the run's pages on its
   // second pass (learn/repick.ts), through the same checks and dry run, so the digest that serves is the doc the
-  // promotion check replays. A re-pick the rewrite does not reach, or a rewrite they refuse (one past CAPS.file even on
-  // one line), leaves the draft as compiled, which the log says (the latter by rule alone).
+  // promotion check replays. The host's marker is not counted against CAPS.file (check.ts unmarkedBytes): the cap bounds
+  // what the compile model wrote. A re-pick the rewrite does not reach, or a rewrite they refuse, leaves the draft as
+  // compiled, which the log and the compile's record (`repick`) say (the latter by rule alone).
   let text = json;
+  let said: DraftRepick | undefined;
   const doc: unknown = repick?.repick ? JSON.parse(json) : undefined;
   const site = repickSiteOf(doc);
   const rewritten = repick?.repick ? repickRewrite(doc, site, repick.repick_max_chars) : undefined;
-  if (site && repick?.repick && !rewritten) deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  if (site && repick?.repick && !rewritten) {
+    said = { outcome: "unreached" };
+    deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  }
   if (rewritten) {
     const marked = workflowText(rewritten);
     const again = marked === json ? [] : await checked(marked);
-    if (!again.length) text = marked;
-    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
+    const rules = [...new Set(again.map((problem) => problem.rule))];
+    said = rules.length ? { outcome: "refused", rules } : { outcome: "rewritten" };
+    if (!rules.length) text = marked;
+    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${rules.join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
   // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
@@ -542,6 +549,7 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     errors: [],
     kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
+    ...(said ? { repick: said } : {}),
   };
 }
 
@@ -601,7 +609,8 @@ async function loopOfRun(store: Store, runId: string) {
   return loopOf(await learningOfRun(store, runId));
 }
 
-/** A rewritten workflow.json's text: indented as JSON.stringify indents, or on one line when only that fits CAPS.file. */
+/** A rewritten workflow.json's text: indented as JSON.stringify indents when that fits CAPS.file, else on one line (the
+ *  checks measure it without the host's marker, check.ts unmarkedBytes: the draft's own bytes on one line). */
 const workflowText = (doc: unknown): string => {
   const text = `${JSON.stringify(doc, null, 2)}\n`;
   return Buffer.byteLength(text) <= CAPS.file ? text : `${JSON.stringify(doc)}\n`;
@@ -649,7 +658,7 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
 
 /** A run's trace from its timeline rows, the end-of-run turn's (LEARNING_LABEL) left out: its first message (the
  *  person's, or a trigger's firing: what it was asked), each tool call its job made at the top level, its answer, and
- *  each message the person sent after the first (`user_message`: their feedback), never the server's words (an
+ *  each message the person sent after the first (`user_message`: their feedback), never a subagent's task prompt or the server's words (an
  *  approval's resume, which can carry a call's result, a raised cap's follow-up, a hand-back), a trigger's or a grade's
  *  (its feedback round is no turn of the job's: withoutFeedbackRounds); every text cut of `refuse` and every secret's
  *  shape. A person's message is read as ownerWords reads it (`taken`, messagesOf over the run's commands): its `said`
@@ -658,11 +667,13 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
   const cut = (text: string | null | undefined) => excerptShown(String(text ?? ""), shown, TRACE_TEXT);
-  const messages = rows.filter(isMessageRow);
+  // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the
+  // person's, and its answer, however late it came, is never the run's.
+  const messages = rows.filter((row) => !row.parent_tool_use_id && isMessageRow(row));
   const failed = new Set(rows.filter((row) => row.kind === "tool_result" && row.tool_status === "failed").map((row) => row.tool_use_id));
   const models = modelsOwn(rows);
   const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));
-  const answer = rows.findLast((row) => row.kind === "final_answer")?.text;
+  const answer = rootAnswerRow(rows)?.text;
   const first = messages[0];
   const words = personWords(messages.slice(1), taken);
   return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };

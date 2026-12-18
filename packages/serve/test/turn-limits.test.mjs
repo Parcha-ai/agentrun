@@ -15,7 +15,7 @@ function prepare(maxCostUsd, overrides, options = { features: { turn_budget_v1: 
     serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
     mediaReady: async () => true,
   };
-  return prepareLaunch(deps, entry, { host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
+  return prepareLaunch(deps, entry, { ...(options.features?.turn_budget_v1 && { turn_rates: { "*": 1 } }), host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
 }
 
 test("a protected native run cannot bypass the turn guard by omitting the cap", async () => {
@@ -171,7 +171,7 @@ test("a runner adds new settlements to the cut across claims until the journal p
   }
 });
 
-function ledgerFixture(initial, cap, rateOf) {
+function ledgerFixture(initial, cap, rateOf, limits, commands = [], toolAdmissions) {
   let row = initial;
   const settings = {
     get: async () => row,
@@ -179,8 +179,8 @@ function ledgerFixture(initial, cap, rateOf) {
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
   const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
-  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
-    cap, undefined, rateOf, readTurn);
+  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, toolAdmissions, commands: async () => commands }, { runId: "r", epoch },
+    cap, undefined, rateOf, readTurn, limits);
   return { turn, claim, read: () => row };
 }
 
@@ -474,4 +474,709 @@ test("a guard drops earlier charges even when the new journal has no matching bo
   turn.baselineSequence = 5;
   await claim(2).over().admit(job("fresh", 1000));
   assert.equal(read().charges?.old, undefined);
+});
+
+const jevStep = (id, usd) => ({ ...job(id, usd), chargedBy: "typesafe", tag: "operator_jev" });
+
+test("operator Jev keeps its admitted booking id through two reclaims and an unproved decision receives no overlap credit", async () => {
+  const { claim, turn, read } = ledgerFixture(undefined, undefined);
+  turn.guardUsd = 1;
+  const first = claim(1);
+  const paid = first.over();
+  await paid.admit(jevStep("decision", 0.1));
+  const id = read().open.decision.ledgerId;
+  assert.ok(id);
+  assert.equal(read().open.decision.by, "typesafe");
+  const next = claim(2);
+  assert.equal(await next.spentUsd(), 0.1);
+  assert.deepEqual(read().charges, { [id]: { turnId: "now", micros: 100000 } });
+  assert.equal(read().by.typesafe, 100000);
+
+  let tool;
+  const booking = next.over({ admit: async step => { tool = step.ledgerId; }, settle: async () => {} });
+  await booking.admit({ ...job("tool", 0.2), chargedBy: "parallel" });
+  await booking.settle("tool", 0.2);
+  await next.spentUsd();
+  // Two measured lines, 300000 micros total. Only the tool carries a matching journal id.
+  Object.assign(turn, { spentUsd: 0.3, ledgerCharges: { [tool]: { turnId: "now", micros: 200000 } },
+    ledgerProof: { count: 1, hash: "tool-only" } });
+  const third = claim(3);
+  const reclaimed = third.over();
+  await assert.rejects(reclaimed.admit(jevStep("over", 0.600001)), error => {
+    assert.equal(error.figures.spentUsd, 0.4);
+    assert.equal(error.figures.heldUsd, 0);
+    return true;
+  });
+  await reclaimed.admit(jevStep("fits", 0.6));
+  assert.equal(read().folded.turn, 200000);
+  assert.deepEqual(read().charges, { [id]: { turnId: "now", micros: 100000 } });
+  assert.equal(read().by.typesafe, 100000);
+  assert.equal(read().turn.settled, 300000);
+  assert.equal(read().settled, 300000);
+});
+
+for (const reclaim of [false, true]) test(`MCP replay credits the rated provider once before operator Jev admission (reclaim=${reclaim})`, async () => {
+  const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] };
+  const meters = new Map();
+  const { claim, read } = ledgerFixture(undefined, 1, p => p === "parallel" ? 2 : 1, limits, [],
+    { bookingMeters: async (_runId, ids, scope) => {
+      assert.equal(scope, "all");
+      return new Map([...meters].filter(([id]) => ids.includes(id)));
+    } });
+  const first = claim(1);
+  await first.over().admit(jevStep("prior", 0.1));
+  await first.over().settle("prior", 0.1);
+  const paid = first.over({ admit: async () => {} }, new Map([["extra", 100000], ["sponsored", 40000]]));
+  for (const id of ["extra", "sponsored"]) await paid.admit({ ...job(id, 0.05), chargedBy: "parallel" });
+  const { extra, sponsored } = read().open;
+  meters.set("extra", { quote: 50000, actual: 80000 });
+  meters.set("sponsored", { quote: 50000, actual: 40000 });
+  const next = reclaim ? claim(2) : first;
+  await assert.rejects(next.over().admit(jevStep("reserved", 0.500001)), { name: "CapRefusal" });
+  assert.deepEqual(read().by, { typesafe: 100000, parallel: 200000 });
+  assert.equal(read().charges[extra.ledgerId].micros, 160000);
+  assert.equal(read().charges[sponsored.ledgerId].micros, 40000);
+  assert.equal(read().turn.settled, 300000);
+  await next.over().admit(jevStep("fits", 0.5));
+  await next.over().settle("fits", 0.5);
+  assert.equal(await next.spentUsd(), 0.8);
+  assert.equal(await claim(3).spentUsd(), 0.8);
+  assert.deepEqual(read().by, { typesafe: 600000, parallel: 200000 });
+});
+
+test("a fold preserves provider spend and protects exactly the undrawn allowance from operator Jev", async () => {
+  const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.2 }] };
+  const commands = [];
+  const { claim, read, turn } = ledgerFixture(undefined, 0.8, undefined, limits, commands);
+  const first = claim(1);
+  let tool;
+  const paid = first.over({ admit: async step => { tool = step.ledgerId; }, settle: async () => {} });
+  await paid.admit({ ...job("tool", 0.2), chargedBy: "parallel" });
+  await paid.settle("tool", 0.2);
+  const own = first.over();
+  await own.admit(jevStep("decision", 0.1));
+  await own.settle("decision", 0.1);
+  await first.spentUsd();
+  Object.assign(turn, { spentUsd: 0.2, ledgerCharges: { [tool]: { turnId: "now", micros: 200000 } },
+    ledgerProof: { count: 1, hash: "tool" } });
+  // The entire raise is reserved for Parallel. Jev still has exactly 0.5 left.
+  commands.push({ kind: "raise", takenAt: 1, refused: null, body: { capUsd: 1,
+    limits: { time_usd: 0, other_usd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] } } });
+  const next = claim(2);
+  const after = next.over();
+  await after.admit(jevStep("fits", 0.5));
+  assert.equal(read().folded.run, 200000);
+  assert.deepEqual(read().by, { typesafe: 100000, parallel: 200000 });
+  await after.settle("fits", 0.5);
+  await next.spentUsd();
+  assert.equal(read().by.typesafe, 600000);
+  await assert.rejects(after.admit(jevStep("reserved", 0.000001)), { name: "CapRefusal" });
+  await after.admit({ ...job("owner", 0.2), chargedBy: "parallel" });
+});
+
+test("a protected receipt correction changes its provider and turn once and a replay adds neither", async () => {
+  const { claim, read } = ledgerFixture(undefined, 1, undefined, { timeUsd: 0, otherUsd: 1, allowances: [] });
+  const ledger = claim(1);
+  const paid = ledger.over({ admit: async r => ({ booked: r.id === "replay" }), settle: async () => {},
+    amend: (key, price) => price(undefined, key) });
+  const step = { ...job("paid", 0.4), chargedBy: "parallel" };
+  await paid.admit(step);
+  await paid.settle("paid", 0.4, { awaitingCharge: { key: "price", ceilingUsd: 0.4 } });
+  await ledger.spentUsd();
+  const pending = read().awaiting.price;
+  assert.equal(pending.by, "parallel");
+  assert.equal(pending.turnId, "now");
+  assert.ok(pending.ledgerId);
+  await paid.amend("price", async () => 0.15);
+  await paid.admit({ ...step, id: "replay", ref: "recorded" });
+  assert.equal(await ledger.spentUsd(), 0.15);
+  assert.equal(read().turn.settled, 150000);
+  assert.equal(read().by.parallel, 150000);
+  assert.deepEqual(read().charges, { [pending.ledgerId]: { turnId: "now", micros: 150000 } });
+});
+
+test("a protected turn requires a private rate card even with no cap or public split", async () => {
+  const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  for (const turn_rates of [undefined, null, [], {}, { "": 1 }, { a: -1 }, { a: 0 }, { a: Infinity }, { a: NaN }]) {
+    await assert.rejects(prepare(undefined, { turn_rates }), error =>
+      error.status === 422 && error.extra.fields.some(issue => issue.field === "turn_rates"));
+  }
+  const turn_rates = { small: 0.25, full: 2 };
+  const { launch } = await prepare(undefined, { turn_rates });
+  assert.equal(launch.limits, undefined);
+  const raw = launchBody(launch);
+  assert.deepEqual(raw.turn_rates, turn_rates);
+  const restored = readLaunchBody(raw);
+  const policy = turnAdmission(restored, {}, { runId: "a" });
+  assert.equal(policy.rateOf("small"), 0.25);
+  assert.equal(policy.rateOf("other"), 2);
+  assert.equal(policy.rateOf(undefined), 2);
+  for (const lost of [undefined, {}, { full: 0 }]) {
+    const bad = readLaunchBody({ ...raw, turn_rates: lost });
+    assert.ok(bad);
+    assert.throws(() => turnAdmission(bad, {}, { runId: "a" }), { name: "UsageCutUnavailable" });
+  }
+  await assert.rejects(prepare(undefined, { turn_rates }, {}), { status: 422 });
+});
+
+test("a protected pane cannot read a budget at the public rate when its stamp is missing", async () => {
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const launch = { pane: true, features: { turn_budget_v1: true }, limits: { rates: { example: 1 } } };
+  assert.throws(() => turnAdmission(launch, {}, { runId: "pane" }), { name: "UsageCutUnavailable" });
+  assert.deepEqual(turnAdmission({ ...launch, features: {} }, {}, { runId: "pane" }), {});
+});
+
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION, DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { ratedRecords } from "@parcha/agentrun-kernel";
+import { turnAdmission } from "../dist/runner/turn-limits.js";
+
+function sharedRoom(maxCostUsd = 0.1, rates) {
+  let row;
+  const turn = { turnId: "first", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+  const store = { settings: {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => old === row && Boolean(row = value),
+  }, runs: { turnBudget: async () => ({ ...turn }) }, commands: async () => [] };
+  const launch = { features: { turn_budget_v1: true }, maxCostUsd: maxCostUsd ?? undefined,
+    turnRates: rates ?? { "*": 3, "a/tools": 2, "a/tokens": 1, "a/browser": 4, "a/compute": 5 } };
+  const claim = epoch => turnAdmission(launch, store, { runId: "r", runner: "runner", epoch, until: 60_000, from: "queued" });
+  return { turn, claim, store, launch, read: () => row };
+}
+
+const askModel = { key: "root", label: "example", model: "example", turn: 1, maxTurns: null,
+  spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 };
+const model = { id: "example", api: "anthropic-messages", chargedBy: "a", outputCeiling: 1000,
+  price: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0 } };
+
+test("shared rated room admits only one last-dollar model or off-key request", async () => {
+  const { claim, read } = sharedRoom();
+  const policy = claim(1);
+  const cap = () => runCap({ ...policy, sessions: memorySessionStore(), modelOf: () => model, capUsd: () => 0.1 });
+  const paid = await cap().tools(await memorySessionStore().open(TOOL_SESSION));
+  const results = await Promise.allSettled([cap().before(askModel),
+    paid.admit({ ...job("off-key", 0.05), chargedBy: "a" })]);
+  const admitted = results.filter(r => r.status === "fulfilled" && !r.value?.refuse);
+  assert.equal(admitted.length, 1);
+  const lost = results.find(r => !admitted.includes(r));
+  assert.equal((lost.reason ?? lost.value).code, "spend_cap_reached");
+  assert.equal(Object.values(read().open).reduce((n, step) => n + step.usd, 0), 100_000);
+});
+
+test("shared rated room spans model, tool, compute and browser and charges the exact booking once", async () => {
+  const { claim, read } = sharedRoom(0.3);
+  const policy = claim(1);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.3, waitStallMs: 10 });
+  const answer = await cap.before(askModel);
+  assert.equal(Math.round(answer.holdUsd * 1e6), 100_000);
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  const ask = (id, usd, tool) => tools.admit({ ...job(id, usd), chargedBy: "a", tool });
+  await ask("off-key", 0.04);
+  await ask("time", 0.016, "compute");
+  await ask("page", 0.01, "browser");
+  assert.equal(Object.values(read().open).reduce((n, step) => n + step.usd, 0), 300_000);
+  await assert.rejects(ask("extra", 0.001), { code: "spend_cap_reached" });
+  await tools.settle("off-key", 0.02);
+  assert.equal(read().settled, 40_000);
+  await ask("freed", 0.02);
+});
+
+test("competing claim ledgers cannot overwrite a concurrent reservation in one epoch", async () => {
+  const { claim, read } = sharedRoom(0.2);
+  const a = claim(1), b = claim(1);
+  const ask = async (policy, name, holdUsd) => {
+    const cap = runCap({ ...policy, sessions: memorySessionStore(), modelOf: () => model, capUsd: () => 0.2 });
+    const tools = await cap.tools(await memorySessionStore().open(TOOL_SESSION));
+    return tools.admit({ ...job(name, holdUsd), chargedBy: "a" });
+  };
+  await ask(a, "initial", 0.01);
+  const results = await Promise.allSettled([ask(a, "second", 0.09), ask(b, "third", 0.09)]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(Object.keys(read().open).length, 2);
+});
+
+test("stamped rates follow the original meter when a session is read back", () => {
+  const policy = sharedRoom().claim(1);
+  const records = ["tokens", "tools", "compute", "browser"].flatMap((meter, i) => [
+    { kind: "runner.request", data: { turn: i + 1, charged_by: "a", ...(i && { paid: true, tool: meter }) } },
+    { kind: "runner.turn", data: { turn: i + 1, usd: 1 } },
+  ]);
+  assert.deepEqual(ratedRecords(records, policy.rateOf).filter(r => r.kind === "runner.turn").map(r => r.data.usd), [1, 2, 5, 4]);
+});
+
+test("shared rated model reservations follow the journal and the logical turn across wakes", async () => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  for (const guard of [false, true]) {
+    const limit = guard ? undefined : 0.15;
+    const { claim, read, turn } = sharedRoom(guard ? null : limit);
+    turn.spentUsd = guard ? 999.85 : 0;
+    const sessions = memorySessionStore();
+    const launch = epoch => runCap({ ...claim(epoch), sessions, capUsd: () => limit, modelOf: () => model });
+    const writer = await sessions.open("root");
+    const port = await modelPortFor(writer, { key: "root", beforeRequest: launch(1).before });
+    const ticket = await port.models.beforeRequest(askModel);
+    const [first] = Object.values(read().open);
+    assert.ok(first.ledgerId);
+    await port.models.afterRequest({ input: 1000, output: 1000, cacheRead: 0, usd: 0.1 }, ticket);
+    assert.equal(read().settled, 100_000);
+    assert.deepEqual(read().charges[first.ledgerId], { turnId: turn.turnId, micros: 100_000 });
+    // The next wake keeps the same spend until a guarded follow-up advances the head.
+    const ask = async epoch => (await launch(epoch).tools(await memorySessionStore().open(TOOL_SESSION)))
+      .admit({ ...job("next", 0.04), chargedBy: "a" });
+    await assert.rejects(ask(2), { code: "spend_cap_reached" });
+    turn.earlierUsd = turn.spentUsd;
+    turn.turnId = "follow-up";
+    turn.baselineSequence = 8;
+    turn.spentUsd = 0;
+    if (guard) await ask(3);
+    else await assert.rejects(ask(3), { code: "spend_cap_reached" });
+  }
+});
+
+test("shared rated parent and child share the exact booking only", async t => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { turn, store, launch, claim, read } = sharedRoom(0.1);
+  const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
+  const policy = claim(1);
+  const sessions = memorySessionStore();
+  const child = await runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 }).tools(await sessions.open(TOOL_SESSION));
+  const { reserve } = await policy.turnBudget();
+  const both = parent.over({ ...child, async admit(request) {
+    const echo = { ledgerId: request.ledgerId, provider: "a", meter: "tools", holdUsd: 0.05 };
+    for (const wrong of [{ provider: "b" }, { meter: "tokens" }, { holdUsd: 0.051 }])
+      await assert.rejects(reserve({ ...echo, ...wrong }), /parent booking/);
+    const result = await child.admit(request);
+    await assert.rejects(reserve(echo), /parent booking/);
+    return result;
+  } });
+  await both.admit({ ...job("together", 0.05), chargedBy: "a" });
+  assert.equal(Object.keys(read().open).length, 1);
+  const [entry] = Object.values(read().open);
+  assert.ok(entry.ledgerId);
+  await assert.rejects((await policy.turnBudget()).reserve({ ledgerId: "unrelated", provider: "a", meter: "tools", holdUsd: 0.05 }));
+  await both.settle("together", 0.04);
+  assert.equal(await parent.spentUsd(), 0.08);
+  assert.deepEqual(read().charges[entry.ledgerId], { turnId: turn.turnId, micros: 80_000 });
+});
+
+test("a paid request in flight retains its tool rate beside the next request", async () => {
+  const { claim, read } = sharedRoom(0.1, { "a/tokens": 5, "a/tools": 1 });
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 0.1 });
+  const child = await cap.tools(await sessions.open(TOOL_SESSION));
+  await child.admit({ ...job("pending", 0.02), chargedBy: "a", pending: true });
+  await child.admit({ ...job("next", 0.08), chargedBy: "a" });
+  assert.deepEqual(Object.values(read().open).map(o => o.usd), [20_000, 80_000]);
+});
+
+test("concurrent channels cannot spend a positive fraction of a micro for free", async () => {
+  const { claim, read } = sharedRoom(0.000001, { "*": 0.1 });
+  const { reserve } = await claim(1).turnBudget();
+  const first = await reserve({ holdUsd: 0.000001, meter: "tokens" });
+  assert.equal(Object.values(read().open)[0].usd, 1);
+  await first.settle(0.000001);
+  assert.equal(read().settled, 1);
+  assert.equal((await reserve({ holdUsd: 0.000001, meter: "tools" })).code, "spend_cap_reached");
+});
+
+test("a decision takes the same rated room as a runner-side browser hold", async () => {
+  const { claim, read } = sharedRoom(0.1);
+  const policy = claim(1);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 });
+  const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+  const price = { id: "decider", api: "openrouter", chargedBy: "a", price: { input: 1, output: 0 }, outputCeiling: null };
+  await decisions.admit({ kind: "decision", id: "choose", model: price, inputTokens: 80_000 });
+  const { reserve } = await policy.turnBudget();
+  const page = holdUsd => reserve({ meter: "browser", provider: "a", holdUsd });
+  assert.equal((await page(0.006)).code, "spend_cap_reached");
+  await decisions.settle("choose", { usd: 0.06 });
+  await page(0.01);
+  assert.equal(read().settled, 60_000);
+  assert.deepEqual(Object.values(read().open).map(o => o.usd), [40_000]);
+});
+
+test("review: an unnamed model reserves at the highest stamped rate even with a discounted default", async () => {
+  const { claim, read } = sharedRoom(10, { "*": 0.5, anthropic: 1 });
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, capUsd: () => 10,
+    modelOf: () => ({ ...model, chargedBy: undefined, price: { ...model.price, input: 5000, output: 5000 } }) });
+  const answer = await cap.before(askModel);
+  assert.equal(answer.holdUsd, 10);
+  assert.equal(Object.values(read().open)[0].usd, 10_000_000);
+  await answer.reservation.settle(null);
+  assert.equal(read().settled, 10_000_000);
+});
+
+test("review: renewed claims share the same reservations with their original claim", async () => {
+  const { claim, read } = sharedRoom(0.1, { "*": 1 });
+  const a = await claim(1).turnBudget(), renewed = await claim(1).turnBudget();
+  const ask = (budget, amount) => budget.reserve({ meter: "tokens", holdUsd: amount });
+  const first = await ask(a, 0.05);
+  const next = await ask(renewed, 0.05);
+  await first.settle(0.04);
+  const last = await ask(a, 0.01);
+  assert.ok(next.id && last.id);
+  assert.equal((await ask(renewed, 0.000001)).code, "spend_cap_reached");
+  assert.equal(Object.keys(read().open).length, 2);
+});
+
+for (const cause of ["invalid ceiling", "late stop", "refused append", "late withdrawal"]) {
+  test("review: a model reservation returns before send on " + cause, async () => {
+    const { modelPortFor } = await import("@parcha/agentrun-kernel");
+    const writer = await memorySessionStore().open("chat");
+    const settled = [];
+    let stopped = false;
+    const booking = await modelPortFor(writer, {
+      key: "chat", stopped: () => stopped ? new Error("stop") : undefined,
+      async beforeRequest() {
+        stopped = cause === "late stop";
+        return { holdUsd: 1, outputTokensMax: cause === "invalid ceiling" ? 0 : 1,
+          reservation: { id: "r", settle: async usd => settled.push(usd) } };
+      },
+      async append(records) {
+        if (cause === "refused append") throw new Error("write refused");
+        if (cause === "late withdrawal") stopped = true;
+        await writer.append(records);
+      },
+    });
+    await assert.rejects(booking.models.beforeRequest({ model: "model" }), /stop|whole number|write refused/);
+    assert.deepEqual(settled, [0]);
+  });
+}
+
+test("review: the ordinary turn response never substitutes the admission projection", async () => {
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  const cut = { complete: false, turnBudgetV1: true, turnRates: { "*": 1 }, turnId: "turn", unmatched: [], lines: [] };
+  assert.equal(turnBudget({ ...cut, admission: { ...cut, complete: true } }, 1).turn_budget.cap_remaining_micros, 0);
+});
+
+for (const flag of ["turn_budget_v1", "tool_admission_v1"]) test("no protected reservation can be handed to an isolated process with " + flag, async () => {
+  const { isolatedHeldFor } = await import("../dist/runner/run-child-host.js");
+  const launch = { features: { [flag]: true }, turnRates: { "*": 1 } };
+  assert.throws(() => isolatedHeldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
+    /isolated runner/i);
+});
+
+test("concurrent MCP admissions only share their own parent booking once", { timeout: 10000 }, async () => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { bookToolDecision } = await import("../dist/paid-calls.js");
+  const { store, launch, claim, read } = sharedRoom(0.1, { "*": 1 });
+  const owner = protectedLedger(store, { runId: "r", epoch: 1 }, launch);
+  const policy = claim(1);
+  const { reserve } = await policy.turnBudget();
+  const ready = [Promise.withResolvers(), Promise.withResolvers()];
+  const release = Promise.withResolvers();
+  const both = [0, 1].map(async i => {
+    const sessions = memorySessionStore();
+    const child = await runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 }).tools(await sessions.open(TOOL_SESSION));
+    return bookToolDecision(owner, { ...child, async admit(request) {
+      const echo = { ledgerId: request.ledgerId, provider: "a", meter: "tools", holdUsd: 0.05 };
+      ready[i].resolve(echo);
+      await release.promise;
+      await assert.rejects(reserve(await ready[1 - i].promise), /parent booking/);
+      const result = await child.admit(request);
+      await assert.rejects(reserve(echo), /parent booking/);
+      return result;
+    } }, { provider: "a", operation: "search", carrier: "mcp", decision_id: "d" + i, call_id: "c" + i,
+      quote_basis: "catalog" }, { rated_cost_micros: 50000, reserved_provider_micros: 50000 });
+  });
+  const done = Promise.all(both);
+  const echoes = await Promise.all(ready.map(p => p.promise));
+  assert.notEqual(echoes[0].ledgerId, echoes[1].ledgerId);
+  const outside = reserve(echoes[0]);
+  release.resolve();
+  await Promise.all([assert.rejects(outside, /parent booking/), done]);
+  assert.equal(Object.keys(read().open).length, 2);
+  for (const booking of await done) await booking.release();
+  assert.equal(await owner.spentUsd(), 0);
+});
+
+test("the store owns the reservation queue even when its settings accessor wraps each read", async () => {
+  const { store, claim } = sharedRoom(0.1, { "*": 1 });
+  const settings = store.settings;
+  Object.defineProperty(store, "settings", { get: () => ({ ...settings }) });
+  const ask = async () => (await claim(1).turnBudget()).reserve({ meter: "tokens", holdUsd: 0.05 });
+  const first = await ask();
+  const second = await ask();
+  await first.settle(0.04);
+  await second.settle(0.04);
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const owner = protectedLedger(store, { runId: "r", epoch: 1 }, { turnRates: { "*": 1 }, maxCostUsd: 0.1 });
+  await owner.flush(5000);
+  assert.equal((await settings.get()).settled, 80000);
+});
+
+for (const retry of [false, true, "no usage"]) test("the replacement claim prices a handed-off model answer once, retry ledger write: " + retry, async () => {
+  const unpriced = retry === "no usage";
+  const { modelPortFor, SessionFenced } = await import("@parcha/agentrun-kernel");
+  const { claim, read, turn, store } = sharedRoom(0.2, { "a/tokens": 1 });
+  let epoch = 1;
+  const replace = store.settings.replaceIf;
+  let fail = retry;
+  store.settings.replaceIf = async (...args) => {
+    if (args[3].epoch !== epoch) return false;
+    if (fail && args[2].settled === 40_000) {
+      fail = false;
+      throw new Error("ledger write failed");
+    }
+    return replace(...args);
+  };
+  const sessions = memorySessionStore({ scope: "priced-handoff-" + retry });
+  const open = async () => {
+    const policy = claim(epoch);
+    const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.2 });
+    return modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: unpriced ? async request => ({ ...await cap.before(request), noUsageUsd: 0.04 }) : cap.before, ...policy });
+  };
+  const first = await open();
+  const ticket = await first.models.beforeRequest(askModel);
+  const [id] = Object.keys(read().open);
+  assert.equal(read().open[id].usd, 100_000);
+  epoch++;
+  const next = await open();
+  const budget = await claim(epoch).turnBudget();
+  const ask = holdUsd => budget.reserve({ meter: "tools", provider: "a", holdUsd });
+  assert.ok((await ask(0.100001)).refuse, "the replacement ledger already counts the full hold");
+  const usage = { input: 400, output: 400, cacheRead: 0, usd: unpriced ? null : 0.04 };
+  await assert.rejects(first.models.afterRequest(usage, ticket, { end: "answered", usd: usage.usd }), SessionFenced);
+  if (retry) {
+    await assert.rejects(next.bookCut(), /ledger write failed/);
+    assert.equal(read().settled, 100_000);
+  }
+  await next.bookCut();
+  await next.bookCut();
+  assert.equal((await sessions.read("root")).filter(r => r.kind === "runner.turn").length, 1);
+  assert.equal(next.spentUsd(), 0.04);
+  assert.equal(next.capSpentUsd(), 0.04);
+  assert.equal(read().epoch, epoch);
+  assert.equal(read().settled, 40_000);
+  assert.equal(read().turn.settled, 40_000);
+  assert.deepEqual(read().charges[id], { turnId: turn.turnId, micros: 40_000 });
+  if (unpriced) {
+    const recorded = (await sessions.read("root")).find(r => r.kind === "runner.turn").data;
+    assert.equal(recorded.usd, null);
+    assert.equal(recorded.bookedUsd, 0.04);
+    turn.heldUsd = 0.04;
+    turn.reservationOverlap = { [id]: 40_000 };
+  } else {
+    turn.spentUsd = 0.04;
+    turn.ledgerCharges = { [id]: { turnId: turn.turnId, micros: 40_000 } };
+  }
+  assert.ok((await ask(0.160001)).refuse);
+  assert.ok((await ask(0.16)).id, "the next step can spend exactly the remaining room");
+});
+
+for (const fold of [false, true]) test("a paid receipt lowers the host reservation once, prior fold attempted: " + fold, async () => {
+  const { claim, turn, read, store } = sharedRoom(0.2, { "*": 3, "a/tools": 1 });
+  const sessions = memorySessionStore();
+  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => 0.2, modelOf: () => model })
+    .tools(await sessions.open(TOOL_SESSION));
+  const first = await open(1);
+  await first.admit({ ...job("lookup", 0.1), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await first.settle("lookup", 0.1, { awaitingCharge: { key: "receipt", ceilingUsd: 0.1 } });
+  assert.equal(read().settled, 100_000);
+  const sample = async micros => {
+    const entry = { entry: 1, id, turnId: turn.turnId, provider: "a", providerMicros: micros };
+    const { ledgerProof } = await journalBookings(store, "r", [entry]);
+    Object.assign(turn, { spentUsd: micros / 1e6, ledgerProof, ledgerCharges: { [id]: { turnId: turn.turnId, micros } } });
+  };
+  const ask = async (epoch, holdUsd) => (await claim(epoch).turnBudget()).reserve({ holdUsd, meter: "tools", provider: "a" });
+  if (fold) {
+    await sample(100_000);
+    await (await ask(1, 0.01)).settle(0);
+    assert.equal(read().charges[id]?.micros, 100_000, "a receipt keeps its exact booking addressable");
+  }
+  const epoch = fold ? 2 : 1;
+  const paid = fold ? await open(epoch) : first;
+  const policy = claim(epoch);
+  await policy.amendReservation(id, 0.11);
+  assert.equal(read().settled, 100_000, "a larger report cannot raise a settled charge");
+  assert.equal(await paid.amend("receipt", () => 0.04), 0.04);
+  assert.equal(read().settled, 40_000);
+  assert.equal(read().turn.settled, 40_000);
+  assert.equal(read().charges[id].micros, 40_000);
+  const corrected = read();
+  assert.equal(await paid.amend("receipt", () => 0.01), undefined);
+  await claim(epoch).amendReservation(id, 0.04);
+  await claim(epoch).amendReservation(id, 0.11);
+  assert.equal(read(), corrected, "a replay or a larger report cannot move spend");
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+  if (fold) {
+    // A sampler may still give the original amount after the correction.
+    await (await ask(epoch, 0.01)).settle(0);
+    assert.equal(read().charges[id]?.micros, 40_000, "the old prefix cannot absorb the correction");
+  }
+  await sample(40_000);
+  assert.ok((await ask(epoch, 0.160001)).refuse);
+  assert.ok((await ask(epoch, 0.16)).id);
+  assert.equal(read().charges[id], undefined, "the corrected charge can fold");
+});
+
+test("a trusted rated booking keeps its rating on amendment and logs once", async () => {
+  const { turn, store, read } = sharedRoom(1, { "*": 2 });
+  const logs = [];
+  const ledger = runnerLedger(store, { runId: "r", epoch: 1 }, 1, line => logs.push(line), () => 2, async () => turn);
+  const child = { admit: async () => ({}), settle: async (_, usd) => usd, amend: (key, price) => price(undefined, key) };
+  const booking = ledger.over(child, new Map([["fixed", 250_000]]));
+  await booking.admit(job("fixed", 0.1));
+  const id = read().open.fixed.ledgerId;
+  await booking.settle("fixed", 0.1, { awaitingCharge: { key: "priced", ceilingUsd: 0.1 } });
+  assert.equal(await booking.amend("priced", () => 0.04), 0.04);
+  assert.equal(await booking.amend("priced", () => 0.04), undefined);
+  assert.equal(read().settled, 250_000);
+  assert.equal(read().turn.settled, 250_000);
+  assert.equal(read().charges[id].micros, 250_000);
+  assert.equal(logs.filter(line => line.includes("event=kept_rating")).length, 1);
+});
+
+for (const cap of [0.5, null]) test("a synced receipt retries the host correction without pricing twice, cap: " + cap, async () => {
+  const { claim, store, read, turn } = sharedRoom(cap, { "*": 1, "a/tools": 2 });
+  const sessions = memorySessionStore();
+  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => cap ?? undefined, modelOf: () => model })
+    .tools(await sessions.open(TOOL_SESSION));
+  const first = await open(1);
+  await first.admit({ ...job("lookup", 0.1), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await first.settle("lookup", 0.1, { awaitingCharge: { key: "receipt", ceilingUsd: 0.1 } });
+  const replace = store.settings.replaceIf;
+  store.settings.replaceIf = async (...args) => {
+    if (args[2].settled === 80_000) throw new Error("ledger offline");
+    return replace(...args);
+  };
+  await assert.rejects(first.amend("receipt", () => 0.04), /ledger offline/);
+  assert.equal(read().settled, 200_000);
+  store.settings.replaceIf = replace;
+  turn.turnId = "second";
+  const second = await open(2);
+  const budget = await claim(2).turnBudget();
+  const current = await budget.reserve({ holdUsd: 0.01, provider: "a", meter: "tokens" });
+  await current.settle(0.01);
+  assert.equal(await second.amend("receipt", () => assert.fail("already priced")), undefined);
+  assert.equal(read().charges[id]?.micros, 80_000);
+  assert.equal(read().settled, 90_000);
+  assert.equal(read().turn.settled, 10_000);
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+});
+
+for (const recovered of [false, true]) test("an unpriced model owns the remaining room until it reports a cost, reclaim: " + recovered, async () => {
+  const { claim, read } = sharedRoom(0.2, { "*": 1 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 0.2, modelOf: () => undefined });
+  const answer = await cap.before(askModel);
+  const ask = async (epoch, holdUsd) => (await claim(epoch).turnBudget()).reserve({ meter: "tools", holdUsd });
+  const { id } = answer.reservation;
+  assert.ok((await ask(1, 0.2)).refuse, "a concurrent tool cannot spend the unpriced model's room");
+  assert.equal(read().open[id].unpriced, true);
+  assert.equal(read().open[id].usd, 200_000);
+  await answer.reservation.settle(null);
+  const epoch = recovered ? 2 : 1;
+  assert.ok((await ask(epoch, 0.000001)).refuse);
+  assert.ok(read().open[id]);
+  assert.equal(read().settled, 0);
+  if (recovered) await claim(2).recoverReservation(id, 0.04);
+  else await answer.reservation.settle(0.04);
+  assert.equal(read().settled, 40_000);
+  assert.ok((await ask(epoch, 0.160001)).refuse);
+  assert.ok((await ask(epoch, 0.16)).id);
+});
+
+test("a lost gateway answer without a serving identity keeps the routed maximum", async () => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  const { claim, read } = sharedRoom(0.3, { "*": 1, "azure/tokens": 3 });
+  const policy = claim(1), sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, capUsd: () => 0.3, servedBy: () => undefined, modelOf: () => model });
+  const port = await modelPortFor(await sessions.open("root"), { ...policy, key: "root", beforeRequest: cap.before });
+  const ticket = await port.models.beforeRequest(askModel);
+  assert.equal(Object.values(read().open)[0].usd, 300_000);
+  await port.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: null }, ticket, { end: "lost", label: "gateway_timeout" });
+  assert.equal(read().settled, 300_000);
+  assert.ok((await (await policy.turnBudget()).reserve({ meter: "tools", holdUsd: 0.2, provider: "a" })).refuse);
+});
+
+for (const rate of [0.5, 2]) test("the model key keeps its own rate at turn rate " + rate, async () => {
+  const { claim, read } = sharedRoom(1, { "*": rate });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 1, modelKeyUsd: () => rate === 2 ? 0.02 : 0.01,
+    modelOf: () => ({ ...model, price: { ...model.price, input: 10, output: 10 } }) });
+  const result = await cap.before(askModel);
+  if (rate === 0.5) return assert.match(result.refuse, /model requests/);
+  await result.reservation.settle(0.02, "a");
+  assert.equal(read().settled, 40_000);
+});
+
+for (const outstanding of [false, true]) test("the key checks previous spend and holds at the public provider rate, in flight: " + outstanding, async () => {
+  const { launchAllowancesOf } = await import("../dist/run-limits.js");
+  const { claim, launch, read } = sharedRoom(1, { "*": 0.5 });
+  launch.limits = { otherUsd: 0.03, timeUsd: 0, rates: { a: 1, b: 2 }, allowances: [] };
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...launchAllowancesOf(launch, new Set(), () => true), ...claim(1), sessions, capUsd: () => 1,
+    modelOf: () => ({ ...model, price: { ...model.price, input: 10, output: 10 } }) });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit({ ...job("first", 0.01), chargedBy: "b", hold: outstanding });
+  if (!outstanding) await tools.settle("first", 0.01);
+  const answer = await cap.before(askModel);
+  assert.match(answer.refuse, /model requests/);
+  assert.equal(outstanding ? Object.values(read().open)[0].usd : read().settled, 5_000);
+});
+
+for (const capUsd of [1, 0.18]) test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation, cap " + capUsd, async () => {
+  const { claim, read } = sharedRoom(capUsd, { "*": 2 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => capUsd,
+    modelKeyUsd: () => 0.075, keyGrows: () => capUsd === 0.18, modelOf: () => model });
+  const result = await cap.before({ ...askModel, outputTokensLeast: 1 });
+  assert.equal(result.outputTokensMax, 500);
+  assert.equal(result.holdUsd, 0.075);
+  assert.equal(read().open[result.reservation.id].usd, 150_000);
+  assert.equal(result.capCut?.raiseToUsd, capUsd === 0.18 ? 0.35 : undefined);
+});
+
+test("gateway requests reserve the most expensive possible serving deployment until settlement", async () => {
+  const { claim, read } = sharedRoom(0.3, { "*": 1, openai: 1, "azure/tokens": 3, "azure/tools": 5 });
+  const { servedProviderOfHost } = await import("../dist/model-charger.js");
+  const ask = () => runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 0.3, servedBy: servedProviderOfHost,
+    modelOf: () => ({ ...model, chargedBy: "openai" }) }).before(askModel);
+  const results = await Promise.all([ask(), ask()]);
+  assert.equal(results.filter(r => r.refuse).length, 1);
+  const first = results.find(r => !r.refuse);
+  assert.equal(read().open[first.reservation.id].usd, 300_000);
+  await first.reservation.settle(0.04, "openai");
+  assert.equal(read().settled, 40_000);
+});
+
+for (const by of ["parallel", "openrouter"]) test("a decision uses its charged meter through reopen: " + by, async () => {
+  const { claim, read } = sharedRoom(0.2, { "*": 1, "parallel/tools": 3, "openrouter/tools": 4 });
+  const sessions = memorySessionStore(), expected = by === "parallel" ? 3 : 1;
+  const open = async () => runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 0.2 }).decisions(await sessions.open(DECISION_SESSION));
+  const decisions = await open();
+  await decisions.admit({ kind: "decision", id: "pick", model: { id: "parallel", api: "openrouter", chargedBy: by, price: { input: 0, output: 0 }, outputCeiling: null }, inputTokens: 0, requestUsd: 0.05 });
+  assert.equal(Object.values(read().open)[0].usd, 50_000 * expected);
+  await decisions.settle("pick", { usd: 0.02 });
+  assert.equal(read().settled, 20_000 * expected);
+  assert.equal((await open()).capSpentUsd(), 0.02 * expected);
+});
+
+for (const estimate of [0, 0.03]) test("the first priced receipt can exceed an unknown booking: " + estimate, async () => {
+  const { claim, read, store } = sharedRoom(0.1, { "*": 1, "a/tools": 2 });
+  const sessions = memorySessionStore(), policy = claim(1);
+  const paid = await runCap({ ...policy, sessions, capUsd: () => 0.1, modelOf: () => model }).tools(await sessions.open(TOOL_SESSION));
+  await paid.admit({ ...job("lookup", estimate), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await paid.settle("lookup", null, { awaitingCharge: { key: "receipt" } });
+  if (estimate === 0) {
+    const replace = store.settings.replaceIf;
+    store.settings.replaceIf = async (...args) => {
+      if (args[2].settled === 140000) throw new Error("ledger offline");
+      return replace(...args);
+    };
+    await assert.rejects(paid.amend("receipt", () => 0.07), /ledger offline/);
+    store.settings.replaceIf = replace;
+    await paid.amend("receipt", () => assert.fail("already priced"));
+  } else assert.equal(await paid.amend("receipt", () => 0.07), 0.07);
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+  assert.equal(await paid.amend("receipt", () => 0.08), undefined);
+  await policy.amendReservation(id, 0.08, true);
+  assert.deepEqual([read().settled, read().turn.settled, read().charges?.[id]?.micros], [140000, 140000, 140000]);
+  assert.equal((await (await policy.turnBudget()).reserve({ meter: "browser", holdUsd: 0.01 })).code, "spend_cap_reached");
 });

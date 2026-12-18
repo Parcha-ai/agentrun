@@ -407,6 +407,7 @@ function words(kind: Kind, screen: ScreenView | null, machine: RunMachine | unde
   if (screen?.state === "signed_out") return "Signed out: sign in to watch.";
   if (kind === "sandbox") return "A sandbox has no screen. What the agent runs in it is on the timeline.";
   if (machine?.state === "failed") return `The ${kind} didn't start.${machine.why ? ` ${machine.why}` : ""}`;
+  if (kind === "embedded") return "See the device receipts on the Timeline. This device has no live view.";
   // A balance stop requests release even if an earlier park kept the machine.
   if (opens && waitsFor === "balance" && screen?.state === "none" && !screen.ended) return WAITING.balance;
   // Parked with its desktop or phone kept for the resume (its park's row on the timeline): what the run waits for, and

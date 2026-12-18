@@ -76,7 +76,7 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
       const evidence = source === "compute_time"
         ? computeTime({ ...history, holds: await snapshot.usageSnapshots.computeHolds(runId),
           activeEpoch: run.claimedUntil != null && run.claimedUntil >= through ? run.epoch : null },
-          await snapshot.computerIntervals.forRun(runId))
+          await snapshot.computerIntervals.forRun(runId), head.turnBudgetV1)
         : browserTime(history, await browserEntries(snapshot, runId));
       return { observation: { ...evidence, observedThrough: new Date(through).toISOString() }, pending };
     });

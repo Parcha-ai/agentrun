@@ -42,8 +42,8 @@ const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((
 
 /** A batch has an independent booking per submitted job. Count its call once, keeping the
  *  separate requests for pricing, including each job whose cost is still unknown. */
-export function extraBatchItems(entries: readonly EntryLike[]): number {
-  const calls = new Set<string>();
+export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<string>()): number {
+  const previous = calls.size;
   const items = new Map<string, string>();
   for (const entry of entries) {
     const data = entry.data as { tool?: unknown; call?: unknown; givenBack?: boolean; unsent?: boolean } | undefined;
@@ -54,7 +54,7 @@ export function extraBatchItems(entries: readonly EntryLike[]): number {
     }
   }
   for (const call of items.values()) calls.add(call);
-  return items.size - calls.size;
+  return items.size - (calls.size - previous);
 }
 
 /** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
@@ -385,6 +385,23 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): 
     spent += read;
   }
   return spent;
+}
+
+/** The rest of the run beside the host ledger. A delegated paid tool is already held there, as is
+ *  Jev itself (including the request the kernel may have just opened). Count all other child work
+ *  with the kernel cap reader, including the holds on outstanding model requests. */
+export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf?: RateOf) {
+  const sessions = sessionConversations(entries);
+  const paid = sessions.get(TOOL_SESSION), decisions = sessions.get(DECISION_SESSION);
+  const omit = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.request) continue;
+    const data = entry.data as { charged_by?: string; ledgerId?: string };
+    const id = Number(entry.conversationId);
+    if ((id === paid && data.ledgerId) || (data.charged_by && (absorbed.has(data.charged_by) ||
+        (data.charged_by === "typesafe" && (id === paid || id === decisions))))) omit.add(turnOf(entry));
+  }
+  return bookedCapSpend(entries.filter(e => !omit.has(turnOf(e))), rateOf);
 }
 
 /** What a run whose cost is its booking has spent, as the runs list says it while the run goes on: every booked request at

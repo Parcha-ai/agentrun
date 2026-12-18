@@ -35,7 +35,7 @@ import { type LearnedWorkflow, LEARNING_LABEL } from "../learning.js";
 import type { RunLaunch } from "../run-launch.js";
 import { COST_WINDOW, type RunPath, SERVED_PATHS, type WorkflowCall, workflowCallsIn } from "../learning-cost.js";
 import { workflowCallsOf } from "./workflow-calls.js";
-import type { EntryLike } from "../timeline/index.js";
+import { type EntryLike, rootAnswerRow } from "../timeline/index.js";
 import { auditableLaunch } from "../learn/audit.js";
 
 export { COST_WINDOW };
@@ -529,13 +529,13 @@ export function servedAnswerOf(entries: readonly { readonly kind: string; readon
 }
 
 /** Whether a run its learned workflow answered alone still ends on that answer (the run's path is who wrote its final
- *  answer): its newest answer row outside the end-of-run turns (`rows`, runTimeline's, LEARNING_LABEL's left out) is
+ *  answer): its root's newest answer row (rootAnswerRow) outside the end-of-run turns (`rows`, runTimeline's, LEARNING_LABEL's left out) is
  *  none, or says what the workflow `answer`ed, as it produced it or as the agent was shown it (`shown`) (promote.ts sameAnswer: trimmed text, or JSON of the same value, a
  *  fenced block in prose included). A
  *  follow-up the agent answered with a new or changed answer did not end on the workflow: `handed_back`. A feedback
  *  round (a grade's label, adapter-loop.ts) asks the agent no turn of the job's, so its run stays the workflow's. */
-export function servedAnswerStands(answer: string, rows: readonly { readonly kind: string; readonly agent_label?: string | null; readonly text?: string | null }[], shown?: string): boolean {
-  const last = rows.findLast((row) => row.kind === "final_answer" && row.agent_label !== LEARNING_LABEL);
+export function servedAnswerStands(answer: string, rows: readonly { readonly kind: string; readonly agent_label?: string | null; readonly text?: string | null; readonly parent_tool_use_id?: string | null }[], shown?: string): boolean {
+  const last = rootAnswerRow(rows, (row) => row.agent_label !== LEARNING_LABEL);
   // `shown`: the answer as the agent was shown it (a follow-up's first turn, cut of the runner's secrets): an agent that
   // says it again says the workflow's answer, though a held value in it now reads as redacted.
   return !last || sameAnswer(last.text ?? "", answer) || (shown !== undefined && sameAnswer(last.text ?? "", shown));

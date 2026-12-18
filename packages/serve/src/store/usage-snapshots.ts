@@ -1,3 +1,4 @@
+import { UsageCutUnavailable, turnRatesOf, type TurnRates } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
 import { acknowledgeTime, hasPendingTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
@@ -97,10 +98,21 @@ export interface UsageExposure {
 }
 
 /** Private evidence attached only to the journal replacement that booked it. */
-export type LedgerProof = { count: number; hash: string; after?: string };
-export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
+/** Negative entry numbers belong to host settlements, in their own append order. */
+export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+
+// Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
+export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
+  readonly lines: readonly UsageCutLine[];
+  readonly reserved: number;
+  readonly overlap: Readonly<Record<string, number>>;
+};
 
 export interface PinnedUsageCut extends UsageHead {
+  readonly admission?: PinnedUsageCut;
+  readonly reservations?: Pick<AdmissionJournal, "reserved" | "overlap">;
+  readonly turnRates?: TurnRates;
   readonly openBrowsers?: number;
   readonly falCostUnknown?: true;
   readonly validUntil: string;
@@ -119,17 +131,13 @@ export interface UsageTurnBoundary {
   readonly afterEpoch: number;
 }
 
-export class UsageCutUnavailable extends Error {
-  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown") {
-    super("The run has no usable usage cut at this revision.");
-    this.name = "UsageCutUnavailable";
-  }
-}
+export { UsageCutUnavailable };
 
 const sources = ["journal", "tools", "gateway", "compute_time", "browser_time"] as const;
 type Source = typeof sources[number];
 export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly source: Exclude<Source, TimeSource>;
+  readonly admissionJournal?: AdmissionJournal;
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
@@ -158,6 +166,7 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  admissionJournal?: AdmissionJournal;
   openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
@@ -174,6 +183,7 @@ type Evidence = {
   ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
+  turnRates?: TurnRates;
   /** Agentless journal, tools and gateway are structurally empty through this boundary. */
   heldThrough?: string;
   live?: boolean;
@@ -208,6 +218,7 @@ export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: st
     await startBrowserIndex(tx, runId);
   }
   const value: Saved = {
+    ...(turnBudgetV1 && "turn_rates" in body && { turnRates: turnRatesOf(body.turn_rates) }),
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
     live: !!features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true,
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
@@ -262,7 +273,20 @@ function pinned(value: Saved): PinnedUsageCut {
   const through = parts.map(p => Date.parse(p.observedThrough));
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
   const complete = sources.every(source => nonparticipant(value, source) || value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
+  const journal = value.evidence.journal;
+  const fallback = value.head.turnBudgetV1 && !journal?.complete && journal?.admissionJournal;
+  let admission: PinnedUsageCut | undefined;
+  if (journal && fallback && !falCostUnknown(journal)) {
+    const { reserved, overlap, ...current } = fallback;
+    // Use the current observation, never the retained earlier subtotal.
+    const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
+      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
+    const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } });
+    if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
+  }
   return {
+    ...(admission && { admission }),
+    ...(value.turnRates && { turnRates: value.turnRates }),
     ...value.head, hostScope: value.hostScope, complete,
     ...(falCostUnknown(value.evidence.journal) && { falCostUnknown: true as const }),
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),
@@ -302,6 +326,12 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
+    ...(sample.source === "journal" && !sample.complete && !unmatched.length && sample.admissionJournal &&
+      { admissionJournal: {
+        ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
+        ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
+        ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
+      } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
