@@ -141,7 +141,7 @@ export const NO_SLACK = "http://127.0.0.1:9";
 export const WINDOW = "from=2026-01-01T00:00:00Z&to=2030-01-01T00:00:00Z";
 export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, ...options }));
 
-export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathname;
+export const FAUX = fileURLToPath(new URL("./fixtures/faux-model.mjs", import.meta.url));
 
 /** For a test that sets every launcher secret: the launch hook's secret as a server takes it (`whsec_` and a 32-byte key)
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
