@@ -143,6 +143,27 @@ test("the client's directory is gone after its end even when its entries vanish 
 	t.diagnostic(`the unlinks overlapped ${overlapped} of ${round} ends`);
 });
 
+test("the client ends and says so when its directory was removed while it was open", async (t) => {
+	const parent = mkdtempSync(join(tmpdir(), "tl-gone-"));
+	const tmp = process.env.TMPDIR;
+	t.after(() => {
+		if (tmp === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = tmp;
+		rmSync(parent, { recursive: true, force: true });
+	});
+	process.env.TMPDIR = parent;
+	const client = new certificateSsh.Client();
+	const sock = new PassThrough();
+	t.after(() => sock.destroy());
+	client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: () => true });
+	const [name] = readdirSync(parent);
+	rmSync(join(parent, name), { recursive: true, force: true });
+	let closed = 0;
+	client.on("close", () => closed++);
+	assert.doesNotThrow(() => client.end());
+	assert.equal(closed, 1);
+});
+
 test("a certificate login always requires a valid host pin before a tunnel opens", async () => {
 	for (const hostKey of [undefined, "SHA256:short"]) {
 		let tunnels = 0;

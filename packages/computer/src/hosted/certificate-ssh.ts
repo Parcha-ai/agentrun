@@ -146,9 +146,17 @@ class CertificateClient extends EventEmitter {
 
 // The master, signalled just before, unlinks its control socket as it exits. A recursive rmSync that finds an entry gone
 // partway through its walk returns without an error and leaves the directory (Node 24), so each entry is removed on its
-// own first, an entry already gone counting as removed, and then the directory, empty by then.
+// own first, an entry already gone counting as removed, and then the directory, empty by then. A directory already gone
+// (removed while the connection was open) counts as removed, as it did under `force`.
 function removeDirectory(directory: string): void {
-	for (const name of readdirSync(directory)) rmSync(join(directory, name), { recursive: true, force: true });
+	let names: string[];
+	try {
+		names = readdirSync(directory);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	for (const name of names) rmSync(join(directory, name), { recursive: true, force: true });
 	rmSync(directory, { recursive: true, force: true });
 }
 
