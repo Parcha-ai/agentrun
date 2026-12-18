@@ -11,7 +11,7 @@ import { childNodes, type DraftDecisions, type DraftDryRun, draftProblems, type 
 /** Byte caps (UTF-8). Over a cap is refused, never cut. */
 export const CAPS = Object.freeze({
   /** One draft's workflow.json. */
-  file: 16_384,
+  file: 49_152,
   /** One draft's README.md, which the host writes from the one-line description its block gives. */
   readme: 1_024,
 });
@@ -239,11 +239,71 @@ function pagesRead(value: unknown, state: Record<string, unknown>, out = new Set
  *  loop (repickSiteOf), when its body is the host's pass marker, is read as its pass 1 (learn/repick.ts repickMarked):
  *  the clone its pass 2 runs reads the pages by the owner's setting, the one page read on the agent's model a draft may
  *  hold, and only that exact clone at that place. */
+/** Whether `value` contains any `{placeholder}` interpolation, at any depth (fails closed past depth 32). */
+function hasPlaceholders(value: unknown, depth = 0): boolean {
+  if (depth > 32) return true;
+  if (typeof value === "string") return placeholdersOf(value).length > 0;
+  if (Array.isArray(value)) return value.some((one) => hasPlaceholders(one, depth + 1));
+  if (isObject(value)) return Object.values(value).some((one) => hasPlaceholders(one, depth + 1));
+  return false;
+}
+
+/** State keys named in any `quote_missing` predicate's `pages` list within this workflow scope (not crossing into
+ *  composed child workflows, which have their own state). */
+function quotedPageKeysInScope(root: unknown): Set<string> {
+  const out = new Set<string>();
+  const readPred = (pred: unknown, depth = 0): void => {
+    if (!isObject(pred) || depth > 16) return;
+    if (pred.predicate === "quote_missing" && Array.isArray(pred.pages)) {
+      for (const page of pred.pages) if (typeof page === "string" && page) out.add(page.split(".")[0]!);
+    } else if (pred.predicate === "not") {
+      readPred(pred.of, depth + 1);
+    }
+  };
+  const walk = (node: unknown, depth = 0): void => {
+    if (!isNode(node) || depth > 32) return;
+    if (node.node === "escalate") readPred(node.when);
+    if (node.node === "loop") readPred(node.until);
+    if (node.node === "workflow") return;
+    for (const child of childNodes(node)) walk(child, depth + 1);
+  };
+  walk(root);
+  return out;
+}
+
+/** Whether a call node is a static reference/catalog lookup (a top-level tool call outside any map or loop, with
+ *  constant/empty arguments independent of run input or state, and not named as a quoted page in `quote_missing`).
+ *  Such a lookup is compact reference data rather than a per-run fetched page, so an off-fast-tier answering step
+ *  may read it directly through an explicit `state` map (bounded at runtime in learned-workflow.ts). */
+function isStaticReferenceCall(node: Record<string, unknown>, key: unknown, inRepeated: boolean, quoted: ReadonlySet<string>): boolean {
+  return !inRepeated && typeof key === "string" && !quoted.has(key) && node.via === "tool" && !hasPlaceholders(node.args);
+}
+
+/** Whether `doc` (or any composed child workflow under it) contains at least one static reference call whose output
+ *  compactStateProblems allows off-fast-tier steps to read directly. Used by learned-workflow.ts to apply a runtime
+ *  state character ceiling on off-fast-tier nodes as defense in depth. */
+export function hasStaticReferenceCalls(doc: unknown): boolean {
+  const walkScope = (workflow: unknown, depth: number, inRepeated: boolean): boolean => {
+    if (!isObject(workflow) || depth > 8) return false;
+    const quoted = quotedPageKeysInScope(workflow.root);
+    const walk = (node: unknown, d: number, repeated: boolean): boolean => {
+      if (!isNode(node) || d > 32) return false;
+      const kind = node.node as string;
+      if (kind === "call") return isStaticReferenceCall(node, writeKeyOf(node), repeated, quoted);
+      if (kind === "workflow") return walkScope(node.workflow, depth + 1, repeated);
+      const nextRepeated = repeated || kind === "map" || kind === "loop";
+      return childNodes(node).some((child) => walk(child, d + 1, nextRepeated));
+    };
+    return walk(workflow.root, 0, inRepeated);
+  };
+  return walkScope(doc, 0, false);
+}
+
 export function compactStateProblems(doc: unknown, { repick = false }: { readonly repick?: boolean } = {}): string[] {
   const problems = new Set<string>();
   // The answer's re-pick loop alone (repickMarked): a marker anywhere else is read as written.
   const marked = repick ? repickMarked(repickSiteOf(doc)) : undefined;
-  const walk = (node: unknown, pages: ReadonlySet<string>, depth: number): Set<string> => {
+  const walk = (node: unknown, pages: ReadonlySet<string>, depth: number, inRepeated: boolean, quoted: ReadonlySet<string>): Set<string> => {
     const after = new Set(pages);
     if (!isNode(node) || depth > 32) return after;
     const key = writeKeyOf(node);
@@ -255,13 +315,13 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
     const kind = node.node as string;
     if (kind === "chain") {
       let state: Set<string> = after;
-      for (const step of Array.isArray(node.steps) ? node.steps : []) state = walk(step, state, depth + 1);
+      for (const step of Array.isArray(node.steps) ? node.steps : []) state = walk(step, state, depth + 1, inRepeated, quoted);
       return state;
     }
     if (kind === "parallel") {
       // Every branch starts from the same state and the engine merges their writes (disjoint, or the run fails): a key
       // stays a page when no branch replaced it, and a page a branch wrote is one.
-      const outs = (Array.isArray(node.branches) ? node.branches : []).map((body) => walk(body, after, depth + 1));
+      const outs = (Array.isArray(node.branches) ? node.branches : []).map((body) => walk(body, after, depth + 1, inRepeated, quoted));
       const merged = new Set([...after].filter((one) => outs.every((out) => out.has(one))));
       for (const out of outs) for (const one of out) if (!after.has(one)) merged.add(one);
       return merged;
@@ -272,7 +332,7 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
       const bodies = childNodes(node);
       if (!bodies.length) return after;
       const merged = new Set<string>();
-      for (const body of bodies) for (const one of walk(body, after, depth + 1)) merged.add(one);
+      for (const body of bodies) for (const one of walk(body, after, depth + 1, inRepeated, quoted)) merged.add(one);
       return merged;
     }
     if (kind === "loop") {
@@ -282,12 +342,12 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
       const passes = typeof node.maxIters === "number" && node.maxIters >= 1 ? Math.floor(node.maxIters) : Number.POSITIVE_INFINITY;
       const body = node === marked?.loop ? marked.step : node.body;
       let read = after;
-      let out = walk(body, read, depth + 1);
+      let out = walk(body, read, depth + 1, true, quoted);
       for (let pass = 2; pass <= passes; pass++) {
         const next = new Set([...read, ...out]);
         if (next.size === read.size) break;
         read = next;
-        out = walk(body, read, depth + 1);
+        out = walk(body, read, depth + 1, true, quoted);
       }
       return out;
     }
@@ -296,7 +356,7 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
       const inner = new Set(after);
       if (itemsPage) inner.add("item");
       else inner.delete("item");
-      const out = walk(node.body, inner, depth + 1);
+      const out = walk(node.body, inner, depth + 1, true, quoted);
       const result = typeof node.resultPath === "string" && node.resultPath ? node.resultPath.split(".")[0] : isNode(node.body) && typeof node.body.as === "string" && node.body.as ? node.body.as : undefined;
       // Each item's result, or its whole state (the state around the map too) when nothing picks one key.
       wrote(result !== undefined ? out.has(result) : out.size > 0);
@@ -309,12 +369,12 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
       const input = isObject(node.input) ? node.input : {};
       const state = pageStateOf(after);
       const seen = new Set(Object.entries(input).filter(([, value]) => pagesRead(value, state).size > 0).map(([name]) => name));
-      const out = walk(child.root, seen, depth + 1);
+      const out = walk(child.root, seen, depth + 1, inRepeated, quotedPageKeysInScope(child.root));
       const path = isObject(child.output) && typeof child.output.path === "string" ? child.output.path.split(".")[0]! : "";
       wrote(!!path && out.has(path));
       return after;
     }
-    if (kind === "call") return wrote(true), after;
+    if (kind === "call") return wrote(!isStaticReferenceCall(node, key, inRepeated, quoted)), after;
     if (kind === "pick" || kind === "sift") return wrote(typeof node.itemsPath === "string" && after.has(node.itemsPath.split(".")[0]!)), after;
     if (TIERED_KINDS.has(kind) && node.tier !== "fast") {
       const label = JSON.stringify(String(node.label ?? "(no label)").slice(0, 64));
@@ -329,7 +389,8 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
     wrote(false);
     return after;
   };
-  walk((doc as { root?: unknown } | null)?.root, new Set(), 0);
+  const root = (doc as { root?: unknown } | null)?.root;
+  walk(root, new Set(), 0, false, quotedPageKeysInScope(root));
   return [...problems];
 }
 

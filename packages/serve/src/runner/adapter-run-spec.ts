@@ -21,7 +21,7 @@ import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimi
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
-import { decisionProvidersIn } from "../decisions.js";
+import { decisionProvidersIn, runnableDecisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
 import type { installForClaim, installSettled } from "../harness-install.js";
 import type { ViewerSeam, LiveViewerStore } from "../browser-live.js";
@@ -1382,8 +1382,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     handed: runnerSecrets(toolEnv),
     stored: () => storeSecrets(deps.store, deps.sealKey, deps.data),
     log,
-    // A workflow draft's decision nodes are checked against the host's decision providers, on its keys (LS-07).
-    decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }),
+    // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
+    decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
   }), { ...audits, launch, redact: run.redact });
   // The rest of the spec after its route: the adapter, its session, its gate, its learned first choice and its tiers.
   mark("child.session", at);

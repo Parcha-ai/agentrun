@@ -389,7 +389,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | What | Cap |
 | --- | --- |
 | `corrections.md` | 8192 bytes (a run's correction drops the oldest lines to fit) |
-| A draft's `workflow.json` | 16384 bytes |
+| A draft's `workflow.json` | 49152 bytes |
 | A draft's `README.md` | 1024 bytes |
 | Workflow drafts one turn adds or changes | 1 |
 
@@ -404,7 +404,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `file_mode` | a link, a folder or anything else that is not a regular file |
 | `encoding` | not UTF-8, in a file or its name |
 | `deleted` | a draft's file that was there, gone |
-| `too_large` | a draft's JSON over 16384 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
+| `too_large` | a draft's JSON over 49152 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
 | `invisible_unicode` | a character a reader does not see, by code point |
 | `secret_shape` | text shaped like a secret, by kind, in a file or its name |
 | `secret_value` | a value the host holds as secret, in a file or its name |
