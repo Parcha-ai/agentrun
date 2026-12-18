@@ -964,6 +964,54 @@ for (const recovered of [false, true]) test("an unpriced model owns the remainin
   assert.ok((await ask(epoch, 0.16)).id);
 });
 
+test("a lost gateway answer without a serving identity keeps the routed maximum", async () => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  const { claim, read } = sharedRoom(0.3, { "*": 1, "azure/tokens": 3 });
+  const policy = claim(1), sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, capUsd: () => 0.3, servedBy: () => undefined, modelOf: () => model });
+  const port = await modelPortFor(await sessions.open("root"), { ...policy, key: "root", beforeRequest: cap.before });
+  const ticket = await port.models.beforeRequest(askModel);
+  assert.equal(Object.values(read().open)[0].usd, 300_000);
+  await port.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: null }, ticket, { end: "lost", label: "gateway_timeout" });
+  assert.equal(read().settled, 300_000);
+  assert.ok((await (await policy.turnBudget()).reserve({ meter: "tools", holdUsd: 0.2, provider: "a" })).refuse);
+});
+
+for (const rate of [0.5, 2]) test("the model key keeps its own rate at turn rate " + rate, async () => {
+  const { claim, read } = sharedRoom(1, { "*": rate });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 1, modelKeyUsd: () => rate === 2 ? 0.02 : 0.01,
+    modelOf: () => ({ ...model, price: { ...model.price, input: 10, output: 10 } }) });
+  const result = await cap.before(askModel);
+  if (rate === 0.5) return assert.match(result.refuse, /model requests/);
+  await result.reservation.settle(0.02, "a");
+  assert.equal(read().settled, 40_000);
+});
+
+for (const outstanding of [false, true]) test("the key checks previous spend and holds at the public provider rate, in flight: " + outstanding, async () => {
+  const { launchAllowancesOf } = await import("../dist/run-limits.js");
+  const { claim, launch, read } = sharedRoom(1, { "*": 0.5 });
+  launch.limits = { otherUsd: 0.03, timeUsd: 0, rates: { a: 1, b: 2 }, allowances: [] };
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...launchAllowancesOf(launch, new Set(), () => true), ...claim(1), sessions, capUsd: () => 1,
+    modelOf: () => ({ ...model, price: { ...model.price, input: 10, output: 10 } }) });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit({ ...job("first", 0.01), chargedBy: "b", hold: outstanding });
+  if (!outstanding) await tools.settle("first", 0.01);
+  const answer = await cap.before(askModel);
+  assert.match(answer.refuse, /model requests/);
+  assert.equal(outstanding ? Object.values(read().open)[0].usd : read().settled, 5_000);
+});
+
+test("a model key that shortens the output leaves a provider-priced hold and a turn-priced reservation", async () => {
+  const { claim, read } = sharedRoom(1, { "*": 2 });
+  const cap = runCap({ ...claim(1), sessions: memorySessionStore(), capUsd: () => 1,
+    modelKeyUsd: () => 0.075, modelOf: () => model });
+  const result = await cap.before({ ...askModel, outputTokensLeast: 1 });
+  assert.equal(result.outputTokensMax, 500);
+  assert.equal(result.holdUsd, 0.075);
+  assert.equal(read().open[result.reservation.id].usd, 150_000);
+});
+
 test("gateway requests reserve the most expensive possible serving deployment until settlement", async () => {
   const { claim, read } = sharedRoom(0.3, { "*": 1, openai: 1, "azure/tokens": 3, "azure/tools": 5 });
   const { servedProviderOfHost } = await import("../dist/model-charger.js");
