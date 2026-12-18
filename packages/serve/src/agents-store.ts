@@ -5,6 +5,7 @@
 // racing another writer; the store's own transactions make each write atomic.
 //
 // The run counts an agent view shows (runs.count, runs.live) are E3's run reads, not this module's; agentView takes them.
+import { subagentsSettingOf } from "./subagents-setting.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { purgedAgent } from "./agents.js";
 import { uuidv7 } from "./ids.js";
@@ -129,6 +130,7 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
     ...(isObject(definition.output_schema) ? { outputSchema: definition.output_schema } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
     ...(typeof definition.repo === "string" ? { repo: definition.repo } : {}),
+    ...(subagentsSettingOf(definition.subagents) ? { subagents: subagentsSettingOf(definition.subagents)! } : {}),
     ...common,
     ...learning,
     ...capped,
@@ -417,6 +419,9 @@ function buildEdit<T extends Draft>(
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
         ...((currentBody as AgenticBody).native && definition.native === undefined ? { native: (currentBody as AgenticBody).native } : {}),
         ...(definition.harness === undefined && currentBody.harness ? { harness: currentBody.harness } : {}),
+        // Its sub-agents are the host's too ({} clears them to the server's default): an edit or a template's update that
+        // leaves them out never turns an owner's choice back to the default. A package that names them sets them.
+        ...(definition.subagents === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).subagents !== undefined ? { subagents: (currentBody as AgenticBody).subagents } : {}),
         // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
         // it out keeps it; null clears it.
         ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
@@ -426,7 +431,7 @@ function buildEdit<T extends Draft>(
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // What the host owns (the sdk and native references, the harness, sub-agents, the computer and place) carries as an edit's does,
   // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
@@ -501,7 +506,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   // (the host's default applies).
   const computer = settingOfDefinition(body)?.computer;
   const kindBody = revision.kind === "agentic"
-    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...common }
+    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...((body as AgenticBody).subagents !== undefined ? { subagents: (body as AgenticBody).subagents } : {}), ...common }
     : { workflow: (body as WorkflowBody).workflow, ...common };
   return {
     id: agent.id,

@@ -14,6 +14,10 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   } };
 }
 
+/** The words a step gets when it doesn't fit what its run may still spend and no raise can lift that: the turn's guard
+ *  (a run with no cap of its own), or a cap already at its definition's ceiling. They name no raise. */
+export const BUDGET_EXHAUSTED = "This step exceeds the available budget.";
+
 /** Supply the park rule without inventing an explicit cap. Recheck the
  * immutable definition when applying a command on a later claim. */
 export function turnPolicy(launch: RunLaunch, revision: unknown): {
@@ -34,7 +38,7 @@ export function turnPolicy(launch: RunLaunch, revision: unknown): {
       if (result.outcome === "failed") return result;
       const pending = { ...result.pending, limit, ceiling };
       const fixed = limit === "guard" || pending.least_cap_usd > ceiling || cap >= ceiling;
-      return { ...result, pending, words: fixed ? "This step exceeds the available budget." : result.words };
+      return { ...result, pending, words: fixed ? BUDGET_EXHAUSTED : result.words };
     },
   };
 }

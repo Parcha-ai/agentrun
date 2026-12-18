@@ -1,3 +1,4 @@
+import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
@@ -642,6 +643,8 @@ export interface StartDeps {
   /** On a server whose turn switch is on, the features a host-scoped start pins, read at the start (run-feature-ready.ts
    *  scopedRunFeatures): a turn budget with live usage, or 503 and nothing started. Absent with the switch off. */
   scopedRunFeatures?(): Promise<NonNullable<RunLaunch["features"]>>;
+  /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
+  readonly subagentsDefault?: SubagentsSetting;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1523,6 +1526,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its GitHub token from its operator's launch hook (RunCreate `github`, checked with the body's fields): every claim
     // and turn of the run reads it here (runner/operator-github.ts).
     ...(body.github === "operator" ? { github: "operator" as const } : {}),
+    // Its sub-agents setting (RunCreate `subagents`, checked with the body's fields), over its revision's at each claim.
+    ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
+    ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
