@@ -371,3 +371,19 @@ for (const carrier of ["mcp", "web"]) {
     });
   }
 }
+
+test("a reopened paid request restores the paid meter for a charge amendment", async () => {
+  const sessions = memorySessionStore();
+  const open = async () => runCap({ sessions, capUsd: () => 1, modelOf: () => undefined,
+    rateOf: (provider, meter) => provider === "a" && meter === "tools" ? 2 : 1,
+  }).tools(await sessions.open(TOOL_SESSION));
+  const first = await open();
+  await first.admit({ id: "lookup", name: "lookup", holdUsd: 0.1, basis: "estimate", chargedBy: "a" });
+  await first.settle("lookup", 0.1, { awaitingCharge: { key: "charge", ceilingUsd: 0.1 } });
+  const resumed = await open();
+  assert.equal(resumed.capSpentUsd(), 0.2);
+  assert.equal(await resumed.amend("charge", () => 0.04), 0.04);
+  assert.equal(resumed.spentUsd(), 0.04);
+  assert.equal(Math.round(resumed.capSpentUsd() * 1e6), 80_000);
+  assert.equal((await open()).capSpentUsd(), 0.08);
+});

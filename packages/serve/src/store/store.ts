@@ -1041,6 +1041,14 @@ export interface ConversationClaim {
   readonly opener?: string;
   readonly at: number;
 }
+/** A device subscription and its authorized pairing, rechecked under the trigger lock. */
+export interface DeviceAdmission {
+  readonly trigger: Pick<TriggerRow, "agentId" | "source" | "target">;
+  readonly computer: string;
+  readonly pairingId: string;
+  readonly reading?: { observedAt: number; above: boolean };
+}
+
 /** A firing recorded: due (to be driven), or settled at once (skipped, missed, ignored). */
 export interface NewFiring {
   readonly key: string;
@@ -1278,7 +1286,9 @@ export interface Triggers {
    *  firing): when that firing is recorded now, the conversation's row must still be as the claim read it, else
    *  ConversationMoved and nothing is written; with the claim's `opener`, the row names that firing as its opener, in the
    *  same transaction (claimConversation). */
-  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim }): Promise<{ created: boolean[] } | undefined>;
+  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
+  /** A device event must still belong to the same enabled subscription when its run starts. */
+  deviceActivation(triggerId: string): Promise<string | undefined>;
   /** The firing's row, shown or kept for its day. */
   firing(triggerId: string, key: string): Promise<FiringRow | undefined>;
   /** The trigger's history, newest first: its shown firings. */
@@ -2105,8 +2115,12 @@ export interface PairedComputers {
   /** Keeps a new code's SHA-256 until `expiresAt`, under the pairing `id` the computer it makes keeps. Codes past their
    *  expiry go in the same write. */
   addCode(id: string, codeSha256: string, expiresAt: number): Promise<void>;
-  /** Burns the code and records `computer`, in one transaction: false, with nothing written, when no unexpired code has
-   *  that SHA-256 (wrong, used or expired alike). */
+  /** Replaces the pending code for a reservation, unless its computer id has ever paired (even if revoked). */
+  reserveCode(id: string, codeSha256: string, expiresAt: number, computer: string): Promise<boolean>;
+  /** The single live reservation among scoped code hashes. Exchange still consumes its hash atomically. */
+  reservationFor(hashes: readonly string[]): Promise<string | undefined>;
+  /** Burns the code and records `computer` in one transaction. A wrong, used or expired code returns false.
+   *  A valid code for an already used computer id is consumed but also returns false. */
   pair(codeSha256: string, computer: NewPairedComputer): Promise<boolean>;
   /** The computer's row, removed or not; undefined when no computer has that id. */
   get(id: string): Promise<PairedComputerRow | undefined>;
@@ -2506,6 +2520,9 @@ export interface Store {
   readonly runs: Runs;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
+  /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
+   *  them here on Postgres, in place of its data root's file. */
+  readonly replays: import("./replay-records.js").ReplayRecords;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;

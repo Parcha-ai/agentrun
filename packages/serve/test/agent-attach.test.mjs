@@ -762,6 +762,24 @@ test("a person's command's record is cut at a whole character: an emoji the cut 
   assert.match(lone, /\[\.\.\. 2 more characters not kept\]/, "half a character already in the output is no pair: the cut stays where it was");
 });
 
+// An open pane's Codex reads nothing of the box's folder as instructions or settings: no project doc (project_doc_max_bytes
+// = 0, no fallback names), and the folder untrusted, so its .codex/config.toml, which loads over the session's own file
+// in a trusted folder, loads not at all. A listed pane's config is unchanged, the folder trusted.
+test("an open pane's Codex config reads no project doc and trusts no project config in the box's folder; a listed pane's is unchanged", async () => {
+  const { parse } = await import("smol-toml");
+  const base = { model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" };
+  const open = JSON.parse(JSON.stringify(parse(sessionConfig({ ...base, openEgress: true }))));
+  assert.deepEqual([open.project_doc_max_bytes, open.project_doc_fallback_filenames], [0, []], "(a) no project doc on an open pane");
+  assert.deepEqual(open.projects, { "/workspace": { trust_level: "untrusted" } }, "(a2) the box's folder untrusted on an open pane: no project config loads");
+  assert.equal(open.approval_policy, "never", "the approval and sandbox stay as set");
+  assert.equal(open.sandbox_mode, "danger-full-access");
+  const listedText = sessionConfig(base);
+  const listed = JSON.parse(JSON.stringify(parse(listedText)));
+  assert.ok(!("project_doc_max_bytes" in listed) && !("project_doc_fallback_filenames" in listed), "(b) a listed pane's config keeps Codex's project docs");
+  assert.deepEqual(listed.projects, { "/workspace": { trust_level: "trusted" } }, "(b) and its folder trusted, as before");
+  assert.equal(sessionConfig({ ...base, openEgress: false }), listedText, "openEgress false is a listed pane's config, byte for byte");
+});
+
 test("the session's config names the model by its own id (a gateway's provider/model route stays the proxy's) and carries the run's effort when it has one", () => {
   const config = sessionConfig({ model: "openai/gpt-6.1-sol", effort: "high", proxyUrl: "http://127.0.0.1:9", keyEnv: "K" });
   assert.match(config, /^model = "gpt-6\.1-sol"\nmodel_reasoning_effort = "high"\nmodel_provider = "agentrun"$/m, "Codex shows and sizes the model it knows, at the run's effort");

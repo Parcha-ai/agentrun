@@ -13,7 +13,7 @@
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "../redact/secrets.js";
-import { getSealedKey, openSealed } from "../server-keys.js";
+import { openSealed } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
 import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
@@ -104,20 +104,17 @@ export class VaultLease {
    *  vault client or making named grants wait behind this lookup. */
   async maskPaneToken(mask: (value: string) => void, deadline: number): Promise<void> {
     if (this.dropped) return;
-    const { env, store, sealKey } = this.deps;
-    const token = env[TOKEN_ENV] || (sealKey && await getSealedKey(store, sealKey, TOKEN_ENV).catch(async (error: unknown) => {
+    const { env: { [TOKEN_ENV]: own }, store, sealKey } = this.deps;
+    const row = own || !sealKey ? undefined : await store.sealedKeys.get(TOKEN_ENV).catch(async (error: unknown) => {
       // Retry one failed read within the pane's original startup budget.
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (this.dropped || performance.now() >= deadline) throw error;
-      return getSealedKey(store, sealKey, TOKEN_ENV);
-    }));
+      return store.sealedKeys.get(TOKEN_ENV);
+    });
+    const opened = row && sealKey ? openSealed(sealKey, TOKEN_ENV, row, undefined) : undefined;
+    if (opened && "unreadable" in opened) throw new Error(opened.unreadable);
+    const token = own || opened?.value;
     if (!this.dropped && token && maskableToken(token)) mask(token);
-  }
-
-  /** A named read may have opened the connection while the independent mask lookup stalled or failed. */
-  maskConnectedToken(mask: (value: string) => void): void {
-    const token = this.connection?.token;
-    if (token && maskableToken(token)) mask(token);
   }
 
   /** Only for a pane the host opted in. Recheck the same connection as grant() at every command, even inside the
@@ -135,14 +132,12 @@ export class VaultLease {
     }
     if (this.dropped) return ended;
     if (!connection || this.connection !== connection) return { refused: NOT_CONNECTED };
-    if (!maskableToken(connection.token)) {
-      return { refused: "the 1Password connection is not a maskable service account token" };
-    }
+    if (!maskableToken(connection.token)) return { refused: "the 1Password connection is not a maskable service account token" };
     return { value: connection.token };
   }
 
   /** The answer for each of `refs`, by its text. One that does not parse is refused unread. */
-  async grant(refs: readonly string[]): Promise<Map<string, Granted>> {
+  async grant(refs: readonly string[], maskConnection?: (token: string) => void): Promise<Map<string, Granted>> {
     const out = new Map<string, Granted>();
     if (this.dropped) {
       for (const ref of refs) out.set(ref, { refused: "the run's claim has ended" });
@@ -161,6 +156,8 @@ export class VaultLease {
       for (const ref of known) out.set(ref, { refused: this.failed ?? NOT_CONNECTED });
       return out;
     }
+    // The pane's parallel mask lookup may have sampled an earlier account. Capture this one before any further wait.
+    if (maskConnection && maskableToken(connection.token)) maskConnection(connection.token);
     const stale = (ref: string) => {
       const one = this.held.get(ref);
       return !one || this.now() - one.at >= this.ttl;
@@ -173,6 +170,7 @@ export class VaultLease {
       // The connection as it is now: one made again while this ask waited (a token saved, a purge) is the one to read
       // with; none left, the ask is refused below with why.
       const current = this.connection;
+      if (maskConnection && current && current !== connection && maskableToken(current.token)) maskConnection(current.token);
       if (wanted.length && current) {
         this.reading = this.read(current, wanted);
         try {

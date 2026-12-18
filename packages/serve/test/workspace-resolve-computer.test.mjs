@@ -15,6 +15,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { mountsOf, readBackOf } from "@parcha/agentrun-computer";
 import { computerToolsFor } from "@parcha/agentrun-kernel/kernel";
 import { localWorkspace, resolveComputer, runShellOf, runTools } from "../dist/workspace/index.js";
+import { withPaired } from "../dist/workspace/attached-computers.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { GPU_ARCHIL_KINDS, KINDS, PROVIDERS } from "./workspace-kinds-fixture.mjs";
@@ -107,7 +108,7 @@ test("the module's own table takes archil mounts on Modal and E2B, not Daytona: 
 });
 
 test("a setting the registry does not give is refused in words that name the setting, the registry's own reasons in them", async () => {
-  assert.deepEqual(await resolve({ kind: "laptop", provider: "docker" }, 1), { refused: "This agent's computer: \"laptop\" is not a setting kind: none, sandbox, desktop, phone, browser. Set it in Settings → Computers." });
+  assert.deepEqual(await resolve({ kind: "laptop", provider: "docker" }, 1), { refused: "This agent's computer: \"laptop\" is not a setting kind: none, sandbox, desktop, phone, browser, embedded. Set it in Settings → Computers." });
   assert.deepEqual(await resolve({ kind: "desktop" }, 1), { refused: "A desktop computer needs a provider: pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers." });
   assert.deepEqual(await resolve({ kind: "desktop", provider: "morph" }, 2), {
     refused: "Morph gives no desktop computer: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers.",
@@ -419,6 +420,9 @@ test("start: a Docker launch that fails where no daemon answers is refused in th
 test("runShellOf, read off the setting, is the shell runHands gives the run over the computer started, for every kind in both modes; a refused setting has none", async () => {
   // [setting, mode, where its shell is]: a computer that mounts the folder has it; with none, Mode 2 has Archil's exec
   // ("local", bash only) and Mode 1 none at all, the folder being one of this server's own.
+  const board = { kind: "embedded", provider: "cmp-abcdefghijklmnop" };
+  const hello = { protocol: "0.3", version: "0.3.0", os: "esp-idf", kind: board.kind, arch: "xtensa", groups: ["wasm"] };
+  const registry = withPaired(KIND_REGISTRY, [{ id: board.provider, name: "Board", hello }]);
   const table = [
     [{ kind: "none" }, 1, "none"],
     [{ kind: "none" }, 2, "local"],
@@ -432,6 +436,8 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
     [{ kind: "phone", provider: "phone-harness" }, 2, "local"],
     [{ kind: "browser", provider: "browserbase" }, 1, "none"],
     [{ kind: "browser", provider: "browserbase" }, 2, "local"],
+    [board, 1, "none"],
+    [board, 2, "local"],
     // exec false: the agent gets no shell and starts no program, whether or not its desktop mounts the folder.
     [{ kind: "desktop", provider: "docker", exec: false }, 1, "none"],
     [{ kind: "desktop", provider: "e2b", exec: false }, 2, "none"],
@@ -440,10 +446,17 @@ test("runShellOf, read off the setting, is the shell runHands gives the run over
   ];
   for (const [setting, mode, shell] of table) {
     const label = `${setting.kind} ${setting.provider ?? ""} in Mode ${mode}`;
-    assert.equal(runShellOf(setting, mode, KIND_REGISTRY), shell, `runShellOf: ${label}`);
+    assert.equal(runShellOf(setting, mode, registry), shell, `runShellOf: ${label}`);
     const root = scratch();
-    const started = await (await resolve(setting, mode, root)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+    const side = claim(root);
+    if (setting.kind === "embedded") side.launch = async () => ({
+      id: board.provider, hello, groups: hello.groups, client: { call: assert.fail }, release: async () => {},
+    });
+    const resolved = await resolveComputer(setting, mode, registry, side);
+    if (setting.kind === "embedded") assert.deepEqual(shape(resolved), { ...board, mounts: false, ports: [] });
+    const started = await resolved.start({ workspace: localWorkspace(root), check: { readBackOf } });
     const run = await runHands(localWorkspace(root), started.computer, { mode, context: ctx });
+    if (setting.kind === "embedded") assert.deepEqual(run.kinds, ["embedded"]);
     assert.equal(run.shell, shell, `runHands: ${label}`);
     assert.equal(run.executors.bash === undefined, shell === "none", `a bash executor only with a shell: ${label}`);
     await started.release();

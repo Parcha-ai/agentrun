@@ -78,3 +78,8 @@ export async function workflowHost(): Promise<void> {
   });
   await bridge.close();
 }
+
+import type { RunCreate, RunCreateInline } from "@parcha/agentrun-client";
+export const hostRates: Pick<RunCreate, "turn_rates"> & Pick<RunCreateInline, "turn_rates"> = {
+  turn_rates: { "*": 1, "azure/tokens": 3 },
+};

@@ -43,6 +43,45 @@ async function sh(env, command, signal = new AbortController().signal) {
   return { code, out: Buffer.concat(out).toString("utf8"), warned: warned.join("") };
 }
 
+for (const stall of ["process.start", "process.read"]) test(`aborting /exec releases the idle sandbox and its meter even when ${stall} never answers`, { timeout: 10_000 }, async (t) => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const stalled = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const clock = activityClock();
+  const calls = [];
+  let metering = false;
+  const meter = computeMeter({ env: {}, ledger: {}, every: () => {
+    metering = true;
+    return () => { metering = false; };
+  } });
+  const box = sharedBox(async () => {
+    await meter.start("archil", "sample", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+    return {
+      client: { async call(method) {
+        calls.push(method);
+        if (method === stall) {
+          stalled.resolve();
+          return new Promise(() => {});
+        }
+        return { ok: true, value: { id: "sample" } };
+      } },
+      release: async () => { await meter.stopAll(); released.resolve(); },
+    };
+  }, 20, clock);
+  t.after(() => box.drop("the test's end"));
+  const { bridge } = await bridged(t, { box, clock });
+  const stop = new AbortController();
+  const running = sh(bridge.env, "true", stop.signal);
+  await stalled.promise;
+  assert.ok(clock.busy() && metering);
+  stop.abort();
+  assert.equal((await running).code, 130);
+  await Promise.race([released.promise, new Promise((resolve) => setTimeout(resolve, 1_500).unref())]);
+  assert.deepEqual({ busy: clock.busy(), metering }, { busy: false, metering: false });
+  assert.equal(calls.filter((method) => method === "process.start").length, 1);
+  assert.equal(calls.filter((method) => method === "process.signal").length, stall === "process.start" ? 0 : 1);
+});
+
 test("the shell prefix: a command runs in the sandbox's /workspace, its output written as it comes and its exit code the prefix's; the bridge's command hook is applied first", async (t) => {
   const { root, bridge, touches, made } = await bridged(t, { command: (command) => `echo HOOKED; ${command}` });
   writeFileSync(join(root, "here.txt"), "in the box\n");

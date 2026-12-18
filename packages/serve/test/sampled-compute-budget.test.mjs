@@ -20,6 +20,7 @@ async function attached(t, { budget = true, count = 1, settings = prices } = {})
     title: "Sample", input: { content: "Measure." }, place: { mode: "runner" },
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, turn_id: "first",
     features: { live_usage_v1: true, ...(budget && { turn_budget_v1: true }) },
+    ...(budget && { turn_rates: { "*": 1 } }),
   } });
   const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
   const rates = pricedOf(machine.provider, machine, settings)

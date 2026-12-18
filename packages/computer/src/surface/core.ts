@@ -8,7 +8,9 @@ import { isWasmToolName, MAX_CHUNK_BYTES, MAX_WASM_MODULE_BYTES, wasmModuleOf } 
 import { vendorSdk } from "../vendor-sdk.js";
 import type { ActArgs, ActResult, AppInfo, Card, FileInfo, Image, ObserveArgs, RunResult, ScreenshotArgs, State, StepResult } from "./api.js";
 import { outlineOf, quoted } from "./outline.js";
-import { containsVoice, voiceSection } from "./voice.js";
+import { boardWat } from "./board.js";
+import { FRAME, frameSection, hasMedia, VOICE } from "./media.js";
+import { voiceSection } from "./voice.js";
 
 /** What a surface can be asked, by name: the members of Computer and the tools' calls. */
 export type SurfaceOp =
@@ -119,22 +121,59 @@ export interface Surface {
 const inRange = (value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): boolean =>
 	typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 
-function validEffect(effect: WasmEffect, voice: boolean): boolean {
+/** Resolve a preset locally. The wire sees the same guest, label and optional event as a WAT call. */
+function wasmSource(args: Record<string, unknown>, hello: HelloResult) {
+	// Some model adapters fill an unused optional string with an empty value.
+	const optional = (value: unknown) => value === "" ? undefined : value;
+	const wat = optional(args.wat);
+	const binary = optional(args.module);
+	const preset = optional(args.preset);
+	const event = optional(args.event);
+	const file = optional(args.voice_file);
+	const { tool, peak } = args;
+	if ([wat, binary, preset].filter(source => source !== undefined).length !== 1) {
+		throw new SurfaceError("invalid", "give exactly one of wat, module or preset");
+	}
+	if (peak !== undefined && preset !== "clap") throw new SurfaceError("invalid", "peak is only valid with the clap preset");
+	if (preset === undefined) return { wat, binary, tool, event, file };
+
+	if (preset !== "dance" && preset !== "mail" && preset !== "clap") throw new SurfaceError("invalid", "preset must be dance, mail or clap");
+	if (hello.kind !== "embedded" || hello.device?.maker !== "M5Stack" || hello.device.model !== "StackChan K151") {
+		throw new SurfaceError("unsupported", "Presets require a paired M5Stack StackChan K151");
+	}
+	if (tool !== undefined && tool !== "" && tool !== preset) throw new SurfaceError("invalid", "tool must match preset");
+	if (preset === "clap") {
+		if (file !== undefined) throw new SurfaceError("invalid", "clap does not accept voice_file");
+		if (event === undefined || typeof peak !== "number" || !inRange(peak, 500, 32768)) {
+			throw new SurfaceError("invalid", "clap requires event and an integer peak from 500 to 32768");
+		}
+		return { wat: boardWat(2, peak), binary, tool: preset, event, file };
+	}
+	if (event !== undefined) throw new SurfaceError("invalid", "dance and mail do not accept event");
+	const clip = file !== undefined ? 3 : preset === "mail" ? 1 : 2;
+	return { wat: boardWat(clip), binary, tool: preset, event, file };
+}
+
+type Media = { voice: boolean; frame: boolean; wait: boolean };
+
+function validEffect(effect: WasmEffect, { voice, frame, wait }: Media): boolean {
 	switch (effect?.kind) {
 		case "display": return inRange(effect.value, 0, 9999);
 		case "led": return inRange(effect.value, 0, 255);
 		case "pan": return inRange(effect.value, -45, 45);
 		case "clip": return inRange(effect.value, 0, voice ? 3 : 2);
+		case "frame": return frame && effect.value === 1;
+		case "wait": return wait && inRange(effect.value, 1, 1000);
 		default: return false;
 	}
 }
 
 /** A call has already been dispatched. An invalid receipt cannot tell us whether it changed the device. */
-function receiptOf(value: WasmRunResult, bytes: Buffer, tool: string | undefined, { named, voice, simulated }: {
+function receiptOf(value: WasmRunResult, bytes: Buffer, tool: string | undefined, options: Media & {
 	named: boolean;
-	voice: boolean;
 	simulated: boolean;
 }): WasmRunResult {
+	const { named, voice, frame, simulated } = options;
 	const uncertain = (what: string) => new SurfaceError("refused", `The device did not confirm ${what}. The execution outcome is uncertain. Do not retry automatically.`);
 	if (value?.moduleSha256 !== createHash("sha256").update(bytes).digest("hex")
 		|| ((named || voice || value.moduleBytes !== undefined) && value.moduleBytes !== bytes.length)) throw uncertain("the uploaded module");
@@ -144,9 +183,15 @@ function receiptOf(value: WasmRunResult, bytes: Buffer, tool: string | undefined
 		|| (value.screenRendered !== undefined && value.screenRendered !== true)) throw uncertain("the call details");
 	if (typeof value.effectsApplied !== "boolean" || (simulated && value.effectsApplied)
 		|| !Array.isArray(value.effects) || value.effects.length > 8
-		|| !value.effects.every((effect) => validEffect(effect, voice)) || value.effects.filter((effect) => effect.kind === "clip").length > 1) throw uncertain("the effects");
+		|| !value.effects.every((effect) => validEffect(effect, options))
+		|| value.effects.filter((effect) => effect.kind === "clip").length > 1) throw uncertain("the effects");
+	const waitMs = value.effects.reduce((ms, effect) => effect.kind === "wait" ? ms + effect.value : ms, 0);
+	if (waitMs > 2000 || (value.effectsApplied && waitMs > value.elapsedMs)) throw uncertain("the wait duration");
 	if (value.outcome === "completed") {
 		if (!inRange(value.result, -2147483648, 2147483647) || value.reason !== undefined) throw uncertain("the result");
+		if (frame && ((!simulated && (!value.effectsApplied || !value.screenRendered)) || value.effects.filter((effect) => effect.kind === "frame").length !== 1)) {
+			throw uncertain("display of the requested frame");
+		}
 		if (voice && ((!simulated && !value.effectsApplied) || !value.effects.some((effect) => effect.kind === "clip" && effect.value === 3))) {
 			throw uncertain("playback of the requested voice (clip 3)");
 		}
@@ -637,22 +682,21 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 				return { value, text: jsonText(value), images: [] };
 			}
 			case "wasm.run": {
-				if (Object.keys(args).some((key) => !["wat", "module", "tool", "event", "voice_file"].includes(key))) {
-					throw new SurfaceError("invalid", "wasm.run takes only wat, module, tool, event and voice_file");
+				if (Object.keys(args).some((key) => !["wat", "module", "preset", "peak", "tool", "event", "voice_file", "frame"].includes(key))) {
+					throw new SurfaceError("invalid", "wasm.run takes only wat, module, preset, peak, tool, event, voice_file and frame");
 				}
-				const { tool } = args;
-				const event = args.event === "" ? undefined : args.event;
-				// Some model adapters fill an unused optional string with an empty value.
-				const wat = args.wat === "" ? undefined : args.wat;
-				const binary = args.module === "" ? undefined : args.module;
-				if ((wat === undefined) === (binary === undefined)) throw new SurfaceError("invalid", "give exactly one of wat (WebAssembly text) or module (standard base64)");
+				const { wat, binary, tool, event, file } = wasmSource(args, hello);
 				if (tool !== undefined && !isWasmToolName(tool)) throw new SurfaceError("invalid", "tool must be 1–40 letters, digits, dots, dashes or underscores, starting with a letter or digit");
 				if (tool !== undefined && hello.features?.["wasm.named"] !== true) throw new SurfaceError("unsupported", "This device needs a firmware and driver update to run named tools");
 				if (event !== undefined && (typeof event !== "string" || !/^[0-9a-f]{32}$/.test(event))) throw new SurfaceError("invalid", "event must be the 32-digit lowercase hex device event id");
 				if (event !== undefined && hello.features?.["wasm.mic_event"] !== true) throw new SurfaceError("unsupported", "This board does not bind microphone input to an event id");
-				const file = args.voice_file === "" ? undefined : args.voice_file;
 				if (file !== undefined && (wat === undefined || typeof file !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav$/.test(file))) {
-					throw new SurfaceError("invalid", "voice_file requires wat and a plain .wav basename");
+					throw new SurfaceError("invalid", "voice_file needs a plain .wav basename and either wat or a dance or mail preset");
+				}
+				let frame: Buffer | undefined;
+				if (args.frame !== undefined && args.frame !== "") {
+					if (!args.wat || !(frame = frameSection(args.frame))) throw new SurfaceError("invalid", "frame needs wat and exactly 8192 binary digits in row order");
+					if (hello.features?.["wasm.frame_mono"] !== true) throw new SurfaceError("unsupported", "This device does not display custom frames");
 				}
 				const supported = hello.features?.["wasm.voice_ulaw8"] === true;
 				if (file !== undefined && (!supported || !readVoice)) throw new SurfaceError("unsupported", "Voice playback requires wasm.voice_ulaw8 and a run file reader");
@@ -660,7 +704,8 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 				const bytes = wasmModuleOf(module);
 				if (typeof module !== "string" || !bytes || !WebAssembly.validate(bytes)) throw new SurfaceError("invalid", "module must be a WebAssembly 1.0 binary of at most 16 KiB in standard base64");
 				signal?.throwIfAborted();
-				if (containsVoice(bytes)) throw new SurfaceError("invalid", "Use voice_file with wat instead of embedded voice data");
+				if (hasMedia(bytes, FRAME)) throw new SurfaceError("invalid", "Use frame with wat instead of embedded frame data");
+				if (hasMedia(bytes, VOICE)) throw new SurfaceError("invalid", "Use voice_file with wat instead of embedded voice data");
 				// Only the surface can supply the reserved section. Keep its bytes for the receipt check.
 				let section: Buffer | undefined;
 				if (file !== undefined && readVoice) {
@@ -674,10 +719,10 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 					signal?.throwIfAborted();
 					section = voiceSection(wav);
 					if (!section) throw new SurfaceError("invalid", "voice_file must be a complete mono PCM16 WAV at 8000 or 16000 Hz, up to two seconds and 66,000 bytes");
-					if (bytes.length + section.length > MAX_WASM_MODULE_BYTES) throw new SurfaceError("invalid", "The compiled module with voice must fit in 16 KiB");
 				}
-				const upload = section ? Buffer.concat([bytes, section]) : bytes;
-				const params = { module: section ? upload.toString("base64") : module, ...(tool !== undefined && { tool }), ...(event !== undefined && { event }) };
+				const upload = frame || section ? Buffer.concat([bytes, ...(frame ? [frame] : []), ...(section ? [section] : [])]) : bytes;
+				if (upload.length > MAX_WASM_MODULE_BYTES) throw new SurfaceError("invalid", "The compiled module with media must fit in 16 KiB");
+				const params = { module: upload === bytes ? module : upload.toString("base64"), ...(tool !== undefined && { tool }), ...(event !== undefined && { event }) };
 				const reply = await client.call("wasm.run", params, { signal });
 				if (!reply.ok) {
 					const { code, message } = reply.error;
@@ -686,6 +731,7 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 				}
 				const value = receiptOf(reply.value, upload, tool, {
 					named: hello.features?.["wasm.named"] === true, voice: section !== undefined, simulated,
+					frame: frame !== undefined, wait: hello.features?.["wasm.wait_ms"] === true,
 				});
 				return { value, text: jsonText(value), images: [] };
 			}

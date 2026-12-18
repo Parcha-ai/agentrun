@@ -462,7 +462,7 @@ export const readFalOpenApi = (fetchFn?: typeof fetch): FalSchemaReader => async
 
 /** The length rules read from fal's OpenAPI, kept per endpoint, and from the same reading each endpoint's default image
  *  size (`sizeFor`) and the most a job of it can make (`worstFor`, falWorstOf). */
-export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; sizeFor?(endpoint: string, signal: AbortSignal): Promise<FalSizeDefault>; worstFor?(endpoint: string, signal: AbortSignal): Promise<FalWorst>; inputFor?(endpoint: string, signal: AbortSignal): Promise<FalInputFields>; schemaFor?(endpoint: string, signal: AbortSignal): Promise<FalInputSchema> };
+export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; known?(endpoint: string): FalDerived | undefined; sizeFor?(endpoint: string, signal: AbortSignal): Promise<FalSizeDefault>; worstFor?(endpoint: string, signal: AbortSignal): Promise<FalWorst>; inputFor?(endpoint: string, signal: AbortSignal): Promise<FalInputFields>; schemaFor?(endpoint: string, signal: AbortSignal): Promise<FalInputSchema> };
 
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
  *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
@@ -537,6 +537,8 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
     return until(mine.read, signal);
   };
   return {
+    // A listing can use a cached rule or refusal without starting another read.
+    known: (endpoint) => known(endpoint)?.derived,
     ruleFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).derived,
     sizeFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).size,
     worstFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).worst,

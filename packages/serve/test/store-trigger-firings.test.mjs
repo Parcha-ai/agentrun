@@ -3,6 +3,7 @@
 // kept to its size with a sender's keys kept for their day, and a trigger's active runs read from its started firings.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { embeddedPairingId, grantsEmbedded } from "../dist/workspace/embedded-grant.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 // Read off the module, so a store without it fails each test at its own assertion rather than the file at its load.
@@ -54,6 +55,120 @@ test("a firing is recorded once per key; a due firing is refused, nothing writte
   assert.deepEqual((await store.triggers.firings("trg-1")).map((f) => f.key).includes("fir-ig"), false);
   assert.deepEqual((await store.triggers.firing("trg-1", "fir-ig")).attrs, { event: "issues" });
   assert.equal(await store.triggers.record("trg-none", [due("fir-x")]), undefined, "no such trigger");
+});
+
+async function withThermometer(t, room) {
+  const computer = "cmp-abcdefghijkmnpqr";
+  const source = { kind: "device", computer, event: "sensor.reading", metric: "temperature", unit: "F", above: 85 };
+  const { store, dir, trigger: { id } } = await withTrigger(t, { source, nextAt: null });
+  const { pairedComputers, triggers } = store;
+  const grant = { workspace: "org:one", computer, profile: "thermometer.v1" };
+  const pairingId = embeddedPairingId(grant);
+  const hello = { protocol: "0.3", version: "0.3.0", os: "esp-idf", arch: "xtensa", kind: "embedded", groups: ["events"],
+    device: { maker: "Lab", model: "Thermometer" }, features: { "events.temperature_f": true } };
+  assert.equal(await pairedComputers.reserveCode(pairingId, "code-1", T0 + 60_000, computer), true);
+  assert.equal(await pairedComputers.pair("code-1", { id: computer, name: "Thermometer", hello, labels: {}, tokenSha256: "token-1" }), true);
+  async function report(key, ms, above) {
+    const trigger = await triggers.get(id);
+    const device = { trigger, computer, pairingId, reading: { observedAt: T0 + ms, above } };
+    const { created } = await triggers.record(id, [due(key, "device", { attrs: { computer, event: source.event, _output: "" } })], { device, room });
+    return created[0] ? (await triggers.firing(id, key)).status : "duplicate";
+  }
+  return { store, dir, triggers, id, source, grant, report };
+}
+
+test("a thermometer wakes only its workspace, cannot act as an output and stops after revocation", async (t) => {
+  const { devicePermission } = await import("../dist/trigger-device.js");
+  const { refuseInactiveDevice } = await import("../dist/runner/harness-loops.js");
+  const { store, triggers, id, grant, report } = await withThermometer(t);
+  const { workspace, computer } = grant;
+  const output = { kind: "embedded", provider: computer };
+  const trigger = await triggers.get(id);
+  const other = "org:two";
+  await store.agents.adoptWorkspace(trigger.agentId, workspace);
+  await store.agents.create({ id: "foreign", name: "Foreign", workspace: other }, { id: "rev-2", kind: "agentic", body: {} });
+  const foreign = { ...trigger, agentId: "foreign", target: { ...trigger.target, agent_id: "foreign" } };
+  assert.equal(await devicePermission(store, [grant], foreign), undefined);
+  assert.equal(grantsEmbedded([grant], workspace, output), false);
+  await report("baseline", 1, false);
+  await report("crossing", 2, true);
+  const { attrs } = await triggers.firing(id, "crossing");
+  const check = (run) => refuseInactiveDevice({ store, computerDeps: { embeddedGrant: [grant] } }, { trigger: { id, attrs } }, run);
+  for (const owner of [workspace, other]) {
+    await store.runs.create({ id: owner, agentId: trigger.agentId, revisionId: "rev-1", workspace: owner });
+  }
+  await check(workspace);
+  await assert.rejects(check(other), /device subscription/);
+  assert.equal(await store.pairedComputers.revoke(computer), true);
+  await assert.rejects(check(workspace), /device subscription/);
+});
+
+test("a thermometer pairing cannot serve as the agent's computer even in the same workspace", async (t) => {
+  const { computerForClaim, localWorkspace } = await import("../dist/workspace/index.js");
+  const { runnerLoop } = await import("../dist/runner/main.js");
+  const { store, dir, grant } = await withThermometer(t);
+  const { workspace, computer: provider } = grant;
+  await store.agents.adoptWorkspace("agent-1", workspace);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1", workspace });
+  const deps = runnerLoop(store, dir, { AGENTRUN_EMBEDDED_GRANTS: JSON.stringify([grant]) }, Buffer.alloc(32)).computers;
+  const launch = { runId: "run-1", agentId: "agent-1", epoch: 1, server: "0123456789ab", startedAt: T0, computer: { kind: "embedded", provider } };
+  await assert.rejects(computerForClaim(launch, store, { ...deps, mode: 1, workspace: localWorkspace(dir),
+    attached: { rows: () => store.pairedComputers.list() } }), { code: "computer_unavailable", message: /paired with this server/ });
+});
+
+for (const change of ["revoked", "disabled then enabled"]) test(`a device handoff rolls back the run when its subscription is ${change} before commit`, async (t) => {
+  const { store, triggers, id, source, report } = await withThermometer(t);
+  await report("low", 1, false);
+  assert.equal(await report("crossing", 2, true), "due");
+  const admittedAt = T0;
+  await triggers.settle(id, "crossing", { status: "sent", startBy: T0 + 60_000 });
+  if (change === "revoked") assert.equal(await store.pairedComputers.revoke(source.computer), true);
+  else {
+    await triggers.update(id, { enabled: false });
+    await triggers.update(id, { enabled: true });
+  }
+  const firing = { triggerId: id, key: "crossing", admittedAt };
+  await assert.rejects(store.runs.create({ id: "run-late", agentId: "agent-1", revisionId: "rev-1", firing }), storeModule.FiringMoved);
+  assert.equal(await store.runs.get("run-late"), undefined);
+  assert.equal((await triggers.firing(id, firing.key)).status, "sent");
+});
+
+test("only a new crossing starts a firing, even when a reading is replayed or arrives late", async (t) => {
+  const { triggers, id, report } = await withThermometer(t);
+  assert.equal(await report("first", 1, true), "ignored");
+  assert.equal(await report("low", 3, false), "ignored");
+  assert.equal(await report("low", 4, true), "duplicate");
+  assert.equal(await report("late", 2, true), "ignored");
+  assert.equal(await report("tie", 3, true), "ignored");
+  assert.equal(await report("crossing", 5, true), "due");
+  assert.equal(await report("still-high", 6, true), "ignored");
+  assert.equal((await triggers.firing(id, "crossing")).attrs._activation, "first");
+  assert.deepEqual((await triggers.firings(id)).map((row) => row.key), ["crossing"]);
+});
+
+test("disabling or editing a temperature trigger retires its activation and baseline", async (t) => {
+  const { triggers, id, source, report } = await withThermometer(t);
+  let ms = 0;
+  const edits = { enabled: false, source: { ...source, above: 90 }, target: { ...target, input: { content: "Alert." } } };
+  for (const [field, value] of Object.entries(edits)) {
+    assert.equal(await report("low-" + field, ++ms, false), "ignored");
+    await triggers.update(id, { [field]: value });
+    assert.equal(await triggers.deviceActivation(id), undefined);
+    if (field === "enabled") await triggers.update(id, { enabled: true });
+    assert.equal(await report(field, ++ms, true), "ignored");
+    assert.equal(await triggers.deviceActivation(id), field);
+  }
+});
+
+test("a full trigger rolls back the temperature crossing so the same reading can be retried", async (t) => {
+  const { triggers, id, report } = await withThermometer(t, 1);
+  assert.equal(await report("baseline", 1, false), "ignored");
+  assert.equal(await report("busy", 2, true), "due");
+  assert.equal(await report("low", 3, false), "ignored");
+  await assert.rejects(report("high", 4, true), storeModule.TriggerFull);
+  assert.equal(await triggers.firing(id, "high"), undefined);
+  await triggers.settle(id, "busy", { status: "skipped" });
+  assert.equal(await report("high", 4, true), "due");
 });
 
 test("a retry keeps attempts, the next try and the last error on the firing, and counts toward the streak; the fifth turns the trigger off", async (t) => {

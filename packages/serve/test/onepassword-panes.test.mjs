@@ -176,15 +176,19 @@ test("a default pane uses masks from named reads during a slow token lookup and 
   }
 });
 
-test("the connection stays out of default pane commands, including those that request a named key", async (t) => {
-  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
+test("default pane commands keep the connection out of env and mask it after rotation on a named read", async (t) => {
+  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS, [], { lease: () => lease });
+  const next = onePasswordFixture(await scratch(t));
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+  const lease = new VaultLease({ env, maker: (token) => fakeMaker(token === fx.token ? fx.path : next.path)(token) });
   const { sh } = await bridged(t, secrets);
   assert.ok(!carried.includes(fx.token) && !secrets.shown().includes(fx.token));
   await secrets.prime();
+  env.OP_SERVICE_ACCOUNT_TOKEN = next.token;
   for (const prefix of ["", "agentrun-secret exec --keys GH_TOKEN -- "]) {
     assert.deepEqual(await sh(prefix + "printenv OP_SERVICE_ACCOUNT_TOKEN"), { code: 1, out: "" });
   }
-  assert.ok(carried.includes(fx.token) && secrets.shown().includes(fx.token));
+  for (const value of [fx.token, next.token]) assert.ok(carried.includes(value) && secrets.shown().includes(value));
   assert.deepEqual(audit.map((line) => line.name), ["GH_TOKEN"]);
 });
 
@@ -792,7 +796,7 @@ test("an opted-in pane distinguishes an unavailable connection from a missing na
 });
 
 test("an opted-in pane masks a saved key on its first line while the connection lookup is stalled", async (t) => {
-  const pending = Promise.withResolvers();
+  const pending = Promise.withResolvers(), previous = randomBytes(16).toString("hex");
   const { secrets, fx, carried, audit } = await paneKeys(t, GRANTS, [], {
     tokenInBox: new AbortController().signal, lease: () => lease,
   });
@@ -801,12 +805,13 @@ test("an opted-in pane masks a saved key on its first line while the connection 
   const priming = secrets.prime();
   await new Promise(setImmediate);
   assert.equal(lookup.mock.callCount(), 1);
-  const line = lineMask(secrets.shown)(JSON.stringify({ text: fx.values.github }));
-  assert.equal(JSON.parse(line).text, "*".repeat(fx.values.github.length));
-  assert.ok(carried.includes(fx.values.github) && !carried.includes(fx.token));
-  pending.resolve({ value: fx.token });
+  const values = [fx.values.github, fx.token];
+  const line = lineMask(secrets.shown)(JSON.stringify({ text: values.join(" ") }));
+  assert.ok(JSON.parse(line).text === values.map((value) => "*".repeat(value.length)).join(" "));
+  assert.ok(values.every((value) => carried.includes(value)) && !carried.includes(previous));
+  pending.resolve({ value: previous });
   assert.deepEqual((await priming).unread, []);
-  assert.ok(carried.includes(fx.token));
+  assert.ok([previous, ...values].every((value) => carried.includes(value) && secrets.shown().includes(value)));
   assert.deepEqual(audit, []);
 });
 

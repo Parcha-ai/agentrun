@@ -43,7 +43,7 @@ export const holdsRef = (slots: Readonly<Record<string, string>>): boolean => Ob
 
 /** `slots` resolved for a run: literals as given, references through `lease` (none: each is refused, as not connected).
  *  `carry` takes every resolved value before this returns (the run's redactor); `to` names where they go. */
-export async function resolveSlots(slots: Readonly<Record<string, string>>, { lease, carry, to }: { lease: VaultLease | undefined; carry: (values: readonly string[]) => void; to: string }): Promise<Resolved> {
+export async function resolveSlots(slots: Readonly<Record<string, string>>, { lease, carry, to, maskConnection }: { lease: VaultLease | undefined; carry: (values: readonly string[]) => void; to: string; maskConnection?: (token: string) => void }): Promise<Resolved> {
   // No prototype: a slot named `__proto__` is a slot like any other, never dropped.
   const values = Object.create(null) as Record<string, string>;
   const refused = Object.create(null) as Record<string, string>;
@@ -55,7 +55,7 @@ export async function resolveSlots(slots: Readonly<Record<string, string>>, { le
     else values[name] = text;
   }
   if (!refs.length) return { values, refused, audit };
-  const got: Map<string, Granted> = lease ? await lease.grant(refs.map(([, held]) => held.ref)) : new Map(refs.map(([, held]) => [held.ref, { refused: "no 1Password lease for this run" }]));
+  const got: Map<string, Granted> = lease ? await lease.grant(refs.map(([, held]) => held.ref), maskConnection) : new Map(refs.map(([, held]) => [held.ref, { refused: "no 1Password lease for this run" }]));
   const granted: string[] = [];
   let replaced = false;
   for (const [name, { prefix, ref }] of refs) {

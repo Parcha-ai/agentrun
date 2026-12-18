@@ -28,7 +28,7 @@ import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
-  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
+  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
@@ -40,10 +40,11 @@ import {
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
+import { replayRecords } from "../replay-records.js";
 import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, type FiringRecord } from "../trigger-firing-state.js";
-import { deliverable, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
+import { deliverable, deviceCursor, deviceKey, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
 const madeOf = (body: unknown): string | undefined => {
@@ -338,6 +339,23 @@ const triggerOf = (r: TriggerRecord): TriggerRow => ({
 });
 const json = (value: unknown): string => JSON.stringify(value ?? null);
 const PUT_SETTING = "INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at";
+
+async function deviceFiring(tx: Tx, id: string, firing: NewFiring, device: DeviceAdmission, at: number): Promise<NewFiring> {
+  const ignored: NewFiring = { key: firing.key, by: firing.by, nominalAt: firing.nominalAt, status: "ignored", shown: false };
+  // A replay cannot reset a baseline, even if the sender changes a timestamp or value.
+  if (await tx.get("SELECT key FROM trigger_firings WHERE trigger_id = ? AND key = ?", id, firing.key)) return ignored;
+  const { trigger, computer, pairingId, reading } = device;
+  if (!await tx.get(`SELECT id FROM triggers WHERE id = ? AND enabled = 1 AND agent_id = ? AND source = ? AND target = ?
+      AND EXISTS (SELECT 1 FROM paired_computers WHERE id = ? AND pairing_id = ? AND revoked_at IS NULL)`,
+      id, trigger.agentId, json(trigger.source), json(trigger.target), computer, pairingId)) return ignored;
+  const before = await deviceCursor(tx, id);
+  if (reading && before?.reading && reading.observedAt <= before.reading.observedAt) return ignored;
+  // The first accepted key identifies this activation. Turning off or changing the subscription retires it.
+  const activation = before?.activation ?? firing.key;
+  if (!before || reading) await tx.run(PUT_SETTING, deviceKey(id), json({ activation, reading }), null, at);
+  if (reading && (!reading.above || !before?.reading || before.reading.above)) return ignored;
+  return { ...firing, attrs: { ...(firing.attrs as Record<string, string>), _activation: activation } };
+}
 
 /** A firing's kept cap after a hand that tells its target's cap `now` (Triggers.hooked): the first hand's, else the lower
  *  of the kept one and `now`, so it is the lowest any hand has told the host. A cap told after a kept null stays under
@@ -1172,6 +1190,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly importAgentLeases: ReturnType<typeof agentImporter>;
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly toolAdmissions: Store["toolAdmissions"];
+  readonly replays: Store["replays"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -1264,6 +1283,11 @@ class SqliteStore implements Store, LeaseStore {
     const writeScopes = async (tx: SqliteExecutor, triggerId: string, scopes: readonly TriggerScope[]) => {
       await tx.run("DELETE FROM trigger_scopes WHERE trigger_id = ?", triggerId);
       for (const { kind, scope } of scopes) await tx.run("INSERT INTO trigger_scopes (kind, scope, trigger_id) VALUES (?, ?, ?)", kind, scope, triggerId);
+    };
+    // All ways to turn off a trigger retire the same activation, including an archive or a failure streak.
+    const turnOff = async (tx: SqliteExecutor, id: string) => {
+      await writeScopes(tx, id, []);
+      await tx.run("DELETE FROM settings WHERE key = ?", deviceKey(id));
     };
     /** Refused (AgentArchived) when agent `agentId` is archived: read in the writing transaction, so an archive that
      *  commits first is seen, and one that commits after finds what this wrote. */
@@ -1381,7 +1405,7 @@ class SqliteStore implements Store, LeaseStore {
             "UPDATE triggers SET enabled = 0, next_at = NULL, disabled = ?, updated_at = ? WHERE agent_id = ? AND enabled = 1 RETURNING id, name",
             why === undefined ? null : json(why), at, id,
           );
-          for (const t of off) await writeScopes(tx, t.id, []);
+          for (const t of off) await turnOff(tx, t.id);
           return off.map(({ id: triggerId, name }) => ({ id: triggerId, name })).sort((a, b) => a.name.localeCompare(b.name));
         }),
       addRevision: async ({ agentId, ifCurrent, description, ifNoActiveRuns, settingsGuards, mcpGuards, advance, ...revision }) => {
@@ -1562,7 +1586,11 @@ class SqliteStore implements Store, LeaseStore {
           // Never left on for an archived agent (turned on, or moved there on): the whole update is undone.
           if (changed?.enabled === 1) await refuseArchived(tx, changed.agent_id);
           // Scope rows only while it is on: turned off, it holds none; given scopes, they are its rows now.
-          if (changed && (changed.enabled === 0 || scopes !== undefined)) await writeScopes(tx, id, changed.enabled === 1 ? (scopes ?? []) : []);
+          if (changed?.enabled === 0) await turnOff(tx, id);
+          else if (changed) {
+            if (scopes !== undefined) await writeScopes(tx, id, scopes);
+            if (patch.source !== undefined || patch.target !== undefined) await tx.run("DELETE FROM settings WHERE key = ?", deviceKey(id));
+          }
           return changed;
         });
         return row && triggerOf(row);
@@ -1570,16 +1598,24 @@ class SqliteStore implements Store, LeaseStore {
       scoped: async (kind, scope) => (await db.all<{ trigger_id: string }>("SELECT trigger_id FROM trigger_scopes WHERE kind = ? AND scope = ?", kind, scope)).map((r) => r.trigger_id),
       remove: async (id, options) => {
         // On its agent's condition (options.ifAgent), compared in the same statement: one moved to another is left.
-        const [done] = await db.write([options?.ifAgent === undefined ? { sql: "DELETE FROM triggers WHERE id = ?", params: [id] } : { sql: "DELETE FROM triggers WHERE id = ? AND agent_id = ?", params: [id, options.ifAgent] }]);
+        const [done] = await db.write([
+          options?.ifAgent === undefined ? { sql: "DELETE FROM triggers WHERE id = ?", params: [id] } : { sql: "DELETE FROM triggers WHERE id = ? AND agent_id = ?", params: [id, options.ifAgent] },
+          { sql: "DELETE FROM settings WHERE key = ? AND NOT EXISTS (SELECT 1 FROM triggers WHERE id = ?)", params: [deviceKey(id), id] },
+        ]);
         return done!.changes > 0;
       },
-      record: async (triggerId, firings, { patch, room, conversation } = {}) =>
+      deviceActivation: async (id) => (await deviceCursor(db, id))?.activation,
+      record: async (triggerId, firings, { patch, room, conversation, device } = {}) =>
         db.transaction(async (tx) => {
           const at = now();
           // The trigger's row held first, in every transaction that reads its firings to write them (record, settle,
           // message, prune, fire): one at a time per trigger, in one lock order.
           await d.lockRow(tx, "triggers", "id", triggerId);
           if (!(await tx.get<{ id: string }>("SELECT id FROM triggers WHERE id = ?", triggerId))) return undefined;
+          if (device) {
+            if (firings.length !== 1) throw new TypeError("A device reports one event at a time.");
+            firings = [await deviceFiring(tx, triggerId, firings[0]!, device, at)];
+          }
           if (room !== undefined && firings.some((f) => f.status === "due")) {
             const due = (await tx.get<{ n: number }>("SELECT COUNT(*) AS n FROM trigger_firings WHERE trigger_id = ? AND status = 'due'", triggerId))!.n;
             if (due >= room) throw new TriggerFull(triggerId, due);
@@ -1663,7 +1699,7 @@ class SqliteStore implements Store, LeaseStore {
             triggerSets.push(["updated_at", at]);
             await tx.run(`UPDATE triggers SET ${triggerSets.map(([c]) => `${c} = ?`).join(", ")} WHERE id = ?`, ...triggerSets.map(([, v]) => v), triggerId);
           }
-          if (paused) await writeScopes(tx, triggerId, []);
+          if (paused) await turnOff(tx, triggerId);
           const row = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
           return { firing: firingOf(row!), paused };
         }),
@@ -1820,7 +1856,7 @@ class SqliteStore implements Store, LeaseStore {
           if ((await tx.runCounted("UPDATE triggers SET enabled = 0, disabled = ?, updated_at = ? WHERE id = ?", why === undefined ? null : json(why), now(), triggerId)) === 0) {
             throw new StoreConstraint(`no trigger ${triggerId}`);
           }
-          await writeScopes(tx, triggerId, []);
+          await turnOff(tx, triggerId);
         });
       },
       fire: async (firing, run, { launch } = {}) =>
@@ -3214,6 +3250,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.toolAdmissions = toolAdmissions(db, now);
+    this.replays = replayRecords(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));
@@ -3342,17 +3379,38 @@ class SqliteStore implements Store, LeaseStore {
           { sql: "INSERT INTO pairing_codes (id, code_sha256, expires_at) VALUES (?, ?, ?)", params: [id, codeSha256, expiresAt] },
         ]);
       },
+      // A reservation has one stable pairing id. Serialize refreshes and exchanges on its code row.
+      reserveCode: (id, codeSha256, expiresAt, computer) =>
+        db.transaction(async (tx) => {
+          await tx.run("DELETE FROM pairing_codes WHERE expires_at <= ?", now());
+          await tx.run(
+            "INSERT INTO pairing_codes (id, code_sha256, expires_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET code_sha256 = excluded.code_sha256, expires_at = excluded.expires_at",
+            id, codeSha256, expiresAt,
+          );
+          // Check after acquiring the row, in case an exchange consumed the old code while we waited.
+          if (!await tx.get("SELECT id FROM paired_computers WHERE id = ?", computer)) return true;
+          await tx.run("DELETE FROM pairing_codes WHERE id = ?", id);
+          return false;
+        }),
+      reservationFor: async (hashes) => {
+        if (!hashes.length) return;
+        const rows = await db.all<{ id: string }>(
+          `SELECT id FROM pairing_codes WHERE code_sha256 IN (${hashes.map(() => "?").join(", ")}) AND expires_at > ?`,
+          ...hashes, now(),
+        );
+        return rows.length === 1 ? rows[0]!.id : undefined;
+      },
       // The code is burned and the computer written in one transaction: a code two drivers send at once pairs one.
       pair: (codeSha256, computer) =>
         db.transaction(async (tx) => {
           const at = now();
           const code = await tx.get<{ id: string }>("SELECT id FROM pairing_codes WHERE code_sha256 = ? AND expires_at > ?", codeSha256, at);
           if (code === undefined || (await tx.runCounted("DELETE FROM pairing_codes WHERE code_sha256 = ? AND expires_at > ?", codeSha256, at)) !== 1) return false;
-          await tx.run(
-            "INSERT INTO paired_computers (id, name, hello, driver, labels, token_sha256, pairing_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          // Even a different outstanding code cannot replace a pairing or reuse a revoked id.
+          return (await tx.runCounted(
+            "INSERT INTO paired_computers (id, name, hello, driver, labels, token_sha256, pairing_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
             computer.id, computer.name, JSON.stringify(computer.hello), String(computer.hello.version ?? ""), JSON.stringify(computer.labels), computer.tokenSha256, code.id, at,
-          );
-          return true;
+          )) === 1;
         }),
       get: async (id) => {
         const row = await db.get<PairedRecord>(`${PAIRED} WHERE id = ?`, id);
