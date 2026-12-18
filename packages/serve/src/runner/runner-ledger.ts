@@ -255,6 +255,26 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
+// Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
+function protectedMicros(usd: number, rate = 1): number {
+  let coefficient = 1n, power = 6;
+  for (const part of [usd, rate]) {
+    const [mantissa, exponent = "0"] = String(part).split("e");
+    const [whole, fraction = ""] = mantissa!.split(".");
+    coefficient *= BigInt(whole + fraction);
+    power += Number(exponent) - fraction.length;
+  }
+  const divisor = 10n ** BigInt(Math.max(0, -power));
+  const value = Number((coefficient * 10n ** BigInt(Math.max(0, power)) + divisor - 1n) / divisor);
+  if (!Number.isSafeInteger(value)) throw new Error("Unsafe turn reservation.");
+  return value;
+}
+
+const ratedCeiling = (row: Row) => (amount: number, key: string) => {
+  const held = row.awaiting?.[key];
+  return !!held && amount > 0 && protectedMicros(amount, held.rate) === held.usd;
+};
+
 // Follow-up and stale-usage errors can precede a discretionary take. Only
 // promote those errors when the same reclaimed booking still proves loss.
 export async function lostFalReceipt(store: Partial<Store>, runId: string, turnId?: string) {
@@ -265,7 +285,7 @@ export async function lostFalReceipt(store: Partial<Store>, runId: string, turnI
   const saved = await store.settings.get(key) as Row | undefined;
   if (!saved || saved.turn?.id !== head.turnId) return false;
   try {
-    await receiptBarrier(store, runId, saved, new Set(), () => false);
+    await receiptBarrier(store, runId, saved, new Set(), ratedCeiling(saved));
   } catch (error) {
     return error instanceof FalCostLost && JSON.stringify(await store.settings.get(key)) === JSON.stringify(saved);
   }
@@ -293,21 +313,7 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
 
 export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
-  // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
-  function reservationMicros(usd: number, rate = 1): number {
-    if (!turnBudget) return micro(usd * rate);
-    let coefficient = 1n, power = 6;
-    for (const part of [usd, rate]) {
-      const [mantissa, exponent = "0"] = String(part).split("e");
-      const [whole, fraction = ""] = mantissa!.split(".");
-      coefficient *= BigInt(whole + fraction);
-      power += Number(exponent) - fraction.length;
-    }
-    const divisor = 10n ** BigInt(Math.max(0, -power));
-    const value = Number((coefficient * 10n ** BigInt(Math.max(0, power)) + divisor - 1n) / divisor);
-    if (!Number.isSafeInteger(value)) throw new Error("Unsafe turn reservation.");
-    return value;
-  }
+  const reservationMicros = turnBudget ? protectedMicros : (usd: number, rate = 1) => micro(usd * rate);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
   let stored: unknown;
@@ -452,10 +458,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   const checkReceipts = (at: Row, own?: string) => {
     const exempt = new Set(batchMembers.getStore());
     if (own) exempt.add(own);
-    return receiptBarrier(store, claim.runId, at, exempt, (amount, key) => {
-      const held = at.awaiting![key]!;
-      return amount > 0 && reservationMicros(amount, held.rate) === held.usd;
-    });
+    return receiptBarrier(store, claim.runId, at, exempt, ratedCeiling(at));
   };
 
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,

@@ -33,15 +33,18 @@ const pendingCost = (runId: string) => Object.assign(new UsageCutUnavailable(run
 // a claim fence. Receiptless open steps may already be numeric holds in charges.
 export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJournal" | "runAttempts">>,
     runId: string, row: Booking, except: ReadonlySet<string>, rated: (usd: number, key: string) => boolean) {
+  // A pending sibling can finish, but waiting can never restore a lost
+  // receipt. Check the remaining groups before returning a retryable refusal.
+  let pending = false;
   const skipped = new Set<string>();
   for (const [id, step] of Object.entries(row.open)) {
     if (except.has(id)) {
       if (step.ledgerId) skipped.add(step.ledgerId);
-    } else if (step.fal) throw pendingCost(runId);
+    } else if (step.fal) pending = true;
   }
   const awaiting = new Map(Object.entries(row.awaiting ?? {}));
   if (!store.readJournal || !store.runs?.timelineActivity) {
-    if ([...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
+    if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
     return;
   }
   const position = (await store.runs.timelineActivity(runId))?.[0];
@@ -70,21 +73,21 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     if (!start) continue;
     const request = data(start);
     const id = request.ledgerId;
-    if (starts.length !== 1 || !id || duplicate.has(id)) throw pendingCost(runId);
+    if (starts.length !== 1 || !id || duplicate.has(id)) { pending = true; continue; }
     falIds.add(id);
     if (skipped.has(id)) continue;
     const turns = group.filter(e => e.kind === "runner.turn");
-    if (turns.length !== 1) throw pendingCost(runId);
+    if (turns.length !== 1) { pending = true; continue; }
     const turn = data(turns[0]!);
     const link = turn.awaitingCharge;
     const key = link?.key;
     const matching = key && awaiting.get(key);
-    if (matching && matching.ledgerId !== id) throw pendingCost(runId);
+    if (matching && matching.ledgerId !== id) { pending = true; continue; }
     if (typeof turn.usd === "number" && Number.isFinite(turn.usd) && turn.usd >= 0) {
-      if (link?.ceilingUsd !== undefined && !matching) throw pendingCost(runId);
+      if (link?.ceilingUsd !== undefined && !matching) { pending = true; continue; }
       if (key && matching) {
         if (matching.reported !== undefined || matching.ceilingUsd !== turn.usd ||
-            link?.ceilingUsd !== turn.usd || !rated(turn.usd, key)) throw pendingCost(runId);
+            link?.ceilingUsd !== turn.usd || !rated(turn.usd, key)) { pending = true; continue; }
         awaiting.delete(key);
       }
       continue;
@@ -104,9 +107,9 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
           receipts.length <= 1 && receipts.every(a => a.turnId === charge.turnId && a.reported === undefined) &&
           (await store.runs.timelineActivity(runId))?.[0] === position) throw new FalCostLost();
     }
-    throw pendingCost(runId);
+    pending = true;
   }
   for (const [id, charge] of Object.entries(row.charges ?? {})) if (charge.fal && !falIds.has(id)) throw pendingCost(runId);
-  if ([...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
+  if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
   return position;
 }

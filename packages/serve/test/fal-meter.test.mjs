@@ -2712,7 +2712,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { journalSessions } from "../dist/runner/sessions.js";
-import { protectedLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { lostFalReceipt, protectedLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { usageJournalSample } from "../dist/run-usage.js";
 import { turnAdmission } from "../dist/runner/turn-limits.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -3306,3 +3306,68 @@ test("a confirmed ceiling can be lowered once while independent work proceeds", 
   await spend(run.paid, 2);
   assert.equal((await run.snapshot(true)).child, 5);
 });
+
+async function pricedFirst(paid) {
+  await paid.admit({ ...another("priced", 0.25), chargedBy: "fal" });
+  await paid.settle("priced", 0.25, { awaitingCharge: { key: "priced", ceilingUsd: 0.25 } });
+}
+
+test("a lowering-only ceiling alone permits work and leaves stale usage retryable", async t => {
+  const run = await protectedRun(t);
+  await pricedFirst(run.paid);
+  await spend(run.paid, 1);
+  await run.store.renew(run.claim, { leaseMs: 60000 });
+  run.clock.now += 16000;
+  assert.equal(await lostFalReceipt(run.store, runId), false);
+  await assert.rejects(run.policy.turnBudget(), { name: "UsageCutUnavailable" });
+});
+
+for (const [earlier, phase] of [["ceiling", "neither"], ["ceiling", "runner"], ["pending", "neither"]]) for (const ended of (onPostgres ? [false] : [false, true])) {
+  test(`an earlier fal ${earlier} cannot hide a later lost batch member (${phase}, ended=${ended})`, async t => {
+    const old = await protectedRun(t, 10);
+    if (earlier === "ceiling") await pricedFirst(old.paid);
+    const cut = Promise.withResolvers(), resume = Promise.withResolvers();
+    let saves = 0;
+    // Pause either before the runner remembers the key, or between its
+    // durable write and the child's write. The first sibling can still report.
+    const pauseBefore = side => ({ ...side, rememberCharge: async (...args) => {
+      if (++saves === (earlier === "ceiling" ? 1 : 2)) {
+        await old.writer.sync();
+        cut.resolve();
+        await resume.promise;
+      }
+      return side.rememberCharge(...args);
+    } });
+    const booking = phase === "runner" ? old.ledger.over(pauseBefore(old.child)) : pauseBefore(old.paid);
+    const requests = [0, 1].map(index => ({ ...unknownJob, index }));
+    const mcp = await setup(t, { booking, runId, capUsd: 10, run: () => earlier === "ceiling" ? acceptedBatch() : asText({
+      results: requests.map(({ index }) => ({ index, endpoint_id: whisper, request_id: jobId.slice(0, -1) + index, status: "submitted", submission_replayed: false })),
+    }) });
+    const sent = mcp.call("submit_jobs", earlier === "ceiling" ? jobs() : { requests });
+    try {
+      await Promise.race([cut.promise, sent.then(reply => assert.fail(textOf(reply)))]);
+      old.clock.now += 251;
+      const owner = await old.store.claim(runId, "successor", { leaseMs: 60000 });
+      resume.resolve();
+      await sent;
+      const { store } = await storeOn(t, { file: old.file, clock: old.clock, role: "runner" });
+      const next = await old.open(owner, store);
+      await next.ledger.spentUsd();
+      const { row } = await next.snapshot(false);
+      assert.equal(Object.keys(row.awaiting).length, phase === "runner" ? 2 : 1);
+      assert.equal(row.awaiting.priced?.ceilingUsd, earlier === "ceiling" ? 0.25 : undefined);
+      assert.equal(row.settled, earlier === "ceiling" ? 3280000 : 6000000);
+      const records = await next.writer.read();
+      const turns = records.filter(e => e.kind === "runner.turn" && e.data.usd === null);
+      assert.deepEqual(turns.map(e => !!e.data.awaitingCharge), earlier === "ceiling" ? [false] : [true, false]);
+      const lost = records.find(r => r.kind === "runner.request" && r.data.turn === turns.at(-1).data.turn);
+      assert.equal(lost.data.tool, "fal.submit_jobs");
+      assert.equal(row.charges[lost.data.ledgerId].micros, 3000000);
+      assert.equal(Object.values(row.awaiting).some(r => r.ledgerId === lost.data.ledgerId), phase === "runner");
+      if (ended) return await endedReceipt(t, old, owner, phase, store);
+      old.clock.now += 16000;
+      await assert.rejects(next.policy.turnBudget(), { message: "This run can’t confirm the cost of a fal job. Start a new run to continue." });
+      await assert.rejects(spend(next.paid, 1), /Start a new run/);
+    } finally { resume.resolve(); }
+  });
+}
