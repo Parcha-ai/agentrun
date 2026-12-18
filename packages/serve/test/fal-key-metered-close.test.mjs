@@ -125,7 +125,7 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
     return stall ? stalledEnd(ending, stall) : ending;
   };
   runner = startRunner({
-    store, ...(runEnv === "none" ? {} : { env }), name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
+    store, ...(runEnv === "none" ? {} : { env }), name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10], endRepairTimer: stall.repairs } : {}),
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => withFal(await adapterRunSpecFromLaunch(given, run, deps, claim), run)) }),
   });
   const rest = async () => {
@@ -170,8 +170,29 @@ function endStall() {
     clearTimeout: (id) => void timers.delete(id),
     runOut: () => { for (const [id, { fn, ms }] of [...timers]) if (ms >= END_PATCH_MS) (timers.delete(id), fn()); },
   };
-  const stall = { clock };
-  stall.promise = new Promise((resolve) => (stall.release = resolve));
+  // The end repairs' timer (end-repair.ts reads the journal itself, never the held read): its pauses wait for the case's
+  // release, then run as armed, so no repair writes before the case has read the end as written.
+  const held = [];
+  let released = false;
+  const arm = (handle) => (handle.real = setTimeout(handle.fn, handle.ms));
+  const repairs = {
+    setTimeout: (fn, ms) => {
+      const handle = { fn, ms };
+      if (released) arm(handle);
+      else held.push(handle);
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      handle.cleared = true;
+      clearTimeout(handle.real);
+    },
+  };
+  const stall = { clock, repairs };
+  stall.promise = new Promise((resolve) => (stall.release = () => {
+    released = true;
+    for (const handle of held.splice(0)) if (!handle.cleared) arm(handle);
+    resolve();
+  }));
   return stall;
 }
 /** The spec of a run whose end reads its cost past the end's bound (run-end-repair.test.mjs stalledEnd): the end is
