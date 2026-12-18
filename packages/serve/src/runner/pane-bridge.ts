@@ -30,6 +30,8 @@ import type { PaneCommon } from "./pane-drivers.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
+/** Give a cancelled command this long to drain before releasing the session's activity clock. */
+const DISPATCH_CLEANUP_MS = 250;
 
 /** Whether `header` is `Bearer <token>`, compared in constant time. */
 export function bearerIs(header: unknown, token: string): boolean {
@@ -101,7 +103,7 @@ async function guardedExec(guard: GrantGuard, claim: PaneBridgeOptions["claim"],
   } catch (error) {
     if (!pending) throw error;
     cancel.abort();
-    await pending.catch(() => undefined);
+    await until(pending, AbortSignal.timeout(DISPATCH_CLEANUP_MS)).catch(() => undefined);
     throw new CommandOutcomeUnknown();
   }
   return sent.answer;

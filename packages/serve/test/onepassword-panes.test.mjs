@@ -97,7 +97,7 @@ async function bridged(t, secrets, wrap = (client) => client, github, claim) {
     }
     return { output, done };
   };
-  return { sh, made: () => made, root, call, env: bridge.env };
+  return { sh, made: () => made, root, call, env: bridge.env, clock };
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
@@ -276,6 +276,52 @@ test("the bridge stops a command whose dispatch loses the claim and reports its 
 });
 
 for (const access of ["opted in", "named only"]) {
+  for (const stall of ["process.start", "process.read"]) {
+    test(`failed dispatch releases the bridge while ${stall} is unanswered: ${access}`, { timeout: 8_000 }, async (t) => {
+      const opted = access === "opted in";
+      const { secrets } = await paneKeys(t, GRANTS, [], opted ? { tokenInBox: new AbortController().signal } : {});
+      const stalled = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const kills = [];
+      let starts = 0;
+      const { call, clock } = await bridged(t, secrets, () => ({
+        async call(method, params) {
+          if (method === "process.start") starts++;
+          if (method === stall) {
+            stalled.resolve();
+            await resume.promise;
+          }
+          if (method === "process.start") return { ok: true, value: { id: "command" } };
+          if (method === "process.signal") kills.push(params);
+          return { ok: true, value: { data: "", nextOffset: 0, exited: true, running: false, exitCode: 0 } };
+        },
+      }), undefined, {
+        signal: new AbortController().signal,
+        async underClaim(operation) {
+          await operation();
+          await stalled.promise;
+          throw new Error("claim lost");
+        },
+      });
+      const answer = call("/exec", { command: opted ? "true" : "agentrun-secret exec --keys GH_TOKEN -- true" }).catch((error) => error.message);
+      await stalled.promise;
+      let timer;
+      try {
+        const result = await Promise.race([answer, new Promise((resolve) => { timer = setTimeout(() => resolve("bridge still busy"), 1_500); })]);
+        assert.match(result, /may have run.*before retrying/);
+        assert.equal(clock.busy(), false);
+        if (stall === "process.read") assert.deepEqual(kills, [{ id: "command", signal: "KILL" }]);
+      } finally {
+        clearTimeout(timer);
+        resume.resolve();
+        await answer;
+      }
+      await new Promise(setImmediate);
+      assert.equal(starts, 1);
+      assert.deepEqual(kills, [{ id: "command", signal: "KILL" }], "even a late start reply gets one stop");
+    });
+  }
+
   test(`Claude's shell prefix preserves an uncertain dispatch outcome: ${access}`, async (t) => {
     const opted = access === "opted in";
     const { secrets } = await paneKeys(t, GRANTS, [], opted ? { tokenInBox: new AbortController().signal } : {});

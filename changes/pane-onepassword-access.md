@@ -6,4 +6,4 @@ A server token can opt a trusted agent's pane into the runner's 1Password servic
 
 An opted-in pane reads named keys alongside its 1Password connection. If the connection or a named key cannot be read or startup reads take longer than ten seconds, the run returns a retryable error before the coding CLI starts.
 
-The sandbox shell for Claude Code and agy preserves the bridge's warning when a command may have run. Check the command's effects before retrying.
+If a claim fails after a command is sent, the bridge requests cancellation and waits at most 250 ms for cleanup. The sandbox shell for Claude Code and agy preserves the bridge's warning when a command may have run. Check the command's effects before retrying.
