@@ -578,7 +578,7 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
   assert.doesNotMatch(JSON.stringify(live), /admissionJournal|turnRates|reservations/);
   const read = await store.runs.turnBudget(claim);
   assert.equal(read.heldUsd, 25 / 1e6);
-  const ack = turnBudget(cut, cap).turn_budget;
+  const ack = turnBudget(cut.admission, cap).turn_budget;
   assert.equal(ack.turn_spent_micros, 0);
   assert.equal(ack.guard_remaining_micros, 1_000_000_000 - 25);
   assert.equal(ack.cap_remaining_micros, room);
@@ -601,7 +601,20 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
     assert.equal(mixed.complete, false);
     assert.equal(await usage.recordSource(mixed), "stored");
     assert.equal((await store.runs.turnBudget(claim)).spentUsd, 25 / 1e6);
-    await ask("unrelated tool", 50);
+    // The kernel sees those same two requests in its local session.
+    const { runCap } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+    const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+    const sessions = memorySessionStore();
+    const writer = await sessions.open(TOOL_SESSION);
+    const { journalRecords } = await import("../dist/runner/journal-reader.js");
+    const saved = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+    await writer.append(saved.entries.filter(e => e.conversationId === conversation).map(({ kind, data }) => ({ kind, data })));
+    const policy = turnAdmission({ features: { turn_budget_v1: true }, turnRates: { "*": 1 }, maxCostUsd: cap }, store, claim);
+    const local = runCap({ ...policy, sessions, capUsd: () => cap, modelOf: () => undefined });
+    const tools = await local.tools(writer);
+    await tools.admit({ ...basis, id: "unrelated tool", holdUsd: 50 / 1e6 });
+    await assert.rejects(tools.admit({ ...basis, id: "one more", holdUsd: 1 / 1e6 }), { code: "spend_cap_reached" });
   }
   await assert.rejects(ask("over", 1), { code: "spend_cap_reached" });
   assert.equal(await ledger.spentUsd(), cap);
@@ -655,4 +668,35 @@ test("a missing operator answer shares one epoch with a priced retry and a separ
   other.decisions[claim.epoch].bookings[0].id = "unrelated";
   assert.equal(await store.settings.replaceIf(key, actual, other), true);
   assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
+});
+
+for (const amount of [0, 25]) test("review: priced stopped stream beside a lost request held at " + amount, async t => {
+  const { store, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "root", conversation }, 1),
+    await entry("runner.request", { turn: 1, model: "demo", ledgerId: "stream", heldUsd: 0.01 }),
+    await entry("runner.turn", { turn: 1, usd: null, bookedUsd: 0.002, rule: "stopped", streamed: true }),
+    await entry("runner.request", { turn: 2, model: "demo", ledgerId: "lost", heldUsd: amount / 1e6 }),
+    await entry("runner.turn", { turn: 2, usd: null }),
+  ], BACKGROUND_CONTEXT);
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), { charges: {
+    stream: { turnId, micros: 2000 }, lost: { turnId, micros: amount },
+  } });
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  assert.equal(sample.admissionJournal?.reserved, amount || undefined);
+  if (amount) {
+    assert.equal(sample.admissionJournal.lines[0].providerMicros, 2000);
+    assert.deepEqual(Object.keys(sample.admissionJournal.overlap), ["lost"]);
+  }
 });

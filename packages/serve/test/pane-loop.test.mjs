@@ -3407,3 +3407,30 @@ for (const method of ["command/exec", "thread/shellCommand"]) {
     assert.equal(dispatched, 1);
   });
 }
+
+test("review: a refused pane request write gives back its reservation before a send", { timeout: 120_000 }, async t => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  let refused = 0;
+  const { requests, store } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true } },
+    storeOpen: async options => {
+      const db = await openSqliteStore(options);
+      db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return db;
+    },
+    journalOf: real => new Proxy(real, { get(target, key) {
+      if (key === "commit") return async (batches, ...rest) => {
+        if (batches.flat().some(w => w.type === "entry" && w.value.kind === "runner.request")) {
+          refused++;
+          throw new Error("request write refused");
+        }
+        return target.commit(batches, ...rest);
+      };
+      return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+    } }),
+  });
+  await until(() => refused > 0, "request rejected");
+  await until(async () => Object.keys((await store.settings.get(runnerLedgerKey(RUN))).open).length === 0, "no open reservation");
+  assert.equal((await store.settings.get(runnerLedgerKey(RUN))).settled, 0);
+  assert.equal(requests.length, 0);
+});

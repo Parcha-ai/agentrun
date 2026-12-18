@@ -681,3 +681,65 @@ test("a decision takes the same rated room as a runner-side browser hold", async
   assert.equal(read().settled, 60_000);
   assert.deepEqual(Object.values(read().open).map(o => o.usd), [40_000]);
 });
+
+test("review: an unnamed model reserves at the highest stamped rate even with a discounted default", async () => {
+  const { claim, read } = sharedRoom(10, { "*": 0.5, anthropic: 1 });
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, capUsd: () => 10,
+    modelOf: () => ({ ...model, chargedBy: undefined, price: { ...model.price, input: 5000, output: 5000 } }) });
+  const answer = await cap.before(askModel);
+  assert.equal(answer.holdUsd, 10);
+  assert.equal(Object.values(read().open)[0].usd, 10_000_000);
+  await answer.reservation.settle(null);
+  assert.equal(read().settled, 10_000_000);
+});
+
+test("review: renewed claims share the same reservations with their original claim", async () => {
+  const { claim, read } = sharedRoom(0.1, { "*": 1 });
+  const a = await claim(1).turnBudget(), renewed = await claim(1).turnBudget();
+  const ask = (budget, amount) => budget.reserve({ meter: "tokens", holdUsd: amount });
+  const first = await ask(a, 0.05);
+  const next = await ask(renewed, 0.05);
+  await first.settle(0.04);
+  const last = await ask(a, 0.01);
+  assert.ok(next.id && last.id);
+  assert.equal((await ask(renewed, 0.000001)).code, "spend_cap_reached");
+  assert.equal(Object.keys(read().open).length, 2);
+});
+
+for (const cause of ["invalid ceiling", "late stop", "refused append", "late withdrawal"]) {
+  test("review: a model reservation returns before send on " + cause, async () => {
+    const { modelPortFor } = await import("@parcha/agentrun-kernel");
+    const writer = await memorySessionStore().open("chat");
+    const settled = [];
+    let stopped = false;
+    const booking = await modelPortFor(writer, {
+      key: "chat", stopped: () => stopped ? new Error("stop") : undefined,
+      async beforeRequest() {
+        stopped = cause === "late stop";
+        return { holdUsd: 1, outputTokensMax: cause === "invalid ceiling" ? 0 : 1,
+          reservation: { id: "r", settle: async usd => settled.push(usd) } };
+      },
+      async append(records) {
+        if (cause === "refused append") throw new Error("write refused");
+        if (cause === "late withdrawal") stopped = true;
+        await writer.append(records);
+      },
+    });
+    await assert.rejects(booking.models.beforeRequest({ model: "model" }), /stop|whole number|write refused/);
+    assert.deepEqual(settled, [0]);
+  });
+}
+
+test("review: the ordinary turn response never substitutes the admission projection", async () => {
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  const cut = { complete: false, turnBudgetV1: true, turnRates: { "*": 1 }, turnId: "turn", unmatched: [], lines: [] };
+  assert.equal(turnBudget({ ...cut, admission: { ...cut, complete: true } }, 1).turn_budget.cap_remaining_micros, 0);
+});
+
+test("review: no protected reservation can be handed to an isolated process", async () => {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const launch = { features: { turn_budget_v1: true }, turnRates: { "*": 1 } };
+  assert.throws(() => heldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
+    /isolated runner/i);
+});
