@@ -60,7 +60,7 @@ import {
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { billAtBound, billedEntries, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
-import type { ReceiptReports } from "./runner/runner-ledger.js";
+import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -301,8 +301,13 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 
 /** The run read from the store: the row, its launch, its timeline, its agent's revision count for the version, its
  *  learning end, and the sign-in cut it serves through. Undefined for an unknown run. */
+type ReceiptReports = LedgerReports & { readonly pendingRedirects?: readonly unknown[] };
+
 // Shared only within one GET. A follow-up claim must read its own reports.
 export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null; readonly storedCeiling: boolean };
+
+const hasRedirect = (reports: ReceiptReports) =>
+  Boolean(reports.pendingRedirects?.length || reports.mismatches.some(m => m.intended !== m.observed));
 
 // Undefined needs a read. Null preserves a failed check in this epoch.
 function reportsFor(row: RunRow, checked?: CheckedReceipts): ReceiptReports | null | undefined {
@@ -954,13 +959,14 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   if (!ended) return { tools_usd: null, absorbed_usd: nonBillableUsdOf(entries, attempts, ended, launch) };
   // The job, its full bound and the tools split must use the same checked receipts.
-  const checkedReports = reportsFor(runRow, checked);
-  const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
-  const rawGap = unpricedPaidCalls(entries).size > 0;
-  const priced = (rows: EntryLike[]) => billedEntries(store, runId, rows, reports, rows === entries ? rawGap : unpricedPaidCalls(rows).size > 0);
-  const paid = await priced(entries);
   const full = records.entries as unknown as EntryLike[];
-  const checkBound = reports && bound && runRow.costAtMostUsd === bound.usd;
+  const atBound = bound && runRow.costAtMostUsd === bound.usd;
+  const checkedReports = reportsFor(runRow, checked);
+  const reports = checkedReports === undefined ? await usageReports(store, runId, atBound ? full : entries) : checkedReports;
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const priced = (rows: EntryLike[], gap: boolean) => billedEntries(store, runId, rows, reports, gap);
+  const paid = await priced(entries, rawGap);
+  const checkBound = reports && atBound;
   const decisions = booksDecisions(checkBound ? full : entries) ? await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL) : [];
   // The same decision receipt and claim payer as /usage apply to both sides of the bound.
   const receipts = new Map(decisions.map(receipt => [receiptIdOf(receipt), receipt]));
@@ -969,13 +975,15 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const computers = { rows, at: Date.now() };
   const book = (journal: EntryLike[]) => usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator });
   const booked = checkBound ? book(paid) : undefined;
-  const whole = booked && entries.length !== full.length ? book(await priced(full)) : booked;
+  const whole = booked && entries.length !== full.length ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
   const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;
-  // Outside the retry proof a settled job keeps its recorded split. Only a raw gap needs a report to complete it.
-  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(rawGap ? paid : entries, attempts, ended, launch);
+  // A redirect can price the last missing call. Count absorbed time on
+  // those same lines so the original gap cannot hide a known bill.
+  const reconciled = rawGap && reports && hasRedirect(reports) ? paid : entries;
+  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(reconciled, attempts, ended, launch);
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
@@ -1093,8 +1101,11 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
-  if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
-  if (ended && bound && runRow.costAtMostUsd === bound.usd) {
+  const atBound = ended && bound && runRow.costAtMostUsd === bound.usd;
+  if (ended && reportsFor(runRow, checked) === undefined) {
+    await usageReports(store, runId, atBound ? records.entries as readonly EntryLike[] : jobEntriesOf(records));
+  }
+  if (atBound) {
     await operatorDecisions(store, runId);
     if (store.computerIntervals) await store.computerIntervals.forRun(runId);
   }

@@ -901,7 +901,7 @@ test("a retry bound including learning keeps an acknowledged tool charge beside 
 });
 
 // Keep the retry, the job's other bookings and a separate learning turn in one stored bound.
-async function retryBill(t, extra, prepare) {
+async function retryBill(t, extra, prepare, learning = []) {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { queued, storeOn } = await import("./store-helpers.mjs");
@@ -922,14 +922,44 @@ async function retryBill(t, extra, prepare) {
   await store.release(first, { cut: "drain" });
   const next = await store.claim(runId, "second", { leaseMs: 60_000 });
   await append(next, [...reported(7, 2, "m", 0.25, usage(2, 1)), ...await prepare(store, next),
-    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }),
+    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }), ...learning,
     ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })]);
   const usd = 1.75 + extra;
   await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
   const bound = { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 };
   const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
-  return { parts, usage: await runUsageOverStore(store, runId) };
+  return { store, runId, parts, usage: await runUsageOverStore(store, runId) };
 }
+
+test("a job with an unpriced tool keeps its journal split for a same-receipt mismatch", async t => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, runId } = await retryBill(t, 0.125, async (store, claim) => {
+    const tool = paid(1, "lookup", "tools", null);
+    tool[1].data.awaitingCharge = { key: "lookup" };
+    const id = receiptDigest("lookup");
+    const mismatches = [{ intended: id, observed: id, usd: 0.125 }];
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return tool;
+  });
+  const parts = await store.snapshot(s => paidPartsOverStore(s, runId));
+  assert.equal(parts.tools_usd, 0.125);
+  assert.equal(parts.absorbed_usd, null, "a same-receipt amount cannot complete the journal's absorbed split");
+});
+
+for (const learning of [true, false]) test(`a retry bound checks the only missing tool price in the ${learning ? "learning turn" : "job"}`, async t => {
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const tool = paid(1, "lookup", "tools", null);
+  tool[1].data.awaitingCharge = { key: "lookup" };
+  const { parts } = await retryBill(t, 0.125, async (store, claim) => {
+    const id = receiptDigest("lookup");
+    const mismatches = [{ intended: id, observed: id, usd: 0.125 }];
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches }, undefined, claim);
+    return learning ? [] : tool;
+  }, learning ? tool : []);
+  assert.equal(parts.tools_usd, learning ? 0 : 0.125);
+  assert.deepEqual(parts.exactBill, learning ? { usd: 1.25, billable_usd: 0.25 } : { usd: 1.375, billable_usd: 0.375 });
+});
 
 for (const billable of [false, true]) test(`a retry bill follows the decision receipt and operator payer (billable: ${billable})`, async t => {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
