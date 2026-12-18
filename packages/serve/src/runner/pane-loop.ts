@@ -23,6 +23,7 @@ import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
+import { PANE_PRIME_FAILED } from "../run-failure.js";
 import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
@@ -64,7 +65,7 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { ClaimRefused, endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
@@ -162,7 +163,7 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 const PAID_SETTLE_MS = 10_000;
 /** How long the run's end waits to learn whether a storage error ended its paid-tools session (reopenPaid). */
 const PAID_CLOSE_WAIT_MS = 1_000;
-/** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
+/** How long a claim waits for the pane's initial 1Password masks (pane-secrets.ts prime). */
 const PRIME_MS = 10_000;
 
 /** The run's workspace as a section source is told it: none where the run and its agent have none. */
@@ -1027,12 +1028,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 })
               : undefined;
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
-            // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
-            // slow 1Password never holds the pane back.
+            // prime). An opted-in pane needs both reads to finish before the CLI can display workspace files.
             if (secrets) {
               let timer: ReturnType<typeof setTimeout> | undefined;
               const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
               clearTimeout(timer);
+              if (launch.tokenInBox && (!primed || primed.missingGrants)) throw new ClaimRefused(PANE_PRIME_FAILED);
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }

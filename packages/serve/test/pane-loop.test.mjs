@@ -686,6 +686,37 @@ test("a claimed pane refuses saved Codex service account access before handover"
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined);
 });
 
+for (const failure of ["miss the priming deadline", "cannot be read"]) {
+  test(`an opted-in pane whose grants ${failure} refuses startup before the CLI runs`, { timeout: 45_000 }, async (t) => {
+    const { piDriver } = await import("../dist/runner/pane-drivers.js");
+    const { SECRET_GRANTS_KEY } = await import("../dist/onepassword/grants.js");
+    const start = t.mock.method(piDriver, "start", async () => { throw new Error("unexpected pane start"); });
+    const pending = Promise.withResolvers();
+    t.after(() => pending.resolve());
+    const { server, requests } = await paneRun(t, {
+      launched: { pane: "pi", onepassword: { token_in_box: true } },
+      hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: "fixture-connection-for-priming" },
+      storeOpen: async (options) => {
+        const store = await openSqliteStore(options);
+        const get = store.settings.get.bind(store.settings);
+        store.settings.get = async (key) => {
+          if (key !== SECRET_GRANTS_KEY) return get(key);
+          if (failure === "cannot be read") throw new Error("settings unavailable");
+          return pending.promise;
+        };
+        return store;
+      },
+    });
+    await until(async () => (await server.runs.get(RUN)).state === "failed", "the priming refusal", 30_000);
+    assert.equal(start.mock.callCount(), 0);
+    const view = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.match(view.error.message, /1Password.*try again/i);
+    assert.equal(view.error.retryable, true);
+    assert.deepEqual(requests, []);
+    assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "pi"), undefined);
+  });
+}
+
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
   const { requests, entries } = await paneRun(t, {
     launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true } },
