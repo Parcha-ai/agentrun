@@ -533,6 +533,35 @@ test("under a cap, a call priced by usage whose estimate read ends with its char
   assert.deepEqual([run.row.state, run.row.summary], ["failed", UNKNOWN_WORDS], JSON.stringify(run.row));
 });
 
+test("held to its turn's guard with no cap, a call priced by usage whose charge comes back unknown stops the run as a capped one does, on pi's spec and a CLI's", async (t) => {
+  const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+  const { linkHarnesses } = await import("./support.mjs");
+  callLog(t);
+  monidDown(t);
+  t.mock.method(console, "error", () => {});
+  // A host-scoped start held to its turn's guard, as the start pins it (a RunLaunch, as the spec builder takes it).
+  const guarded = { hostScope: { source: "sample", kind: "session", id: "one", version: "1" }, initialTurnId: "turn-1", features: { live_usage_v1: true, turn_budget_v1: true } };
+  const specs = {
+    pi: {},
+    "claude-agent": { before: async (_server, _seal, dir) => linkHarnesses(dir), build: cliRunSpecFromLaunch, body: { harness: "claude-agent" }, launch: { harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-opus-5-5" } }, env: { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: "http://127.0.0.1:9" } },
+  };
+  for (const [harness, given] of Object.entries(specs)) {
+    /** Where the run was stopped once its search's charge came back unknown, launched with `launch`. */
+    const stopsOf = async (launch) => {
+      const { spec } = await specFor(t, { ...given, body: { tools: [SEARCH], toolSettings: { [SEARCH]: { permission: "allow" } }, ...given.body }, monidPin: USAGE_PIN, keys: { MONID_API_KEY: KEY }, env: { ...env(), ...given.env }, launch: { ...given.launch, ...launch } });
+      const search = spec.mcp.tools.find((tool) => spec.mcp.catalogOf(tool.name) === SEARCH);
+      assert.ok(search, `${harness}: the search is a tool of its run`);
+      const stops = [];
+      const paid = { admit: async (request) => ({ id: request.id, booked: false, heldUsd: request.holdUsd }), settle: async () => null };
+      await bookedIn({ call: "c1", paid, pause: async (refusal) => void stops.push([refusal.refuse, refusal.forGood]) }, () => search.call(SEARCH_ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
+      return stops;
+    };
+    assert.deepEqual(await stopsOf({ maxCostUsd: 1 }), [[UNKNOWN_WORDS, true]], `${harness}: a capped run, as before`);
+    assert.deepEqual(await stopsOf(guarded), [[UNKNOWN_WORDS, true]], `${harness}: no cap, held to its turn's guard`);
+    assert.deepEqual(await stopsOf({}), [], `${harness}: bound by neither, the run goes on`);
+  }
+});
+
 test("with no cap, a call priced by usage whose estimate read ends with its charge unknown answers that, and the run goes on", async (t) => {
   callLog(t);
   monidDown(t);
