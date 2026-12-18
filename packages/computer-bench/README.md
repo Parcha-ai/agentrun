@@ -172,6 +172,10 @@ A person labels a queued run in `labels.jsonl` (`{run, verdict: pass|fail|infra,
 The judge is a seam (`Judge`); `messagesJudge` calls an Anthropic Messages endpoint and asks once more when the answer
 isn't the JSON, then says unknown.
 
+Setup and oracle calls to `wasm.run` require a completed receipt for the uploaded bytes. A missing
+or mismatched completion receipt leaves execution uncertain. The bench refuses that attempt without
+scoring or automatically repeating it. Only agent calls count toward `exec_calls`.
+
 ## The report
 
 `computer-bench report <out>` writes `report.md` and `report.json`. Arms are in bench.json's order (the arms file's): the
@@ -183,7 +187,7 @@ narrower than Wilson's at the task count), the paired difference against the fir
 arms scored, tasks passed on every seed (pass^k), median computer steps, median model turns, median wall seconds, $ per
 pass, budget stops, infra re-runs and final, refusals, the queue, the route mix (semantic, page, background,
 foreground, raw input, error), stale steps per run, no-op acts and verified steps, the passes that ran a program
-(exec.run, a process, a shell tool, counted once it started: a command its timeout cut or a shell call that failed ran
+(exec.run, wasm.run, a process, a shell tool, counted once it started: a command its timeout cut or a shell call that failed ran
 one, a call refused or stopped before it started did not), and the failure loci.
 
 For a reader first, one table per platform, a row per arm, then that platform's tasks (exec allow or deny, passed /

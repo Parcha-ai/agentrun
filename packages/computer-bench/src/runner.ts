@@ -12,7 +12,7 @@ import { combine, GRADER_STEPS, type GradeWhen, type GraderInput, type GraderVer
 import { type ComputerIdentity, ENTRY, imageType, type RunHeader, type RunRecord, type Step, type Store } from "./record.js";
 import { type AgentWire, Frames, frameSourceOf, tap } from "./tap.js";
 import { type Call, type ResolvedTask, resolveTask, type Task, type UiQuery } from "./task.js";
-import { fromBase64, type Hello, hasGroup, type Json, type JsonObject, type Wire, type WireResult } from "./wire.js";
+import { completedWasm, fromBase64, type Hello, hasGroup, type Json, type JsonObject, type Wire, type WireResult } from "./wire.js";
 
 export const BENCH_VERSION = "0.1.0";
 
@@ -136,7 +136,7 @@ export interface Result {
 	steps: number;
 	/** The model's tool calls, computer or not: its turns. */
 	tool_calls: number;
-	/** The agent's computer calls that ran a program and answered: exec.run, process.*, or a shell tool's call. */
+	/** The agent's computer calls that ran a program and answered: exec.run, wasm.run, process.*, or a shell tool's call. */
 	exec_calls: number;
 	cost_usd?: number;
 	wall_s: number;
@@ -333,7 +333,7 @@ export function actShortfall(value: unknown): string | undefined {
 }
 
 /** Runs setup, teardown or oracle calls, in order. The first that fails ends them, with why. */
-async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal): Promise<string | undefined> {
+async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal, features?: Hello["features"]): Promise<string | { uncertain: string } | undefined> {
 	for (const call of calls) {
 		let params = call.params as JsonObject;
 		if (call.method === "ui.act") {
@@ -355,7 +355,8 @@ async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal)
 		}
 		if (call.method === "wasm.run") {
 			const outcome = (result.value as { outcome?: unknown } | null)?.outcome;
-			if (outcome !== "completed") return outcome === "rejected" ? "wasm.run rejected the program" : "wasm.run returned no valid outcome";
+			if (outcome === "rejected") return "wasm.run rejected the program";
+			if (!completedWasm(params, result.value, features)) return { uncertain: "wasm.run returned an invalid receipt. Execution is uncertain." };
 		}
 		if (call.method === "exec.run") {
 			const value = result.value as { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
@@ -381,13 +382,13 @@ async function readTree(wire: Wire, hello: Hello, signal: AbortSignal): Promise<
 /** The tools that are a shell: a call of one that answered ran a program. */
 const SHELL_TOOLS = new Set(["bash", "bash_background", "shell"]);
 
-/** Whether an agent's step ran a program: exec.run or a process method that answered, or that its timeout cut once
+/** Whether an agent's step ran a program: exec.run, wasm.run or a process method that answered, or that its timeout cut once
  *  it started; a shell tool call that answered or failed, never one refused before it ran (serve's row says refused:
  *  the step's error is `tool_refused`). Any other failed call (denied, limit, invalid, not_found, aborted before it was
  *  sent, ...) started nothing. */
 export const ranProgram = (step: Step): boolean => {
 	if (step.phase === "tool") return SHELL_TOOLS.has(step.method) && step.error?.code !== "tool_refused";
-	if (step.phase !== "agent" || !(step.method === "exec.run" || step.method.startsWith("process."))) return false;
+	if (step.phase !== "agent" || !(step.method === "exec.run" || step.method === "wasm.run" || step.method.startsWith("process."))) return false;
 	return step.ok || step.error?.code === "timeout";
 };
 
@@ -466,10 +467,12 @@ async function onComputer(options: RunOptions, bench: string, resolved: Resolved
 	const benchWire = tapped("setup");
 	// Teardown runs once setup has begun (never on a computer the task was refused for).
 	let touched = false;
+	let features: Hello["features"];
 	try {
 		const greeted = await episode.bench.call("hello", { client: `computer-bench/${BENCH_VERSION}` }, { signal });
 		if (!greeted.ok) return end({ ...empty, outcome: "infra", phase: "hello", why: `hello failed: ${greeted.error.code}: ${greeted.error.message}` });
 		const hello = greeted.value as Hello;
+		features = hello.features;
 		// A task that denies exec gives the agent no way to run a program, whatever the computer offers.
 		const agentGroups = (episode.agentGroups ?? hello.groups).filter((group) => base.exec === "allow" || !NO_EXEC.has(group));
 		const header: RunHeader = {
@@ -493,7 +496,8 @@ async function onComputer(options: RunOptions, bench: string, resolved: Resolved
 			return end({ ...empty, outcome: "refused", phase: "preconditions", why });
 		}
 		touched = true;
-		const setupFailed = await runCalls(benchWire, resolved.setup, signal);
+		const setupFailed = await runCalls(benchWire, resolved.setup, signal, features);
+		if (typeof setupFailed === "object") return end({ ...empty, outcome: "refused", phase: "setup", why: `setup: ${setupFailed.uncertain}` });
 		if (setupFailed) return end({ ...empty, outcome: "infra", phase: "setup", why: `setup: ${setupFailed}` });
 
 		// The agent, under its budget.
@@ -543,7 +547,8 @@ async function onComputer(options: RunOptions, bench: string, resolved: Resolved
 					onStep: (step) => onStep({ ...step, t_ms: step.t_ms + (agentStart - t0), n: ++counter }),
 				});
 			} else if (mode === "oracle") {
-				const failed = await runCalls(tapped("oracle"), resolved.oracle, agentSignal);
+				const failed = await runCalls(tapped("oracle"), resolved.oracle, agentSignal, features);
+				if (typeof failed === "object") return end({ ...empty, outcome: "refused", phase: "agent", why: `oracle: ${failed.uncertain}` });
 				agent = failed ? { outcome: "error", message: `oracle: ${failed}` } : { outcome: "done" };
 			} else agent = { outcome: "done" };
 		} catch (error) {
@@ -608,8 +613,8 @@ async function onComputer(options: RunOptions, bench: string, resolved: Resolved
 	} finally {
 		// Teardown and release, whatever happened above; a failure here is recorded, never scored.
 		if (touched) {
-			const teardownFailed = await runCalls(tapped("teardown"), resolved.teardown, AbortSignal.timeout(120_000)).catch((error: Error) => error.message);
-			if (teardownFailed) record.entry(ENTRY.cleanup, { teardown: teardownFailed });
+			const teardownFailed = await runCalls(tapped("teardown"), resolved.teardown, AbortSignal.timeout(120_000), features).catch((error: Error) => error.message);
+			if (teardownFailed) record.entry(ENTRY.cleanup, { teardown: typeof teardownFailed === "object" ? teardownFailed.uncertain : teardownFailed });
 		}
 		await episode.release().catch((error: Error) => {
 			record.entry(ENTRY.cleanup, { release: error.message });

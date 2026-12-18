@@ -341,15 +341,51 @@ test("the arm's surface is real: tools gives the agent one method per tool call,
 
 const wasm = { method: "wasm.run", params: { module: "AGFzbQEAAAABBQFgAAF/AwIBAAcHAQNydW4AAAoGAQQAQSoL" } };
 
-test("a rejected Wasm setup is an infrastructure failure even when the RPC succeeds", async () => {
-	const [task] = fakeTasks("fake.settings.dark-theme");
+const completed = {
+	outcome: "completed", moduleSha256: "32e9891ae7d3cedff10d21cea1ae3a989d4fb5424b89b9c2f93328535cf30af7",
+	moduleBytes: 36, tool: "wasm.run", sequence: 1, elapsedMs: 2, result: 42, effects: [], effectsApplied: false,
+};
+
+function boardBackend(agents, reply) {
 	class Board extends FakeWorld {
+		hello() {
+			return { ...super.hello(), features: { "wasm.named": true } };
+		}
 		async call(method, params) {
 			if (method !== "wasm.run") return super.call(method, params);
-			return { ok: true, value: { outcome: "rejected", effects: [], effectsApplied: false } };
+			return { ok: true, value: reply() };
 		}
 	}
-	const backend = fakeBackend({ agents: FAKE_AGENTS, world: () => new Board({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+	return fakeBackend({ agents, world: () => new Board({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+}
+
+test("setup and oracle require a receipt for the uploaded Wasm bytes before continuing or scoring", async () => {
+	const [task] = fakeTasks("fake.settings.dark-theme");
+	for (const phase of ["setup", "oracle"]) {
+		for (const reply of [completed, null, { ...completed, sequence: undefined }, { outcome: "completed" }, { ...completed, moduleSha256: "0".repeat(64) },
+			{ ...completed, moduleBytes: 1 }, { ...completed, tool: "other" }, { ...completed, result: 2 ** 31 },
+			{ ...completed, elapsedMs: -1 }, { ...completed, effects: null }, { ...completed, effects: [{}] }, { ...completed, effectsApplied: 1 }]) {
+			let uploads = 0;
+			const backend = boardBackend(FAKE_AGENTS, () => {
+				uploads++;
+				return reply;
+			});
+			const spec = withSpec(task, { [phase]: [wasm, ...task.spec[phase]] });
+			const [result] = await runBench({ tasks: [spec], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never", mode: "oracle" });
+			assert.equal(uploads, 1, "never retry an uncertain upload");
+			assert.equal(result.exec_calls, 0, "bench calls do not count as agent programs");
+			if (reply === completed) assert.equal(result.outcome, "pass", result.why);
+			else {
+				assert.equal(result.scored, false, phase);
+				assert.match(result.why, /wasm.run.*uncertain/);
+			}
+		}
+	}
+});
+
+test("a rejected Wasm setup is an infrastructure failure even when the RPC succeeds", async () => {
+	const [task] = fakeTasks("fake.settings.dark-theme");
+	const backend = boardBackend(FAKE_AGENTS, () => ({ outcome: "rejected", effects: [], effectsApplied: false }));
 	const [result] = await runBench({ tasks: [withSpec(task, { setup: [wasm] })], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never" });
 	assert.equal(result.phase, "setup");
 	assert.equal(result.scored, false);
@@ -362,9 +398,10 @@ test("Wasm modules reach the wire but only their size and hash appear in the rec
 		await wire.call(wasm.method, wasm.params);
 		return { outcome: "done" };
 	};
-	const backend = fakeBackend({ agents: { probe }, world: () => new FakeWorld({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+	const backend = boardBackend({ probe }, () => completed);
 	const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("probe")], seeds: [1], backend, store: s, grade: "never" });
 	const rows = recordOf(s, result.run);
+	assert.equal(result.exec_calls, 1);
 	const step = rows.find(({ data }) => data.method === wasm.method).data;
 	assert.equal(step.params.module.bytes, Buffer.from(wasm.params.module, "base64").length);
 	assert.match(step.params.module.sha256, /^[a-f0-9]{64}$/);
