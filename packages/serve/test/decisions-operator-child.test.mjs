@@ -8,6 +8,7 @@ import { openToolSession } from "./tool-admission-support.mjs";
 import { serve, follow, flowAgent, withEnv } from "./support.mjs";
 import { jevAllowance } from "../dist/runner/jev-allowance.js";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
+import { raw } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -897,17 +898,63 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
+test("a job-end marker with no operator binding writes no Jev settings row", async t => {
+  const server = await storeOn(t);
+  const f = await fixture(t, { server });
+  const claim = await f.firstClaim();
+  decisionTurn({ ...f, env: {} }, claim);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  const db = await raw(server.file, { readOnly: true });
+  try {
+    assert.equal((await db.all("SELECT key FROM settings WHERE key LIKE 'runner-jev.%'")).length, 0);
+  } finally { await db.close(); }
+});
+
+for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survives a crash only for its own run until recovery ends it (${state})`, async t => {
+  const server = await storeOn(t);
+  const f = await fixture(t, { server, gateway: { cost: 0.01 }, ceiling: "0.01" });
+  const claim = await f.firstClaim();
+  decisionTurn(f, claim);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  server.clock.now = claim.until + 1; // Neither a release nor a final patch.
+  const { store } = await storeOn(t, { file: server.file, clock: server.clock });
+  await store.runs.create({ id: "other", agentId: "agent", revisionId: "rev" });
+  const other = await store.claim("other", "runner");
+  await decisionTurn({ ...f, store }, other, 1).decide();
+  assert.equal((await store.settings.get(runnerLedgerKey("other"))).settled, 10_000);
+  const next = await store.claim("run", "recovery");
+  assert.ok(next.epoch > claim.epoch);
+  assert.deepEqual((await f.operator()).learning, {});
+  if (state === "ended") {
+    const turn = decisionTurn({ ...f, store }, next, 1);
+    await turn.decide();
+    await assert.rejects(turn.decide(), /operator.*ceiling/i);
+    assert.equal(await f.customer(), 0);
+  }
+  await store.runs.update(next, { state, ...(state === "stopped" && { outcome: "cancelled" }), costUsd: 0 });
+  assert.equal((await store.runs.get("run")).state, state);
+  if (state === "ended") {
+    assert.equal((await f.operator()).learning, undefined);
+    assert.equal((await f.operator()).spent, 10_000);
+  } else assert.equal(await f.operator(), undefined);
+});
+
 for (const reclaim of [false, true]) test(`a new decision after the job-end marker stays operator spend (reclaim=${reclaim})`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, ceiling: "0.01", gateway: { cost: 0.01 } });
   let claim = await f.firstClaim();
   const journal = f.store.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
-  await appendJobEnd(journal); // No Jev activity yet.
+  let turn = decisionTurn(f, claim, 1);
+  await appendJobEnd(journal); // Bound, with no Jev activity yet.
   if (reclaim) {
     await f.store.release(claim);
     claim = await f.store.claim("run", "another");
+    turn = decisionTurn(f, claim, 0.000001);
   }
-  const turn = decisionTurn(f, claim, reclaim ? 0.000001 : 1);
   await turn.decide();
   assert.equal(await f.customer(), 0);
   const row = await f.operator();
