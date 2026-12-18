@@ -436,14 +436,17 @@ export function endedStretchSpend(entries: readonly EntryLike[], through: number
 
 /** `entries` less the requests booked through the runner's ledger, and their charges: each names its booking there
  *  (`ledgerId`, runner-ledger.ts over), which counts it, held while it is open and settled until the turn's cut counts
- *  that booking, so a reader beside that ledger counts it once. A number two requests share keeps both. */
+ *  that booking, so a reader beside that ledger counts it once. Never a hold-only one (`hold`): a later claim's ledger
+ *  gives an open one back (runner-ledger.ts load), so it stays counted here, twice while its claim keeps it, never in
+ *  neither. A number two requests share keeps both. */
 export function withoutRunnerBookings(entries: readonly EntryLike[]): readonly EntryLike[] {
   const requests = new Map<string, number>();
   const booked = new Set<string>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     requests.set(turnOf(entry), (requests.get(turnOf(entry)) ?? 0) + 1);
-    if (typeof (entry.data as { ledgerId?: unknown } | undefined)?.ledgerId === "string") booked.add(turnOf(entry));
+    const data = entry.data as { ledgerId?: unknown; hold?: unknown } | undefined;
+    if (typeof data?.ledgerId === "string" && data.hold !== true) booked.add(turnOf(entry));
   }
   const out = new Set([...booked].filter((key) => requests.get(key) === 1));
   return out.size ? entries.filter((entry) => !out.has(turnOf(entry))) : entries;

@@ -677,6 +677,44 @@ test("a paid call booked through the runner's ledger and in the run's journal co
   assert.equal(await room([key, ...call(1, 500, { ledgerId }), ...call(2, 100)]), 400);
 });
 
+test("a hold-only step booked through the runner's ledger stays counted from the journal: twice while its claim keeps it, and once a later claim's ledger gives it back, never in neither", async () => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  // Settings as a claim writes them, read back across a claim change.
+  const kept = new Map();
+  const settings = {
+    get: async (key) => kept.get(key),
+    putIfAbsent: async (key, value) => (kept.has(key) || kept.set(key, structuredClone(value)), kept.get(key)),
+    replaceIf: async (key, was, value) => JSON.stringify(kept.get(key)) === JSON.stringify(was) && Boolean(kept.set(key, structuredClone(value))),
+  };
+  const rows = { settings, commands: async () => [] };
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const claim = (epoch) => ({ runId: "run-1", runner: "runner-1", epoch });
+  // A browser call held at $200 on the runner (browser-cost paidStep, hold: true, as fal-batch and compute-cost hold
+  // theirs), its cost written to the journal by the run's process, its settle never written.
+  let ledgerId;
+  const child = { admit: async (request) => ((ledgerId = request.ledgerId), { booked: true }), settle: async () => {} };
+  const first = runnerLedger(rows, claim(1), undefined, () => {}, undefined, async () => budget);
+  await first.over(child).admit({ id: "call-1", name: "this browser call", chargedBy: "browserbase", tool: "browser", hold: true, holdUsd: 200, basis: "its rate" });
+  await first.flush(5000);
+  assert.equal(typeof ledgerId, "string");
+  const journal = [
+    { id: 300, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, tool: "browser", charged_by: "browserbase", hold: true, ledgerId } },
+    { id: 301, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 200 } }];
+  const { store } = storeOf();
+  const room = (ledger) => {
+    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+    reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+    return guardRoomOf(store, "run-1", undefined, journal, reads.roomReads);
+  };
+  // Its claim keeps it: held on the runner and booked in the journal, counted twice (less room, never more).
+  assert.equal(await room(first), 1000 - 200 - 200);
+  // A later claim's ledger gives the hold back: the journal's $200 still counts.
+  const next = runnerLedger(rows, claim(2), undefined, () => {}, undefined, async () => budget);
+  assert.equal(await next.heldUsd(), 0);
+  assert.equal(await room(next), 1000 - 200);
+});
+
 test("on a run with a cap, the settled read counts what admission counts: the run's spend, under the same cap read", async (t) => {
   const { storeOn, queued } = await import("./store-helpers.mjs");
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
