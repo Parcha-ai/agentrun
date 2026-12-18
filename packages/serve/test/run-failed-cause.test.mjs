@@ -214,6 +214,36 @@ test("a failure's class is read off its type or its setup code, never its words;
   assert.equal(causeOfEnd({ error: { code: "workflow-failed" } }), "workflow_failed");
 });
 
+test("a pane's start that fails before its session keeps the class of what it threw; only an error of no class of its own is setup", async () => {
+  const { failureOf } = await import("../dist/runner/failure-of.js");
+  const { ClaimRefused, PaneUnprepared, PaneUnstarted } = await import("../dist/runner/loop-contract.js");
+  const { SignInHandedTo, SignInMissing, StoreBusy, StoreClosed, StoreConstraint, StoreDeadline, StoreLaunchMissing, StoreWorkerLost } = await import("../dist/store/store.js");
+  const coded = (code) => Object.assign(new Error("the harness's setup refused"), { code });
+  // [what the start threw, its class]: each wrapped as pane-loop.ts wraps a failed driver.start, and read as it reads it.
+  const rows = {
+    "SignInMissing": [new SignInMissing("agent-1", "openai"), "harness_signin"],
+    "SignInHandedTo": [new SignInHandedTo("run-1"), "harness_signin"],
+    "ClaimRefused harness_signin": [new ClaimRefused("a handed sign-in will not read back", { failure: "harness_signin" }), "harness_signin"],
+    "ClaimRefused": [new ClaimRefused("an MCP pin was refused"), "refused"],
+    "*_NOT_INSTALLED": [coded("CLAUDE_AGENT_NOT_INSTALLED"), "harness_install"],
+    "*_PIN_MISMATCH": [coded("CODEX_PIN_MISMATCH"), "harness_install"],
+    "PaneUnprepared": [new PaneUnprepared(new Error("Codex 0.172.0 on the runner: exit 4")), "harness_install"],
+    "StoreBusy": [new StoreBusy("the store is busy"), "platform"],
+    "StoreClosed": [new StoreClosed(), "platform"],
+    "StoreConstraint": [new StoreConstraint("the store's constraint failed"), "platform"],
+    "StoreDeadline": [new StoreDeadline(8000), "platform"],
+    "StoreWorkerLost": [new StoreWorkerLost("exited"), "platform"],
+    // Of no class of their own but setup's: a plain Error, and the one store error failure-of.ts classes setup itself.
+    "Error": [new Error("the pane's jail failed its probe"), "setup"],
+    "StoreLaunchMissing": [new StoreLaunchMissing("run-1"), "setup"],
+  };
+  const read = (cause) => failureOf(new PaneUnstarted(cause), "harness_error");
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(rows).map(([name, [cause]]) => [name, read(cause)])),
+    Object.fromEntries(Object.entries(rows).map(([name, [, expected]]) => [name, expected])),
+  );
+});
+
 test("a failed run looking back serves its job's class, as its job's end kept it", async () => {
   const { keptEndOf } = await import("../dist/runner/feedback-round.js");
   const { KINDS } = await import("../dist/runner/journal-kinds.js");

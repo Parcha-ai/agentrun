@@ -132,8 +132,7 @@ test("an unavailable judge holds both fetch and browser gates for retry", async 
   assert.equal(answer[1].retryable, true);
   assert.match(answer[1].withheld, /page guard.*unavailable/);
   assert.equal(events.length, 2);
-  assert.match(events[0], /action=withhold error=unavailable/);
-  assert.match(events[1], /action=withhold error=unavailable/);
+  for (const line of events) assertNotFailure(line, /action=withhold guard_error=unavailable/);
 });
 
 const urls = [url, "http://public.example/long.txt", "http://public.example/"];
@@ -191,7 +190,7 @@ test("gateway-only guard decisions each log unavailable and make zero gateway re
   assert.equal(existsSync(calls), false, "no Jev transport request");
   assert.equal(usage.length, 0);
   assert.equal(events.length, 5);
-  for (const line of events) assert.match(line, /mode=shadow .*action=allow error=unavailable/);
+  for (const line of events) assertNotFailure(line, /mode=shadow .*action=allow guard_error=unavailable/);
   assert.match(answer.output[0].text, /untrusted_start.*Plain notes/);
   assert.doesNotMatch(answer.output[0].text, /warning/);
   await logged(() => read(env, url, { objective: "notes" }), paid);
@@ -298,4 +297,15 @@ for (const mode of ["shadow", "warn", "gate"]) {
       assert.doesNotMatch(reads[0], /Plain notes|public\.example/);
     }
   });
+}
+
+/** A page_guard line with a guard outcome names it guard_error: serve's log export turns an error field into
+ *  agentrun.error, which the production "logged failures" alert matches on every unscreened page. */
+function assertNotFailure(line, shape) {
+  assert.match(line, shape);
+  assert.doesNotMatch(line, / error=/);
+  const { attributes, severityText } = logRecordOf(line, "info");
+  assert.equal(attributes["agentrun.guard_error"], "unavailable");
+  assert.equal("agentrun.error" in attributes, false);
+  assert.doesNotMatch(severityText, /error|fatal/i);
 }
