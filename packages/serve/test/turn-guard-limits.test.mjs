@@ -86,3 +86,17 @@ test("a late correction to an earlier turn's line counts once against the cap an
   // The cap counts the corrected line once: $8 − $6 − $0.25, never $8 − $0.25 (dropped) nor $8 − $11.25 (twice).
   assert.equal(read.cap_remaining_micros, 8_000_000 - 6_000_000 - 250_000);
 });
+
+test("a lost routed answer keeps the full reservation without reporting zero spend", async t => {
+  const { api, store, claim } = await protectedRun(t, 0.5);
+  const sample = { runId: id, turnId: "one", claimEpoch: claim.epoch, observedThrough: "2100-01-01T00:00:00.000Z" };
+  await store.usageSnapshots.recordTimeSample({ ...sample, revision: 20, source: "compute_time", complete: true, lines: [] });
+  const lost = { sourceLineId: "routed", turnId: "one", meter: "tokens", provider: "openai", providerMicros: null,
+    model: "example", attempt: 1, billable: true, unit: "request", quantity: "1", basis: "unpriced" };
+  assert.equal(await store.usageSnapshots.recordSource({ ...sample, revision: 21, source: "journal", complete: false,
+    lines: [lost], unmatched: [], admissionJournal: { lines: [], reserved: 300000, overlap: { routed: 300000 } } }), "stored");
+  const { turn_budget: budget } = (await api("GET", "/runs/" + id)).body;
+  assert.equal(budget.turn_spent_micros, null);
+  assert.equal(budget.cap_remaining_micros, 200000);
+  assert.equal(budget.guard_remaining_micros, 999700000);
+});
