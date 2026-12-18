@@ -1,6 +1,6 @@
 // What a journal commit waits for on Postgres. A commit of journal rows alone is lazy (synchronous_commit off: the run's
 // own at once, seen by every session, on the disk at the next durable commit), as SQLite's every commit is at
-// synchronous=NORMAL; one that lands a staged run patch or takes a command stays durable, and so does the store's flush.
+// synchronous=NORMAL; a job end, a staged run patch, a command take and the store's flush all stay durable.
 // A lazy commit is fenced as every commit is: under a claim whose epoch moved on it is Fenced and writes nothing.
 // Observed through a test-only trigger in the test's schema that logs each writing transaction's synchronous_commit.
 import assert from "node:assert/strict";
@@ -168,6 +168,23 @@ test("a claim's journal closed and reopened with every commit held commits and f
   await commitWrites(reopened, [{ type: "entry", value: { id: await reopened.mintId(), conversationId: ROOT, kind: "message" } }], context);
   await store.flush(claim);
   await reopened.close(context);
+});
+
+test("a job end without a run patch takes the update lock and commits durably before learning", PG, async t => {
+  const { store, file } = await storeOn(t);
+  const proxy = await roundTripProxy(t, PG_URL);
+  const runner = await openPostgresStore({ url: proxy.url, schema: file.replace(/^pg:/, ""), role: "runner", testClock: Date.now });
+  t.after(() => runner.close());
+  await queued(store, "job");
+  const journal = runner.journal(await runner.claim("job", "runner", { leaseMs: 30_000 }));
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  const entry = { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.end-of-run.job", data: { end: { state: "ended" }, endedAt: Date.now() } };
+  const offsets = proxy.connections.map(c => c.log.length);
+  await commitWrites(journal, [{ type: "entry", value: entry }], context);
+  const sent = proxy.connections.flatMap((c, i) => c.log.slice(offsets[i] ?? 0).map(m => m.sql).filter(Boolean));
+  assert.ok(sent.some(sql => /FROM runs WHERE id = .* FOR UPDATE/.test(sql)), "serialize the job end with admissions");
+  assert.ok(sent.some(sql => /^BEGIN/.test(sql)));
+  assert.ok(!sent.some(sql => /synchronous_commit = off/.test(sql)), "the job end must survive a crash");
 });
 
 test("a run's flush after lazy commits proves them inside its own durable commit: its proof read rides in its BEGIN's round trip, before its write and its COMMIT", PG, async (t) => {
