@@ -4,7 +4,7 @@ import { browserResiduals, residualLines, residualWords } from "../dist/browser-
 
 const price = { usdPerHour: 0.36, minimumS: 0 };
 function read({ rate = price, seconds = 2, end = 5000, session = {} } = {}) {
-  const entries = [{ kind: "agentrun.browser_session_open", data: { tag: "a", opened_at: 0, price: rate } }];
+  const entries = [{ kind: "agentrun.browser_session_open", data: { tag: "a", opened_at: 0, meter_started_at: 0, price: rate } }];
   const sessions = [{ tag: "a", provider: "sample", charged_seconds: seconds, ended_at: new Date(2000).toISOString(), ...session }];
   return browserResiduals(entries, sessions, new Map([["a", end ?? undefined]]));
 }
@@ -37,7 +37,7 @@ test("the provider start and minimum apply once and a provider reporting no sess
 });
 
 test("a different session on the same provider cannot cover the missing time", () => {
-  const entries = ["a", "b"].map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, price } }));
+  const entries = ["a", "b"].map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, meter_started_at: 0, price } }));
   const sessions = [{ tag: "a", charged_seconds: 8 }, { tag: "b", charged_seconds: 2 }].map(s => Object.freeze({ ...s, provider: "sample" }));
   const ends = new Map([["a", 5000], ["b", 5000]]);
   assert.equal(browserResiduals(entries, sessions, ends).usd, 0.0003);
@@ -84,7 +84,7 @@ test("a priced remainder adds to both known spend and its bound", () => {
 
 for (const tags of [["priced", "pending"], ["pending", "priced"], ["pending", "priced", "other"]]) {
   test("the total retains known spend for " + tags.join(", "), () => {
-    const entries = tags.map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, price } }));
+    const entries = tags.map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, meter_started_at: 0, price } }));
     const sessions = tags.map(tag => ({ tag, provider: "sample", attempt: 1, charged_seconds: 2 }));
     const ends = new Map(tags.map(tag => [tag, tag === "priced" ? 5000 : undefined]));
     const extra = browserResiduals(entries, sessions, ends);
@@ -95,3 +95,25 @@ for (const tags of [["priced", "pending"], ["pending", "priced"], ["pending", "p
     assert.deepEqual([line.usd, line.so_far_usd, line.unpriced], [null, 0.0003, tags.length - 1]);
   });
 }
+
+test("a missing session record uses the meter start before the opening commit", () => {
+  const session = { tag: "a", started_at: null, charged_seconds: 2 };
+  const opening = { tag: "a", opened_at: 1000, price };
+  const readAt = (data, row = session) => browserResiduals([{ kind: "agentrun.browser_session_open", data }], [row], new Map([["a", 3000]]));
+  const extra = readAt({ ...opening, meter_started_at: 0 });
+  assert.deepEqual(extra.parts.map(p => [p.quantity, p.usd]), [[1, 0.0001]]);
+  assert.equal(extra.usd, 0.0001);
+  assert.equal(readAt(opening, { ...session, started_at: new Date(0).toISOString() }).usd, 0.0001);
+  assert.deepEqual(readAt(opening).parts.map(p => [p.quantity, p.usd]), [[null, null]]);
+  assert.equal(readAt(opening).usd, null);
+});
+
+test("a browser line keeps the basis of any price, including a zero price", () => {
+  const session = { provider: "sample", attempt: 1 };
+  const join = (...prices) => residualLines([], prices.map(usd => ({ session, usd, quantity: 1 })))[0];
+  for (const prices of [[null, 2], [2, null], [null, 0], [0, null]]) {
+    const line = join(...prices);
+    assert.deepEqual([line.basis, line.usd, line.so_far_usd, line.unpriced], ["estimate", null, prices[0] ?? prices[1], 1]);
+  }
+  assert.equal(join(null, null).basis, "unpriced");
+});

@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-serve
+packages: @parcha/agentrun-serve, @parcha/pi-browser
 kind: feature
 ---
-Add a calculation for browser time between the last recorded charge and confirmed closure. It keeps unconfirmed closure and unknown prices unpriced. This adds no changes to metering or billing on its own.
+Provide the browser meter’s start time to the host before session creation and save it with the opening. The new calculation for browser time after the last charge keeps missing start times, unconfirmed closures and unknown prices unpriced. A line with any priced time keeps its estimate basis. Existing charges are unchanged.

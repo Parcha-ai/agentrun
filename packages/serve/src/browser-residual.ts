@@ -3,10 +3,10 @@
 // request was journaled earlier. Each session has its own price and minimum.
 import type { BrowserSessionLine } from "./browser-sessions.js";
 import type { RunBrowserSession, RunUsageLine } from "./run-usage.js";
-import { costWordsOf, usageParts, type CostWords } from "./runner/metrics.js";
+import { costWordsOf, joinedBasis, usageParts, type CostWords } from "./runner/metrics.js";
 
 type Price = { usdPerHour: number | null; minimumS: number };
-type Opening = { tag: string; opened_at: number; price?: Price };
+type Opening = { tag: string; meter_started_at?: number; price?: Price };
 type Session = Pick<BrowserSessionLine, "tag" | "started_at" | "provider_record_status" | "charged_seconds">;
 type Part<T> = { session: T; quantity: number | null; usd: number | null };
 const PICO = 1e12;
@@ -38,7 +38,9 @@ export function browserResiduals<T extends Session>(
     const { tag, started_at, charged_seconds } = session;
     if (!ends.has(tag) || session.provider_record_status === "no_session") continue;
     const open = opens.get(tag), price = open?.price;
-    const start = started_at ? Date.parse(started_at) : open?.opened_at;
+    // The host writes opened_at after the meter starts. Without either record
+    // of the meter start, subtracting the charged prefix could hide unpaid time.
+    const start = started_at ? Date.parse(started_at) : open?.meter_started_at;
     const end = ends.get(tag);
     const before = Math.round((charged_seconds ?? 0) * 1000);
     const minimum = Math.round((price?.minimumS ?? 0) * 1000);
@@ -65,13 +67,14 @@ export function residualLines(lines: readonly RunUsageLine[], parts: readonly Pa
     const i = result.findIndex(l => l.meter === "browser_time" && l.billable && l.provider === provider && l.attempt === attempt);
     const line = result[i];
     const words = residualWords(line ?? { usd: 0 }, [{ usd }]);
+    const basis = usd === null ? "unpriced" : "estimate";
     if (line) {
       const seconds = quantity === null || line.quantity === null ? null : Math.round((line.quantity + quantity) * 1e6) / 1e6;
       const { upper_bound, ...original } = line;
-      result[i] = { ...original, ...words, quantity: seconds, basis: words.usd === null ? "unpriced" : line.basis };
+      result[i] = { ...original, ...words, quantity: seconds, basis: joinedBasis([line.basis, basis]) };
     } else {
       result.push({ meter: "browser_time", provider, model: null, charged_by: null, unit: "second", attempt, billable: true,
-        quantity, basis: usd === null ? "unpriced" : "estimate", ...words });
+        quantity, basis, ...words });
     }
   }
   return result;
