@@ -23,7 +23,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rename } from "node:fs/promis
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { leftoverPrefix, releaseHold, removeLeftover, sweepLeftovers, takeHold, writable } from "./harness-install.js";
+import { HELD_FOLDER_MODE, leftoverPrefix, releaseHold, removeLeftover, sweepLeftovers, takeHold, writable } from "./harness-install.js";
 import { unzipInto } from "./harness-zip.js";
 
 /** The codes an archive install's failures carry (ArchiveInstallFailed). */
@@ -180,7 +180,7 @@ export async function installArchive(harness: ArchiveHarness, dir: string, optio
   if (await inPlace()) return { installed: "already", binary };
 
   const parent = dirname(dir);
-  await mkdir(parent, { recursive: true });
+  await mkdir(parent, { recursive: true, mode: HELD_FOLDER_MODE });
   const token = await takeHold(dir);
   if (!token) throw fail(ARCHIVE_CODES.busy, `another install into ${parent} is running; wait for it to end`);
   let work: string | undefined;

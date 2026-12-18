@@ -280,12 +280,12 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "claude-agent", "node_modules");
     const platform = `@anthropic-ai/${basename(dirname(pinned))}`;
     for (const name of ["@anthropic-ai/claude-agent-sdk", "@modelcontextprotocol/sdk", ...(cli ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (cli) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its CLI).
-      await mkdir(join(to, platform), { recursive: true });
+      await mkdir(join(to, platform), { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(cli)) await copyFile(cli, join(to, platform, basename(pinned)));
     }
@@ -295,13 +295,13 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "codex", "node_modules");
     const platform = `@openai/codex-${target.pkg}`;
     for (const name of ["@openai/codex", ...(codexBin ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (codexBin) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its binary).
       const bin = join(to, platform, "vendor", target.target, "bin");
-      await mkdir(bin, { recursive: true });
+      await mkdir(bin, { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(codexBin)) await copyFile(codexBin, join(bin, "codex"));
     }
