@@ -519,7 +519,10 @@ for (const reclaim of [false, true]) test(`MCP replay credits the rated provider
   const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.4 }] };
   const meters = new Map();
   const { claim, read } = ledgerFixture(undefined, 1, p => p === "parallel" ? 2 : 1, limits, [],
-    { mcpMeters: async () => meters });
+    { bookingMeters: async (_runId, ids, scope) => {
+      assert.equal(scope, "all");
+      return new Map([...meters].filter(([id]) => ids.includes(id)));
+    } });
   const first = claim(1);
   await first.over().admit(jevStep("prior", 0.1));
   await first.over().settle("prior", 0.1);
