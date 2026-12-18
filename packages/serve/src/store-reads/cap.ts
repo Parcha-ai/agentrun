@@ -61,7 +61,7 @@ export function idleBooking(entries: readonly EntryLike[], model: BookedSpend, i
 // any request still lacks its booking, without reading the run's tasks.
 async function openSubmissions(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal) {
   if (!openRequestsOf(entries)) return undefined;
-  return journalSubmissions(store.readJournal(runId, journal === "whole" ? undefined : journal), context);
+  return journalSubmissions(journal === "whole" ? store.readJournal(runId) : store.readJournal(runId, journal), context);
 }
 
 async function liveCut(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal): Promise<boolean> {
@@ -98,6 +98,7 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
 export async function spendReads(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL): Promise<void> {
   const entries = await runEntries(store, runId, context, journal === "whole" ? undefined : journal);
   if (!entries.length) await purgeKept(store, runId);
+  // Prime the frozen snapshot for spendOverStore's liveCut and the view's journalRecords.
   else await openSubmissions(store, runId, context, entries, journal);
 }
 
