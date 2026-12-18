@@ -38,6 +38,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
+        turnRates: { "*": 1 },
         ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
@@ -56,9 +57,15 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
     }
     return claim;
   };
-  const start = async (exercise, prepare) => {
+  const start = async (exercise, prepare, { isolated = turnRoom === undefined } = {}) => {
     const claim = await firstClaim();
     await prepare?.(store, claim);
+    if (!isolated) {
+      const { held, decide, ledger } = decisionTurn({ store, env }, claim, live ? cap : undefined);
+      const outcome = promise => promise.then(() => "ok", error => error);
+      try { return await exercise({ decide, page: text => held.page(text, t.signal), outcome }); }
+      finally { await ledger.flush(5000); await store.release(claim); }
+    }
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -91,6 +98,14 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   };
   return { gw, start, firstClaim, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
+
+test("an isolated protected turn refuses before sending or booking an operator decision", async t => {
+  const f = await fixture(t, { turnRoom: hold });
+  await assert.rejects(f.start(({ decide }) => decide(), undefined, { isolated: true }), /isolated runner cannot enforce a protected launch/);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.ledger(), undefined);
+  assert.equal(await f.operator(), undefined);
+});
 
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
   const f = await fixture(t, { turnRoom: hold, absorbed });
