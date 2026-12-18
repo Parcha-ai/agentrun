@@ -1192,6 +1192,21 @@ test("an unreadable price during a row-only end retries once without the journal
   assert.deepEqual([end?.state, end?.costUsd, end?.costAtMostUsd, scan.mock.callCount()], ["failed", null, null, 1]);
 });
 
+test("a busy pricing read keeps the claim running for a priced retry", async t => {
+  const { StoreBusy } = await import("../dist/store/store.js");
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  await explicitCapTurn(f, claim).decide();
+  const end = () => f.store.runs.update(claim, { state: "failed", costUsd: 0.01 });
+  const busy = t.mock.method(Object.getPrototypeOf(f.store.readJournal("run")), "scanTasks", async () => { throw new StoreBusy("busy"); });
+  await assert.rejects(end(), StoreBusy);
+  const run = await f.store.runs.get("run");
+  assert.deepEqual([run.state, run.endedAt], ["running", null]);
+  busy.mock.restore();
+  await end();
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
+});
+
 test("a failed end on a superseded claim still fails the fence", async t => {
   const f = await fixture(t, { gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
