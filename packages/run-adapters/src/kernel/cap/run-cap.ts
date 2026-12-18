@@ -24,6 +24,9 @@ type Verdict = { refuse?: string; forGood?: boolean; figures?: RefusalFigures; h
 export const DECISION_SESSION = "decisions";
 
 export interface RunCapOptions {
+  /** Keep this decision charger on its journal request even without provider allowances.
+   *  A host admitting the same step can then tell its own booking from other child work. */
+  readonly hostDecisionCharger?: string;
   /** The run's sessions: every key it has and each one's records (the journal's). */
   readonly sessions: RunSessions;
   /** The run's cap, read before every check, so a raise holds from the next one. Undefined: no cap. */
@@ -57,6 +60,8 @@ export interface RunCapOptions {
   waitStallMs?: number;
   /** The run's stop: a step waiting for room (a paid call's or a decision's as a model request's) leaves at it, unsent. */
   stopped?: AbortSignal;
+  /** When supplied, a user stop closes admissions but accepted amendments may finish until this signal fires. */
+  reportSignal?: AbortSignal;
   /** The run's per-provider allowances now (a raise's, else its launch's), read before every check
    *  (BeforeRequestOptions.allowances): a step draws its own provider's first, then the pool, and never another's. Each
    *  model request is then booked with its model's provider (`charged_by` on its runner.request). None or empty: the
@@ -229,7 +234,9 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.
-    const by = !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
+    const host = options.hostDecisionCharger;
+    const by = host && deciding.get(request.model)?.chargedBy === host ? host
+      : !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
     if (!free) return charged;
     return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
@@ -272,6 +279,7 @@ export function runCap(options: RunCapOptions): RunCap {
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
   const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
+  const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
     const answer = await judge(request);
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
@@ -304,8 +312,41 @@ export function runCap(options: RunCapOptions): RunCap {
         capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(reportSignal && { stopped: reportSignal }), ...(rating ? { rating } : {}) }),
   };
+}
+
+/** The outer lifetime of a claim's amendments, including opening the paid session.
+ *  Seal intake before waiting. No admission, provider call or journal writer waits here.
+ *  Ownership loss and the single end deadline also stop late prices at paidCalls. */
+export class EndReports {
+  readonly #reports = new PendingCharges();
+  readonly #expired = new AbortController();
+  readonly signal: AbortSignal;
+  #done?: Promise<void>;
+
+  constructor(owner: AbortSignal) {
+    this.signal = AbortSignal.any([owner, this.#expired.signal]);
+  }
+
+  collect(report: () => Promise<number | undefined>): Promise<number | undefined> {
+    if (this.#done || this.signal.aborted) return Promise.resolve(undefined);
+    return this.#reports.track(report);
+  }
+
+  finish(): Promise<void> {
+    return this.#done ??= this.#drain();
+  }
+
+  async #drain(): Promise<void> {
+    if (!this.#reports.pending || this.signal.aborted) return;
+    const timer = setTimeout(() => this.#expired.abort(), END_MARK_WAIT_MS);
+    try {
+      await this.#reports.wait(this.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /** A missing reply keeps the existing booking. Discard a callback that arrives

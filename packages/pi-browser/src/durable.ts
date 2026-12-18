@@ -32,8 +32,8 @@ export type { BrowserToolArgs, BrowserToolImpls, PageDriver, ToolCall, ToolImpl 
 export type { DriverFactory, DriverOptions } from "./core/custody.js";
 
 /** A host's step before a session is created at its provider (`BrowserExtensionOptions.beforeCreate`): the session's
- *  conversation, its tag, and the session's own commit, for a record of the host's beside it in the same store. */
-export type BeforeCreate = (open: { conversationId: ConversationId; tag: string; commit<T>(change: (tx: Tx) => Promise<T>): Promise<T> }) => Promise<void>;
+ *  conversation, tag, meter start and commit, for a record of the host's beside it in the same store. */
+export type BeforeCreate = (open: { conversationId: ConversationId; tag: string; createdAt?: string; commit<T>(change: (tx: Tx) => Promise<T>): Promise<T> }) => Promise<void>;
 
 export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOptions & {
   /** Default "browser"; a second plane installs a second extension under another name. */
@@ -430,7 +430,7 @@ async function create<D extends PageDriver>(c: Custody<D>, scope: Scope, overrid
   // The host's barrier, with the record in the store: nothing is created at the provider until it is through.
   if (c.options.beforeCreate) {
     try {
-      await c.options.beforeCreate({ conversationId: scope.cid, tag, commit: scope.commit });
+      await c.options.beforeCreate({ conversationId: scope.cid, tag, createdAt: record.createdAt, commit: scope.commit });
     } catch (error) {
       await scope.commit((tx) => c.store.move(tx, row, { state: "released", reason: "create_failed", at: now() })).catch(() => undefined);
       await c.store.emitReleased(scope.cid, tag, scope.read, scope.context).catch(() => undefined);

@@ -26,6 +26,7 @@ import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
+import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
@@ -46,15 +47,19 @@ import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-b
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
-import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
+import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
+import { pageGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { type PaidBooking, withinCarried } from "../paid-calls.js";
+import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
+import { absorbedProviders } from "../absorbed.js";
+import { journalEntries } from "./journal-reader.js";
+import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
 import { decodedArguments, unshapedFields } from "./unshaped-input.js";
@@ -97,7 +102,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -111,7 +116,10 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
-import { WEB_LOCATION_CHARS } from "../web-result.js";
+import { WEB_LOCATION_CHARS, withWebResult } from "../web-result.js";
+import { heldJev } from "./held-jev.js";
+import { needsOf } from "../run-secrets.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -128,7 +136,11 @@ import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
-import { runnerAdmit } from "../fetch-budget.js";
+import { searchArgs, TEXT_CAP } from "@parcha/agentrun-web/server";
+import { fetchAskOf } from "../web-fetch.js";
+import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf, withWebApproval } from "../web-run.js";
+import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
@@ -778,6 +790,35 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
   }
 }
 
+/** A run's end waits for its claim's ledger twice: once when it asks (LoopDeps.ledgerSettled, `settled`), before it reads its
+ *  cost and its late stop, and again in its end commit (journalTarget's `beforeFinal`, `forCommit`). The two waits share one
+ *  margin of waiting, measured on `now` (monotonic), so a write that outlasts the first gets no second whole margin. Only
+ *  the first wait's own time counts against it. The end's reads between the two take none of it, so a write asked after
+ *  the first wait (one an amend that ended let go, with the changes queued behind it) still has what that wait left. An end
+ *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin. */
+export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now()) {
+  /** When the ask's wait began, and how long it took once it is over. */
+  let asked: { from: number; took?: number } | undefined;
+  return {
+    async settled(): Promise<boolean> {
+      const at: { from: number; took?: number } = { from: now() };
+      asked = at;
+      try {
+        return await flush(marginMs);
+      } finally {
+        at.took = now() - at.from;
+      }
+    },
+    forCommit(): Promise<boolean> {
+      const at = asked;
+      asked = undefined;
+      // An ask still waiting (its answer late on the process's side) has spent what has passed since it began.
+      const spent = at === undefined ? 0 : at.took ?? now() - at.from;
+      return flush(Math.max(0, marginMs - spent));
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The journal, as the run's process writes it: the runner's own of the claim.
 
@@ -1073,11 +1114,24 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
-  const { claim, run, launch, revision, claimed } = reads;
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+  const { claim, run, revision, claimed } = reads;
+  const launch = deps.claimedPlane ? { ...reads.launch, plane: deps.claimedPlane } : reads.launch;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
+  const binding = hostedJev(claimed);
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits),
+    launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined,
+    binding?.provider ? launch.limits : undefined, binding?.provider ? async () => {
+      const journal = deps.store.readJournal(claim.runId);
+      try {
+        const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
+        return besideHostSpend(entries as never, absorbedProviders(deps.env), rateOfLimits(launch.limits));
+      } finally {
+        await journal.close(BACKGROUND_CONTEXT);
+      }
+    } : undefined);
+  const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1220,6 +1274,21 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** The workflows the claim's learned_workflow tool runs, as this runner chose them (held.learnedFirst): what scopes the
    *  tier and decision keys it hands. None until it chose. */
   let learnedFlows: readonly LearnedWorkflow[] = [];
+  let needs: ReturnType<typeof needsOf> | undefined;
+  const jev = heldJev(binding, store, claim, deps.env, ledger, log, async kind => {
+    if (modelRefused) return false;
+    const { tools, decisionProviders } = await (needs ??= needsOf(revision as Revision));
+    if (kind === "decision" && (decisionProviders.includes("jev") || learnsWorkflows(revision.kind, learnedFlows))) return true;
+    const { body } = revision as Revision;
+    if (webJevOff(deps.env) || launch.plane?.jev === "off" || agentJevOff(body.toolSettings)) return false;
+    const allowed = (tool: "web_fetch" | "web_search" | "browser") => tools.includes(tool) &&
+      body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
+    if (kind === "decision") return allowed("web_fetch") || allowed("web_search");
+    if (kind !== "page") return allowed(kind);
+    // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
+    return pageGuardFrom(deps.env).mode !== "off" && ((revision.kind === "agentic" && body.computer?.kind === "browser") ||
+      allowed("web_fetch") || allowed("browser"));
+  }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
@@ -1230,6 +1299,31 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let monidPin: Promise<MonidPinBody | undefined> | undefined;
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
+  let paidWeb: ReturnType<typeof webOf> | undefined;
+  const webFor = async <T>(tool: "web_search" | "web_fetch", args: unknown, use: (web: ReturnType<typeof webOf>) => Promise<T>) => {
+    if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
+        !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
+    const checked = await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({
+      catalog: tool, args, callId: paidCallId(),
+    });
+    if ("refused" in checked) throw refusedSpend();
+    if (!paidWeb) {
+      const tools = direct;
+      if (!tools) throw refusedSpend();
+      const env = withFetchRun(copyEnv(claimed), claim.runId);
+      env[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
+      // Protected fetches run in the parent, so bind the result check here
+      // with the same trusted identity used for checks relayed by the child.
+      if (deps.resultCheck) withWebResult(env, { agentId: run.agentId, labels: run.labels ?? {}, check: deps.resultCheck });
+      if (binding) bindJev(env, { ...jev.child!, guard: jev.host?.guard });
+      bindDirectWeb(env, tools);
+      // This path bypasses the child's fetchBudget channel. Count the same
+      // store-backed workspace or fetch group on the claim's own Web.
+      paidWeb = webOf(env, runnerAdmit(claim.runId, () => store.runs.fetchScope(claim.runId)));
+    }
+    const web = paidWeb;
+    return withWebApproval(checked, () => use(web));
+  };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
     browserWait: async () => waitEndedWriter(store.settings, claim),
@@ -1359,7 +1453,26 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
+    // The card and the request come from one copy of the tool input. No
+    // separately supplied provider parameters can change an approved call.
+    webSearch: async (input, signal) => {
+      const args = dataOnly(input);
+      if (!isObject(args)) throw refusedSpend();
+      return cutDeep(await webFor("web_search", args, web =>
+        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
+    },
+    webFetch: async (input, signal, workflow) => {
+      const args = dataOnly(input);
+      if (!isObject(args) || typeof args.url !== "string") throw refusedSpend();
+      const url = args.url;
+      const ask = fetchAskOf({ offset: args.offset as number | undefined, objective: args.objective,
+        maxChars: (args.max_chars as number | undefined) ?? (workflow === true ? TEXT_CAP : undefined) });
+      return cutDeep(await webFor("web_fetch", args, async web => web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
+        ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
+    },
+    recoverDirectCuts: steps => recoverDirectCuts(direct, paidLedger(), steps),
     monidCall: async (name, input, context) => {
+      if (direct !== undefined) throw new ClaimRefused("Protected direct tool route is unavailable.");
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
@@ -1671,7 +1784,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
-    ledger,
+    ledger, jev,
     inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
@@ -1685,6 +1798,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       try {
         projectReleased = true; projectGate?.close();
         await projectSettled();
+        await flushDirect(direct);
         let failed = false;
         for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
         if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
@@ -1826,11 +1940,11 @@ export const childArgv = (env: NodeJS.ProcessEnv = process.env, from: string | u
   const node = [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`];
   const asked = env[RUN_CHILD_BUNDLE_ENV];
   const folder = asked === "0" ? undefined : asked === "1" ? (from ?? serveFile(`${dirname(RUN_CHILD_BUNDLE)}/`).href) : from;
-  if (folder === undefined) return [...node, "--import", servePath("dist/runner/run-child-oom.js"), "--import", servePath("dist/secrets.js"), servePath("dist/runner/run-child.js")];
+  // Node resolves --import as a module specifier. Keep literal percent signs encoded there. The entry is a filesystem path.
+  if (folder === undefined) return [...node, "--import", serveFile("dist/runner/run-child-oom.js").href, "--import", serveFile("dist/secrets.js").href, servePath("dist/runner/run-child.js")];
   const entry = fileURLToPath(new URL("run-child.js", folder));
   if (!existsSync(entry)) throw new RunChildBundleMissing(`${RUN_CHILD_BUNDLE_ENV}=1 names the run bundle, and ${RUN_CHILD_BUNDLE} is not built: run \`node scripts/bundle-runner.mjs\` in the serve package after its build, or unset ${RUN_CHILD_BUNDLE_ENV}`);
-  const file = (name: string) => fileURLToPath(new URL(name, folder));
-  return [...node, "--import", file("run-child-oom.js"), "--import", file("secrets.js"), entry];
+  return [...node, "--import", new URL("run-child-oom.js", folder).href, "--import", new URL("secrets.js", folder).href, entry];
 };
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
@@ -1953,6 +2067,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
+      await refuseInactiveDevice(options.deps, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
@@ -2284,7 +2399,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
-        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, launch, revisionRow as unknown as Revision);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.
@@ -2349,6 +2463,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const keyedRead = openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId);
         keyedRead.catch(() => undefined);
         const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
+        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, capped, revisionRow as unknown as Revision);
         const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         const keyed = (await keyedRead) !== undefined;
         // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
@@ -2393,6 +2508,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The slot's take and its first reap (the run-as helper's).
         mark("runner.slot", at);
         at = stepNow();
+        const resultCheck = await webCheckFor(deps);
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
@@ -2400,7 +2516,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
+        // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
+        // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
+        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs));
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2521,7 +2641,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS)));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit()));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -2533,7 +2653,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
-          const resultCheck = await webCheckFor(deps);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;
@@ -2549,6 +2668,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "ledgerSettled":
+                // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
+                // for up to the release's margin, which its end commit's wait then shares (endLedgerWaits). Both on the
+                // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
+                // it a second margin.
+                return void (await endWaits.settled());
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
@@ -2584,6 +2709,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "jevPage": return heldSide.jev.page(args[0], args[1]);
               case "resultCheck":
                 if (!resultCheck) throw new ClaimRefused("web result check unavailable");
                 return resultCheck(checkedResultOf(args[0], runRow, claim.runId), args[1] instanceof AbortSignal ? args[1] : undefined);
@@ -2605,6 +2731,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
+            jev: heldSide.jev.child,
             ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it

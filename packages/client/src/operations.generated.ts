@@ -189,7 +189,7 @@ export type DefinitionInput = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider?: string;
     image?: string | {
       from: string;
@@ -284,6 +284,9 @@ export type DefinitionInput = {
     phone?: {
       permission?: "allow" | "deny";
     };
+    embedded?: {
+      permission?: "allow" | "deny";
+    };
     jev?: {
       permission?: "allow" | "deny";
     };
@@ -314,6 +317,11 @@ export type DefinitionInput = {
     answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   max_requests?: number;
 };
 
@@ -404,7 +412,7 @@ export type RunSummary = {
   ended_at: Timestamp | null;
   cost: Cost;
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -901,6 +909,7 @@ export type Run = {
     permission: "deny";
   }>;
   github?: "operator";
+  egress?: "open";
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
@@ -937,7 +946,7 @@ export type Run = {
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
-    kind: "sandbox" | "desktop" | "phone" | "browser";
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
     image?: string | {
@@ -1224,7 +1233,13 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   github?: "operator";
+  egress?: "open";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1342,7 +1357,13 @@ export type RunCreate = {
     }>;
     rates?: Record<string, number>;
   };
+  subagents?: {
+    enabled?: boolean;
+    max_depth?: number;
+    max_threads?: number;
+  };
   github?: "operator";
+  egress?: "open";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1459,7 +1480,7 @@ export type TimelineRow = {
   origin?: "server" | "trigger";
   trigger?: {
     id: string;
-    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed";
+    source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device";
     owner: boolean;
     name?: string;
   };
@@ -1814,9 +1835,21 @@ export type Features = {
   tool_quota_check?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;
+  egress_open?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
+  subagents?: {
+    default: {
+      enabled: boolean;
+      max_depth: number;
+      max_threads: number;
+    };
+    max_depth: number;
+    max_threads: number;
+    panes: Array<string>;
+    harnesses: Array<string>;
+  };
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1825,7 +1858,7 @@ export type Features = {
     ask: boolean;
   };
   computers?: {
-    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    kinds: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
   };
   claude_login?: boolean;
   tool_keys?: {
@@ -1861,6 +1894,7 @@ export type Features = {
     enforced: boolean;
     required_for_tokens: boolean;
     echoed: boolean;
+    accounts: boolean;
     routes: Array<string>;
   };
   fetch_budget?: {
@@ -1883,7 +1917,7 @@ export type Features = {
   };
   triggers?: {
     routes: boolean;
-    sources: Array<"schedule" | "webhook" | "github" | "composio" | "email" | "feed">;
+    sources: Array<"schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device">;
     targets: Array<"start_run" | "message_run">;
     min_every_s: number;
     history_kept: number;
@@ -5119,7 +5153,7 @@ export type GetTriggerConversationResponse = {
 /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
 export type GetTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -5255,7 +5289,7 @@ export type ListComputersResponse = {
     id: string;
     name: string;
     kind: string;
-    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser">;
+    serves: Array<"none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded">;
     unserved: string | null;
     runs_refused: string | null;
     os: string;
@@ -5285,7 +5319,7 @@ export type ListComputersResponse = {
     seen_at: string | null;
   }>;
   kinds: Array<{
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
+    kind: "none" | "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     offered: boolean;
     groups: Array<string>;
     tools: Array<string>;
@@ -5614,7 +5648,7 @@ export type PutWorkspaceArchilResponse = {
 export type ReceiveHookComposioResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -5638,7 +5672,7 @@ export type ReceiveHookComposioResponse = {
 } | {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -7684,7 +7718,7 @@ export type ApplyTemplateResponse = {
   triggers: Array<{
     trigger_id: string;
     name: string;
-    kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+    kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device";
     enabled: boolean;
   }>;
   warnings: Array<InputIssue>;
@@ -7737,7 +7771,7 @@ export type ApplyTemplateResponse = {
   triggers: Array<{
     trigger_id: string;
     name: string;
-    kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed";
+    kind: "schedule" | "webhook" | "github" | "composio" | "email" | "feed" | "device";
     enabled: boolean;
   }>;
   warnings: Array<InputIssue>;
@@ -8248,6 +8282,9 @@ export type PutToolSettingsBody = {
   phone?: {
     permission?: "allow" | "deny";
   };
+  embedded?: {
+    permission?: "allow" | "deny";
+  };
   jev?: {
     permission?: "allow" | "deny";
   };
@@ -8388,6 +8425,17 @@ export type CreateTriggerBody = {
         prefix: string;
       }>;
     }>;
+  } | {
+    kind: "device";
+    computer: string;
+    event: "board.double_clap";
+  } | {
+    kind: "device";
+    computer: string;
+    event: "sensor.reading";
+    metric: "temperature";
+    unit: "F";
+    above: number;
   };
   target: {
     kind: "start_run";
@@ -8530,6 +8578,17 @@ export type CreateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+  } | {
+    kind: "device";
+    computer: string;
+    event: "board.double_clap";
+  } | {
+    kind: "device";
+    computer: string;
+    event: "sensor.reading";
+    metric: "temperature";
+    unit: "F";
+    above: number;
   };
   target: {
     kind: "start_run";
@@ -8582,7 +8641,7 @@ export type CreateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -8626,7 +8685,7 @@ export interface FireTriggerParams {
 }
 export type FireTriggerResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -8648,7 +8707,7 @@ export type FireTriggerResponse = {
 export type ListTriggerFiringsResponse = {
   firings: Array<{
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -8781,6 +8840,17 @@ export type GetTriggerResponse = {
         prefix: string;
       }>;
     }>;
+  } | {
+    kind: "device";
+    computer: string;
+    event: "board.double_clap";
+  } | {
+    kind: "device";
+    computer: string;
+    event: "sensor.reading";
+    metric: "temperature";
+    unit: "F";
+    above: number;
   };
   target: {
     kind: "start_run";
@@ -8833,7 +8903,7 @@ export type GetTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;
@@ -8975,6 +9045,17 @@ export type ListTriggersResponse = {
           prefix: string;
         }>;
       }>;
+    } | {
+      kind: "device";
+      computer: string;
+      event: "board.double_clap";
+    } | {
+      kind: "device";
+      computer: string;
+      event: "sensor.reading";
+      metric: "temperature";
+      unit: "F";
+      above: number;
     };
     target: {
       kind: "start_run";
@@ -9027,7 +9108,7 @@ export type ListTriggersResponse = {
     updated_at: string;
     last_firing: {
       key: string;
-      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
       nominal_at: string;
       status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
       at: string;
@@ -9061,7 +9142,7 @@ export type ReleaseTriggerFiringBody = {
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
-  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
   nominal_at: string;
   status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
   at: string;
@@ -9206,6 +9287,17 @@ export type UpdateTriggerBody = {
         prefix: string;
       }>;
     }>;
+  } | {
+    kind: "device";
+    computer: string;
+    event: "board.double_clap";
+  } | {
+    kind: "device";
+    computer: string;
+    event: "sensor.reading";
+    metric: "temperature";
+    unit: "F";
+    above: number;
   };
   target?: {
     kind: "start_run";
@@ -9345,6 +9437,17 @@ export type UpdateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+  } | {
+    kind: "device";
+    computer: string;
+    event: "board.double_clap";
+  } | {
+    kind: "device";
+    computer: string;
+    event: "sensor.reading";
+    metric: "temperature";
+    unit: "F";
+    above: number;
   };
   target: {
     kind: "start_run";
@@ -9397,7 +9500,7 @@ export type UpdateTriggerResponse = {
   updated_at: string;
   last_firing: {
     key: string;
-    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+    by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio" | "device";
     nominal_at: string;
     status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
     at: string;

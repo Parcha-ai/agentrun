@@ -26,6 +26,7 @@ import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 const MARK = "agentrun.pane";
 export { PANE_STATE, ROLLOUT };
@@ -43,7 +44,9 @@ export const PANE_STATE_CEILING = 64 * 1024 * 1024;
 
 /** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS).
  *  `generationWaitMs`: how long a stopped request's booking waits for OpenRouter's record of it (GENERATION_WAIT_MS). */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number };
+/** `layerMs`: how long a claim waits for each instruction layer on the workspace disk (pane-folder.ts LAYER_MS).
+ *  `primeMs`: how long it waits for the keys granted to its agent (pane-loop.ts PRIME_MS). */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number; readonly layerMs?: number; readonly primeMs?: number };
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
@@ -85,6 +88,9 @@ export type PaneCommon = {
   /** A request of the CLI's the session's model proxy refused before it was sent (PtyPaneCommon.refused). */
   readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly effort?: string;
+  /** Whether the CLI may start sub-agents of its own, and how many (subagents-setting.ts resolveSubagents). Absent: none,
+   *  as before the setting. */
+  readonly subagents?: SubagentPolicy;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's one activity clock, shared with the loop's own uses (its model requests). */
@@ -95,6 +101,9 @@ export type PaneCommon = {
   readonly log: (line: string) => void;
   /** The agent's own instructions, then what the claim found or made of the agent's repository (agent-repo.ts). */
   readonly instructions?: string;
+  /** The run's computer has open egress (or keeps an egress this server does not read): a CLI that would read
+   *  instructions or settings from its working folder reads none (codex-attach.ts sessionConfig). */
+  readonly openEgress?: boolean;
 };
 
 /** The agentrun MCP server as the session is given it (pane-mcp.ts), with the agent's own MCP servers it serves. */

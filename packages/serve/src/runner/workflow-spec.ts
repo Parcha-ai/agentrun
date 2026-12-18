@@ -11,6 +11,9 @@ import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
+import { bindDirectWeb, hasDirectWeb } from "../web-run.js";
+import { pendingToolSteps } from "../paid-calls.js";
+import { recoverDirectCuts, flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -30,6 +33,7 @@ import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
+import { hostDecisionCharger } from "../jev-operator.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
@@ -170,7 +174,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 }
 
 /** What the claim-time builder reads and wires. */
-export interface WorkflowSpecDeps {
+export interface WorkflowSpecDeps extends DirectDeps {
   readonly webResult?: import("../web-result.js").WebResult;
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
@@ -473,6 +477,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // The run's own keys with its plane, as an agentic run's tool host gets them: the call nodes' effects and the model
     // nodes' tools run on these.
     const callEnv = callEnvOf(claimedEnv, claimed);
+    const direct = directFor(deps, read.launch, claim);
+    bindDirectWeb(callEnv, direct);
     const installed: Extension[] = [];
     const nodeHost: ToolHost = {
       where: { root: claimed.workRoot, work: claimed.workRoot, ref: { id: claim.runId } },
@@ -583,7 +589,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         const absorbed = absorbedProviders(deps.env ?? process.env);
         // Its launch's rates (limits.rates), which a raise never changes: each charge counts at its provider's rate.
         const rateOf = rateOfLimits(claimed.limits);
-        const run = runCap({ ...turnAdmission(read.launch, deps.store, claim), sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), ...(rateOf ? { rateOf, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
+        const run = runCap({ ...hostDecisionCharger(claimedEnv), ...turnAdmission(read.launch, deps.store, claim), sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), ...(rateOf ? { rateOf, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -609,6 +615,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // The run's paid tool calls on the same cap (TOOL_SESSION): a call node's hold before its admission, and the paid
         // request it makes, as an agentic run's tool calls book (paidStep).
         paidTools = await run.tools(await sessions.open(TOOL_SESSION), { flush: () => deps.store.flush() });
+        if (direct !== undefined) await recoverDirectCuts(direct, paidTools, pendingToolSteps(await sessions.read(TOOL_SESSION)));
         nodeLog = await sessions.open(NODE_LOG_SESSION);
         hooks.setPort(booking.models as never);
       },
@@ -619,6 +626,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended or paused; each counts at its hold and bound`);
       },
       release: async () => {
+        await flushDirect(direct);
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
         await holds.release();
       },
@@ -904,7 +912,7 @@ const NO_HOLD = (tool: string): CallHold => ({ usd: 0, name: tool, basis: "nothi
 
 export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined, operatorSystem?: string): CallHold {
   if (tool === "web_search" || tool === "web_fetch") {
-    if (planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
+    if (hasDirectWeb(env) || planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
     const fee = tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1);
     // Who charges for it (main's charge row's charged_by), as paidRequest names it: the hold is the record its request books under.
     return { usd: fee.usd, name: fee.name, basis: fee.basis, chargedBy: fee.by };

@@ -26,6 +26,7 @@ interface TriggerRouteDeps {
   readonly push: Required<Pick<PushDeps, "adapters" | "notice" | "setting" | "refused" | "say">> & {
     readonly bodyMs: number | undefined;
   };
+  embeddedBackend(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
@@ -40,7 +41,7 @@ interface TriggerRouteDeps {
 }
 
 export function triggerRoutes({
-  triggers, agents, apiOnly, hasLaunchHook, bodyOf, send, idempotent, mayHoldSecrets,
+  triggers, agents, apiOnly, hasLaunchHook, embeddedBackend, bodyOf, send, idempotent, mayHoldSecrets,
   withSecretOf, givenFor, cachedMaskedGone, idempotencySaid, cutRelease, push,
 }: TriggerRouteDeps) {
   return {
@@ -79,7 +80,7 @@ export function triggerRoutes({
       const body = await bodyOf(req);
       // On an API-only server, made only where its apply would make it (api-only.ts); routing serves this to a scoped request alone.
       if (apiOnly()) {
-        const refused = apiOnlyTriggerMade(body, hasLaunchHook());
+        const refused = apiOnlyTriggerMade(body, hasLaunchHook(), embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // A webhook trigger's secret is in its first answer alone: the Idempotency-Key's record keeps the trigger and a
@@ -137,7 +138,7 @@ export function triggerRoutes({
       // token `enabled` alone. On only where its firings go to the launch hook.
       if (apiOnly()) {
         const trigger = await triggers.get(id);
-        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined);
+        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined, embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.

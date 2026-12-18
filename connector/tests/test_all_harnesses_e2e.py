@@ -1041,14 +1041,34 @@ class AllHarnessesE2ETest(TestCase):
         fake_bin = self.root / "fake-harness.sh"
         fake_bin.write_text(
             "#!/bin/sh\n"
-            "if [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n"
+            "if [ \"$1\" = --help ]; then\n"
+            "  printf '%s\\n' '--restricted --safe-mode --setting-sources --permission-mode --tools --disallowedTools --strict-mcp-config --mcp-config --available-tools --deny-tool --disable-builtin-mcps --disable-mcp-server --disallow-temp-dir'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = run ] && [ \"$2\" = --help ]; then\n"
+            "  printf '%s\\n' '--no-profile'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = help ] && [ \"$2\" = environment ]; then\n"
+            "  printf '%s\\n' 'COPILOT_ALLOW_PROCESS_SPAWN COPILOT_PLUGIN_DIR_ONLY COPILOT_DISABLE_RESUME_AUTO_CD'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = mcp ]; then\n"
+            "  if [ \"${COPILOT_ALLOW_ALL:-}\" = false ]; then echo '{\"mcpServers\":{}}'; else echo '[]'; fi\n"
+            "  exit 0\n"
+            "fi\n"
             "args=\"$*\"\n"
             "printf '{\"type\":\"result\",\"result\":\"Replied ok: %s\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"total_cost_usd\":0.001}\\n' \"$args\"\n"
         )
         fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+        copilot_home = self.root / "clean-copilot-home"
+        copilot_home.mkdir(exist_ok=True)
 
         for h in ALL_HARNESSES:
-            with mock.patch.dict(os.environ, {f"AGENTRUN_HARNESS_BIN_{h.upper()}": str(fake_bin)}):
+            with mock.patch.dict(os.environ, {
+                f"AGENTRUN_HARNESS_BIN_{h.upper()}": str(fake_bin),
+                "COPILOT_HOME": str(copilot_home),
+            }):
                 # Remote turns on a harness with no read-only pin run only under the user's own settings.
                 res = execute_reply(h, "Follow up question", native_id=f"{h}-sess-1", project_path=str(self.project),
                                     own_permissions=h not in UNATTENDED_PINNED)
@@ -1688,11 +1708,13 @@ class AllHarnessesE2ETest(TestCase):
         # 1. Leading '-' in native_id is rejected across all harnesses.
         for h in ALL_HARNESSES:
             with self.assertRaises(ValueError):
-                _build_command(h, "/bin/true", "hello", native_id="--bad-flag", codex_mcp_servers=[])
+                _build_command(h, "/bin/true", "hello", native_id="--bad-flag", codex_mcp_servers=[], copilot_mcp_servers=[])
 
         # 2. Prompt starting with '--dangerous-flag' is never passed as a bare CLI option.
         for h in ALL_HARNESSES:
-            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id", codex_mcp_servers=[])
+            argv, stdin_text = _build_command(
+                h, "/bin/true", "--dangerous-flag", native_id="ok-id", codex_mcp_servers=[], copilot_mcp_servers=[]
+            )
             if stdin_text is not None:
                 self.assertEqual(stdin_text, "--dangerous-flag")
                 self.assertNotIn("--dangerous-flag", argv)
