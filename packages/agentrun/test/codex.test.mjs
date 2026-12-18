@@ -951,6 +951,28 @@ test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names
   assert.deepEqual(first.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"], ["widget", "feat-x"]]);
 });
 
+test("agentrun codex: a relative --data is named in the exit line as the absolute path it resolved to, so run from another folder the line reaches the same data's server", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-again-data");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const elsewhere = join(dir, "elsewhere");
+  mkdirSync(elsewhere);
+  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const { codex, env } = codexIn(dir, base0);
+  const server = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  // The data folder's server record names the stand-in (this process, alive, its pid): --data alone reaches it.
+  const data = join(cwd, "rel");
+  mkdirSync(data);
+  writeFileSync(join(data, ".server.json"), JSON.stringify({ base_url: server.base, pid: process.pid }), { mode: 0o600 });
+  const out = await cli(env, ["codex", "--pane", "feat-x", "--data", "./rel", "--codex", codex], { cwd });
+  assert.equal(out.code, 0, out.err);
+  const said = `codex --agent widget --pane feat-x --data ${data}`;
+  assert.ok(out.err.includes(`To attach again: agentrun ${said}\n`), out.err);
+  const before = server.seen.requests.length;
+  const again = await cli(env, [...said.split(" "), "--codex", codex], { cwd: elsewhere });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(server.seen.requests.slice(before), ["GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"], "the same data's server reached");
+});
+
 test("agentrun codex: the exit line names the server the command did (--base-url, --data), quoted for a shell, and never a token; run, it reaches that server", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-target");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);

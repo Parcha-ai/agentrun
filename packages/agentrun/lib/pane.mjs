@@ -6,7 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import { fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
@@ -166,7 +166,8 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     if (!checked) {
       const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && ID.test(agent.agent_id))?.agent_id;
       const refused = await namedPaneCheck({ cli, target, io, say, agent: listed ?? id, name: pane });
-      if (refused && !listed) throw cli.fail(1, `${say}: --pane ${pane}: named panes need an existing agent: run once without --pane, or pass --agent.`);
+      // The server's own 404 for the new id (no such agent yet): nothing read. Any other refusal is said as it is.
+      if (refused && !listed && refused.status === 404 && refused.code === "not_found") throw cli.fail(1, `${say}: --pane ${pane}: named panes need an existing agent: run once without --pane, or pass --agent.`);
       if (refused) throw paneReadFailed({ cli, say, name: pane, refused });
       checked = true;
     }
@@ -209,9 +210,9 @@ export const paneNamed = (values) => (values.pane !== undefined ? { pane_name: v
 /** `word` as a shell reads it back: as it is when it holds nothing a shell acts on, else in single quotes. */
 const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
 
-/** The server a command named (--base-url, --data), as flags that name it again; never a token, which no flag carries.
- *  As cli.mjs's targetFlags. */
-export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+/** The server a command named (--base-url, --data), as flags that name it again from any folder: --data as the absolute
+ *  path it resolved to (cli.mjs targetOf resolves it so). Never a token, which no flag carries. As cli.mjs's targetFlags. */
+export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(name === "data" ? resolve(values[name]) : values[name])}`] : [])).join("");
 
 /** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags): by the
  *  pane's name when it was given one (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the

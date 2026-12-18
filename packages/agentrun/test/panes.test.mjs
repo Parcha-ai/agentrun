@@ -127,6 +127,18 @@ test("--pane NAME on a server with named panes off, in a checkout with no agent 
     assert.deepEqual(empty.seen.runs, []);
   }
 
+  // A current server with no agent whose panes read is refused otherwise (a 500, a 429, a token refused): its words, as
+  // every refused read is said (exit 4 for the token), never the need for an agent; nothing made.
+  for (const [status, code, message, exit] of [[500, "internal", "the store is down", 1], [429, "rate_limited", "too many requests", 1], [401, "unauthorized", "token refused", 4]]) {
+    const empty = await projectServer(t, TOKEN, { panesRefuse: { status, code, message } });
+    const bare = await paneOf(piPane, TOKEN, empty.base, ["--pane", "feat-x"], env, git);
+    assert.equal(bare.code, exit, bare.said);
+    assert.match(bare.said, new RegExp(`agentrun pi: --pane feat-x: the server's panes were not read: ${code}: ${message}\\n`));
+    assert.doesNotMatch(bare.said, /need an existing agent/);
+    assert.deepEqual(empty.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes"]);
+    assert.deepEqual(empty.seen.agents, []);
+  }
+
   // Named panes on: the agent made after the read, then the pane started.
   const on = await projectServer(t, TOKEN, { agents: [{ agent_id: "pi", definition: { id: "pi" } }], panes: ON });
   const made = await paneOf(piPane, TOKEN, on.base, ["--pane", "feat-x"], env, git);
@@ -270,6 +282,10 @@ test("agentrun panes rm NAME: removed; the server's refusals said plainly (live,
   assert.equal(aimed.code, 1);
   assert.ok(aimed.err.endsWith(` To end it: agentrun runs stop run-9 --base-url ${base} --data '${data.replace("'", "'\\''")}'\n`), aimed.err);
   assert.ok(!aimed.err.includes(TOKEN), "no token in the advice");
+  // A relative --data, named in the advice as the absolute path it resolved to: the advice runs from any folder.
+  const near = await cli(env, ["panes", "rm", "live", "--agent", "widget", "--base-url", base, "--data", "./it's data"], { cwd: dir });
+  assert.equal(near.code, 1);
+  assert.ok(near.err.endsWith(` To end it: agentrun runs stop run-9 --base-url ${base} --data '${data.replace("'", "'\\''")}'\n`), near.err);
   assert.doesNotMatch(aimed.err, /--(token|api-key)\b/);
 
   const unknown = await rm("gone");
