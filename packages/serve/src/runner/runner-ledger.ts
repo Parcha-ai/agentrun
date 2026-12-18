@@ -333,8 +333,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // A keyed dispatch may still prove nonexecution. Keep it counted and
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
-    for (const [id, step] of Object.entries(was?.open ?? {})) {
-      if (step.admittedUsd !== undefined || step.jevEpoch !== undefined) { open[id] = step; continue; }
+    const prior = Object.entries(was?.open ?? {});
+    const jev = prior.some(([, step]) => step.jevEpoch !== undefined)
+      ? await store.settings.get(jevAllowanceKey(claim.runId)) as JevAllowanceRow | undefined : undefined;
+    for (const [id, step] of prior) {
+      // Once an ordinary decision has answered, a lost ledger write still
+      // settles at its hold. Only an outstanding or frozen id can be released.
+      const tracked = step.jevEpoch !== undefined &&
+        (jev?.pending?.[id]?.epoch === step.jevEpoch || jev?.late?.[id]?.epoch === step.jevEpoch);
+      if (step.admittedUsd !== undefined || tracked) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       if (step.by) by[step.by] = (by[step.by] ?? 0) + step.usd;

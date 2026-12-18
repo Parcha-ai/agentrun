@@ -811,14 +811,47 @@ test("a child-supplied ranking tag cannot absorb an unpriced direct decision", a
 for (const host of [true, false]) test(`in-flight operator decision cut by ${host ? "host deadline" : "caller cancellation"}`, async t => {
   const deadline = new AbortController(), caller = new AbortController();
   const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { hold() { (host ? deadline : caller).abort(); return true; } } });
-  const { held } = decisionTurn(f, await f.firstClaim());
+  const { held, ledger } = decisionTurn(f, await f.firstClaim());
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => ms === 30_000 ? deadline.signal : timeout(ms));
   await assert.rejects(held.child.provider.decide(ask, { decisionId: "ask", signal: caller.signal, deadlineMs: null }),
     host ? { code: "outcome_unknown", costUsd: null, costBasis: "unknown" } : { code: "aborted" });
   assert.equal(f.gw.requests.length, 1);
   assert.equal((await f.operator()).spent, hold);
+  await ledger.flush(5000);
   assert.equal(await f.customer(), hold);
+});
+
+for (const host of [true, false]) test(`a cut decision counts at its hold when the close misses hand-back (host=${host})`, async t => {
+  const deadline = new AbortController(), caller = new AbortController();
+  const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { hold() { (host ? deadline : caller).abort(); return true; } } });
+  const claim = await f.firstClaim();
+  const { held, ledger } = decisionTurn(f, claim);
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 30_000 ? deadline.signal : timeout(ms));
+  const writing = Promise.withResolvers(), resume = Promise.withResolvers();
+  const replace = f.store.settings.replaceIf.bind(f.store.settings);
+  t.mock.method(f.store.settings, "replaceIf", async (key, before, row, owner) => {
+    if (key === runnerLedgerKey("run") && owner.epoch === claim.epoch && row.settled === hold) {
+      writing.resolve();
+      await resume.promise;
+    }
+    return replace(key, before, row, owner);
+  });
+  try {
+    await assert.rejects(held.child.provider.decide(ask, { decisionId: "ask", signal: caller.signal, deadlineMs: null }),
+      { code: host ? "outcome_unknown" : "aborted" });
+    await writing.promise;
+    assert.equal(await ledger.flush(0), false);
+    await f.store.release(claim);
+    const next = runnerLedger(f.store, await f.store.claim("run", "next"), 1);
+    assert.equal(await next.spentUsd(), hold / 1e6);
+  } finally {
+    resume.resolve();
+    await ledger.flush(5000);
+  }
+  assert.equal(await f.customer(), hold);
+  assert.deepEqual((await f.ledger()).open, {});
 });
 
 test("a host ranking booking sends only one authorized web request", async t => {
