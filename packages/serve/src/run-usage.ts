@@ -390,6 +390,16 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
   return provider === undefined ? undefined : { provider, fallback };
 }
 
+/** The same rule for a runner's absorbed check (RunCapOptions.chargerKnown): whether who charges for a run's own model
+ *  request on `model` is known with no deployment named, as on a direct route. Behind the run's gateway it never is: its
+ *  deployment is the gateway's pick, a fallback, whatever provider the id names. */
+export function chargerKnownOf(launch: Pick<RunLaunch, "model"> | undefined): (model: string) => boolean {
+  return (model) => {
+    const charged = chargedByOf(model, upstreamOf(model, launch), undefined, launch);
+    return charged !== undefined && !charged.fallback;
+  };
+}
+
 /** A run's lines from its journal `entries` (every conversation, in log order), its end-of-run turns already left out:
  *  its model requests and decisions by model (`tokens`), its paid calls by who charged (`tools`), its browser time by
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
@@ -614,8 +624,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
     // One decision for the line's mark and its prefix's billable figure: the cap's figure and the prefix the runner may
     // credit against it are then the same lines.
+    // A model line whose deployment its answer did not name (a fallback charger) is nobody's known charge: never absorbed.
+    const fallback = group.meter === "tokens" && group.chargedBy?.fallback === true;
     const hostAbsorbed = !!options.hostAbsorbed && (group.meter === "tools" || group.meter === "tokens") && group.at.billable &&
-      !group.absorbed && !!provider && options.hostAbsorbed.has(provider);
+      !group.absorbed && !!provider && !fallback && options.hostAbsorbed.has(provider);
     if ((options.prefixes || options.ledgerCharges) && (group.meter === "tools" || group.meter === "tokens")) {
       const words = costWordsOf(booked.parts);
       // Even beside a reserved unknown, priced siblings still prove their own overlap.
@@ -638,7 +650,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           const amount = cost ? cost.atMost ? null : cost.usd : data.usd;
           if (typeof amount !== "number") continue;
           const providerMicros = Math.min(left, actualMicros(amount) ?? 0);
-          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }), ...(hostAbsorbed && { hostAbsorbed: true as const }) });
+          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }), ...(fallback && { fallback: true as const }), ...(hostAbsorbed && { hostAbsorbed: true as const }) });
           left -= providerMicros;
         }
       }

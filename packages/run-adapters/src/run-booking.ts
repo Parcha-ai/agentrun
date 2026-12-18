@@ -51,7 +51,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, chargersOf, modelMeter, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { absorbableChargersOf, type BeforeRequest, chargersOf, modelMeter, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { PendingCharges } from "./reported-charge.js";
 import type { SessionRecord } from "./types.js";
@@ -92,6 +92,12 @@ export interface RunBookingOptions {
    *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,
    *  whoever its admission held it against (the model's primary); one it does not keeps its runner.request's `charged_by`. */
   servedBy?(host: string): string | undefined;
+  /** On a run whose host absorbs providers, the provider of a gateway deployment by its host (servedBy's table), read by
+   *  the absorbed check alone (BeforeRequest's `absorbableSpentByUsd`, and the journal's `by`): a model request is that
+   *  deployment's once its answer names one, and nobody's ("") until then. Allowances and rates never read it. */
+  routedBy?(host: string): string | undefined;
+  /** With `routedBy`: whether a model request's charger is known with no deployment named (RunCapOptions.chargerKnown). */
+  chargerKnown?(model: string): boolean;
 }
 
 /** How soon a waiter reads the run's records again, first and at the slowest (it doubles between them). */
@@ -164,6 +170,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // On a run with allowances, the part of that spend each provider charged (by its runner.request's charged_by).
       const charging = options.charges?.() === true;
       const spentByUsd: Record<string, number> = {};
+      // The same by who is known to have charged it, for the absorbed check alone (routedBy).
+      const absorbableSpentByUsd: Record<string, number> = {};
       const prices = options.keyPricing;
       let keySpentUsd = 0;
       // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
@@ -185,6 +193,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
         const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
+        const absorbable = options.routedBy ? absorbableChargersOf(records, options.routedBy, options.chargerKnown) : undefined;
         if (prices) for (const { turn, usd } of sessionSpendOf(raw).figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           if (usd !== null) keySpentUsd += usd * prices.key(chargers?.get(turn));
@@ -194,7 +203,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           own = own === null || usd === null ? null : own + usd;
           const by = chargers?.get(turn);
-          if (proven && usd !== null) journal.push({ key, turn, usd, by });
+          // The journal's `by` is read by the absorbed check alone (a prefix it credits): who is known to have charged it.
+          const known = absorbable ? absorbable.get(turn) : by;
+          if (proven && usd !== null) journal.push({ key, turn, usd, by: known });
+          if (known !== undefined && usd !== null && absorbable) absorbableSpentByUsd[known] = (absorbableSpentByUsd[known] ?? 0) + usd;
           if (by !== undefined && usd !== null) spentByUsd[by] = (spentByUsd[by] ?? 0) + usd;
         }
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
@@ -220,7 +232,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
-      const verdict = await before({ ...request, spentUsd, ...(prices && { keySpentUsd }), ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
+      const verdict = await before({ ...request, spentUsd, ...(prices && { keySpentUsd }), ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), ...(options.routedBy ? { absorbableSpentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
         const chargedBy = charging ? (request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined)) : undefined;

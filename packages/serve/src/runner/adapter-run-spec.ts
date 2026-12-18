@@ -129,6 +129,7 @@ import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
+import { chargerKnownOf } from "../run-usage.js";
 
 /** What a claim gives the shared computerForClaim: the run, its epoch, the claim itself (a live view's row is fenced on it
  *  and names its runner), its revision, its place and any computer choice. */
@@ -1174,6 +1175,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
     ...turnAdmission(launch, deps.store, claim),
+    // The server's own rule for who charges a model request with no deployment named: the absorbed check's alone.
+    chargerKnown: chargerKnownOf(launch),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).

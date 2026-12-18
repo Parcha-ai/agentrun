@@ -72,7 +72,8 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
     ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
       turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate(charge.provider ?? undefined, charge.meter ?? "tools"))),
       // Who charged it: the cap's credit for a folded booking is what the set of each read leaves billable (runner-ledger.ts).
-      ...(charge.provider !== null && { provider: charge.provider }), ...(charge.hostAbsorbed && { hostAbsorbed: true as const }),
+      ...(charge.provider !== null && { provider: charge.provider }), ...(charge.fallback && { fallback: true as const }),
+      ...(charge.hostAbsorbed && { hostAbsorbed: true as const }),
     }])) }),
     guardUsd: TURN_GUARD_MICROS / 1e6,
     spentUsd: rated.spentMicros / 1e6,

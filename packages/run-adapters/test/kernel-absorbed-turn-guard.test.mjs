@@ -188,3 +188,144 @@ test("under a cap, a flight the server absorbs frees no cap room when it settles
   await flight.settle(reading({ heldUsd: 3 }, { heldUsd: 3 }));
   assert.ok(answer instanceof CapRefused, `$3 beside $3 held billable passes the $5 cap once openai's flight settles: ${answer ?? "kept waiting"}`);
 });
+
+// A model request its gateway routes is charged by the deployment that answers it, known only then (runCap's servedBy).
+// Until it is known, its charger is the cap's, whatever its model's provider: an unknown charger never reads as absorbed.
+const AZURE = "acct.openai.azure.com";
+const servedBy = (host) => (host === "api.openai.com" ? "openai" : host.endsWith(".openai.azure.com") ? "azure" : undefined);
+function routed(capUsd, turn, stopped, more = {}) {
+  const sessions = memorySessionStore();
+  const run = runCap({ sessions, capUsd: () => capUsd, modelOf: (id) => (id === MODEL.id ? MODEL : undefined), absorbs: (provider) => provider === "openai",
+    servedBy, turnBudget: async () => turn(), stopped, ...more });
+  return { sessions, run, tools: async () => run.tools(await sessions.open(TOOL_SESSION)) };
+}
+/** What `promise` answers within `ms`: "admitted", the refusal, or "waiting". */
+const within = (promise, ms = 1500) => Promise.race([promise.then((answer) => (answer && "refuse" in answer ? answer : "admitted"), (error) => error),
+  new Promise((resolve) => setTimeout(() => resolve("waiting"), ms))]);
+
+// Before the server's next sample (`sampled` false) the kernel's own view of the flight alone holds it on the cap.
+for (const sampled of [true, false]) for (const second of ["openai's model", "a billable paid call"]) test(`a routed $4 request of an absorbed provider's model holds the cap until it answers: a second $4 step (${second}) waits under a $5 cap, ${sampled ? "the server's sample holding it" : "before the server's sample"}`, async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  let turn = reading({}, {});
+  const { run, tools } = routed(5, () => turn, stop.signal);
+  const first = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 });
+  assert.ok(!(first && "refuse" in first), JSON.stringify(first));
+  // The gateway's hold for it, as the server reads a pending model request: the cap's as well as the guard's.
+  if (sampled) turn = { ...reading({ heldUsd: 4 }, { heldUsd: 4 }), heldByFlight: { [JSON.stringify(["a", 1])]: 4 } };
+  const next = second === "a billable paid call" ? (await tools()).admit(step("billable", 4, "parallel"))
+    : run.before({ key: "b", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 });
+  const answer = await within(next);
+  assert.equal(answer, "waiting", `$4 beside a routed $4 in flight under a $5 cap is answered: ${answer?.message ?? JSON.stringify(answer)}`);
+});
+
+test("a paid call of an absorbed provider names its charger: it stays the guard's alone, routed or not", async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const { tools } = routed(5, () => reading({}, {}), stop.signal);
+  const paid = await tools();
+  await paid.admit(step("absorbed-1", 400, "openai"));
+  assert.equal(await within(paid.admit(step("billable-1", 4, "parallel"))), "admitted", "$4 billable beside a $400 absorbed call fits the $5 cap");
+});
+
+for (const [host, by] of [[undefined, "none"], [AZURE, "azure"], ["api.openai.com", "openai"]]) test(`an answered routed request whose answer names ${by === "none" ? "no deployment" : `${by}'s deployment`}: the kernel's own count, before the server's next sample, ${by === "openai" ? "leaves it out of" : "keeps it on"} the cap`, async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const { sessions, tools } = routed(5, () => reading({}, {}), stop.signal);
+  const writer = await sessions.open("main");
+  await writer.append([{ kind: "runner.request", data: { turn: 1, model: "m", charged_by: "openai", heldUsd: 4 } },
+    { kind: "runner.turn", data: { turn: 1, usd: 4, bookedUsd: 4, ...(host && { servedHost: host }) } }]);
+  const answer = await within((await tools()).admit(step("billable-1", 2, "parallel")));
+  if (by === "openai") assert.equal(answer, "admitted", `$2 beside $4 openai's own deployment served (absorbed) is refused: ${answer?.message}`);
+  else assert.ok(answer instanceof CapRefused, `$2 beside $4 ${by === "none" ? "no named deployment" : "azure's deployment"} served passes the $5 cap: ${answer?.message ?? answer}`);
+});
+
+test("on a run with rates and allowances, the absorbed check's own reading leaves what allowances and rates read as it was", async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const asked = [];
+  const { sessions, tools } = routed(200, () => reading({}, {}), stop.signal, {
+    rateOf: (provider) => (provider === "azure" ? 2 : 1), allowances: () => [{ provider: "openai", usd: 50 }, { provider: "azure", usd: 50 }],
+    judged: (request) => asked.push(request) });
+  const writer = await sessions.open("main");
+  await writer.append([1, 2, 3].flatMap((turn) => [{ kind: "runner.request", data: { turn, model: "m", charged_by: "openai", heldUsd: 1 } },
+    { kind: "runner.turn", data: { turn, usd: 1, bookedUsd: 1, ...(turn === 1 ? {} : { servedHost: turn === 2 ? AZURE : "api.openai.com" }) } }]));
+  await (await tools()).admit(step("billable-1", 1, "parallel"));
+  const request = asked.at(-1);
+  // Allowances and rates: each answer by chargersOf's reading (its served deployment, else its charged_by), azure at its rate.
+  assert.deepEqual(request.spentByUsd, { openai: 2, azure: 2 });
+  assert.equal(request.spentUsd, 4);
+  // The absorbed check: the answer that named no deployment is nobody's known charge.
+  assert.deepEqual(request.absorbableSpentByUsd, { "": 1, azure: 2, openai: 1 });
+});
+
+// Turn rates that are not positive and finite refuse a routed model step for good (main's words), an absorbed
+// provider's as any other's: it was returned early before it was rated, and now it is never reserved, so never held.
+for (const rate of [0, Number.NaN]) test(`a routed model step under a turn rate of ${rate}: refused for good and never reserved, an absorbed provider's as any other's`, async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  let reserved = 0;
+  const turn = { ...reading({}, {}), routedRate: () => rate, reserve: async () => { reserved += 1; return undefined; } };
+  for (const absorbs of [(provider) => provider === "openai", () => false]) {
+    const { run } = routed(5, () => turn, stop.signal, { absorbs });
+    const answer = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 1_000_000, outputTokensAsked: 10 });
+    assert.equal(answer?.refuse, "Not sent. This run needs positive, finite turn rates. Start a new run.", JSON.stringify(answer));
+    assert.equal(answer.forGood, true);
+  }
+  assert.equal(reserved, 0, "nothing reserved, so nothing held");
+});
+
+// A routed model request is priced as its own model at the routed rate: $1 of input is $3 on the cap at a rate of 3,
+// and held as $1 of its provider's dollars.
+test("a routed model request keeps its model's price at the routed rate", async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const turn = { ...reading({}, {}), routedRate: () => 3 };
+  const { run } = routed(5, () => turn, stop.signal);
+  const fits = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 1_000_000, outputTokensAsked: 10 });
+  assert.ok(fits && !("refuse" in fits), JSON.stringify(fits));
+  assert.equal(fits.holdUsd, 1, "held in its provider's dollars: $1 of input at $1 a million");
+  assert.equal(fits.chargedBy, "openai", "booked with its model's provider");
+  const over = await within(run.before({ key: "b", turn: 1, model: "m", inputTokensMax: 2_000_000, outputTokensAsked: 10 }));
+  assert.ok(over && typeof over === "object" && "refuse" in over, `$2 of input at a rate of 3 ($6) fits the $5 cap: ${over?.message ?? JSON.stringify(over)}`);
+});
+
+// On a direct route the server knows who charges for a model request with no deployment named (its chargerKnown): the
+// provider it sent it to. Such a request of an absorbed provider is the guard's alone, before and after it answers, as
+// the server reads it; another provider's beside it is billable at its price. Behind a gateway (no chargerKnown) the
+// same request is the cap's until its answer names the deployment.
+const direct = (model) => model === "m" || model === "other";
+for (const known of [true, false]) test(`${known ? "a direct route" : "behind a gateway"}: a $4 request of an absorbed provider's model is ${known ? "reserved on the guard alone" : "held on the cap until it answers"}`, async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const asks = [];
+  const turn = { ...reading({}, {}), reserve: async (ask) => { asks.push(ask); return undefined; } };
+  const { run } = routed(5, () => turn, stop.signal, known ? { chargerKnown: direct } : {});
+  const first = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 });
+  assert.ok(first && !("refuse" in first), JSON.stringify(first));
+  assert.deepEqual(asks.map(({ absorbed, absorbedAs, routed: r }) => ({ absorbed, absorbedAs, routed: r })),
+    [known ? { absorbed: true, absorbedAs: undefined, routed: true } : { absorbed: undefined, absorbedAs: "openai", routed: true }],
+    "the kernel decides once; main's `routed` (its hold rate) is asked as ever");
+  const second = await within(run.before({ key: "b", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 }));
+  assert.equal(second === "admitted", known, `a second $4 beside the first in flight under a $5 cap: ${second?.message ?? JSON.stringify(second)}`);
+});
+
+test("one run on a direct route: an absorbed provider's answer with no deployment named is left out of the cap, another provider's beside it counts at its price", async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  for (const known of [direct, undefined]) {
+    const { sessions, tools } = routed(5, () => reading({}, {}), stop.signal, known ? { chargerKnown: known } : {});
+    const writer = await sessions.open("main");
+    await writer.append([
+      { kind: "runner.request", data: { turn: 1, model: "m", charged_by: "openai", heldUsd: 4 } }, { kind: "runner.turn", data: { turn: 1, usd: 4, bookedUsd: 4 } },
+      { kind: "runner.request", data: { turn: 2, model: "other", charged_by: "anthropic", heldUsd: 1 } }, { kind: "runner.turn", data: { turn: 2, usd: 1, bookedUsd: 1 } }]);
+    const paid = await tools();
+    const fits = await within(paid.admit(step("billable-1", 3.5, "parallel")));
+    if (known) {
+      assert.equal(fits, "admitted", `$3.50 beside $1 billable (openai's $4 absorbed) is refused under the $5 cap: ${fits?.message}`);
+      await paid.settle("billable-1", 3.5);
+      const over = await within(paid.admit(step("billable-2", 1, "parallel")));
+      assert.ok(over instanceof CapRefused, `$1 more beside $4.50 billable passes the $5 cap: ${over?.message ?? over}`);
+    } else assert.ok(fits instanceof CapRefused, `behind a gateway, $3.50 beside $5 of answers no deployment named passes the $5 cap: ${fits?.message ?? fits}`);
+  }
+});

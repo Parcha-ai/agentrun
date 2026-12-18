@@ -90,6 +90,7 @@ import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
 import { PANE_SESSION } from "./pane-session.js";
+import { chargerKnownOf } from "../run-usage.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
@@ -846,7 +847,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // run, by the runner's word (host.env) narrowed to the server's own set on a turn budget (port.ts absorbedOn),
             // so no runner widens it. A pane with no turn budget absorbs none: its cap counts every provider, as before.
             const absorbed = admission.turnBudget ? absorbedProviders(host.env) : new Set<string>();
-            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, ...(absorbed.size && { absorbs: (provider: string) => absorbed.has(provider) }) });
+            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost, chargerKnown: chargerKnownOf(launch) }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, ...(absorbed.size && { absorbs: (provider: string) => absorbed.has(provider) }) });
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).

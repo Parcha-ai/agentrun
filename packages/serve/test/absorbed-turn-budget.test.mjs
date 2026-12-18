@@ -11,7 +11,7 @@ import { runCap, TOOL_SESSION, CapRefused } from "@parcha/agentrun-kernel/kernel
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { usageJournalSample, liveUsageOverStore } from "../dist/run-usage.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
-import { turnBudget } from "../dist/turn-budget.js";
+import { ratedTurn, turnBudget } from "../dist/turn-budget.js";
 
 const id = "run-1";
 const scope = { source: "example", kind: "session", id: "scope-42", version: "1" };
@@ -302,32 +302,204 @@ test("the bookings' proof: a change of the server's set keeps it, a changed or n
 // The runner folded the server's proof under a set that absorbs openai; the server's set then empties. The proof stays,
 // and the cap's credit for the folded bookings is what each read's set leaves billable: never the earlier set's credit.
 // Booked absorbed by the runner, openai's $400 answer is the cap's only once the server bills it; booked billable (the
-// runner does not absorb it), the cap counts it once under either set: never twice ($803) and never not at all.
-for (const runnerAbsorbs of [true, false]) test(`a fold the server's set changes under keeps its proof, and the cap counts each booking once under each set (runner ${runnerAbsorbs ? "absorbs" : "bills"} openai)`, async (t) => {
+// runner does not absorb it), the cap counts it once under either set: never twice ($803) and never not at all. Beside
+// them, `other` dollars of billable spend the server alone books: the credit for the bookings is never more than what
+// the set leaves billable of theirs, however much else is billable.
+for (const runnerAbsorbs of [true, false]) for (const other of [0, 100]) test(`a fold the server's set changes under keeps its proof, and the cap counts each booking once under each set (runner ${runnerAbsorbs ? "absorbs" : "bills"} openai, $${other} other)`, async (t) => {
   const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
-  const { store, clock, claim } = await protectedRun(t, 405);
+  const cap = 405 + other;
+  const { store, clock, claim } = await protectedRun(t, cap);
   const { turnId } = await store.usageSnapshots.head(id);
-  await paidCalls(store, claim, [{ by: "openai", usd: 400, ledgerId: "answer" }, { by: "parallel", usd: 3, ledgerId: "search" }]);
+  await paidCalls(store, claim, [{ by: "openai", usd: 400, ledgerId: "answer" }, { by: "parallel", usd: 3, ledgerId: "search" }, ...(other ? [{ by: "parallel", usd: other }] : [])]);
   const part = (micros) => ({ settled: micros, ...(runnerAbsorbs && { absorbed: 400_000_000 }) });
   await store.settings.putIfAbsent(runnerLedgerKey(id), { epoch: claim.epoch, ...part(403_000_000), turn: { id: turnId, ...part(403_000_000) }, open: {},
     charges: { answer: { turnId, micros: 400_000_000, ...(runnerAbsorbs && { absorbed: true }) }, search: { turnId, micros: 3_000_000 } } }, undefined, claim);
-  const ledger = runnerLedger(store, claim, 405, undefined, () => 1, () => store.runs.turnBudget(claim));
+  const ledger = runnerLedger(store, claim, cap, undefined, () => 1, () => store.runs.turnBudget(claim));
   // The cap counts `usd`: half a dollar more than its room is refused, half a dollar less is admitted (and given back).
   const counted = async (usd, phase) => {
-    const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 405 - usd + 0.5 });
+    const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: cap - usd + 0.5 });
     assert.ok("refuse" in over, `${phase}: the cap counts less than $${usd}: ${JSON.stringify(over)}`);
-    const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 405 - usd - 0.5 });
+    const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: cap - usd - 0.5 });
     assert.ok("id" in fits, `${phase}: the cap counts more than $${usd}: ${JSON.stringify(fits)}`);
     await ledger.settleTurn(fits.id, 0, "parallel");
   };
   await sampled(store, clock, new Set(["openai"]));
   const first = await store.runs.turnBudget(claim);
-  await counted(runnerAbsorbs ? 3 : 403, "under the set that absorbs openai");
+  await counted((runnerAbsorbs ? 3 : 403) + other, "under the set that absorbs openai");
   assert.equal((await store.settings.get(runnerLedgerKey(id))).folded?.hash, first.ledgerProof.hash, "the runner folded the proof");
   await sampled(store, clock, new Set());
   const second = await store.runs.turnBudget(claim);
   assert.deepEqual(second.absorbed, []);
-  assert.equal(second.billable.spentUsd, 403);
-  await counted(403, "once the set empties");
+  assert.equal(second.billable.spentUsd, 403 + other);
+  await counted(403 + other, "once the set empties");
   assert.equal(second.ledgerProof.hash, first.ledgerProof.hash, "the set's change keeps the bookings' proof");
+});
+
+// The cap's credit for this ledger's settled bookings is what the server's set leaves billable of them, never more: $50
+// of other billable spend in the journal, beside openai's $400 answer the server absorbs and this runner booked billable,
+// lifts no part of that answer's credit. Counted: $50 + $3 (the search, once) + $400 (the runner's own) = $453.
+test("under a $500 cap, $50 of other billable spend beside a $400 answer the server absorbs: $48 more is refused and $46 fits", async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock, claim } = await protectedRun(t, 500);
+  const { turnId } = await store.usageSnapshots.head(id);
+  await paidCalls(store, claim, [{ by: "openai", usd: 400, ledgerId: "answer" }, { by: "parallel", usd: 3, ledgerId: "search" }, { by: "parallel", usd: 50 }]);
+  await store.settings.putIfAbsent(runnerLedgerKey(id), { epoch: claim.epoch, settled: 403_000_000, turn: { id: turnId, settled: 403_000_000 }, open: {},
+    charges: { answer: { turnId, micros: 400_000_000 }, search: { turnId, micros: 3_000_000 } } }, undefined, claim);
+  await sampled(store, clock, new Set(["openai"]));
+  assert.equal((await store.runs.turnBudget(claim)).billable?.spentUsd, 53);
+  const ledger = runnerLedger(store, claim, 500, undefined, () => 1, () => store.runs.turnBudget(claim));
+  const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 48 });
+  assert.ok("refuse" in over, `$48 beside $453 passes the $500 cap: ${JSON.stringify(over)}`);
+  const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 46 });
+  assert.ok("id" in fits, `$46 beside $453 is refused under the $500 cap: ${JSON.stringify(fits)}`);
+});
+
+// A routed model request's deployment is its gateway's pick: until it answers, who charges for it is unknown. Asked of a
+// provider the host absorbs, it holds on the cap as billable, and settles absorbed only once the deployment that served
+// it is known to be that provider. An unknown charger never reads as absorbed.
+const routedAsk = { meter: "tokens", provider: "openai", holdUsd: 4, routed: true, absorbedAs: "openai" };
+
+test("two routed requests of an absorbed provider under a $5 cap: the second is refused before either answers", async () => {
+  const turn = reading();
+  const { open, read } = ledgers(5, () => turn);
+  const ledger = open();
+  const first = await ledger.reserveTurn(routedAsk);
+  assert.ok("id" in first, `a routed $4 request fits the $5 cap: ${JSON.stringify(first)}`);
+  const second = await ledger.reserveTurn(routedAsk);
+  assert.ok("refuse" in second, `two routed $4 requests passed the $5 cap: ${JSON.stringify(read())}`);
+  assert.match(second.refuse, /\$5 cap/);
+});
+
+for (const [servedBy, absorbed] of [["openai", true], ["azure", false], [undefined, false]]) test(`a routed request of an absorbed provider served by ${servedBy ?? "an unnamed deployment"}: its charge is ${absorbed ? "the guard's alone" : "the cap's"}`, async () => {
+  const turn = reading();
+  const { open, read } = ledgers(5, () => turn);
+  const ledger = open();
+  const first = await ledger.reserveTurn(routedAsk);
+  await ledger.settleTurn(first.id, 4, servedBy);
+  assert.equal(read().absorbed ?? 0, absorbed ? 4_000_000 : 0);
+  const next = await ledger.reserveTurn(routedAsk);
+  assert.equal("id" in next, absorbed, `a second routed $4 request beside $4 settled: ${JSON.stringify(next)}`);
+});
+
+test("a pending model request's hold is the cap's whatever provider it names; a pending paid call's of an absorbed provider is the guard's alone", () => {
+  const exposure = (callId, meter, micros) => ({ turnId: "one", callId, meter, provider: "openai", charged_by: "openai", reservedProviderMicros: micros });
+  const usage = ratedTurn({ runId: id, turnId: "one", lines: [], unmatched: [exposure("c1", "tokens", 4_000_000), exposure("c2", "tools", 2_000_000)], absorbedProviders: ["openai"] });
+  assert.equal(usage.turnMicros, 6_000_000, "the guard holds both");
+  assert.equal(usage.billable.runMicros, 4_000_000, "the cap holds the model request's, never the paid call's");
+});
+
+/** The run's model requests, as its runner books them in its root session: `servedHost` is the deployment its answer named. */
+async function modelCalls(store, claim, calls) {
+  const log = store.journal(claim);
+  const root = await log.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await log.mintId(), conversationId, kind, data } });
+  const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: root } },
+    await entry(1, "agentrun.session.key", { key: "root", conversation: root })];
+  for (const [n, { model, by = "openai", usd, servedHost, ledgerId }] of calls.entries()) {
+    writes.push(await entry(root, "runner.request", { turn: n + 1, heldUsd: usd, model, charged_by: by, ledgerId }));
+    writes.push(await entry(root, "runner.turn", { turn: n + 1, usd, bookedUsd: usd, ...(servedHost && { servedHost }) }));
+  }
+  await commitWrites(log, writes, BACKGROUND_CONTEXT);
+}
+
+test("a model answer that named no deployment is nobody's known charge: under a set that absorbs its provider, the cap counts it once", async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock, claim } = await protectedRun(t, 10);
+  const { turnId } = await store.usageSnapshots.head(id);
+  const model = "agent-model/openai/gpt-5.4-mini";
+  await modelCalls(store, claim, [{ model, usd: 4, ledgerId: "unnamed" }, { model, usd: 2, servedHost: "api.openai.com", ledgerId: "named" }]);
+  // The runner settled the unnamed one billable (no servedBy) and the named one absorbed.
+  const part = { settled: 6_000_000, absorbed: 2_000_000 };
+  await store.settings.putIfAbsent(runnerLedgerKey(id), { epoch: claim.epoch, ...part, turn: { id: turnId, ...part }, open: {},
+    charges: { unnamed: { turnId, micros: 4_000_000 }, named: { turnId, micros: 2_000_000, absorbed: true } } }, undefined, claim);
+  await sampled(store, clock, new Set(["openai"]));
+  const budget = await store.runs.turnBudget(claim);
+  assert.equal(budget.spentUsd, 6, "the guard's figure is gross");
+  assert.equal(budget.billable?.spentUsd, 4, "the unnamed deployment's answer is the cap's; openai's named one the guard's alone");
+  assert.equal(budget.ledgerCharges?.unnamed?.fallback, true, `its booking says it named no deployment: ${JSON.stringify(budget.ledgerCharges)}`);
+  const ledger = runnerLedger(store, claim, 10, undefined, () => 1, () => store.runs.turnBudget(claim));
+  const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 6.5 });
+  assert.ok("refuse" in over, `the cap counts less than $4: ${JSON.stringify(over)}`);
+  const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 5.5 });
+  assert.ok("id" in fits, `the cap counts the unnamed answer twice: ${JSON.stringify(fits)}`);
+});
+
+// While a protected capped run compiles, a model step's cap is the learning ceiling (the cap and its learning's runaway
+// bound, never past the guard), judged on the cap's figures: billable, the absorbed spend left out. The guard still
+// bounds every charge (gross). With no absorbed spend the two figures are one, and the admissions are main's.
+const compileModel = { id: "example", api: "openai", chargedBy: "openai", outputCeiling: 4000, price: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0 } };
+const compileAsk = { key: "chat", label: "chat", model: "example", turn: 1, maxTurns: null, inputTokensMax: 0, outputTokensAsked: 1000, outputTokensLeast: 1000, spentUsd: 0, inFlight: [] };
+/** A $0.05 compile model step under a $0.10 cap (learning ceiling $2.10), beside `billableUsd` and `absorbedUsd` in the turn. */
+async function compileStep(billableUsd, absorbedUsd, guardUsd = 1000) {
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { learningCeilingOf } = await import("../dist/learning-work.js");
+  const quiet = { earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 };
+  const budget = { turnId: "one", baselineSequence: 0, guardUsd, ...quiet, spentUsd: billableUsd + absorbedUsd,
+    billable: { ...quiet, spentUsd: billableUsd }, absorbed: absorbedUsd ? ["typesafe"] : [] };
+  let row;
+  const store = { runs: { turnBudget: async () => budget }, commands: async () => [], settings: {
+    get: async () => row, putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => old === row && Boolean(row = value) } };
+  const launch = { maxCostUsd: 0.1, turnRates: { "*": 1 }, features: { turn_budget_v1: true } };
+  const claim = { runId: "r", runner: "runner", epoch: 1, until: 60_000 };
+  const cap = runCap({ ...turnAdmission(launch, store, claim), capUsd: () => 0.1, modelOf: () => compileModel, sessions: memorySessionStore(),
+    absorbs: (provider) => provider === "typesafe", learningCeilingUsd: learningCeilingOf, compiling: () => true });
+  const answer = await cap.before(compileAsk);
+  return answer?.reservation ? "admitted" : answer?.refuse ?? JSON.stringify(answer);
+}
+
+for (const absorbedUsd of [5, 0]) test(`a compiling run's model step under a $0.10 cap meets the $2.10 learning ceiling on the cap's figures, ${absorbedUsd ? "beside $5 absorbed" : "with no absorbed spend (main's admissions)"}`, async () => {
+  assert.equal(await compileStep(2.04, absorbedUsd), "admitted", "$0.05 beside $2.04 billable fits the $2.10 ceiling");
+  assert.match(await compileStep(2.06, absorbedUsd), /cap/i, "$0.05 beside $2.06 billable passes the $2.10 ceiling");
+});
+
+test("a compiling run's model step beside absorbed spend: the guard still bounds every charge", async () => {
+  assert.equal(await compileStep(0, 9.94, 10), "admitted", "$0.05 beside $9.94 absorbed fits the $10 guard");
+  assert.notEqual(await compileStep(0, 9.96, 10), "admitted", "$0.05 beside $9.96 absorbed passes the $10 guard");
+});
+
+// The one rule for who charges a model request with no deployment named, the server's lines and a runner's absorbed
+// check alike (run-usage.ts chargedByOf): known on a direct route, never behind the run's gateway, whatever the id names.
+test("who charges a model request with no deployment named: known on a direct route, never behind the gateway", async () => {
+  const { chargerKnownOf } = await import("../dist/run-usage.js");
+  const gateway = chargerKnownOf({ model: { provider: "agent-model", modelId: "gpt-5.4-mini" } });
+  for (const model of ["gpt-5.4-mini", "openai/gpt-5.4-mini", "agent-model/openai/gpt-5.4-mini"]) assert.equal(gateway(model), false, `behind the gateway: ${model}`);
+  const pinned = chargerKnownOf({ model: { provider: "openai", modelId: "gpt-5.4-mini" } });
+  assert.equal(pinned("gpt-5.4-mini"), true, "the run's own model on its direct route");
+  assert.equal(pinned("anthropic/claude-x"), true, "an id that names its provider, off the gateway");
+  assert.equal(chargerKnownOf(undefined)("agent-model/openai/gpt-5.4-mini"), false, "the gateway's id with no launch model");
+});
+
+test("one run on direct routes: an absorbed provider's answer with no deployment named is the guard's alone, another provider's beside it the cap's", async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock, claim } = await protectedRun(t, 5);
+  const { turnId } = await store.usageSnapshots.head(id);
+  await modelCalls(store, claim, [{ model: "openai/gpt-5.4-mini", usd: 4, ledgerId: "absorbed" }, { model: "anthropic/claude-x", by: "anthropic", usd: 1, ledgerId: "billed" }]);
+  // The runner reserved openai's answer as absorbed (its charger known) and anthropic's on the cap.
+  const part = { settled: 5_000_000, absorbed: 4_000_000 };
+  await store.settings.putIfAbsent(runnerLedgerKey(id), { epoch: claim.epoch, ...part, turn: { id: turnId, ...part }, open: {},
+    charges: { absorbed: { turnId, micros: 4_000_000, absorbed: true }, billed: { turnId, micros: 1_000_000 } } }, undefined, claim);
+  await sampled(store, clock, new Set(["openai"]));
+  const budget = await store.runs.turnBudget(claim);
+  assert.equal(budget.spentUsd, 5, "the guard's figure is gross");
+  assert.equal(budget.billable?.spentUsd, 1, "openai's answer is absorbed, anthropic's billable at its price");
+  const ledger = runnerLedger(store, claim, 5, undefined, () => 1, () => store.runs.turnBudget(claim));
+  const over = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 4.5 });
+  assert.ok("refuse" in over, `the cap counts less than $1: ${JSON.stringify(over)}`);
+  const fits = await ledger.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 3.5 });
+  assert.ok("id" in fits, `the cap counts openai's absorbed answer: ${JSON.stringify(fits)}`);
+});
+
+// Main's hold for a routed model request is at the highest rate a deployment may serve it at (routedTokenRate); one whose
+// charger is unknown and asked for an absorbed provider (`absorbedAs`) is held the same, on the cap as well as the guard.
+for (const absorbedAs of [undefined, "openai"]) test(`a routed model request ${absorbedAs ? "of an absorbed provider, its charger unknown," : ""} is held at the highest serving rate`, async () => {
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value), replaceIf: async (_, old, value) => old === row && Boolean(row = value) };
+  const rate = (provider) => (provider === "azure" ? 3 : 1);
+  const ledger = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch: 1 }, 10, undefined, rate, async () => reading());
+  const held = await ledger.reserveTurn({ meter: "tokens", provider: "openai", holdUsd: 1, routed: true, ...(absorbedAs && { absorbedAs }) });
+  assert.ok("id" in held, JSON.stringify(held));
+  assert.equal(row.open[held.id].usd, 3_000_000, "$1 at azure's rate of 3, the highest serving rate");
+  assert.equal(row.open[held.id].absorbedAs, absorbedAs);
+  assert.equal(row.open[held.id].absorbed, undefined);
 });

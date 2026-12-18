@@ -105,7 +105,8 @@ export interface UsageExposure {
 export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
 /** Negative entry numbers belong to host settlements, in their own append order. */
 /** `hostAbsorbed`: billed on a line the server absorbs (UsageCutLine.hostAbsorbed): no credit against the cap. */
-export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number; hostAbsorbed?: true };
+/** `fallback`: its line's charger is a guess (no deployment named), so no set ever absorbs it. */
+export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number; fallback?: true; hostAbsorbed?: true };
 
 // Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
 export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {

@@ -69,7 +69,9 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
   }
   for (const one of cut.unmatched) {
     const charger = one.charged_by ?? one.provider;
-    add(one.turnId, charger, one.reservedProviderMicros, true, one.meter, charger !== null && absorbedBy.has(charger));
+    // A pending model request's deployment is its gateway's pick, known only from its answer: until then its hold is the
+    // cap's, whatever provider it names. A paid call's names its charger.
+    add(one.turnId, charger, one.reservedProviderMicros, true, one.meter, one.meter !== "tokens" && charger !== null && absorbedBy.has(charger));
   }
   if (cut.reservations) {
     const { reserved } = cut.reservations;

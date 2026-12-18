@@ -26,7 +26,7 @@ export interface TurnBudget {
   /** Worst serving rate for a routed model hold, in turn dollars only. */
   routedRate?(provider?: string): number;
   /** Host admission after key and allowance checks. A null price needs the remaining room exclusively. */
-  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string; absorbed?: true }, compiling?: () => boolean): Promise<Reservation | Refusal | undefined>;
+  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string; absorbed?: true; absorbedAs?: string }, compiling?: () => boolean): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;
@@ -45,8 +45,15 @@ export interface TurnBudget {
   readonly absorbed?: readonly string[];
 }
 
+/** Whether a step's charger is unknown until it answers: a model request (not a decision, not a paid call) on a run whose
+ *  gateway may pick the deployment (`routes`), unless the server's own rule knows who charges for its model without one
+ *  (`known`: a direct route's). An unknown charger is never an absorbed provider's. */
+export const unknownCharger = (routes: boolean | undefined, model: string, meter?: RateMeter, known?: (model: string) => boolean): boolean =>
+  routes === true && (meter ?? "tokens") === "tokens" && !model.startsWith(DECISION_KEY) && !model.startsWith("paid:") && known?.(model) !== true;
+
 /** Whether `by` is absorbed on this admission: the runner's own word (`absorbs`), narrowed to the server's set when its
  *  turn budget names one. A runner-supplied provider the server bills is the cap's. */
+
 export function absorbedOn(absorbs: ((provider: string) => boolean) | undefined, turn: TurnBudget | undefined) {
   const served = turn?.absorbed ? new Set(turn.absorbed) : undefined;
   return (by: string | undefined): boolean => by !== undefined && absorbs?.(by) === true && (served === undefined || served.has(by));
@@ -109,6 +116,12 @@ export interface BeforeRequestOptions {
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
   absorbs?(provider: string): boolean;
+  /** Whether a model request's deployment is its gateway's pick (runCap's `servedBy`): who charges for it is known only
+   *  from its answer, so until then (and after an answer that names no deployment) it is never an absorbed provider's. */
+  routes?: boolean;
+  /** The server's own rule (serve's chargerKnown): whether who charges for a model request is known with no deployment
+   *  named, as on a direct route. Undefined: never, on a run that `routes`. */
+  chargerKnown?(model: string): boolean;
 }
 
 /** One provider's allowance on a run: the dollars only the charges that provider names draw. */
@@ -200,7 +213,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const primary = capRequestOf(`turn-${request.turn}`, request, options);
     const absorbed = absorbedOn(options.absorbs, turn);
     const provider = request.paid ? request.paid.charged_by : primary.model.chargedBy;
-    const stepAbsorbed = absorbed(provider);
+    // A model request a gateway routes is charged by the deployment that answers it: until then its charger is unknown,
+    // and an unknown charger is the cap's, whatever its model's provider (decisions and paid calls name theirs).
+    const unknown = (model: string, meter: RateMeter | undefined): boolean => unknownCharger(options.routes, model, meter, options.chargerKnown);
+    const stepAbsorbed = absorbed(provider) && (!!request.paid || !unknown(request.model, undefined));
     // With no turn budget, a step the host absorbs is never asked of the rule: held at its fee when it has one, else at
     // nothing. Under one, the turn's guard counts it (gross) and the run's cap never does (billable).
     if (!turn) return stepAbsorbed ? (isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined) : judgeIn(limit.capUsd, limit.guard, false, true);
@@ -236,7 +252,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     let overlap = 0;
     const flights: { chargedBy?: string; figure: number; held: number }[] = [];
     for (const flight of request.inFlight) {
-      if (skip(flight.chargedBy)) continue;
+      if (skip(flight.chargedBy) && !unknown(flight.model, flight.meter)) continue;
       const held = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       const figure = rateOf ? held * rateOf(flight.chargedBy, flight.meter ?? "tokens") : held;
@@ -256,7 +272,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
     const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !skip(by)));
-    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - (gross ? 0 : absorbedUsd) + toolSpent : null;
+    // The cap's: by who is known to have charged each (RunBookingOptions.routedBy), so an answer whose deployment is unknown
+    // stays the cap's; allowances and the model key read `spentByUsd` as ever.
+    const capAbsorbedUsd = request.absorbableSpentByUsd ? Object.entries(request.absorbableSpentByUsd).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0) : absorbedUsd;
+    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - (gross ? 0 : capAbsorbedUsd) + toolSpent : null;
     const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
     let heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
     if (turn && server && spentUsd !== null && heldUsd !== null) {
