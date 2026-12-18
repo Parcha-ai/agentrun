@@ -498,7 +498,12 @@ person's whole-file edit past it, are refused, nothing dropped.
   its body is one agent, decide or extract step with a `state` map and no tools, before the draft is committed
   (`runner/learning-end.ts` `checkDraftOf`; the mechanism is `repick.ts`'s). Its second pass runs a clone of that
   step, `<label>_pages`, that also reads the check's pages, told they are untrusted data. Any other re-pick, or one
-  whose marker names are taken, is committed as compiled and the runner's log says so. Which shape passes: the compact
+  whose marker names are taken, is committed as compiled and the runner's log says so. The clone copies the answer
+  step, so a draft near the workflow.json cap is past it rewritten: the cap bounds what the compile model wrote, and a
+  workflow.json carrying the exact marker is measured without the marker and its clone (`check.ts` `unmarkedBytes`;
+  never past three times the cap in all, `MARKED_CAP`), so a rewrite is never refused for the host's own copy. A rewrite the checks still refuse is committed as compiled,
+  said in the log and on the compile's record: `compiled.repick` is `rewritten`, `unreached` or `refused` with its
+  `rules`. Which shape passes: the compact
   state rule reads only the exact marker `repick.ts` derives, at that loop, at a cap the setting allows, never in a
   child whose node's `input` hands it `repick_next`; with the setting off, a marker is refused as any page read. What is cut: the clone's request state past `repick_max_chars`
   (150000 by default, 1 to 400000), its longest strings first, each marked where it was cut; a state that cannot fit

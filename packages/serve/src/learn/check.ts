@@ -657,7 +657,8 @@ function quoteRule(workflow: Record<string, unknown>, schemasAround: Record<stri
 }
 
 /** What a draft may write of a workflow (`place`), by itself: a good folder name, never a deletion, a regular file
- *  within CAPS.file (a README within CAPS.readme), its text as textOf takes it, and in shape: a draft the DSL validates
+ *  within CAPS.file (a README within CAPS.readme; with learning.repick on, a workflow.json measured without the host's
+ *  re-pick marker, unmarkedBytes, and never past MARKED_CAP), its text as textOf takes it, and in shape: a draft the DSL validates
  *  against `tools` with no node that runs code (draftProblems), whose answering step runs on the agent's model
  *  (answerTierProblems), whose steps there read no page (compactStateProblems), whose quotes of the pages it fetched are
  *  checked in code (quoteCheckProblems); a README that names its folder and says what the draft is for. */
@@ -669,12 +670,19 @@ function learnedChecked(change: Change, place: LearnedPlace, refused: (text: str
   if (change.mode !== undefined && change.mode !== "100644") return add("file_mode", MODES[change.mode] ?? "not a regular file: never read", path);
   const size = change.size ?? change.bytes?.length ?? 0;
   const cap = place.kind === "readme" ? CAPS.readme : CAPS.file;
-  if (size > cap) return add("too_large", `${size} bytes; the cap is ${cap}`, path);
+  // With learning.repick on, a workflow.json past the cap may carry the host's re-pick marker: read on, and measured
+  // without it once its text is read (unmarkedBytes), so the host's own copy of the answer step never refuses it.
+  const marked = place.kind === "workflow" && input.repick === true;
+  if (size > (marked ? MARKED_CAP : cap)) return add("too_large", `${size} bytes; the cap is ${marked ? MARKED_CAP : cap}`, path);
   // A person's call stands: a draft whose text on main has a status (retired, or waiting for its owner's OK).
   const readmeOf = `${path.slice(0, path.lastIndexOf("/"))}/README.md`;
   if (input.kept?.includes(path) || (place.kind === "workflow" && input.kept?.includes(readmeOf))) return add("kept", "a person retired it, or it waits for its owner's OK: a run never changes it", path);
   const text = textOf(path, change.bytes, refused, add);
   if (text === undefined || decodedScanned(path, text, refused, add)) return;
+  if (size > cap) {
+    const own = unmarkedBytes(text);
+    if (own === undefined || own > cap) return add("too_large", own === undefined ? `${size} bytes; the cap is ${cap}` : `${own} bytes without the host's re-pick marker (${size} with it); the cap is ${cap}`, path);
+  }
   if (place.kind === "workflow") {
     if (!input.dsl) return add("workflow", NO_DSL, path);
     const problems = draftProblems(input.dsl, text, input.tools, input.gated, input.deniedBy, input.decisions, input.workflowAdapters);
@@ -696,6 +704,49 @@ function learnedChecked(change: Change, place: LearnedPlace, refused: (text: str
   // host's (`kept`).
   const extra = (frontKeys(text) ?? []).filter((key) => !LEARNED_KEYS.includes(key) && key !== "status");
   if (extra.length) add("front_matter", `its front matter sets ${extra.join(", ")}: a learned workflow sets name and description alone`, path);
+}
+
+/** The most bytes of a workflow.json carrying the host's re-pick marker (learn/repick.ts, learning.repick on), whose
+ *  marker and clone are not counted against CAPS.file (unmarkedBytes). The clone copies the answer step once more, with
+ *  a note and the pages it reads, so a marked file whose own part is within CAPS.file is about twice it at most; one
+ *  past three times it is refused unread. */
+export const MARKED_CAP = 3 * CAPS.file;
+
+/** `doc` as its compiler wrote it, when its answer's re-pick loop is the host's marker (repick.ts repickMarked): a copy
+ *  with that loop's pass-1 step in place of the marker and its clone. Undefined for any other doc. */
+export function repickUnmarked(doc: unknown): unknown {
+  const copy = structuredClone(doc);
+  const marked = repickMarked(repickSiteOf(copy));
+  if (!marked) return undefined;
+  marked.loop.body = marked.step;
+  return copy;
+}
+
+/** A workflow.json's bytes on one line as its compiler wrote it, when its answer's re-pick loop is the host's marker
+ *  (repickUnmarked). For a draft the host rewrote, exactly that draft's own bytes on one line. Undefined for any other
+ *  text. */
+function unmarkedBytes(text: string): number | undefined {
+  try {
+    const own = repickUnmarked(JSON.parse(text));
+    return own === undefined ? undefined : Buffer.byteLength(JSON.stringify(own));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A held workflow.json as a revision prompt shows it (learn/compile.ts compilePrompt): when the host marked its re-pick,
+ *  the draft its compiler wrote, indented when that fits CAPS.file (as a commit writes it), so the model revises its own
+ *  part whole and the host marks the revision again on commit. Any other text as it is. */
+export function revisedText(text: string): string {
+  let own: unknown;
+  try {
+    own = repickUnmarked(JSON.parse(text));
+  } catch {
+    return text;
+  }
+  if (own === undefined) return text;
+  const indented = `${JSON.stringify(own, null, 2)}\n`;
+  return Buffer.byteLength(indented) <= CAPS.file ? indented : `${JSON.stringify(own)}\n`;
 }
 
 /** What must never be stored, in every change's name and text, whatever the checks would refuse it for first: the
