@@ -32,6 +32,7 @@ const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { learningEndOfRun, messagesOf, ownerWords, traceFrom } = await import("../dist/runner/learning-end.js");
 const { CAPS, cut } = await import("../dist/timeline/index.js");
+const { compilePrompt } = await import("../dist/learn/compile.js");
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 // One runner, never meant to lose its claim: a lease no stall outlasts.
@@ -477,6 +478,23 @@ test("compile against the agent's output schema: a draft answering part of the o
 // after), or a person's message after the job's first. Never the job's own message, the end-of-run turn's own asks, or a
 // grade's words a past end already closed.
 const row = (id, kind, extra = {}) => ({ id, kind, agent_label: null, parent_tool_use_id: null, text: null, ...extra });
+
+const askedRow = row("0:1", "user_message", { text: "Question 1" });
+const helperCall = row("0:2", "tool_use", { tool_name: "Agent", tool_use_id: "call_1", tool_input_preview: "{}" });
+const helperRows = (id, text) => [row(id, "user_message", { text: "Look it up.", parent_tool_use_id: "call_1" }), row(`${id}a`, "text_block", { text: "Helper's working.", parent_tool_use_id: "call_1" }), row(`${id}b`, "final_answer", { text, parent_tool_use_id: "call_1" })];
+
+test("traceFrom: the trace's answer is the root's, never a helper's that came after it", () => {
+  assert.equal(traceFrom([askedRow, helperCall, row("0:3", "final_answer", { text: "Root answer." }), ...helperRows("1:4", "Late helper answer.")], []).answer, "Root answer.");
+});
+
+test("traceFrom: a run only a helper answered has no answer, and compile's ask takes one from nowhere else", () => {
+  const [asked, call, helper] = [askedRow, helperCall, helperRows];
+  const only = traceFrom([asked, call, row("0:3", "text_block", { text: "Waiting on the helper." }), ...helper("1:4", "Helper-only answer.")], []);
+  assert.ok(only.answer === undefined || only.answer === "", `no answer: ${JSON.stringify(only.answer)}`);
+  const prompt = compilePrompt({ mode: "new", reference: "(the reference)", traces: [only], tools: [], judges: false });
+  assert.match(prompt, /Run 1\. Asked: Question 1/);
+  assert.doesNotMatch(prompt, /Helper-only answer|Waiting on the helper|Helper's working|Look it up/, "compile's ask picks no answer up from a helper's row or the root's own text");
+});
 
 test("ownerWords: a grade's pending words or a person's message after the first are the owner's; the job's message, the end-of-run turn's asks and a closed round's words are not", () => {
   const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" })];
