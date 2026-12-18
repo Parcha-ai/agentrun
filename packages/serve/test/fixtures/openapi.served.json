@@ -3436,9 +3436,11 @@
                         "ok",
                         "degraded",
                         "failing",
-                        "warming"
+                        "warming",
+                        "standby",
+                        "draining"
                       ],
-                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk."
+                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over."
                     },
                     "checks": {
                       "type": "object",
@@ -3452,7 +3454,9 @@
                           "enum": [
                             "ok",
                             "does_not_open",
-                            "opening"
+                            "opening",
+                            "standby",
+                            "draining"
                           ]
                         },
                         "disk": {
@@ -3524,9 +3528,11 @@
                         "ok",
                         "degraded",
                         "failing",
-                        "warming"
+                        "warming",
+                        "standby",
+                        "draining"
                       ],
-                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk."
+                      "description": "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over."
                     },
                     "checks": {
                       "type": "object",
@@ -3540,7 +3546,9 @@
                           "enum": [
                             "ok",
                             "does_not_open",
-                            "opening"
+                            "opening",
+                            "standby",
+                            "draining"
                           ]
                         },
                         "disk": {
