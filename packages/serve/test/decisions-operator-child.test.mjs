@@ -5,6 +5,9 @@ import { startTypesafeGateway } from "./fixtures/faux-typesafe-gateway.mjs";
 import { CapRefused, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { turnBudget } from "../dist/turn-budget.js";
 import { openToolSession } from "./tool-admission-support.mjs";
+import { serve, follow, flowAgent, withEnv } from "./support.mjs";
+import { jevAllowance } from "../dist/runner/jev-allowance.js";
+import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -30,10 +33,10 @@ const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, ques
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { server, ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
-  const { store, dir: data } = await storeOn(t);
+  const { store, dir: data } = server ? { store: server.store, dir: server.data } : await storeOn(t);
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools, ...(toolSettings && { toolSettings }) } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
@@ -789,4 +792,197 @@ test("an operator ranking without a host handle refuses before admission and can
     code: "operator_jev_unavailable", unsent: true, retryable: true,
   });
   assert.deepEqual(events, []);
+});
+
+async function checkCost({ api, store }, usd, billable, id = "run") {
+  const row = await store.runs.get(id);
+  const { body: { cost } } = await api("GET", "/runs/" + id);
+  const { body: usage } = await api("GET", "/runs/" + id + "/usage");
+  assert.equal(usage.total.usd, usd);
+  assert.equal(row.costUsd, usd, "the durable end includes the host settlements");
+  assert.equal(cost.usd, usd);
+  assert.equal(cost.billable_usd, billable);
+  assert.equal(cost.learning_spend.bill_usd, billable);
+  if (row.agentId === "review") return; // Standalone workflows have no agent learning series.
+  const series = await api("GET", "/agents/" + row.agentId + "/learning/cost");
+  assert.deepEqual(series.body.runs.map(point => point.cost_usd), [usd]);
+}
+
+for (const absorbed of [false, true]) test(`direct operator spend reaches the durable end and the bill once (absorbed=${absorbed})`, async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server, absorbed, gateway: { cost: 0.01 } });
+  await f.start(async ({ decide, page }) => { await decide(); await decide(); await decide(); await page("text"); });
+  const claim = await f.firstClaim();
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
+  const { lines } = await runUsageOverStore(f.store, "run");
+  assert.deepEqual(lines.map(l => [l.charged_by, l.quantity, l.usd, l.billable]), [["typesafe", 3, 0.03, !absorbed]]);
+  await checkCost(server, 0.03, absorbed ? 0 : 0.03);
+});
+
+for (const write of ["end", "repair", "heal"]) test(`operator spend keeps each payer through a reclaim and ${write}`, async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server, gateway: { cost: 0.01 } });
+  const first = await f.firstClaim();
+  const reserve = jevAllowance(f.store, first, {}, () => {});
+  await (await reserve(0.01))(0.01, true);
+  await (await reserve(0.01))(0.01, true);
+  await f.store.release(first);
+  const second = await f.firstClaim();
+  await (await jevAllowance(f.store, second, {}, () => {})(0.01))(0.01, false);
+  const cost = { costUsd: 0, costUpperBound: false };
+  const { runs } = f.store;
+  await runs.update(second, { state: "ended", costUsd: write === "end" ? 0 : null, metrics: { path: "agent" } });
+  const row = await runs.get("run");
+  if (write === "repair") {
+    assert.equal((await runs.repairEnd("run", row.epoch, { cost })).cost, true);
+    assert.equal((await runs.repairEnd("run", row.epoch, { cost })).cost, false);
+  }
+  if (write === "heal") assert.equal(await runs.healCost("run", row, cost), true);
+  await checkCost(server, 0.03, 0.02);
+});
+
+for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a late operator charge ${when} belongs to turn one exactly once`, async t => {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000 });
+  const { store } = f;
+  const claim = await f.firstClaim();
+  const reserve = jevAllowance(store, claim, {}, () => {});
+  const settle = await reserve(0.02);
+  await reserve(0.01); // A lost answer keeps its hold, never a reason to wait on the end.
+  const finish = c => store.runs.update(c, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
+  await finish(claim);
+  const first = await store.runs.get("run");
+  assert.equal(first.state, "ended");
+  assert.equal(first.costUsd, 0);
+  const sample = await usageJournalSample(store, "run", Date.parse("2100-01-01T00:00:00.000Z"));
+  assert.equal(sample.complete, true);
+  assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
+  const receipt = { scope: "turn.run", key: "next", lifetimeMs: null, fingerprint: "test",
+    answer: { status: 202, body: { message_id: "m", mode: "follow_up" } } };
+  const pay = async () => {
+    await settle(0.01, true);
+    assert.equal((await store.runs.get("run")).costUsd, 0.01);
+    assert.equal((await f.operator()).spent, 30_000, "a stale runner cannot give back reserved spend");
+  };
+  if (when === "before reclaim") await pay();
+  await store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } }, {
+    epoch: first.epoch, endedAt: first.endedAt, receipt,
+    turn: { expectedTurnId: "one", acknowledge: next => ({ status: 202, body: turnBudget(next, 1) }) },
+  });
+  const next = await store.claim("run", "another");
+  await jevAllowance(store, next, {}, () => {})(0.01);
+  if (when === "after reclaim") await settle(0.01, true);
+  await finish(next);
+  if (when === "after next end") await settle(0.01, true);
+  await Promise.allSettled([settle(0.01, true)]);
+  const updated = await usageJournalSample(store, "run");
+  assert.deepEqual(updated.lines.map(l => [l.turnId, l.providerMicros]), [["one", 10_000]]);
+  assert.equal((await store.runs.get("run")).costUsd, 0.01);
+  assert.deepEqual((await store.learning.ledger("agent")).rows.map(r => r.jobUsd), [0.01]);
+  assert.equal((await f.operator()).epoch, next.epoch);
+  await assert.rejects(reserve(0.01));
+});
+
+const judgments = {
+  v: 2, name: "review",
+  schemas: {
+    In: { type: "object", required: ["doc"], properties: { doc: { type: "string" } } },
+    Out: { type: "object", required: ["ok"], additionalProperties: false, properties: { ok: { type: "boolean", description: "Is this a receipt?" } } },
+  },
+  input: { schemaId: "In" }, output: { schemaId: "Out", path: "third" },
+  root: { node: "chain", steps: ["first", "second", "third"].map(as =>
+    ({ node: "judge", label: as, state: { doc: "{doc}" }, out: "Out", as })) },
+};
+
+for (const absorbed of [false, true]) {
+  for (const isolated of [false, true]) for (const cap of [null, 0.015]) {
+    test(`direct route keeps its workflow bill (child=${isolated}, absorbed=${absorbed}, cap=${cap})`, async t => {
+      await workflowBill(t, { isolated, cap, absorbed });
+    });
+  }
+  test(`the host copy of three isolated workflow judges adds no second charge (absorbed=${absorbed})`, async t => {
+    await workflowBill(t, { isolated: true, operator: true, absorbed, cap: null });
+  });
+}
+
+async function workflowBill(t, { isolated, cap, absorbed, operator = false }) {
+  withEnv(t, { TYPESAFE_API_KEY: JEV_KEY, AGENTRUN_TEST_FAUX_JEV_COST: "0.01",
+    AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "" }, ["AGENTRUN_JEV_ROUTE"]);
+  const started = Promise.withResolvers();
+  const gateway = operator && await startTypesafeGateway({ cost: 0.01, hold: () => { started.resolve(true); return true; } });
+  if (gateway) {
+    t.after(() => { gateway.release(); return gateway.close(); });
+    withEnv(t, { AGENTRUN_TEST_FAUX_JEV_REDIRECT_FROM: gateway.url + "/typesafe" });
+  }
+  const fake = operator ? "faux-jev-redirect" : "faux-jev";
+  const server = await serve(t, { fauxJev: new URL("./fixtures/" + fake + ".mjs", import.meta.url).pathname,
+    ...(isolated && { childRuns: {} }) });
+  const { api, store } = server;
+  const made = await api("POST", "/agents", flowAgent("review", judgments));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const launched = await api("POST", "/agents/review/runs", { input: { doc: "A receipt" }, ...(cap && { max_cost_usd: cap }) });
+  assert.equal(launched.status, 202, JSON.stringify(launched.body));
+  const id = launched.body.run_id;
+  const done = follow(api, id, ["completed", "failed", "input_required"], { deadlineMs: 90_000 });
+  if (gateway) {
+    // Record the host side of the same three calls under the workflow's actual claim.
+    assert.equal(await Promise.race([started.promise, done.then(() => false)]), true);
+    const { epoch, runner } = await store.runs.get(id);
+    const reserve = jevAllowance(store, { runId: id, epoch, runner }, {}, () => {});
+    for (let i = 0; i < 3; i++) await (await reserve(0.01))(0.01, !absorbed);
+    gateway.release();
+  }
+  const { last } = await done;
+  const { body: { cost } } = await api("GET", "/runs/" + id);
+  const usage = await runUsageOverStore(store, id);
+  const spent = await store.settings.get("runner-jev." + id);
+  if (operator) {
+    assert.equal(gateway.requests.length, 3);
+    assert.equal(spent?.spent, 30_000);
+    assert.equal(last.status, "completed");
+    assert.deepEqual(usage.lines.map(l => [l.meter, l.usd, l.billable]), [["tokens", 0.03, !absorbed]]);
+    await checkCost(server, 0.03, absorbed ? 0 : 0.03, id);
+  } else {
+    assert.equal(spent, undefined);
+    assert.equal(last.status, cap && !absorbed ? "input_required" : "completed");
+    const paused = cap && !absorbed;
+    const usd = paused ? 0.02 : 0.03;
+    assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [usd, usd, paused ? null : cap ?? usd]);
+    assert.deepEqual(usage.lines?.map(l => [l.meter, l.usd, l.billable]), paused ? undefined : [["tokens", usd, true]]);
+  }
+}
+
+test("an unpriced operator answer keeps a known subtotal and cannot be healed to zero", async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server });
+  const first = await f.firstClaim();
+  const reserve = jevAllowance(f.store, first, {}, () => {});
+  await (await reserve(0.02))(0.01, true);
+  await (await reserve(0.02))(null, true);
+  await f.store.runs.update(first, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
+  const { body: { cost } } = await server.api("GET", "/runs/run");
+  assert.equal((await f.store.runs.get("run")).costUsd, null);
+  assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.learning_spend.bill_usd], [null, 0.01, 1, null]);
+});
+
+test("an operator decision adds to the job beside a separately priced learning turn", async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server });
+  const claim = await f.firstClaim();
+  await (await jevAllowance(f.store, claim, {}, () => {})(0.02))(0.01, true);
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0.035, metrics: { path: "agent" } }, {
+    also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: {
+      state: "dropped", reason: "empty", answered_at: "2026-12-08T00:00:00.000Z", job_cost_usd: 0.03, look_back_usd: 0.005,
+    } } }],
+  });
+  const { rows } = await f.store.learning.ledger("agent");
+  assert.deepEqual(rows.map(r => [r.jobUsd, r.lookBackUsd]), [[0.04, 0.005]]);
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.045);
+});
+
+test("settling one admission twice in the same claim leaves exactly one charge", async t => {
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  const answer = await jevAllowance(f.store, claim, {}, () => {})(0.01);
+  await Promise.allSettled([answer(0.01, true), answer(0.01, true)]);
+  assert.equal((await f.operator()).decisions[claim.epoch].calls, 1);
 });
