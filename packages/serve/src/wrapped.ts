@@ -61,7 +61,8 @@ export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary 
     tokens: wrapped.tokensUnknownRequests > 0 ? null : total(wrapped.tokens),
     days: wrapped.days.map(({ day, requests }) => ({ day, requests })),
     months: wrapped.months.map(({ month, sessions, requests, activeDays }) => ({ month, qualifying_sessions: sessions, requests, active_days: activeDays })),
-    harnesses: wrapped.harnesses.map(({ harness, sessions }) => ({ harness, qualifying_sessions: sessions })),
+    // Persona roles and the summary mix count the tool the person used (source), not serve's harness implementation.
+    harnesses: wrapped.sources.map(({ source, sessions }) => ({ harness: source, qualifying_sessions: sessions })),
     requests_by_local_hour: wrapped.timedHours,
     requests_by_local_weekday: wrapped.timedWeekdays,
     untimed_requests: wrapped.timeUnknownRequests,
@@ -85,9 +86,9 @@ export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary 
           from_240: wrapped.sessionActiveMinuteBuckets.from240,
         }
       : null,
-    sources: wrapped.coverage.map(({ source, harness, status, sessions, requests, unreadFiles, firstDay, lastDay }) => ({
+    sources: wrapped.coverage.map(({ source, status, sessions, requests, unreadFiles, firstDay, lastDay }) => ({
       source,
-      harness,
+      harness: source,
       status,
       qualifying_sessions: sessions,
       requests,

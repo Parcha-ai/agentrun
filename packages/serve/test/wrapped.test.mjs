@@ -65,7 +65,11 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.equal(body.summary.metrics.tokens.value, 440);
   assert.equal(body.summary.metrics.months.find((month) => month.month === "2026-03").requests.value, 2);
   assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "unknown"), "the mix always carries the unknown bucket");
-  assert.equal(body.summary.coverage.sources.find(({ source }) => source === "claude-code").status, "read");
+  assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "claude-code"), "the summary mix identifies the tool, not serve's claude-agent harness");
+  assert.deepEqual(body.summary.coverage.sources.find(({ source }) => source === "claude-code"), {
+    source: "claude-code", harness: "claude-code", status: "read", qualifying_sessions: 0, requests: 2, unread_files: 0,
+    observed_window: { first_day: "2026-03-02", last_day: "2026-03-02" },
+  });
   const tokyo = (await api("GET", "/wrapped?year=2026&timezone=Asia%2FTokyo")).body;
   assert.equal(tokyo.summary.timezone, "Asia/Tokyo");
   assert.deepEqual([tokyo.sessions, tokyo.requests, tokyo.hours[8], tokyo.days[0].day], [1, 3, 1, "2026-01-01"], "the same year has its own cached read and calendar boundaries for this zone");

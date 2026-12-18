@@ -169,6 +169,17 @@ export type WrappedWorkStyleCopyTable = {
   roles: Record<WrappedRoleId, WrappedWorkStyleCopyEntry>;
   low_data: WrappedWorkStyleCopyEntry;
 };
+export const WRAPPED_TOOL_DISPLAY_NAMES = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  pi: "pi",
+  opencode: "OpenCode",
+  copilot: "Copilot CLI",
+  cursor: "Cursor CLI",
+} as const;
+export type WrappedToolId = keyof typeof WRAPPED_TOOL_DISPLAY_NAMES;
+export const wrappedToolDisplayName = (tool: string): string => (WRAPPED_TOOL_DISPLAY_NAMES as Readonly<Record<string, string>>)[tool] ?? tool;
+
 export const WRAPPED_WORK_STYLE_COPY: WrappedWorkStyleCopyTable = {
   shifts: {
     night: { name: "Midnight", tagline: "Sleep is unconfirmed intel." },

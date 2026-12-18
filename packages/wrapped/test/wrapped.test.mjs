@@ -5,6 +5,8 @@ import {
   deriveWrappedSummary,
   validateWrappedSummary,
   validateWrappedWorkStyleCopy,
+  WRAPPED_TOOL_DISPLAY_NAMES,
+  wrappedToolDisplayName,
   wrappedWorkStyleName,
 } from "../dist/index.js";
 
@@ -185,4 +187,16 @@ test("copy passes card limits and the share payload contains only both ids and a
   delete malformed.work_style.shift.basis;
   assert.ok(validateWrappedSummary(malformed).includes("summary.work_style.shift.basis"));
   assert.equal(buildWrappedSharePayload(malformed, { variant: "type_led" }), null, "an invalid boundary value cannot crash sharing");
+});
+
+test("tool ids have one shared display name, with unknown future tools left readable", () => {
+  assert.deepEqual(WRAPPED_TOOL_DISPLAY_NAMES, {
+    "claude-code": "Claude Code",
+    codex: "Codex",
+    pi: "pi",
+    opencode: "OpenCode",
+    copilot: "Copilot CLI",
+    cursor: "Cursor CLI",
+  });
+  assert.equal(wrappedToolDisplayName("future-cli"), "future-cli");
 });
