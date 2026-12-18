@@ -34,8 +34,9 @@ echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"
 echo "$*" >> "${dir}/sleeps"
 `);
     await chmod(join(dir, 'bin/sleep'), 0o755);
-    // An env value of undefined leaves that variable unset, so the script's default applies; HELM_PUSH_TRIES is never inherited.
-    const merged = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_TRIES: undefined, HELM_PUSH_RETRY_SECONDS: '0', ...env };
+    // Only PATH comes from the environment the tests run in, so no exported HELM_PUSH_* or stub control can change a case. An env
+    // value of undefined leaves that variable unset, so the script's default applies.
+    const merged = { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_RETRY_SECONDS: '0', ...env };
     for (const name of Object.keys(merged)) if (merged[name] === undefined) delete merged[name];
     const done = await exec('bash', [script, ...args], { env: merged })
       .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
