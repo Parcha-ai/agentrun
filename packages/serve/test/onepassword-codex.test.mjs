@@ -551,10 +551,14 @@ for (const change of ["disconnect", "rotation", "same token saved again", "lease
     assert.equal(writes.length, 0, "no sandbox write for a stale command");
     assert.equal(replies[0].id, 2);
     assert.equal(replies[0].result.processId, "p1");
-    assert.match(Buffer.from(replies[1].params.chunk, "base64").toString(), /keys did not answer in 30 s/);
+    const refusal = Buffer.from(replies[1].params.chunk, "base64").toString();
+    assert.match(refusal, /1Password connection changed or is unavailable\. Reconnect in Settings → API Keys → 1Password/);
+    assert.doesNotMatch(refusal, /did not answer|30 s|timed? out|retry|run the command again/i);
+    assert.equal(replies[2].params.retryable, false);
     assert.equal(replies[2].params.exitCode, 2);
     assert.equal(replies[3].method, "process/closed");
     assert.equal(replies[4].result.exitCode, 2);
+    assert.equal(replies[4].result.retryable, false);
     assert.equal(replies[4].result.chunks[0].chunk, replies[1].params.chunk);
     assert.deepEqual(replies[5].result.chunks, []);
     assert.ok(!JSON.stringify(replies).includes(fx.token));
@@ -593,6 +597,71 @@ for (const change of ["disconnect", "rotation", "no change"]) {
     assert.deepEqual(starts, current ? [token] : []);
     assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
     if (!current) assert.match(result.stdout, /1Password connection/);
+  });
+}
+
+for (const wait of ["recheck", "name lookup"]) {
+  test(`the Codex front keeps a newer grant and records its withdrawal after an interrupted ${wait} finishes`, { timeout: 10_000 }, async (t) => {
+    const { putSealedKey } = await import("../dist/server-keys.js");
+    const fx = onePasswordFixture(scratch(t));
+    const sealKey = randomBytes(32);
+    let row;
+    const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
+    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+    const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+    const grants = GRANTS.slice(0, 2), audit = [];
+    const reading = Promise.withResolvers(), release = Promise.withResolvers(), finished = Promise.withResolvers();
+    const block = () => { reading.resolve(); return release.promise; };
+    let blockNames = false;
+    const secrets = paneSecrets({
+      agentId: "triage", lease: () => lease, carry() {},
+      settings: { async get() {
+        if (blockNames) {
+          blockNames = false;
+          await block();
+        }
+        return { grants };
+      } },
+      audit(lines) {
+        audit.push(...lines);
+        // Only the interrupted command asked for the second key. Its refusal must still appear.
+        if (lines.some((line) => line.name === "LINEAR_API_KEY")) finished.resolve();
+      },
+    });
+    const interrupt = new AbortController();
+    const starts = [];
+    const run = secretRun(async ({ signal, env }, dispatched, guard) => {
+      const check = await guard(async (name) => {
+        if (signal) await block();
+        return store.sealedKeys.get(name);
+      });
+      check();
+      dispatched();
+      starts.push(env.GH_TOKEN);
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    }, secrets);
+    const command = (keys) => ({ argv: ["bash", "-lc", `agentrun-secret exec --keys ${keys} -- true`], cwd: "/tmp", timeoutMs: 10_000 });
+    if (wait === "name lookup") {
+      // The later delivery repeats this grant, so it must take precedence even without a new audit line.
+      assert.equal((await run(command("GH_TOKEN"))).exitCode, 0);
+      starts.length = 0;
+      blockNames = true;
+    }
+    const first = run({ ...command("GH_TOKEN,LINEAR_API_KEY"), signal: interrupt.signal });
+    await reading.promise;
+    interrupt.abort();
+    await assert.rejects(first, { name: "AbortError" });
+    assert.equal((await run(command("GH_TOKEN"))).exitCode, 0);
+    release.resolve();
+    await finished.promise;
+    grants.length = 0;
+    assert.equal((await run(command("GH_TOKEN"))).exitCode, 2);
+    assert.deepEqual(starts, [fx.values.github]);
+    assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [
+      ["GH_TOKEN", "granted", undefined],
+      ["LINEAR_API_KEY", "refused", wait === "recheck" ? "1Password answered after the command was interrupted" : LATE],
+      ["GH_TOKEN", "refused", "its grant was taken back"],
+    ]);
   });
 }
 

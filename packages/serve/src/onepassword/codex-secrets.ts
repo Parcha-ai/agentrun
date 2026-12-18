@@ -20,7 +20,7 @@
 import type { FrontCommand, FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
 import { until } from "../until.js";
-import { type GrantChange, grantGuard, type GrantGuard, type PaneGrant, type PaneSecrets, StaleGrant } from "./pane-secrets.js";
+import { type GrantChange, grantGuard, type GrantGuard, GRANTS_PAGE, type PaneGrant, type PaneSecrets, StaleGrant } from "./pane-secrets.js";
 import { byteMask, commandMask, completedMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
@@ -45,6 +45,7 @@ const parse = (frame: string): Json | undefined => {
 export const GRANT_MS = 30_000;
 
 const expiredMessage = (ms: number) => `${SECRET_PROGRAM}: this pane's keys did not answer in ${ms < 1000 ? `${ms} ms` : `${ms / 1000} s`}; run the command again`;
+const staleConnection = "the 1Password connection changed or is unavailable";
 
 /** Where a shell command's script is in `argv` (`<shell> -c <script>`: `bash -lc` where the sandbox's shell is bash,
  *  `/bin/sh -c` where it is sh, as a hosted box's is; after `env -u NAME …`, as the front runs a view's command that
@@ -139,7 +140,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
   const output = () => ({ mask: commandMask(values), stdout: history(), stderr: history() });
   const processes = new Map<string, ReturnType<typeof output>>();
   // A locally refused process can be read again just like a process that exited in the sandbox.
-  const refusals = new Map<string, { seq: number; stream: string; chunk: string }>();
+  const refusals = new Map<string, { chunk: { seq: number; stream: string; chunk: string }; retryable: boolean }>();
   const cut = (processId: string, stream: unknown, seq: unknown, chunk: string): string => {
     let process = processes.get(processId);
     if (!process) processes.set(processId, (process = output()));
@@ -180,10 +181,11 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") {
         const processId = params.processId;
         return { deliver(_current, reply) {
-          const chunk = refusals.get(processId);
-          if (chunk && reply) {
+          const refusal = refusals.get(processId);
+          if (refusal && reply) {
+            const { chunk, retryable } = refusal;
             const chunks = typeof params.afterSeq === "number" && params.afterSeq >= chunk.seq ? [] : [chunk];
-            reply(JSON.stringify({ id: message.id, result: { chunks, nextSeq: 4, exited: true, exitCode: 2, closed: true, failure: null, sandboxDenied: false } }));
+            reply(JSON.stringify({ id: message.id, result: { chunks, nextSeq: 4, exited: true, exitCode: 2, closed: true, failure: null, sandboxDenied: false, retryable } }));
             return "";
           }
           reads.set(JSON.stringify(message.id), processId);
@@ -242,20 +244,26 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
         deliver(current, reply) {
           // The timer may still be queued, or a prior write may have held this frame past the deadline.
           const inTime = performance.now() < deadline;
-          got.audit?.(current && inTime ? got.env : undefined, current ? undefined : "the 1Password connection could not be confirmed at dispatch");
-          if (current && inTime) return started;
+          if (current && inTime) {
+            got.audit?.(got.env);
+            return started;
+          }
+          const retryable = !inTime;
+          got.audit?.(undefined, retryable ? undefined : staleConnection);
+          const reason = retryable ? expired.refused : `${SECRET_PROGRAM}: ${staleConnection}. Reconnect in ${GRANTS_PAGE}.`;
           const processId = params.processId;
-          if (current || !reply) return refuse(expired.refused);
+          if (current || !reply) return refuse(reason);
+          const masked = streamMask(values)(reason);
           if (typeof processId !== "string") {
-            reply(JSON.stringify({ id: message.id, error: { code: -32602, message: expired.refused } }));
+            reply(JSON.stringify({ id: message.id, error: { code: -32602, message: masked, data: { retryable } } }));
             return "";
           }
           // Match exec-server's exit-2 refusal locally. No part of the stale request goes to the sandbox.
-          const chunk = { seq: 1, stream: "stdout", chunk: Buffer.from(streamMask(values)(expired.refused) + "\n").toString("base64") };
-          refusals.set(processId, chunk);
+          const chunk = { seq: 1, stream: "stdout", chunk: Buffer.from(masked + "\n").toString("base64") };
+          refusals.set(processId, { chunk, retryable });
           reply(JSON.stringify({ id: message.id, result: { processId, sandboxType: "none" } }));
           reply(JSON.stringify({ method: "process/output", params: { processId, ...chunk } }));
-          reply(JSON.stringify({ method: "process/exited", params: { processId, seq: 2, exitCode: 2, sandboxDenied: false } }));
+          reply(JSON.stringify({ method: "process/exited", params: { processId, seq: 2, exitCode: 2, sandboxDenied: false, retryable } }));
           reply(JSON.stringify({ method: "process/closed", params: { processId, seq: 3 } }));
           return "";
         },

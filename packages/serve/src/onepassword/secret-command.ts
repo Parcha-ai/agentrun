@@ -75,9 +75,10 @@ export async function secretExec(command: string, secrets: PaneSecrets | undefin
   if (ask && "refused" in ask) return refuse(ask.refused);
   if (!secrets) return refuse("this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does");
   // Resolve the names first so the grant is the last lookup before dispatch.
+  const request = secrets.beginGrant?.();
   const prelude = ask ? secretPrelude(await secrets.names()) : "";
   if (!ask?.keys.length && !secrets.tokenInBox) return { prelude };
-  const got = await secrets.grant(ask?.keys ?? [], signal, deadline);
+  const got = await secrets.grant(ask?.keys ?? [], signal, deadline, request);
   if ("refused" in got) return refuse(got.refused);
   return { prelude, ...got };
 }
