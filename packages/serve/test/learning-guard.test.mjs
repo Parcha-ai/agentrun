@@ -293,6 +293,44 @@ test("a computer still held past the cut is never room for the learning work: th
   assert.equal(await ledger.heldUsd(), 0);
 });
 
+test("a browser session's reserve held on the run's own process alone is never room for its keyed replays: they share the guard less it, and nothing before the end step hands it", async (t) => {
+  const { setHeld, setProcessHolds, heldEndOfRun } = await import("../dist/runner/held.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  t.after(() => setHeld(undefined));
+  // The turn has $200 spent; the runner's ledger holds nothing open, the run's process's a browser session's $300 reserve.
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  const { roomReads, hand } = processRoomReads(claimReads(store).turnBudget, async () => 0);
+  // Before the run's end step hands what its process holds, its runner reads no room.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+  assert.equal(await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads }, 2), null);
+  // The process's end step, its runner's (held.ts heldEndOfRun): it hands the process's holds with the step's input. A
+  // process whose loop set none hands a read that answers nothing: no room.
+  const ended = { runId: "run-1", agentId: "agent-1", claim: { runId: "run-1", epoch: 3 }, outcome: "completed" };
+  setHeld({ endOfRun: async (input) => void hand(input.openHolds) });
+  await heldEndOfRun()(ended);
+  setHeld(undefined);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+  let reserve = 300;
+  setProcessHolds(() => reserve);
+  setHeld({ endOfRun: async (input) => void hand(input.openHolds) });
+  await heldEndOfRun()(ended);
+  setHeld(undefined);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 1000 - 200 - 300);
+  // Two replays on the run's key share what is left: $200 spent + the $300 reserve + 2 x $250 is the guard, never past it.
+  const each = await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads }, 2);
+  assert.equal(each, 250);
+  assert.ok(200 + 300 + 2 * each <= 1000);
+  // What the runner's ledger holds counts beside it.
+  const both = processRoomReads(claimReads(store).turnBudget, async () => 100);
+  both.hand(async () => 300);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, both.roomReads), 1000 - 200 - 100 - 300);
+  // A process hold that can't be read, or a hand that is no read, leaves no room.
+  reserve = null;
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+  hand(undefined);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+});
+
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
   const roomy = storeOf({ turn: { ...BUDGET, spentUsd: 400 } });
   assert.equal(await keyedCapOf({ store: roomy.store, runId: "run-1", launch: guarded, roomReads: claimReads(roomy.store) }, 6), 100);

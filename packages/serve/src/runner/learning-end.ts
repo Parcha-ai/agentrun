@@ -314,6 +314,27 @@ export type RoomReads = {
 export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"]): { roomReads: RoomReads } =>
   ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(ledger ? { openHoldsUsd: async () => ledger.paid.capHeldUsd() } : {}) } });
 
+/** The room reads of a claim whose run works in its own process (run-child-host.ts heldFor): `turnBudget`, the claim's
+ *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldUsd) and on the
+ *  process's own (a browser session's reserve is held there alone), the latter as the process hands it with its end step
+ *  (`hand`, held.ts HeldEndOfRunInput.openHolds). Before it is handed, or where it can't be read: no room. */
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+  let processHeld: (() => Promise<number | null>) | undefined;
+  return {
+    roomReads: {
+      turnBudget,
+      openHoldsUsd: async () => {
+        if (!processHeld) return null;
+        const [own, theirs] = await Promise.all([runnerHeld(), processHeld()]);
+        return theirs === null || !Number.isFinite(theirs) || theirs < 0 ? null : own + theirs;
+      },
+    },
+    hand: (openHolds) => {
+      processHeld = typeof openHolds === "function" ? (openHolds as () => Promise<number | null>) : undefined;
+    },
+  };
+}
+
 /** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
  *  its start pinned the turn budget. Such a run's learning work is bounded by what the guard leaves its turn, never by a
  *  cap stored for it (it has none). */

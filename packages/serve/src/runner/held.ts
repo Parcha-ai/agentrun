@@ -239,10 +239,20 @@ export interface Held {
 export type HeldEmailSend = { readonly call_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
- *  channel (so answered later). */
-export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined> };
+ *  channel (so answered later), and `openHolds`, what the paid steps of the process's own ledger hold open now
+ *  (setProcessHolds), asked over the channel too: a browser session's reserve is held there alone, never on the runner's
+ *  ledger, and its learning room under the turn's guard counts it (learning-end.ts guardRoomOf). */
+export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<number | null> };
 
 let current: Held | undefined;
+let processHolds: (() => number | null) | undefined;
+
+/** Sets what the paid steps of this process's run ledger hold open (adapter-loop.ts RunLedger, as its cap reads them):
+ *  the loop that builds that ledger, in a run's own process. Unset, the process's holds can't be read: its learning
+ *  under the turn's guard gets no room (learning-end.ts processRoomReads). */
+export function setProcessHolds(read: () => number | null): void {
+  processHolds = read;
+}
 
 /** Sets this process's runner seam: run-child.ts, once, before the run's loop starts. */
 export function setHeld(held: Held): void {
@@ -273,7 +283,7 @@ export function heldSignInReads(): { peek(agentId: string, resolution: string): 
 /** A learning run's end-of-run step in a run's own process (learning-end.ts learningEndOfRun): its runner's
  *  (Held.endOfRun), whatever deps the process would have built it with. */
 export function heldEndOfRun(): EndOfRunTurn {
-  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}) });
+  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}), openHolds: async () => (processHolds ? processHolds() : null) });
 }
 
 /** A runner's install of a harness, as a run's process asks it (AdapterSpecDeps.installForClaim): the harness's name

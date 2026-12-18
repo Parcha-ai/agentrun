@@ -48,7 +48,7 @@ import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
-import { learningEndOfRun, type RoomReads } from "./learning-end.js";
+import { learningEndOfRun, processRoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
@@ -1085,8 +1085,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
   // What the claim's learning work reads for its room under the turn's guard (learning-end.ts RoomReads): its own fenced
-  // turn budget, never a later claim's, and what the runner's ledger holds open.
-  const roomReads: RoomReads = { turnBudget: () => deps.store.runs.turnBudget(claim), openHoldsUsd: () => ledger.heldUsd() };
+  // turn budget, never a later claim's, and what the runner's ledger and the run's process's own (a browser session's
+  // reserve, HeldEndOfRunInput.openHolds, filled by the end step) hold open. Before the end step hands it, or where it
+  // can't be read: no room.
+  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => ledger.heldUsd());
   const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
@@ -1685,6 +1687,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const prior = await store.learning.proposal(claim.runId);
       const round = prior ? prior.round + 1 : 1;
       const kept = typeof input.keptOf === "function" ? await input.keptOf(round) : undefined;
+      handHolds(input.openHolds);
       const ask = input.ask;
       const rows = await step({
         runId: claim.runId,
