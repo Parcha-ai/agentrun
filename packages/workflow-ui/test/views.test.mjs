@@ -64,6 +64,15 @@ test('the step form starts with plain labels, proportional instructions and a cl
   for (const word of ['Advanced', 'SOP section', 'Thinking', 'Metadata', 'schemaId']) assert.ok(advanced.includes(word), word);
 });
 
+test('Path is only offered for file artifacts, without dropping a saved prose path', () => {
+  for (const type of ['markdown', 'report', 'pdf', '']) {
+    const artifact = { node: 'artifact', type, label: 'deliver', path: 'result.md' };
+    const html = render(views.NodeForm, { doc: { ...doc, root: artifact }, path: '/root' });
+    assert.equal(html.includes('result.md'), type === 'pdf', type);
+    assert.equal(artifact.path, 'result.md');
+  }
+});
+
 test('host labels replace defaults in the badge, fields, help, actions, advanced controls and run key', () => {
   const labels = Object.fromEntries(Object.keys(views.workflowLabels).map(key => [key, '@' + key]));
   const html = render(views.NodeForm, { doc, path, labels });
