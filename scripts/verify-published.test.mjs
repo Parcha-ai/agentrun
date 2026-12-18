@@ -230,11 +230,18 @@ test('a packument that never lists the version fails after the 20 minute budget 
   await assert.rejects(waitForRegistryVersions(registry, packages, {
     wait: async ms => { waited += ms; },
     fetchImpl: async (url, init) => { calls++; const pkg = pkgFor(url); return pkg.directory === 'jev' && init.headers.accept === PACKUMENT_ACCEPT.full ? new Response(null, { status: 404 }) : packument(pkg, pkg.directory !== 'serve'); },
-  }), /never listed @parcha\/agentrun-jev@0\.1\.0-beta\.1 \(full: HTTP 404\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(abbreviated\)/);
+  }), error => error instanceof RegistryVisibilityTimeout && /never listed @parcha\/agentrun-jev@0\.1\.0-beta\.1 \(full: HTTP 404\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(abbreviated\)/.test(error.message));
   assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - 5_000, `waited ${waited} ms`);
   // Every 5 s, and after the first poll only for the three packuments still missing.
   const polls = 1 + (calls - 2 * packages.length) / 3;
   assert.equal(polls, 241, `${polls} polls in 20 minutes`);
+});
+
+test('a wait that ends with npm answering 5xx for one packument and not listing another is not a visibility timeout', async () => {
+  await assert.rejects(waitForRegistryVersions(registry, packages, {
+    wait: async () => {},
+    fetchImpl: async (url, init) => { const pkg = pkgFor(url); return pkg.directory === 'jev' ? new Response(null, { status: 503 }) : packument(pkg, pkg.directory !== 'serve'); },
+  }), error => !(error instanceof RegistryVisibilityTimeout) && /jev@0\.1\.0-beta\.1 \(full: HTTP 503\)/.test(error.message));
 });
 
 test('packument authentication errors fail at once; network errors and 5xx are waited out', async () => {
@@ -266,7 +273,7 @@ test('slow requests cannot stretch the wait past its wall budget', async () => {
     wait: async ms => { clock += ms; },
     // Every probe of a poll runs together and times out after 10 s: one poll costs 10 s, not 60 s.
     fetchImpl: async () => { if (++polls % (2 * packages.length) === 1) clock += 10_000; throw new Error('timeout'); },
-  }), /never listed .*request failed/);
+  }), error => !(error instanceof RegistryVisibilityTimeout) && /never listed .*request failed/.test(error.message), 'a registry in trouble at the end is not a visibility timeout');
   assert.ok(clock <= 20 * 60_000 + 10_000, `waited ${clock} ms`);
   // A failed request is a registry in trouble: a poll is 10 s of requests and the backoff's wait, 33 of them in 20 minutes.
   const polled = polls / (2 * packages.length);

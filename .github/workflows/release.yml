@@ -190,7 +190,9 @@ jobs:
     needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Two 20-minute waits for the launcher's pins, 40 for the older launchers, 20 for the verification, 5 for the read-back, and
+    # the uploads (scripts/release-cut-workflow.test.mjs).
+    timeout-minutes: 110
     environment: npm-release
     permissions:
       actions: read

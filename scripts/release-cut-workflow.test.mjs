@@ -84,7 +84,7 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   assert.equal(publish.permissions.actions, 'read', 'and their jobs');
   assert.equal(publish.permissions.deployments, 'read', 'and the npm-release deployments of publish jobs not started');
   assert.match(publish.steps[launcherAt + 1].run, /publish-dist-tag\.mjs --package "\$package" --tag latest --read-back/, 'then reads latest back');
-  assert.ok(publish['timeout-minutes'] >= 20 + 40 + 20 + 5, 'the pins, the older launchers, the verification and the read-back fit in the job');
+  assert.ok(publish['timeout-minutes'] >= 2 * 20 + 40 + 20 + 5, 'both waits for the pins, the older launchers, the verification and the read-back fit in the job');
   const { steps, permissions } = release.jobs.verify;
   const last = steps.at(-1);
   assert.equal(last.run, 'node scripts/release-cut.mjs --wait-for-uploads', 'the last step, after the archives are kept');

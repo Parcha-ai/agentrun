@@ -95,7 +95,10 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
     if (Math.max(waited, now() - started) + delay > budgetMs) break;
     await wait(delay); waited += delay;
   }
-  throw new RegistryVisibilityTimeout(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
+  // npm still processing (a 404, or a packument without the version) is a visibility timeout; a registry in trouble at the end (429,
+  // 5xx, a failed request, a body it can't read) is not, so an outage is not waited for again or reported as npm being slow.
+  const Failure = missing.every(each => !each.trouble) ? RegistryVisibilityTimeout : Error;
+  throw new Failure(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
 }
 
 /** Waits until the registry lists, in both packuments, every release package an install of `selected` needs at the plan's version:
