@@ -1607,17 +1607,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             amend: (key, price) => specNow?.runCap?.drainReports
               ? reports.collect(() => amend(key, price)) : amend(key, price),
             admit: async (request) => {
-              let admission: Awaited<ReturnType<RunTools["admit"]>>;
-              // Held again: not counted at its old figure while this admit is out (learning-end.ts stretchHolds).
-              stretches.admitting(request.id);
-              try {
-                admission = await (await paidOf()).admit(request);
-              } catch (error) {
-                stretches.closed(request.id);
-                throw error;
-              }
+              // Its stretch kept at what was held (learning-end.ts stretchHolds heldBy).
+              const admission = await stretches.heldBy(request, async () => (await paidOf()).admit(request));
               if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
-              stretches.admitted(request, admission.heldUsd);
               return admission;
             },
             settle: async (id, usd, options) => {

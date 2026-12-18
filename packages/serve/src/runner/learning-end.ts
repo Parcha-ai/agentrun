@@ -318,8 +318,8 @@ export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBud
 
 /** The computers' stretches one ledger holds open, by admit id (compute-cost.ts holdOf: each stretch admitted once as a
  *  hold under its own id, `usd` as `usdOf` reads its hold), each gone at its close: its settle, whatever it answers, or an
- *  admit that failed; and from the start of an admit of its id again (`admitting`) until that admit is done, so a stretch
- *  held again is never read at what it held before. `over` books on `paid` and keeps them. Each entry is a new object at
+ *  admit that failed; and from the start of an admit of its id again until that admit is done, so a stretch held again
+ *  is never read at what it held before. `over` books on `paid` and keeps them; `heldBy` keeps one a process admits. Each entry is a new object at
  *  its admit: `snapshot` gives them as they are, for heldThroughout. */
 /** A computer's stretch open on a ledger (stretchHolds). */
 export type Stretch = { readonly provider: string; readonly usd: number };
@@ -340,10 +340,20 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
     else open.delete(request.id);
   };
   const closed = (id: string): void => void open.delete(id);
+  /** Admits `request` by `admit`, its stretch kept at what `heldOf` reads of the admission: cleared from the start (a
+   *  stretch held again is never read at its old figure meanwhile), so an admit that fails leaves none. */
+  const booked = async <A>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>, heldOf: (admission: A) => number): Promise<A> => {
+    closed(request.id);
+    const admission = await admit();
+    admitted(request, heldOf(admission));
+    return admission;
+  };
   return {
     admitted,
     closed,
-    admitting: closed,
+    /** A run's process's admit (adapter-loop.ts): kept at what its ledger held (`heldUsd`), which may be less than asked. */
+    heldBy: <A extends { readonly heldUsd: number }>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>): Promise<A> =>
+      booked(request, admit, (admission) => admission.heldUsd),
     snapshot: (): ReadonlyMap<string, Stretch> => new Map(open),
     /** What is open, by provider. */
     byProvider: (): Record<string, number> => {
@@ -352,17 +362,8 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
       return out;
     },
     over: (paid: PaidBooking): PaidBooking => Object.assign(Object.create(paid) as PaidBooking, {
-      admit: async (request: Parameters<PaidBooking["admit"]>[0]) => {
-        closed(request.id);
-        try {
-          const admission = await paid.admit(request);
-          admitted(request);
-          return admission;
-        } catch (error) {
-          closed(request.id);
-          throw error;
-        }
-      },
+      // The runner's ledger holds a stretch at what it asks (it has no `least`).
+      admit: (request: Parameters<PaidBooking["admit"]>[0]) => booked(request, () => paid.admit(request), () => request.holdUsd),
       settle: (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]) => {
         closed(id);
         return paid.settle(id, usd, options);
@@ -402,7 +403,8 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
         const mine = heldThroughout(before, runnerStretches());
         let both = 0;
         for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
-        return own + Math.max(0, theirs.heldUsd - both);
+        // The runner's figure below nothing holds nothing, never room; one that isn't a number leaves none (guardRoomOf).
+        return Math.max(0, own) + Math.max(0, theirs.heldUsd - both);
       },
     },
     hand: (openHolds) => {

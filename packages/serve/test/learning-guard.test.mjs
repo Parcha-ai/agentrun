@@ -486,6 +486,36 @@ test("a computer's stretch admitted, held again or let go on the runner while th
   assert.equal(await room(async () => 40, again), 1000 - 200 - 40 - 300);
 });
 
+test("the process's own stretches are kept at what its ledger held, none for an admit that failed; and a runner's held figure below nothing never makes room", async () => {
+  const { processRoomReads, stretchHolds } = await import("../dist/runner/learning-end.js");
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  // The runner holds the computer's $100 stretch throughout.
+  const runner = stretchHolds();
+  await runner.over(openLedger()).admit(stretch("compute:e2b#hold-1", 100));
+  const room = (handed, runnerHeld = async () => 100) => {
+    const reads = processRoomReads(claimReads(store).turnBudget, runnerHeld, () => runner.snapshot());
+    reads.hand(async () => handed);
+    return guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads);
+  };
+  const admitted = (heldUsd) => async () => ({ id: "compute:e2b#hold-1", booked: false, heldUsd });
+  // (1) Held again and refused: the process's ledger keeps its $300 reserve alone, and its stretch is no longer taken
+  // off it, so the room is the runner's $100 and the $300, never $100 more.
+  const process = stretchHolds();
+  await process.heldBy(stretch("compute:e2b#hold-1", 100), admitted(100));
+  assert.deepEqual(process.byProvider(), { e2b: 100 });
+  await assert.rejects(process.heldBy(stretch("compute:e2b#hold-1", 100), async () => { throw new Error("refused"); }), /refused/);
+  assert.deepEqual(process.byProvider(), {});
+  assert.equal(await room({ heldUsd: 300, stretchUsd: process.byProvider() }), 1000 - 200 - 100 - 300);
+  // (2) Admitted for less than asked ($40 of $100): kept at $40, so only $40 of the process's $340 is taken off.
+  const less = stretchHolds();
+  await less.heldBy(stretch("compute:e2b#hold-1", 100), admitted(40));
+  assert.deepEqual(less.byProvider(), { e2b: 40 });
+  assert.equal(await room({ heldUsd: 340, stretchUsd: less.byProvider() }), 1000 - 200 - 100 - 300);
+  // (3) The runner's held figure below nothing counts as nothing, never as room; one that isn't a number gives none.
+  for (const held of [-1, -0.000001]) assert.equal(await room({ heldUsd: 300, stretchUsd: {} }, async () => held), 1000 - 200 - 300, String(held));
+  for (const held of [Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(await room({ heldUsd: 300, stretchUsd: {} }, async () => held), 0, String(held));
+});
+
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
   const roomy = storeOf({ turn: { ...BUDGET, spentUsd: 400 } });
   assert.equal(await keyedCapOf({ store: roomy.store, runId: "run-1", launch: guarded, roomReads: claimReads(roomy.store) }, 6), 100);
