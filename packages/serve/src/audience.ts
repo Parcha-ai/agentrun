@@ -25,7 +25,7 @@ const CUSTOMER = [
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
-  "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
+  "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
   "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
   "readRunFile", "readWorkspaceDiskFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
@@ -61,15 +61,17 @@ const OWNER = [
 ];
 
 const MACHINE = [
-  "attachComputer", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
+  "attachComputer", "attachEmbeddedDevice", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
   "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
-  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pollRemoteConnector",
+  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];
 
 const OPERATOR = [
   "getLiveRunUsage",
+  // The scoped backend can manage the embedded devices reserved for its workspace.
+  "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
   // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
   "quoteFalJob", "createMediaRun",
   // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.

@@ -214,6 +214,11 @@ export class Turns {
     return this.open ? undefined : this.#newest()?.end;
   }
 
+  /** A cut ends the newest message and leaves no message open. */
+  get cut(): boolean {
+    return this.end()?.status === "interrupted";
+  }
+
   /** The whole text of entry `id`, an answer read here; undefined for one not read. */
   text(id: number): string | undefined {
     return this.#texts.get(id);

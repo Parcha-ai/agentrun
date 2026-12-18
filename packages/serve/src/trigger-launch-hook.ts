@@ -62,7 +62,7 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
  *  hand of it told (FiringRow.hooked): a retry sends the lower of it and the target's cap by then, and the host's start
  *  runs under the lower of it and the target's cap at the start (toldCap), never past what the host was last told. A
  *  null means the agent's default when the host starts the run. */
-export type HookFiring = { firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
+export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
 /** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
  *  an event of (null for a message_run firing). */
 export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string };

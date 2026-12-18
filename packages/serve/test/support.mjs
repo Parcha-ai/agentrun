@@ -141,7 +141,7 @@ export const NO_SLACK = "http://127.0.0.1:9";
 export const WINDOW = "from=2026-01-01T00:00:00Z&to=2030-01-01T00:00:00Z";
 export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, ...options }));
 
-export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathname;
+export const FAUX = fileURLToPath(new URL("./fixtures/faux-model.mjs", import.meta.url));
 
 /** For a test that sets every launcher secret: the launch hook's secret as a server takes it (`whsec_` and a 32-byte key)
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
@@ -193,8 +193,8 @@ const scratchDirs = new Set();
 // Added as this module loads, so it is the file's own hook (one added inside a test would be that test's).
 after(() => Promise.all([...scratchDirs].map((dir) => writableTree(dir).then(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })))));
 
-export async function scratch(_t) {
-  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+export async function scratch(_t, root = process.env.TMPDIR ?? tmpdir()) {
+  const dir = await mkdtemp(join(root, "agentrun-serve-"));
   // Writable first, when it goes: a first use leaves its harness read-only (harness-install.ts).
   scratchDirs.add(dir);
   return dir;
@@ -280,12 +280,12 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "claude-agent", "node_modules");
     const platform = `@anthropic-ai/${basename(dirname(pinned))}`;
     for (const name of ["@anthropic-ai/claude-agent-sdk", "@modelcontextprotocol/sdk", ...(cli ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (cli) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its CLI).
-      await mkdir(join(to, platform), { recursive: true });
+      await mkdir(join(to, platform), { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(cli)) await copyFile(cli, join(to, platform, basename(pinned)));
     }
@@ -295,13 +295,13 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "codex", "node_modules");
     const platform = `@openai/codex-${target.pkg}`;
     for (const name of ["@openai/codex", ...(codexBin ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (codexBin) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its binary).
       const bin = join(to, platform, "vendor", target.target, "bin");
-      await mkdir(bin, { recursive: true });
+      await mkdir(bin, { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(codexBin)) await copyFile(codexBin, join(bin, "codex"));
     }
@@ -449,6 +449,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   });
   const store = new Proxy(opened, {
     get(target, prop) {
+      if (prop === "snapshot" && switches.runnerIntervals) return read => target.snapshot(snapshot => {
+        const intervals = snapshot.computerIntervals;
+        const forRun = intervals.forRun.bind(intervals);
+        intervals.forRun = id => switches.runnerIntervals(id, forRun);
+        return read(snapshot);
+      });
       const value = Reflect.get(target, prop, target);
       if (prop === "runs" && failRunsUpdate) return runsOf(value);
       if (prop === "agents" && failAgentsGet) return agentsOf(value);

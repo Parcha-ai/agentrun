@@ -377,6 +377,14 @@ export async function decisionProvidersIn(env: NodeJS.ProcessEnv): Promise<Decis
   return decisionProvidersFrom(decisionKeysOf(env), env);
 }
 
+/** The decision providers a run on `env` can actually invoke during compile/replay: identical to `decisionProvidersIn`,
+ *  except when Jev is only reachable via the model-gateway pass-through (`jevRoute(env) === "gateway"`) and the run
+ *  carries no per-run model key (`!hasRunKey`). In that case gateway Jev rejects every decision node at runtime
+ *  (`jevNoRunKey`), so omitting it keeps run-end compilation from authoring dead-on-arrival decision nodes. */
+export async function runnableDecisionProvidersIn(env: NodeJS.ProcessEnv, hasRunKey: boolean): Promise<DecisionRegistry | undefined> {
+  return decisionProvidersFrom(decisionKeysOf(env), env, hasRunKey);
+}
+
 /** A run's decision providers by id, the one a node that names none is asked, and who each one's requests are charged to
  *  (`chargedBy`, by provider id): the account whose key its route sends them on, the name a run's allowance for it is kept
  *  under, so a decision draws that allowance before the pool. */
@@ -385,7 +393,7 @@ export type DecisionRegistry = { providers: Record<string, DecisionProvider>; de
 /** The decision providers on the keys `handed` (by name), with each provider's faux fetch read from `env` under --faux: Jev
  *  (TypeSafe's or OpenRouter's route), Parallel (its own API or OpenRouter), and OpenRouter's Decisions models. Undefined
  *  when `handed` names no provider key. */
-async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv): Promise<DecisionRegistry | undefined> {
+async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv, allowGatewayJev = true): Promise<DecisionRegistry | undefined> {
   const providers: Record<string, DecisionProvider> = {};
   const chargedBy: Record<string, string> = {};
   // TypeSafe's SDK reads TYPESAFE_BASE_URL from the process's environment when given no base, and sends the key there:
@@ -396,7 +404,7 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = jevProvider({ ...jev, ...(faux ? { fetch: faux } : {}) });
     chargedBy.jev = "provider" in jev ? "openrouter" : "typesafe";
-  } else if (jevGatewayBase(env) !== undefined) {
+  } else if (allowGatewayJev && jevGatewayBase(env) !== undefined) {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = gatewayJevProvider(jevProvider, jevGatewayBase(env)!, jevRunKeyOf(env), faux);

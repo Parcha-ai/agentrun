@@ -4,6 +4,7 @@ import { BROWSER_IMAGE } from "./shared.js";
 
 export const BROWSERBASE = defineProvider({
 	id: "browserbase",
+	availability: "quota",
 	label: "Browserbase",
 	keys: [
 		{ name: "BROWSERBASE_API_KEY", option: "apiKey", required: true },

@@ -54,6 +54,8 @@ export type BeforeRequest = (request: {
   /** On a run with allowances (runBooking's `charges`), the part of `spentUsd` each provider charged, by the provider
    *  its runner.request names (`charged_by`); the rest of it names none. Absent: none of it is told apart. */
   spentByUsd?: Readonly<Record<string, number>>;
+  /** Prior on-key spend from the same snapshot, in the key's launch rates. */
+  keySpentUsd?: number;
   /** Rated bookings counted in this admission. Session-local numbers are assigned
    * at runner.request and continue from the journal across claims. */
   journal?: readonly { key: string; turn: number; usd: number; by?: string }[];
@@ -138,7 +140,7 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
  *  one. `stays`: a hold-only step (ModelRequest.paid.hold, a browser session's reserve), let go only when its holder says,
  *  never by settling on its own, or a pending step (ModelRequest.paid.pending), settled only by a later call: no request
  *  waits for it. `chargedBy`: on a run with allowances, who charges for it, whose allowance its hold counts against. */
-export type InFlight = { turn: number; usageId?: string; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
+export type InFlight = { meter?: RateMeter; turn: number; usageId?: string; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
 /** A host's admission: what it holds for the request (`holdUsd`), and the most output tokens, thinking included, it may
  *  be sent with (`outputTokensMax`, what is left of a cap can buy), which its ticket carries to the model proxy. A
  *  request its client stops part way (`ModelUsage.stoppedAfterBytes`), its cost unknown, counts at `stoppedUsd` of what
@@ -162,7 +164,11 @@ export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd
  *  runner.turn marked `free` for a reader to say why. `plan`: the request is billed to a person's subscription plan (a
  *  ChatGPT plan's model, CapModel.plan), never in dollars: it costs the run $0 however it ends, its runner.request and
  *  runner.turn marked so (`plan`, `billing: "plan"`), so a later process books it so too when a crash cut it. */
-export type Admitted = Admission & { free?: true; plan?: true };
+export interface Reservation {
+  readonly id: string;
+  settle(usd: number | null, servedBy?: string, amendable?: boolean): Promise<void>;
+}
+export type Admitted = Admission & { reservation?: Reservation; free?: true; plan?: true };
 export interface HarnessRunnerOptions {
   /** The run's store, through whoever owns it. */
   store: SessionStore;
@@ -229,6 +235,10 @@ const holdShortOf = (usage: ModelUsage, flight: InFlight | undefined, hold: numb
 };
 
 export interface ModelPortOptions {
+  /** Apply the first price or a lower correction only after the matching receipt is durable. */
+  amendReservation?: (id: string, usd: number, unpriced?: boolean) => Promise<void>;
+  /** Settle a handed-off answer under the claim that recorded it, with the original reservation id. */
+  recoverReservation?: (id: string, usd: number | null, provider?: string) => Promise<void>;
   /** The session's key: what `beforeRequest` and every event carry. */
   key: string;
   label?: string;
@@ -296,7 +306,29 @@ export function chargersOf(records: readonly SessionRecord[], servedBy: ((host: 
 
 /** The host's dollars one of a provider's dollars counts at against a run's cap (serve's `limits.rates`): by the provider
  *  a charge names, undefined for one that names none. A figure above 0. */
-export type RateOf = (provider: string | undefined) => number;
+export type RateMeter = "tokens" | "tools" | "compute" | "browser";
+export type RateOf = (provider: string | undefined, meter?: RateMeter) => number;
+
+/** Parallel decisions charged on its own API are tool requests. The same model through OpenRouter is a token charge. */
+export function modelMeter(model: unknown, by: unknown): RateMeter {
+  return by === "parallel" && typeof model === "string" && model.startsWith("decision:") ? "tools" : "tokens";
+}
+
+export function paidMeter(tool: string | undefined): RateMeter {
+  return tool === "compute" || tool === "browser" ? tool : "tools";
+}
+
+/** The same request numbering and meter on restore, rerating and amendment. */
+function metersOf(records: readonly SessionRecord[], numbered?: Map<SessionRecord, number>) {
+  const meters = new Map<number, RateMeter>();
+  records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
+    const data = r.data as { turn?: unknown; tool?: string; paid?: boolean; model?: unknown; charged_by?: unknown } | undefined;
+    const n = typeof data?.turn === "number" ? data.turn : i + 1;
+    numbered?.set(r, n);
+    meters.set(n, data?.paid ? paidMeter(data.tool) : modelMeter(data?.model, data?.charged_by));
+  });
+  return meters;
+}
 
 /** `records` as a run's cap reads them on a run with rates: each figure a turn counts at (its runner.request's
  *  `heldUsd`, its runner.turn's `usd`, `heldUsd` and `bookedUsd`) multiplied by the rate of the provider that charged it
@@ -307,16 +339,13 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
   records = reportedTurns(records);
   const chargers = chargersOf(records, servedBy);
   const numbered = new Map<SessionRecord, number>();
-  records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
-    const turn = (r.data as { turn?: unknown } | undefined)?.turn;
-    numbered.set(r, typeof turn === "number" ? turn : i + 1);
-  });
+  const meters = metersOf(records, numbered);
   const scaled = (value: unknown, rate: number): unknown => (typeof value === "number" ? value * rate : value);
   return records.map((record) => {
     if (record.kind !== RUNNER_RECORDS.request && record.kind !== RUNNER_RECORDS.turn) return record;
     const data = (record.data ?? {}) as { turn?: unknown; usd?: unknown; heldUsd?: unknown; bookedUsd?: unknown };
     const turn = record.kind === RUNNER_RECORDS.request ? numbered.get(record) : typeof data.turn === "number" ? data.turn : undefined;
-    const rate = rateOf(turn === undefined ? undefined : chargers.get(turn));
+    const rate = rateOf(turn === undefined ? undefined : chargers.get(turn), turn === undefined ? undefined : meters.get(turn));
     const figures = record.kind === RUNNER_RECORDS.request ? (["heldUsd"] as const) : (["usd", "heldUsd", "bookedUsd"] as const);
     const out: Record<string, unknown> = { ...data };
     for (const key of figures) if (key in data) out[key] = scaled(data[key], rate);
@@ -458,6 +487,38 @@ export function sessionSpendOf(records: readonly SessionRecord[]): { turns: numb
   return { turns, held, hosts, answered, openHolds, pending, spentUsd, chargedUsd, figures, cost: costOfParts([{ known, bounded, atMost, unpriced }]) };
 }
 
+function pendingRecord(turn: number, usd: number | null, receipt?: AwaitingCharge): SessionRecord {
+  const data = usd === null
+    ? { turn, usd, ...(receipt ? { awaitingCharge: receipt } : {}) }
+    : { turn, usd, bookedUsd: usd, rule: PENDING_AT_HOLD, ...(receipt?.ceilingUsd === usd ? { awaitingCharge: receipt } : {}) };
+  return { kind: RUNNER_RECORDS.turn, data };
+}
+
+/** An end-only claim has no session to resume. Apply the pending booking rule
+ *  only where a priced receipt confirms the open step's exact price. No model
+ *  cuts, hold releases or inferred prices for other jobs in the session. */
+export async function bookPendingReceipts(writer: SessionWriter): Promise<void> {
+  const rows = await writer.read();
+  const { pending, held } = sessionSpendOf(rows);
+  const eligible = new Set<number>();
+  const receipts = new Map<number, AwaitingCharge>();
+  for (const row of rows) {
+    const data = row.data as { turn?: number; paid?: boolean; pendingEstimate?: boolean; owed?: boolean; awaitingCharge?: AwaitingCharge } | undefined;
+    if (typeof data?.turn !== "number" || !pending.has(data.turn)) continue;
+    if (row.kind === RUNNER_RECORDS.request && data.paid && !data.owed && !data.pendingEstimate) eligible.add(data.turn);
+    if (row.kind === "runner.pending" && data.awaitingCharge?.key && eligible.has(data.turn)) receipts.set(data.turn, data.awaitingCharge);
+  }
+  const charges: SessionRecord[] = [];
+  for (const [turn, receipt] of receipts) {
+    const usd = held.get(turn);
+    if (usd !== undefined && pricedReceipt(receipt, usd)) charges.push(pendingRecord(turn, usd, receipt));
+  }
+  if (charges.length) {
+    await writer.append(charges);
+    await writer.sync();
+  }
+}
+
 /** A cost's parts, each charge counted by turnCostOf: `known`, the sum of the figures that are a charge's own; `bounded`,
  *  the sum of those that are a cut request's hold (CUT_AT_HOLD), the most each can have cost, and `atMost`, how many those
  *  are; `unpriced`, how many charges have no figure at all. */
@@ -544,7 +605,7 @@ export type SessionCost = { usd: number | null; soFarUsd: number; unpriced: numb
 
 /** A request's booking its own write could not keep, as it would have been written and told: its runner.turn, and the
  *  request_end its host was never sent (with its `holdShort`, when it billed past its hold's bound). */
-type Handed = { data: SessionRecord["data"]; usage: ModelUsage; ended?: Ended; holdShort?: HoldShort };
+type Handed = { finish?: (recover?: ModelPortOptions["recoverReservation"]) => Promise<void>; data: SessionRecord["data"]; usage: ModelUsage; ended?: Ended; holdShort?: HoldShort };
 /** The bookings of each session scope (SessionWriter.scope) in this process, across its claims: each request a booking
  *  admitted and has not seen answer (`flying`, settled once its afterRequest has written or failed to), and each answered
  *  request whose runner.turn the store refused (`refused`: a claim lost as the request answered). The scope's next
@@ -619,7 +680,16 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // names), as ratedRecords reads the session's records. Kept only on a run with rates; else it is `spentUsd`.
   const rateOf = options.rateOf;
   const chargers = rateOf ? chargersOf(options.records, options.servedBy) : new Map<number, string>();
-  const rateFor = (turn: number): number => (rateOf ? rateOf(chargers.get(turn)) : 1);
+  const meters = rateOf ? metersOf(options.records) : new Map<number, RateMeter>();
+  const reservations = new Map<number, Reservation>();
+  const settleReservation = async (turn: number, usd: number | null, provider?: string, recover?: ModelPortOptions["recoverReservation"], amendable = false) => {
+    const reservation = reservations.get(turn);
+    if (!reservation) return;
+    if (recover) await recover(reservation.id, usd, provider);
+    else await reservation.settle(usd, provider, amendable);
+    reservations.delete(turn);
+  };
+  const rateFor = (turn: number): number => (rateOf ? rateOf(chargers.get(turn), meters.get(turn)) : 1);
   const capRead = (records: readonly SessionRecord[]): number | null => (rateOf ? sessionSpendOf(ratedRecords(records, rateOf, options.servedBy)).spentUsd : null);
   let capSpentUsd: number | null = capRead(options.records);
   // The ids each request's response gave it, kept as its headers arrived: a request cut off after them reached the provider.
@@ -681,7 +751,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (!request) return;
     // A late admission and the ending host can both try to withdraw it. Share the original write even if it fails.
     request.withdrawal ??= (async () => {
-      await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]);
+      try {
+        await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]);
+      } finally {
+        await settleReservation(turn, 0);
+      }
       answered.add(turn);
       const at = open.findIndex((flight) => flight.turn === turn);
       if (at >= 0) open.splice(at, 1);
@@ -695,6 +769,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (options.deferRequestReady) return withdrawRequest(turn).catch(() => undefined);
     answered.add(turn);
     await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
+    await settleReservation(turn, 0);
     if (started) await neverLeft(turn, host);
   };
   // Admissions run one at a time (the turn limit, the host's check and the durable write), so two requests asked for at
@@ -722,6 +797,22 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
       ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
     if (verdict && "refuse" in verdict) throw end("refused", verdict.refuse, typeof verdict.code === "string" ? verdict.code : undefined);
+    const turn = turns + 1;
+    const reservation = verdict?.reservation;
+    if (reservation) reservations.set(turn, reservation);
+    // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
+    try {
+      return await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid });
+    } catch (error) {
+      if (reservation) await settleReservation(turn, 0);
+      throw error;
+    }
+  };
+  const recordTicket = async (turn: number, verdict: Admitted | void,
+    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid }:
+      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid">,
+  ): Promise<ModelTicket> => {
+    const reservation = verdict?.reservation;
     const hold = verdict && "holdUsd" in verdict ? heldFigure(verdict.holdUsd) : undefined;
     // Booked at this, at most, if it ends with no usage reported (Admission.noUsageUsd): only below its hold.
     const noUsageHeld = verdict && "noUsageUsd" in verdict ? heldFigure(verdict.noUsageUsd) : undefined;
@@ -740,7 +831,6 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (late) throw late;
     // Durable before the request leaves: admitted, then sent. It counts as a turn once its record is written (admissions
     // run one at a time), so a write that fails refuses the request and costs no turn.
-    const turn = turns + 1;
     // Billed to a plan (Admitted.plan), or counted toward the run's free-model limit (Admitted.freeRequest): said on its
     // record, so a later process that books it cut books it so, and the next count holds it. Never both (runCap).
     const onPlan = !!verdict && "plan" in verdict && verdict.plan === true;
@@ -752,13 +842,16 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // hold is its fee as admitted, never a bound on what its provider charged (bookCut).
     // `at`: when it left, so a reader shows a request still in flight from its start (a run page's live row), and
     // `inputTokensMax`, the input it was admitted with, beside it.
-    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(paid?.ledgerId && { ledgerId: paid.ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
+    const ledgerId = reservation?.id ?? paid?.ledgerId;
+    const meter = paid ? paidMeter(paid.tool) : modelMeter(model, chargedBy);
+    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(ledgerId && { ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
     // A lost claim may leave only its request. Keep the key in the same
     // append so a later claim can amend that exact pending booking.
     const receipt = paid?.pending && paid.pendingReceiptKey
       ? { key: paid.pendingReceiptKey }
       : undefined;
     await write(receipt ? [start, { kind: "runner.pending", data: { turn, awaitingCharge: receipt } }] : [start]);
+    if (rateOf) meters.set(turn, meter);
     turns = turn;
     if (host !== undefined) hosts.set(turn, host);
     if (hold !== undefined) held.set(turn, hold);
@@ -801,7 +894,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       await refuseUnsent(turn, host, true);
       throw stoppedLate;
     }
-    open.push({ turn, model, inputTokensMax, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(hold === undefined ? {} : { holdUsd: hold }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }), ...(paid?.hold || paid?.pending ? { stays: true as const } : {}) });
+    open.push({ turn, model, inputTokensMax, ...(rateOf && { meter }), ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(hold === undefined ? {} : { holdUsd: hold }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }), ...(paid?.hold || paid?.pending ? { stays: true as const } : {}) });
     fly(turn);
     // The cap's figures for a cut of its answer, only with the limit they are about.
     const capCut = limited !== undefined && verdict && "capCut" in verdict && verdict.capCut ? verdict.capCut : undefined;
@@ -876,6 +969,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // its end names one.
       const servedAs = rateOf && usage.servedHost !== undefined ? options.servedBy?.(usage.servedHost) : undefined;
       if (servedAs !== undefined) chargers.set(turn, servedAs);
+      // Without a serving deployment, keep the full routed hold. The journal bound cannot prove the primary rate.
+      const reservationUsd = ended?.end === "lost" && !servedAs ? null : figure ?? null;
       const capFigure = figure === null || figure === undefined ? undefined : figure * rateFor(turn);
       if (rateOf) {
         if (!again) capSpentUsd = spent(capSpentUsd, capFigure);
@@ -890,6 +985,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
       // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
       if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
+      // Only kernel reservations accept this correction. A parent amends its own steps.
+      const reservation = data.awaitingCharge && reservations.get(turn);
+      if (reservation) {
+        data.reservationId = reservation.id;
+        if (usage.usd === null) data.unpricedReservation = true;
+      }
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
       if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
@@ -919,6 +1020,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
             await new Promise<void>((resolve) => setTimeout(resolve, TURN_WRITE_RETRY_MS[attempt]));
           }
         }
+        await settleReservation(turn, reservationUsd, servedAs, undefined, !!reservation);
         settle?.();
         // Written on an ask again: no booking is left to hand on.
         if (again) {
@@ -941,7 +1043,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         unwritten.set(turn, { flight, stoppedUsd, note, plan, free: freeAdmitted, counted: figure ?? undefined, capCounted: capFigure });
         // Refused (its claim lost as it answered, say): the booking is handed to the session's next booking in this
         // process, which writes it at its bookCut, never cutting a request that answered (handoffs).
-        if (scope !== undefined) handoffOf(scope).refused.set(turn, { data, usage: told, ...(ended ? { ended } : {}), ...(holdShort ? { holdShort } : {}) });
+        if (scope !== undefined) handoffOf(scope).refused.set(turn, { data, usage: told,
+          ...(reservations.has(turn) && { finish: recover => settleReservation(turn, reservationUsd, servedAs, recover) }), ...(ended ? { ended } : {}), ...(holdShort ? { holdShort } : {}) });
         settle?.();
         // A paid request whose cost can't be kept: the attempt stops, saying so, rather than spend on uncounted. Asked
         // with the request's own host label, as its admission was: a stop that holds only the harness's own requests (a
@@ -997,14 +1100,33 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // is dropped: a request is booked once.
     const handed = scope === undefined ? undefined : handoffs.get(scope);
     if (scope !== undefined && handed) {
-      for (const t of inherited) if (answered.has(t)) handed.refused.delete(t);
+      let recovered = false;
+      for (const t of inherited) if (answered.has(t)) {
+        const previous = handed.refused.get(t);
+        if (previous?.finish) {
+          // If the ledger write failed after the answer landed, retry only that answer and reservation.
+          const recover = options.recoverReservation;
+          await previous.finish(recover && ((id, usd, provider) => {
+            const dataOf = (kind: string) => now.find(r => r.kind === kind && (r.data as { turn?: number })?.turn === t)?.data;
+            const request = dataOf(RUNNER_RECORDS.request) as { ledgerId?: string } | undefined;
+            // Match the booked bound even when missing usage leaves the bill unknown.
+            const recorded = dataOf(RUNNER_RECORDS.turn) as { usd?: number | null; bookedUsd?: number | null; servedHost?: string } | undefined;
+            if (request?.ledgerId !== id || !recorded || recorded.servedHost !== (previous.data as { servedHost?: string }).servedHost ||
+                (recorded.bookedUsd === undefined ? turnCostOf(recorded).usd : recorded.bookedUsd) !== usd) return Promise.resolve();
+            recovered = true;
+            return recover(id, usd, provider);
+          }));
+        }
+        handed.refused.delete(t);
+      }
       const taken = inherited.flatMap((turn) => {
         const one = handed.refused.get(turn);
         return one ? [{ turn, ...one }] : [];
       });
-      if (taken.length) {
-        await book(taken.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data })));
+      if (taken.length || recovered) {
+        if (taken.length) await book(taken.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data })));
         for (const one of taken) {
+          await one.finish?.(options.recoverReservation);
           handed.refused.delete(one.turn);
           answered.add(one.turn);
         }
@@ -1072,13 +1194,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       }
     }
     if (pending.length) {
-      await book(pending.map((turn) => {
-        const receipt = receipts.get(turn);
-        const data: SessionRecord["data"] = estimates.has(turn)
-          ? { turn, usd: null, ...(receipt ? { awaitingCharge: receipt } : {}) }
-          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD, ...(receipt && receipt.ceilingUsd === held.get(turn) ? { awaitingCharge: receipt } : {}) };
-        return { kind: RUNNER_RECORDS.turn, data };
-      }));
+      await book(pending.map(turn => pendingRecord(turn, estimates.has(turn) ? null : held.get(turn)!, receipts.get(turn))));
       for (const turn of pending) {
         answered.add(turn);
         const hosted = hosts.get(turn);
@@ -1167,14 +1283,23 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const records = reportedTurns(await writer.read());
       for (const record of records) {
         if (record.kind !== RUNNER_RECORDS.turn) continue;
-        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | null;
+        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge; reservationId?: string; unpricedReservation?: boolean } | null;
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
         // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
         // the charge and drops the receipt's ceiling, so one already lowered is not priced here and takes no other.
         const ceiling = data.awaitingCharge.ceilingUsd;
         const priced = ceiling !== undefined && pricedReceipt(data.awaitingCharge, data.usd);
-        if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;
+        if (!paidTurns.has(turn)) return;
+        const id = data.reservationId;
+        if (data.usd !== null && !priced) {
+          // After a sync or ledger failure, retry only the journaled amount without repricing.
+          if (id && options.amendReservation && typeof data.usd === "number") {
+            await writer.sync();
+            await options.amendReservation(id, data.usd, data.unpricedReservation);
+          }
+          return;
+        }
         const previous = held.get(turn);
         // The rate calculation may be a callback across the runner channel.
         // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
@@ -1200,6 +1325,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
           if (capSpentUsd !== null) capSpentUsd += (usd - previous) * rateFor(turn);
         }
         await writer.sync();
+        if (id) await options.amendReservation?.(id, usd, data.unpricedReservation);
         return usd;
       }
     });

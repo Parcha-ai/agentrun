@@ -167,8 +167,9 @@ for (const other of [true, false]) test(`a different child ${other ? "receipt" :
   const wrong = own.over({ amend: (key, price) => other ? paid.amend("second", price) : paid.amend(key, () => price(9).then(() => 0.1)) });
   await wrong.amend("receipt", (rate) => rate * 3);
   await assert.rejects(own.over(paid).admit({ id: "next", name: "render", holdUsd: 1.5, basis: "estimate" }), { code: "spend_cap_reached" });
-  assert.equal(await open(3).spentUsd(), 0.75);
-  assert.match(logs[0], /charge_mismatch.*step=\w+ receipt=\w+ child_receipt=\w+ runner_usd=0.75 child_usd=/);
+  // Another receipt's report is refused: the job stays at its hold (2) on the runner's ledger, as on the run's cap.
+  assert.equal(await open(3).spentUsd(), other ? 2 : 0.75);
+  assert.match(logs[0], other ? /charge_mismatch.*step=\w+ receipt=\w+ child_receipt=\w+ runner_usd=0.75 child_usd=refused/ : /charge_mismatch.*step=\w+ receipt=\w+ child_receipt=\w+ runner_usd=0.75 child_usd=/);
 });
 
 test("a collected charge reaches the original booking across the channel only once", async (t) => {
@@ -224,4 +225,48 @@ test("the runner never re-enters a context the run's process names: a call namin
   const seen = await runnerSide.run("runner's own", () => runner.call("echo", "", [() => runnerSide.getStore() ?? "none"]));
   assert.equal(seen, "none", "the runner's call's context stays the runner's");
   close();
+});
+
+test("two reports carried to the runner before the seal both reach the child, a duplicate never reprices", { timeout: 30_000 }, async t => {
+  const { EndReports, runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { queuedReport } = await import("../dist/runner/end-reports.js");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const sessions = memorySessionStore();
+  const reports = new EndReports(new AbortController().signal);
+  const paid = await runCap({ sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const amend = paid.amend.bind(paid);
+  const registered = Promise.withResolvers();
+  const queue = queuedReport(reports, amend);
+  let accepted = 0;
+  paid.queuedAmend = (key, ready) => {
+    const done = queue(key, ready);
+    if (++accepted === 3) registered.resolve();
+    return done;
+  };
+  paid.amend = (key, price) => reports.collect(() => amend(key, price));
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value) };
+  const own = runnerLedger({ settings, commands: async () => [] }, { runId: "run", epoch: 1 }, 5);
+  const { runner, child, close } = channels(own);
+  t.after(close);
+  const price = Promise.withResolvers();
+  runner.expose("report", async () => {
+    const ledger = paidLedger();
+    for (const id of ["first", "second"]) {
+      await ledger.admit({ id, name: "job", holdUsd: 1, basis: "estimate" });
+      await ledger.settle(id, null, { awaitingCharge: { key: id } });
+    }
+    return Promise.all([ledger.amend("first", () => price.promise), ledger.amend("second", () => 0.25),
+      ledger.amend("second", () => assert.fail("duplicate report"))]);
+  });
+  const answers = bookedIn({ call: "tools", paid }, () => child.call("report", "job", []));
+  await Promise.race([registered.promise, answers.then(() => assert.fail("reports missing"))]);
+  const done = reports.finish();
+  price.resolve(0.5);
+  await done;
+  assert.equal(paid.spentUsd(), 0.75);
+  assert.deepEqual(await answers, [0.5, 0.25, undefined]);
+  assert.equal(await own.spentUsd(), 0.75);
 });

@@ -14,7 +14,7 @@ async function started(t, extra = {}) {
   const run = { id: runId, agentId: "agent-1", revisionId: "rev-1" };
   await store.runs.create({ ...run, id: "ordinary" }, { body: {} });
   await store.runs.create(run, { body: { input: {}, title: "Example", place: { mode: "runner" },
-    ...extra, host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
+    ...extra, host_scope: scope, turn_rates: extra.turn_rates ?? extra.limits?.rates ?? { "*": 1 }, features: { live_usage_v1: true, turn_budget_v1: true } } });
   const launch = await store.runs.launch(runId);
   assert.ok(launch.body.turn_id);
   return { ...fixture, usage: store.usageSnapshots, turnId: launch.body.turn_id };
@@ -361,7 +361,7 @@ test("journal proof stops at a gap and advances only when the missing booking se
   const conversation = await journal.mintId();
   const entry = async (kind, data, conversationId = conversation) =>
     ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
-  const request = (turn, model = "example") => entry("runner.request", { turn, model, heldUsd: 10 });
+  const request = (turn, model = "example") => entry("runner.request", { turn, model, heldUsd: 10, ledgerId: "model-" + turn });
   const settle = turn => entry("runner.turn", { turn, usd: turn, bookedUsd: turn, rule: "answered" });
   await commitWrites(journal, [
     { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
@@ -376,7 +376,9 @@ test("journal proof stops at a gap and advances only when the missing booking se
     assert.equal(await usage.recordSource(sample), "stored");
     const pinned = await usage.cut(runId, sample.revision);
     assert.deepEqual(pinned.journalThrough, { "example-session": { through, rated } });
-    assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /journalThrough|example-session/);
+    assert.deepEqual(pinned.ledgerCharges.map(c => [c.id, c.meter, c.providerMicros]).sort(),
+      [1, 2, 3].map(i => ["model-" + i, "tokens", i * 1e6]));
+    assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /journalThrough|example-session|turnRates|turn_rates|ledgerCharges/);
   }
   await commitWrites(journal, [await request(3, "duplicate")], BACKGROUND_CONTEXT);
   assert.equal((await usageJournalSample(store, runId, T0)).journalThrough, undefined);
@@ -464,4 +466,242 @@ test("a keyed zero amendment cannot credit another booking against an older pref
   assert.equal((await budget()).spentUsd, 0.625);
   await assert.rejects(tools.admit(step("over", 0.375001)), CapRefused);
   await tools.admit(step("fits", 0.375));
+});
+
+test("an open browser and an unknown model cost block finality independently of the journal prefix", async t => {
+  const { evidence, publishModelCost } = await import("./turn-evidence.mjs");
+  const { store, usage, turnId } = await started(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  await evidence(store, runId, 5, iso(T0));
+  const browser = async openBrowsers => {
+    const { sequence } = await usage.head(runId);
+    const { epoch } = await store.runs.get(runId);
+    assert.equal(await usage.recordTimeSample({ ...time(turnId, sequence + 1, epoch), source: "browser_time",
+      lines: [], openBrowsers }), "stored");
+  };
+  const cost = amount => publishModelCost(store, runId, amount, iso(T0));
+  const blocked = () => assert.rejects(usage.checkPurge([runId]), { name: "UsageNotFinal" });
+  await browser(1);
+  const priced = await cost(100);
+  assert.deepEqual(priced.journalThrough, { model: { through: 1, rated: 100 } });
+  await blocked();
+  const unknown = await cost(null);
+  assert.equal(unknown.openBrowsers, 1);
+  assert.equal(unknown.falCostUnknown, true);
+  assert.deepEqual(unknown.journalThrough, priced.journalThrough);
+  await blocked();
+  await browser(0);
+  await blocked();
+  const final = await cost(120);
+  assert.equal(final.falCostUnknown, undefined);
+  assert.equal(final.journalThrough.model.rated, 120);
+  await usage.checkPurge([runId]);
+});
+
+test("a persisted protected reservation fences stale claims and races model and compute before send", async t => {
+  const rates = { "example/tokens": 2, "example/compute": 4, "*": 3 };
+  const { store, usage, turnId } = await started(t, { turn_rates: rates, max_cost_usd: 0.1 });
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { runCap } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    assert.equal(i < 3 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const launch = { features: { turn_budget_v1: true }, maxCostUsd: 0.1, turnRates: rates };
+  const policy = turnAdmission(launch, store, claim);
+  const read = await policy.turnBudget();
+  const model = { id: "example", api: "anthropic-messages", chargedBy: "example", outputCeiling: 1000,
+    price: { input: 25, output: 25, cacheRead: 0, cacheWrite: 0 } };
+  const cap = runCap({ ...policy, sessions: memorySessionStore(), capUsd: () => 0.1, modelOf: () => model });
+  const results = await Promise.all([
+    cap.before({ key: "root", label: "root", model: model.id, turn: 1, maxTurns: null, spentUsd: 0,
+      inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 }),
+    read.reserve({ holdUsd: 0.025, meter: "compute", provider: "example" }),
+  ]);
+  assert.equal(results.filter(r => r.code === "spend_cap_reached").length, 1);
+  const row = await store.settings.get(runnerLedgerKey(runId));
+  assert.deepEqual(Object.values(row.open).map(o => o.usd), [100_000]);
+  assert.equal(row.turn.id, turnId);
+  await assert.rejects(turnAdmission(launch, store, { ...claim, epoch: claim.epoch + 1 }).turnBudget(), { name: "Fenced" });
+  assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), row);
+});
+
+for (const room of [0, 75]) test("a billable unknown keeps its reservation between paid steps with " + room + " micros left", async t => {
+  const { store, usage, turnId } = await started(t, { max_cost_usd: (25 + room) / 1e6 });
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const cap = (25 + room) / 1e6;
+  const ledger = protectedLedger(store, claim, { turnRates: { "*": 1 }, maxCostUsd: cap });
+  const basis = { name: "decision", chargedBy: "example", basis: "estimate" };
+  for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    assert.equal(i < 3 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const lost = ledger.over({
+    async admit({ holdUsd, ledgerId }) {
+      await commitWrites(journal, [
+        { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+        await entry("agentrun.session.key", { key: TOOL_SESSION, conversation }, 1),
+        await entry("runner.request", { turn: 1, model: "paid:decision", paid: true, charged_by: "example", ledgerId, heldUsd: holdUsd }),
+      ], BACKGROUND_CONTEXT);
+    },
+    async settle() {
+      await commitWrites(journal, [await entry("runner.turn", { turn: 1, usd: null })], BACKGROUND_CONTEXT);
+    },
+  });
+  await lost.admit({ ...basis, id: "lost", holdUsd: 25 / 1e6 });
+  await lost.settle("lost", null);
+  await ledger.flush(5000);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  assert.equal(sample.lines.find(l => l.billable).providerMicros, null);
+  assert.equal(await usage.recordSource(sample), "stored");
+  const cut = await usage.cut(runId, sample.revision);
+  assert.equal(cut.complete, false);
+  const live = await liveUsageOverStore(store, runId, T0);
+  assert.equal(live.final, false);
+  assert.doesNotMatch(JSON.stringify(live), /admissionJournal|turnRates|reservations/);
+  const read = await store.runs.turnBudget(claim);
+  assert.equal(read.heldUsd, 25 / 1e6);
+  const ack = turnBudget(cut.admission, cap).turn_budget;
+  assert.equal(ack.turn_spent_micros, null);
+  assert.equal(ack.guard_remaining_micros, 1_000_000_000 - 25);
+  assert.equal(ack.cap_remaining_micros, room);
+  const ask = (id, micros) => ledger.over().admit({ ...basis, id, holdUsd: micros / 1e6 });
+  if (room) {
+    const retry = ledger.over({
+      async admit({ holdUsd, ledgerId }) {
+        await commitWrites(journal, [await entry("runner.request", {
+          turn: 2, model: "paid:decision", paid: true, charged_by: "example", ledgerId, heldUsd: holdUsd,
+        })], BACKGROUND_CONTEXT);
+      },
+      async settle(_id, usd) {
+        await commitWrites(journal, [await entry("runner.turn", { turn: 2, usd })], BACKGROUND_CONTEXT);
+      },
+    });
+    await retry.admit({ ...basis, id: "another decision", holdUsd: 25 / 1e6 });
+    await retry.settle("another decision", 25 / 1e6);
+    await ledger.flush(5000);
+    const mixed = await usageJournalSample(store, runId, T0);
+    assert.equal(mixed.complete, false);
+    assert.equal(await usage.recordSource(mixed), "stored");
+    assert.equal((await store.runs.turnBudget(claim)).spentUsd, 25 / 1e6);
+    // The kernel sees those same two requests in its local session.
+    const { runCap } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+    const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+    const sessions = memorySessionStore();
+    const writer = await sessions.open(TOOL_SESSION);
+    const { journalRecords } = await import("../dist/runner/journal-reader.js");
+    const saved = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+    await writer.append(saved.entries.filter(e => e.conversationId === conversation).map(({ kind, data }) => ({ kind, data })));
+    const policy = turnAdmission({ features: { turn_budget_v1: true }, turnRates: { "*": 1 }, maxCostUsd: cap }, store, claim);
+    const local = runCap({ ...policy, sessions, capUsd: () => cap, modelOf: () => undefined });
+    const tools = await local.tools(writer);
+    await tools.admit({ ...basis, id: "unrelated tool", holdUsd: 50 / 1e6 });
+    await tools.settle("unrelated tool", 50 / 1e6);
+    await assert.rejects(tools.admit({ ...basis, id: "one more", holdUsd: 1 / 1e6 }), error => error.name === "UsageCutUnavailable" && !error.code);
+  }
+  await assert.rejects(ask("over", 1), error => error.name === "UsageCutUnavailable" && !error.code);
+  assert.equal(await ledger.spentUsd(), cap);
+});
+
+test("a missing operator answer shares one epoch with a priced retry and a separate paid step", async t => {
+  const rates = { "typesafe/tools": 2, "*": 1 };
+  const { store, usage, turnId } = await started(t, { max_cost_usd: 0.0201, turn_rates: rates });
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { boundedJournal, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const ledger = protectedLedger(store, claim, { turnRates: rates, maxCostUsd: 0.0201 });
+  const paid = ledger.over();
+  const decision = { name: "decision", tag: "operator_jev", chargedBy: "typesafe", basis: "estimate" };
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time", "journal"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    assert.equal(i === 2 || i === 3 ? await usage.recordTimeSample(sample) : await usage.recordSource({ ...sample, unmatched: [] }), "stored");
+  }
+
+  const missing = await paid.admit({ ...decision, id: "first", holdUsd: 25 / 1e6 });
+  await paid.settle("first", null);
+  const retry = await paid.admit({ ...decision, id: "retry", holdUsd: 0.01 });
+  await paid.settle("retry", 0.01);
+  await ledger.flush(5000);
+  assert.ok(retry.ledgerId && missing.ledgerId !== retry.ledgerId);
+  // Only the priced request has a booking id in the aggregate.
+  await store.settings.putIfAbsent("runner-jev." + runId, { epoch: claim.epoch, spent: 10025, decisions: {
+    [claim.epoch]: { calls: 2, billable: true, usd: null, so_far_usd: 0.01, unpriced: 1, bookings: [{ id: retry.ledgerId, usd: 0.01 }] },
+  } });
+  const line = { sourceLineId: "decision", meter: "tools", turnId, charged_by: "typesafe", billable: true, providerMicros: null };
+  const boundaries = await usage.turns(runId);
+  const project = (count, known) => boundedJournal(store, runId, turnId, boundaries, [line],
+    [{ ...line, usd: null, unpriced: count, so_far_usd: known }], new Map());
+  assert.equal(await project(2, 0.01), undefined);
+  assert.equal(await project(1, 0.02), undefined);
+  const admissionJournal = await project(1, 0.01);
+  assert.equal(admissionJournal.reserved, 50);
+  assert.equal(await usage.recordSource({ runId, turnId, claimEpoch: claim.epoch, source: "journal", revision: 6,
+    observedThrough: iso(T0), complete: false, lines: [line], unmatched: [], admissionJournal }), "stored");
+  const read = await store.runs.turnBudget(claim);
+  assert.equal(read.spentUsd, 0.02);
+  assert.equal(read.heldUsd, 50 / 1e6);
+  // With no provider the reservation must allow for the highest rate.
+  await assert.rejects(paid.admit({ id: "unknown", name: "other", basis: "estimate", holdUsd: 50 / 1e6 }),
+    error => error.name === "UsageCutUnavailable" && error.figures.spentUsd === 0.02 && error.figures.heldUsd === 50 / 1e6);
+  const ask = (id, micros) => paid.admit({ id, name: "other", chargedBy: "example", basis: "estimate", holdUsd: micros / 1e6 });
+  await ask("fits", 50);
+  await assert.rejects(ask("exhausted", 1), error => error.name === "UsageCutUnavailable" && !error.code);
+  assert.equal((await liveUsageOverStore(store, runId, T0)).final, false);
+  const key = "runner-jev." + runId;
+  const actual = await store.settings.get(key);
+  const other = structuredClone(actual);
+  other.decisions[claim.epoch].bookings[0].id = "unrelated";
+  assert.equal(await store.settings.replaceIf(key, actual, other), true);
+  assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
+});
+
+for (const [amount, cut] of [[0, false], [25, false], [25, true]]) test("priced stream or cut beside a lost request, hold " + amount + ", cut " + cut, async t => {
+  const { store, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "root", conversation }, 1),
+    await entry("runner.request", { turn: 1, model: "demo", ledgerId: "stream", heldUsd: 0.01 }),
+    await entry("runner.turn", cut ? { turn: 1, usd: null, bookedUsd: 0.01, rule: "cut", cut: true, atMost: true }
+      : { turn: 1, usd: null, bookedUsd: 0.002, rule: "stopped", streamed: true }),
+    await entry("runner.request", { turn: 2, model: "demo", ledgerId: "lost", heldUsd: amount / 1e6 }),
+    await entry("runner.turn", { turn: 2, usd: null }),
+  ], BACKGROUND_CONTEXT);
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), { charges: {
+    stream: { turnId, micros: cut ? 10000 : 2000 }, lost: { turnId, micros: amount },
+  } });
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  assert.equal(sample.admissionJournal?.reserved, cut ? 10025 : amount || undefined);
+  if (amount) {
+    assert.equal(sample.admissionJournal.lines[0].providerMicros, cut ? 0 : 2000);
+    assert.deepEqual(Object.keys(sample.admissionJournal.overlap), cut ? ["stream", "lost"] : ["lost"]);
+  }
 });

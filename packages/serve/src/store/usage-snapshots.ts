@@ -1,4 +1,6 @@
+import { UsageCutUnavailable, turnRatesOf, type TurnRates } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
+import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
@@ -96,10 +98,22 @@ export interface UsageExposure {
 }
 
 /** Private evidence attached only to the journal replacement that booked it. */
-export type LedgerProof = { count: number; hash: string; after?: string };
-export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
+/** Negative entry numbers belong to host settlements, in their own append order. */
+export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+
+// Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
+export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
+  readonly lines: readonly UsageCutLine[];
+  readonly reserved: number;
+  readonly overlap: Readonly<Record<string, number>>;
+};
 
 export interface PinnedUsageCut extends UsageHead {
+  readonly admission?: PinnedUsageCut;
+  readonly reservations?: Pick<AdmissionJournal, "reserved" | "overlap">;
+  readonly turnRates?: TurnRates;
+  readonly openBrowsers?: number;
   readonly falCostUnknown?: true;
   readonly validUntil: string;
   readonly hostScope: HostScope;
@@ -117,17 +131,13 @@ export interface UsageTurnBoundary {
   readonly afterEpoch: number;
 }
 
-export class UsageCutUnavailable extends Error {
-  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown") {
-    super("The run has no usable usage cut at this revision.");
-    this.name = "UsageCutUnavailable";
-  }
-}
+export { UsageCutUnavailable };
 
 const sources = ["journal", "tools", "gateway", "compute_time", "browser_time"] as const;
 type Source = typeof sources[number];
 export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly source: Exclude<Source, TimeSource>;
+  readonly admissionJournal?: AdmissionJournal;
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
@@ -156,6 +166,8 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  admissionJournal?: AdmissionJournal;
+  openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
   proof?: Proof;
@@ -171,6 +183,7 @@ type Evidence = {
   ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
+  turnRates?: TurnRates;
   /** Agentless journal, tools and gateway are structurally empty through this boundary. */
   heldThrough?: string;
   live?: boolean;
@@ -201,7 +214,11 @@ export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: st
   const turnId = "turn_id" in body && typeof body.turn_id === "string" && body.turn_id ? body.turn_id : randomUUID();
   const features = "features" in body ? body.features : undefined;
   const turnBudgetV1 = !!features && typeof features === "object" && "turn_budget_v1" in features && features.turn_budget_v1 === true;
+  if (features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true) {
+    await startBrowserIndex(tx, runId);
+  }
   const value: Saved = {
+    ...(turnBudgetV1 && "turn_rates" in body && { turnRates: turnRatesOf(body.turn_rates) }),
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
     live: !!features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true,
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
@@ -256,7 +273,20 @@ function pinned(value: Saved): PinnedUsageCut {
   const through = parts.map(p => Date.parse(p.observedThrough));
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
   const complete = sources.every(source => nonparticipant(value, source) || value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
+  const journal = value.evidence.journal;
+  const fallback = value.head.turnBudgetV1 && !journal?.complete && journal?.admissionJournal;
+  let admission: PinnedUsageCut | undefined;
+  if (journal && fallback && !falCostUnknown(journal)) {
+    const { reserved, overlap, ...current } = fallback;
+    // Use the current observation, never the retained earlier subtotal.
+    const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
+      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
+    const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } });
+    if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
+  }
   return {
+    ...(admission && { admission }),
+    ...(value.turnRates && { turnRates: value.turnRates }),
     ...value.head, hostScope: value.hostScope, complete,
     ...(falCostUnknown(value.evidence.journal) && { falCostUnknown: true as const }),
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),
@@ -266,6 +296,7 @@ function pinned(value: Saved): PinnedUsageCut {
       return corrected === undefined ? line : { ...line, providerMicros: corrected };
     }),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
@@ -295,8 +326,15 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
+    ...(sample.source === "journal" && !sample.complete && !unmatched.length && sample.admissionJournal &&
+      { admissionJournal: {
+        ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
+        ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
+        ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
+      } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(journalThrough && { journalThrough }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
@@ -358,13 +396,23 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   // A fixed end can be sealed once all sources cover it, even if their reports
   // arrived more than a live freshness window apart.
   const endRead = value.live === true && source === "journal" && end !== undefined;
+  // The first journal observation of this end commits the retry even if
+  // the finishing sampler failed and the run has no resources to scan.
+  if (endRead && !sameEnd && run.ended_at !== null && value.heldThrough === undefined) {
+    for (const key of ["compute_time", "browser_time"] as const) {
+      const part = value.evidence[key];
+      if (!part || Date.parse(part.observedThrough) < run.ended_at) {
+        await requireTimeSample(tx, tx.dialect, runId, key, run.ended_at);
+      }
+    }
+  }
   const recut = (endRead || (value.heldThrough !== undefined && end !== undefined)) && sources.every(key => {
     if (nonparticipant(value, key)) return true;
     const part = value.evidence[key];
     return part?.complete && Date.parse(part.observedThrough) <= Date.parse(value.heldThrough ?? sample.observedThrough);
   });
   const closed = run.ended_at !== null && value.completedTurn === end && (cut.complete || recut) &&
-    Date.parse(cut.observedThrough) >= run.ended_at &&
+    Date.parse(cut.observedThrough) >= run.ended_at && !cut.openBrowsers &&
     !cut.unmatched.length && !cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null));
   // Incomplete evidence retains the last usable lines. Compare the original input
   // digest instead, ignoring only the poll time and proposed sequence.
@@ -403,7 +451,7 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
       value.completedTurn !== completedTurn) throw new UsageCutUnavailable(runId);
   if (cut.falCostUnknown) throw new UsageCutUnavailable(runId, "fal_cost_unknown");
   if (!cut.complete || Date.parse(cut.observedThrough) < run.ended_at ||
-      cut.unmatched.length || cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null))) {
+      cut.openBrowsers || cut.unmatched.length || cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null))) {
     throw new UsageCutUnavailable(runId);
   }
   const row = await tx.get<{ epoch: number | null }>("SELECT MAX(epoch) AS epoch FROM run_attempts WHERE run_id = ?", runId);
@@ -497,7 +545,7 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
 /** A final cut covers this exact end. Its live deadlines need not keep moving after release. */
 export function isUsageFinal(run: { epoch: number; endedAt: number | null }, cut: PinnedUsageCut, completedTurn?: string): boolean {
   return run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt && cut.complete &&
-    Date.parse(cut.observedThrough) >= run.endedAt && !cut.unmatched.length &&
+    Date.parse(cut.observedThrough) >= run.endedAt && !cut.openBrowsers && !cut.unmatched.length &&
     !cut.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null));
 }
 
@@ -530,7 +578,7 @@ export async function requireFinalUsage(tx: Tx, ids: readonly string[], apiOnly 
     for (const source of sources) {
       const part = value.evidence[source];
       if (!part?.complete || Date.parse(part.observedThrough) < (row.ended_at ?? 0) ||
-          (!cut.complete && Date.parse(part.validUntil) <= latest) || part.unmatched.length ||
+          (!cut.complete && Date.parse(part.validUntil) <= latest) || part.openBrowsers || part.unmatched.length ||
           part.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null))) missing.add(source);
     }
   }
@@ -538,11 +586,17 @@ export async function requireFinalUsage(tx: Tx, ids: readonly string[], apiOnly 
 }
 
 export function usageSnapshots(db: StoreConnection) {
-  const publish = (sample: Sample) => db.transaction(async tx => {
+  const publish = (sample: Sample, pending?: string) => db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", sample.runId, "update");
-    return recordUsageSample(tx, sample);
+    const result = await recordUsageSample(tx, sample);
+    if (result === "stored" && sample.complete && pending &&
+        (sample.source === "browser_time" || sample.source === "compute_time")) {
+      await acknowledgeTime(tx, sample.runId, sample.source, pending);
+    }
+    return result;
   }, { full: true });
   return {
+    ...timeEvidence(db),
     checkPurge: (ids: readonly string[], apiOnly = false) =>
       db.transaction(tx => requireFinalUsage(tx, ids, apiOnly), { read: true }),
     reportCoverage: (owner: CoverageOwner, report: CoverageReport) => db.transaction(async tx => {
@@ -575,8 +629,8 @@ export function usageSnapshots(db: StoreConnection) {
     cut: (runId: string, sequence: UsageSequence) => db.transaction(tx => readUsageCut(tx, runId, sequence), { read: true }),
     turns: (runId: string): Promise<readonly UsageTurnBoundary[]> =>
       db.transaction(async tx => (await requireSaved(tx, runId)).turns, { read: true }),
-    recordTimeSample: async (sample: UsageTimeSample) => {
-      const result = await publish(sample);
+    recordTimeSample: async (sample: UsageTimeSample, pending?: string) => {
+      const result = await publish(sample, pending);
       if (result === "stored") usageWritten(db.where, sample.runId, false);
       return result;
     },

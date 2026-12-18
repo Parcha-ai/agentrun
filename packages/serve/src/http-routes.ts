@@ -56,6 +56,7 @@ export const ROUTES: readonly Route[] = [
   { method: "DELETE", pattern: /^\/agents\/([^/]+)$/, name: "deleteAgent" },
   { method: "PUT", pattern: /^\/agents\/([^/]+)\/definition$/, name: "updateDefinition" },
   { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions$/, name: "listRevisions" },
+  { method: "GET", pattern: /^\/agents\/([^/]+)\/panes$/, name: "listAgentPanes" },
   { method: "GET", pattern: /^\/agents\/([^/]+)\/package$/, name: "getAgentPackage" },
   { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions\/([^/]+)\/skills$/, name: "getRevisionSkills" },
   { method: "POST", pattern: /^\/agents\/([^/]+)\/current$/, name: "setCurrent" },
@@ -134,6 +135,14 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
   { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
   { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
+  // The scoped backend manages one reservation. Only the board exchanges its code and opens the socket.
+  { method: "POST", pattern: /^\/embedded-device\/events$/, name: "receiveEmbeddedEvent" },
+  { method: "POST", pattern: /^\/embedded-device\/pairings$/, name: "createEmbeddedPairing" },
+  { method: "POST", pattern: /^\/embedded-device\/pair$/, name: "pairEmbeddedDevice" },
+  { method: "GET", pattern: /^\/embedded-device\/attach$/, name: "attachEmbeddedDevice" },
+  { method: "DELETE", pattern: /^\/embedded-device\/([^/]+)$/, name: "deleteEmbeddedDevice" },
+  { method: "GET", pattern: /^\/embedded-device$/, name: "getEmbeddedDevice" },
+  { method: "GET", pattern: /^\/embedded-device\/reservations$/, name: "listEmbeddedReservations" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -146,6 +155,7 @@ export const ROUTES: readonly Route[] = [
   // upgrade takes it; a plain GET is told so), and a computer's removal.
   { method: "POST", pattern: /^\/computers\/pairings$/, name: "createPairing" },
   { method: "POST", pattern: /^\/computers\/pair$/, name: "pairComputer" },
+  { method: "POST", pattern: /^\/computers\/events$/, name: "receiveBoardEvent" },
   { method: "GET", pattern: /^\/computers\/attach$/, name: "attachComputer" },
   // A hosted machine's computerd build, fetched at its boot with the token its create minted (computer-attach.ts daemon).
   { method: "GET", pattern: /^\/computers\/daemon$/, name: "getComputerDaemon" },

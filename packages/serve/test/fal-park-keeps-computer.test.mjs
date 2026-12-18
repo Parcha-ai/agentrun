@@ -119,12 +119,12 @@ const deletedAt = (vendor, id) => vendor.calls.find(([verb, one, how]) => verb =
  * `cancel`: a stop instead, at the first park). `computer`: false for a run with none. `asks`: no fal job; the model's
  * first call is a desktop screenshot that asks the person, and the run rests parked on it. `parksUntil`: the test stops
  * moving the clock at that many parks and the run rests there, its wake still due. `readyAfterMs`: the job is ready that
- * long after it was sent instead, whichever wake reads it. `keepDelayMs`: the keep answers that much later, as across
- * the run's child. `frozen`: from the first park the run's clock moves only when the test moves it, so each claim takes
- * no time on it and a wake runs at its very time (the last poll a second before the end, not a busy machine's second
- * later); the keep's own end still comes on the real clock.
+ * long after it was sent instead, whichever wake reads it. `secondKeepOffsetMs`: move the frozen clock relative
+ * to the delivery deadline just before the second keep writes. With `frozen`, only the test advances
+ * the run clock from the first park onward. This lets a wake run exactly one second before the end even on a busy
+ * machine. The keep's own end still comes on the real clock.
  */
-async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = false, asks = false, parksUntil, readyAfterMs, keepDelayMs, frozen = false } = {}) {
+async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = false, asks = false, parksUntil, readyAfterMs, secondKeepOffsetMs, frozen = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-park-keeps-"));
   const workDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-park-work-"));
   const clock = { offset: 0, at: undefined };
@@ -176,6 +176,8 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   });
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    // These two checks advance past the next wake. Keep the second park observable until close.
+    claimGate: async () => secondKeepOffsetMs !== undefined && claims >= 2 ? "examining the second keep" : undefined,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (n, given) => (n === "pi" ? createAdapterLoop(async (claim, run) => {
       const wake = claims++;
       const built = await adapterRunSpecFromLaunch(given, run, deps, claim);
@@ -190,7 +192,11 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
         },
       };
       const gate = Object.assign((call, ...rest) => (call.tool === "fal" ? "allow" : built.gate(call, ...rest)), built.gate);
-      const keep = built.keep && keepDelayMs ? async (deadline) => { await new Promise((r) => setTimeout(r, keepDelayMs)); return built.keep(deadline); } : built.keep;
+      const keep = built.keep && wake === 1 && secondKeepOffsetMs !== undefined ? async (deadline) => {
+        job.secondKeepDeadline = deadline;
+        clock.at = deadline + secondKeepOffsetMs;
+        return built.keep(deadline);
+      } : built.keep;
       return { ...built, gate, keep, session: { ...built.session, tools: [...built.session.tools, fal] } };
     }, { now }) : undefined) }),
   });
@@ -219,7 +225,10 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   // A run reads ended before its claim's release has answered.
   if (end.state !== "parked") await until(async () => vendor.computers.size === 0, "its desktop let go", 10_000).catch(() => undefined);
   const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: end.epoch, until: 0, from: end.state }), ctx);
-  const intervals = await server.computerIntervals.forRun(RUN);
+  const intervals = await until(async () => {
+    const rows = await server.computerIntervals.forRun(RUN);
+    return (end.state === "parked" || rows.every(row => row.endedAt !== null)) && rows;
+  }, "the released desktop interval closes");
   const files = readdirSync(workDir, { recursive: true }).filter((f) => String(f).endsWith(".mp4")).length;
   const timeline = JSON.stringify(await runTimeline(server, RUN, ctx));
   return { server, runner, now, clock, end, parks, vendor, requests, records, intervals, files, claims, timeline, job };
@@ -352,9 +361,20 @@ test("a job ready 597 s after it was sent is still collected at the last poll, a
 });
 
 test("a keep that answers late still ends at the delivery's end: what is left is reckoned when the row is written", { timeout: 120_000 }, async (t) => {
-  const run = await falRun(t, { readyAt: Infinity, lateMs: (park) => (park === 0 ? 587_000 : 0), parksUntil: 2, keepDelayMs: 1_500 });
+  const run = await falRun(t, { readyAt: Infinity, lateMs: 580_000, parksUntil: 2, frozen: true, secondKeepOffsetMs: -500 });
   await run.runner.close();
   keptNoLater(run);
+  const second = run.parks[1];
+  assert.equal(second.kept.until, run.job.secondKeepDeadline);
+  assert.equal(second.kept.until - second.at, 500);
+});
+
+test("a keep arriving after the delivery deadline is already expired on the store clock", { timeout: 120_000 }, async (t) => {
+  const run = await falRun(t, { readyAt: Infinity, lateMs: 580_000, parksUntil: 2, frozen: true, secondKeepOffsetMs: 7 });
+  await run.runner.close();
+  const second = run.parks[1];
+  assert.equal(second.at, run.job.secondKeepDeadline + 7);
+  assert.equal(second.kept.until, second.at);
 });
 
 test("a stop while parked lets the kept desktop go once", { timeout: 120_000 }, async (t) => {
@@ -384,7 +404,7 @@ test("a park for a person's approval keeps its desktop as before, its gap booked
   const end = await ended(run.server);
   assert.equal(end.state, "ended", JSON.stringify(end));
   assert.deepEqual(creates(run.vendor), ["d1"], "the same desktop");
-  const [interval] = await run.server.computerIntervals.forRun(RUN);
+  const interval = await until(async () => (await run.server.computerIntervals.forRun(RUN)).find(row => row.endedAt !== null), "the desktop interval closes");
   const { unheldS } = timeOf(interval);
   assert.ok(unheldS >= 58, `the minute it waited is unheld: ${unheldS} s`);
 });

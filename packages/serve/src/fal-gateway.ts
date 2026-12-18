@@ -51,14 +51,16 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
-import { carriedLedger, paidLedger, paidStep, trackOverage, unbookedRefusal } from "./paid-calls.js";
+import { carriedLedger, GIVEN_BACK, paidLedger, paidStep, trackOverage, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
 import { forModel } from "./result.js";
 import { bare, MEDIA_DIR, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
+import { isObject } from "./validate.js";
+import { falVoicesFor } from "./workspace/fal-voices.js";
 import type { Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
@@ -132,10 +134,11 @@ const TYPE_SHOWN_MAX = 100;
  *  (FAL_BILLABLE_UNITS_HEADER); null where it stated none or none that reads. On an error, only where the result was read. */
 /** One output in the run's folder. `kept`: an earlier collection of the same job saved it there, and it is kept as is. */
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
+export type FalGateRefusal = "moderation_blocked" | "input_media_unreadable" | "moderation_unavailable";
 export type FalAnswer =
   | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
   | { ok: false; model: string; request_id?: string; pending: true; app?: string; status: string; words: string; usd?: number | null }
-  | { ok: false; model: string; request_id?: string; refused: string }
+  | { ok: false; model: string; request_id?: string; refused: string; gate?: FalGateRefusal; retryable?: boolean }
   | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string; retryable?: boolean };
 
 /** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
@@ -273,7 +276,7 @@ function callIdOf(response: Response): string | undefined {
  *  403 or 404, that the model is not served on this route; whether a job may have been made and is charged (a 408 or a
  *  5xx: it may, and is held at its price) or not (any other 4xx); the gateway's id for the request; and, where the model is
  *  not served, the agent's other models that run. */
-function notTaken(deps: FalJobDeps, key: string, model: string, submitted: { status: number; text: string; over?: true; callId?: string }): string {
+function notTaken(deps: FalJobDeps, key: string, model: string, submitted: { status: number; text: string; over?: true; callId?: string; gate?: FalGateRefusal }): string {
   const { status } = submitted;
   // The answer's own words are clipped on their own, so what follows them (the charge, the call id) always fits; the key
   // is cut out first, as a key the clip split would leave a fragment no later scrub finds.
@@ -286,7 +289,7 @@ function notTaken(deps: FalJobDeps, key: string, model: string, submitted: { sta
       : typeof operatorPrice(deps.prices, model) === "number"
         ? ` The model gateway does not serve ${model} to this run's key, though this server's operator prices it (${FAL_PRICES_ENV}): its operator's price list names a model the gateway does not route.`
         : ` The model gateway does not serve ${model} to this run's key.`;
-  const mayHaveRun = (status === 408 || status >= 500) && !(deps.route !== "direct" && refusedUnsent(submitted.text));
+  const mayHaveRun = !submitted.gate && (status === 408 || status >= 500) && !(deps.route !== "direct" && refusedUnsent(submitted.text));
   const charged = mayHaveRun ? " The job may have been made, so it is booked at its price; its answer named no request id to collect it by." : " No job was made and nothing was charged.";
   const call = deps.route !== "direct" && submitted.callId ? ` The gateway's call id: ${submitted.callId}.` : "";
   return `${peer(deps)} answered ${status}: ${said}.${served}${charged}${call}${unserved ? ` ${othersWords(deps, model) ?? "This agent lists no other fal model this server sends."}` : ""}`;
@@ -346,6 +349,20 @@ function refusedUnsent(text: string): boolean {
     return typeof kind === "string" && GATEWAY_REFUSED_UNSENT.has(kind);
   } catch {
     return false;
+  }
+}
+
+/** Only the gateway's zero-cost input refusals prove this submit never reached fal. A zero header
+ *  alone on a failed submit says nothing about whether a job ran. */
+function gateRefusal(answer: { status: number; text: string; cost?: number }): FalGateRefusal | undefined {
+  if (answer.cost !== 0 || (answer.status !== 422 && answer.status !== 503)) return;
+  try {
+    const { error } = JSON.parse(answer.text) as { error?: { type?: unknown; code?: unknown } };
+    const kind = error?.type ?? error?.code;
+    if (answer.status === 503 && kind === "moderation_unavailable") return kind;
+    if (answer.status === 422 && (kind === "moderation_blocked" || kind === "input_media_unreadable")) return kind;
+  } catch {
+    // An unreadable body proves no refusal.
   }
 }
 
@@ -458,6 +475,12 @@ async function keptOutput(work: Workspace, named: string, extension: string): Pr
   const stats = await Promise.all(others.map((path) => work.stat(path)));
   const at = stats.findIndex((stat) => stat?.kind === "file");
   return at < 0 ? undefined : { path: others[at]!, before: stats[at]! };
+}
+
+/** filesOf also finds metadata links. Only an explicit audio result on fal storage can feed a voice. */
+function voiceOutput(result: unknown, url: string): boolean {
+  return !!onFalMedia(url) && isObject(result) &&
+    [result.audio, result.audio_file].some((file) => isObject(file) && file.url === url);
 }
 
 /** The extension an output is saved under: its declared type's (under any name web_save knows it by, audio/x-flac as
@@ -905,7 +928,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
     return unpriced ? stated || null : stated ?? settleUsd;
   };
-  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
+  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes; gate?: FalGateRefusal };
   try {
     const stepped = await paidStep(
       trackOverage(ledger.paid),
@@ -936,8 +959,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
         if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", 1);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
         const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
-        if (step !== undefined || deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, body, FAL_SUBMIT_MS)), routes: "legacy" as const };
+        const legacy = step === undefined && deps.route !== "direct" && answer.status === 404;
+        const result = legacy ? await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, body, FAL_SUBMIT_MS) : answer;
+        const gate = deps.route === "direct" ? undefined : gateRefusal(result);
+        return { ...result, routes: legacy ? "legacy" as const : "current" as const, ...(gate && { gate }) };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input; or the gateway's pricer
@@ -953,6 +978,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           return cut instanceof AnswerCut && cut.status >= 200 && cut.status < 300 && deps.route !== "direct" && cut.cost !== undefined ? takenAt(cut) : lost;
         }
         const result = outcome.result;
+        if (result.gate) return GIVEN_BACK;
         if (result.status >= 200 && result.status < 300) return takenAt(result);
         return (result.status === 408 || result.status >= 500) && !(deps.route !== "direct" && refusedUnsent(result.text)) ? lost : 0;
       },
@@ -968,6 +994,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       : estimatedLength ? (deps.route === "direct" ? "its charge is unknown until fal states one" : "it is booked at $0 here, as the model gateway bills the run's key for it")
       : unpriced ? "its charge is unknown" : "it is booked at its price";
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
+  }
+  if (submitted.gate) {
+    return { ok: false, model, refused: scrub(notTaken(deps, key, model, submitted), key),
+      gate: submitted.gate, retryable: submitted.gate === "moderation_unavailable" };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
@@ -985,6 +1015,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   const id = requestOf(submitted.text);
   if (id === undefined) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
+  if (deps.route === "gateway") falVoicesFor(deps.work)?.submitted(model, id);
   if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
   // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
   // bound): the quote is read again for its units alone, and only once its result states the units fal billed (collect).
@@ -1224,7 +1255,17 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
         continue;
       }
       await deps.checkDelivery?.();
-      const saved = await webSave({ url: file.url, path: `${named}.${extension}` }, deps.work, { ...(deps.guard ?? {}), ...(deps.checkDelivery ? { beforeWrite: deps.checkDelivery } : {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}), bySignature: SAVED_EXTENSIONS });
+      // Kept files, direct jobs, redirects and arbitrary public links supply no device voice.
+      const voices = deps.route === "gateway" && voiceOutput(result, file.url) ? falVoicesFor(deps.work) : undefined;
+      const name = `${stem}-${n + 1}.${extension}`;
+      const saved = await webSave({ url: file.url, path: `${MEDIA_DIR}/${name}` }, deps.work, {
+        ...deps.guard, ...(deps.checkDelivery ? { beforeWrite: deps.checkDelivery } : {}),
+        ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}),
+        bySignature: SAVED_EXTENSIONS,
+        ...(voices ? { onSaved: (url, type, bytes) => {
+          if (url === file.url && type === "audio/wav" && !deps.signal?.aborted) voices.saved(model, id, `${stem}-${n + 1}.wav`, bytes);
+        } } : {}),
+      });
       if (saved.ok && saved.overruled) deps.log?.(`fal output ${n + 1} of request ${id} saved as ${saved.content_type} by its bytes: fal declared ${clip(file.content_type ?? "none", 80)}, the path said ${saved.overruled.path}, its host said ${clip(saved.overruled.host, 80)}`);
       if (saved.ok) files.push({ path: saved.path, bytes: saved.bytes, content_type: clip(saved.content_type, TYPE_SHOWN_MAX), ...(saved.duration_s === undefined ? {} : { duration_s: saved.duration_s }), url: clip(saved.url, URL_SHOWN_MAX) });
       else unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), ...("refused" in saved ? { refused: clip(saved.refused, WORDS_SHOWN_MAX) } : { error: clip(saved.error, WORDS_SHOWN_MAX) }) });

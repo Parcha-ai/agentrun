@@ -171,6 +171,28 @@ export class ClaimRefused extends Error {
   }
 }
 
+/** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
+ *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
+ *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
+ *  the step's own; `cause` is what the step threw. */
+export class PaneUnprepared extends Error {
+  override name = "PaneUnprepared";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
+/** A pane's CLI whose start failed before it returned its session (PaneDriver.start: its jail's probe, its spawn, its
+ *  initialize): the run never reached its model, so it ends failed as what the run needs before its harness starts
+ *  (failure-of.ts: setup), never as an error of the CLI's or its model's. Its message is the start's own; `cause` is what
+ *  the start threw. */
+export class PaneUnstarted extends Error {
+  override name = "PaneUnstarted";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
 /** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
  *  memory-pressure.ts memoryEnder): its loop throws this once its processes are gone, and the run ends failed in these
  *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
@@ -324,6 +346,11 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Waits for the runner's own ledger of the claim's paid steps (runner-ledger.ts) to write what it holds, up to the
+   *  release's margin: asked by the run's end before it reads its cost and a person's stop that came meanwhile, so a stop
+   *  that arrives while those writes land is this end's. Set by a run in a process of its own (run-child.ts), whose
+   *  runner's ledger is across the channel; absent in the runner's own process, where nothing is waited for. */
+  ledgerSettled?: () => Promise<unknown>;
   /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
