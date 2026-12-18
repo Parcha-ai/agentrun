@@ -18,7 +18,9 @@ folder, copy `bridge.mjs` there and install `ws@8.23.1`.
    Use its computer ID, the device API address and a fresh pairing code.
 2. Start pairing. Paste the code at the hidden prompt. A successful pairing
    saves a bearer in the current user's private home directory. Keep the file
-   out of shared folders, repositories and logs.
+   out of shared folders, repositories and logs. If pairing stops after you submit
+   the code, the service may have used it. Check Settings and revoke any incomplete
+   pairing before requesting a new code.
 3. Create a device trigger on a deployed agent with a small spending limit.
    Select the paired thermometer and `above: 85` in Fahrenheit. Give the job
    a task such as “Report the room temperature in one sentence.” A job for

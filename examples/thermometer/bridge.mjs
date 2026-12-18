@@ -29,9 +29,9 @@ function endpoint(value) {
   throw new Notice(usage);
 }
 
-async function post(url, body, token) {
+async function post(url, body, token, signal = AbortSignal.timeout(12000)) {
   const response = await fetch(url, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
+    method: "POST", redirect: "error", signal,
     headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) },
     body: JSON.stringify(body),
   });
@@ -48,15 +48,24 @@ async function pair(file, address, computer) {
   finally { input.close(); process.stdin.pause(); }
   if (!code || !/^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(code)) throw new Notice("Invalid pairing code.");
   // Reserve only once the code is ready. Interrupting the prompt cannot leave an empty file.
+  const stop = new AbortController();
+  const interrupt = () => stop.abort();
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(12000)]);
   const fd = openSync(file, "wx", 0o600);
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
   try {
-    const result = await post(address + "/pair", { code, hello, name: "Thermometer" });
+    const result = await post(address + "/pair", { code, hello, name: "Thermometer" }, undefined, signal);
     if (result.computer !== computer || !validToken(result.token)) throw new Notice("Pairing did not match. Check and revoke the new pairing in Settings.");
     writeFileSync(fd, JSON.stringify({ address, computer, token: result.token }));
   } catch (error) {
     closeSync(fd);
     unlinkSync(file);
+    if (signal.aborted) throw new Notice("Pairing interrupted. The code may have been used. Check Settings before requesting a new code.");
     throw error;
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
   }
   closeSync(fd);
   console.error("Thermometer paired. Start stream to report readings.");

@@ -12,7 +12,7 @@ import { WebSocketServer } from "ws";
 
 const script = fileURLToPath(new URL("thermometer/bridge.mjs", import.meta.url));
 const computer = "cmp-cccccccccccccccc";
-async function fixture(t) {
+async function fixture(t, holdFirstPair) {
   const home = await mkdtemp(join(tmpdir(), "thermometer-"));
   const code = "K7PD-W3QX";
   const token = "art_" + randomBytes(32).toString("base64url");
@@ -26,6 +26,7 @@ async function fixture(t) {
     try { body = JSON.parse(Buffer.concat(chunks)); }
     catch { return res.writeHead(400).end(); }
     requests.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
+    if (holdFirstPair && requests.length === 1 && req.url.endsWith("/pair")) return holdFirstPair();
     res.setHeader("content-type", "application/json");
     if (req.url.endsWith("/pair")) res.writeHead(201).end(JSON.stringify({ computer, token }));
     else {
@@ -131,6 +132,25 @@ test("interrupting the pairing prompt leaves the code and local reservation avai
   assert.equal((await pair()).exit, 0);
   assert.equal(requests.length, 1);
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`interrupting a pending pairing with ${signal} frees the local reservation`, { skip: process.platform === "win32" }, async (t) => {
+    const received = Promise.withResolvers();
+    const { pair, requests, file } = await fixture(t, received.resolve);
+    const result = await pair(undefined, async child => {
+      child.stdin.end("K7PD-W3QX\n");
+      child.once("exit", () => received.reject(new Error("no pairing request")));
+      await received.promise;
+      child.kill(signal);
+    });
+    assert.notEqual(result.exit, 0);
+    await assert.rejects(stat(file), { code: "ENOENT" });
+    assert.match(result.errors, /code may have been used/i);
+    assert.equal(requests.length, 1);
+    assert.equal((await pair(undefined, "W3QX-K7PD\n")).exit, 0);
+    assert.equal(requests.length, 2);
+  });
+}
 
 test("buffered readings retain their arrival time when the previous POST is slow", async (t) => {
   const { pair, stream, requests } = await fixture(t);
