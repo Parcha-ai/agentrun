@@ -242,3 +242,73 @@ test("an unknown serving rate or incomplete receipt cannot turn into a wait or a
   await assert.rejects(cap().before(ask), /incomplete receipt/);
   assert.deepEqual(read()?.open ?? {}, {});
 });
+
+test("a compile ceiling cannot be used for paid calls or decisions, even locally", async () => {
+  let attempted = 0;
+  const { turn, cap } = room();
+  const sessions = memorySessionStore();
+  const local = cap({ sessions, compiling: () => true, learningCeilingUsd: learningCeilingOf,
+    turnBudget: async () => ({ ...turn, spentUsd: 0.1, reserve: async () => { attempted++; } }) });
+  const tools = await local.tools(await sessions.open(TOOL_SESSION));
+  await assert.rejects(tools.admit(job), /cap/i);
+  const decisions = await local.decisions(await sessions.open(DECISION_SESSION));
+  await assert.rejects(decisions.admit({ kind: "decision", id: "pick", inputTokens: 0, requestUsd: 0.05,
+    model: { ...model, chargedBy: "openrouter" } }), /cap/i);
+  assert.equal(attempted, 0);
+});
+
+test("compile room is checked under the ledger lock, including scope expiry and guard", async () => {
+  const { policy, turn, store } = room();
+  const { reserve } = await policy.turnBudget();
+  const request = { meter: "tokens", holdUsd: 0.05 };
+  turn.spentUsd = 0.1;
+  let active = true;
+  store.commands = async () => { active = false; return []; };
+  assert.ok((await reserve(request, () => active)).refuse);
+  turn.guardUsd = 0.14;
+  assert.ok((await reserve(request, () => true)).refuse);
+  turn.guardUsd = 1000;
+  assert.ok((await reserve({ ...request, meter: "tools" }, () => true)).refuse);
+  assert.ok((await reserve(request, () => true)).id);
+});
+
+test("an unresolved receipt or a kept hold never invites a shared retry", async () => {
+  for (const fields of [{ pending: true, pendingEstimate: true }, { hold: true }]) {
+    const { store, claim, launch, policy } = room();
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const parent = protectedLedger(store, claim, launch);
+    const paid = parent.over({ admit: () => { entered.resolve(); return release.promise; } });
+    const started = paid.admit({ ...job, ...fields });
+    await entered.promise;
+    const verdict = await (await policy.turnBudget()).reserve({ holdUsd: 0.05, meter: "tokens" });
+    release.resolve();
+    await started;
+    assert.ok(verdict.refuse);
+    assert.equal(verdict.waits, undefined);
+    assert.equal(await parent.spentUsd(), 0.08);
+  }
+});
+
+test("a shared refusal has one five second deadline across rechecks", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+  const { cap, turn } = room();
+  let checks = 0;
+  const booking = cap({ turnBudget: async () => ({ ...turn, reserve: async () => {
+    checks++;
+    return { refuse: "room", waits: true, sharedWait: true };
+  } }) });
+  let refused;
+  const result = booking.before(ask).then(answer => { refused = answer; });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  for (const ms of [...Array(49).fill(100), 99]) {
+    t.mock.timers.tick(ms);
+    await flush();
+  }
+  assert.ok(checks > 1);
+  assert.equal(refused, undefined);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.deepEqual(refused, { refuse: "room", limit: "usd" });
+  await result;
+});
