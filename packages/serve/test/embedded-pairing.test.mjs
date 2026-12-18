@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { DEFAULT_SHED } from "../dist/load-shed.js";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
@@ -253,9 +254,9 @@ test("the dedicated socket admits only the granted board and only its backend ca
 });
 
 test("a reserved K151 pairs, reconnects to a separate runner and answers its Wasm call", { timeout: 180_000 }, async (t) => {
-  const model = new URL("./fixtures/faux-board-dance.mjs", import.meta.url).pathname;
+  const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
   const { server, issue, pair, status, api, revoke } = await fixture(t, grant, { runnerApart: true, faux: model });
-  const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+  const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const runner = spawn(process.execPath, [cli, "runner", "--data", server.data, "--faux", model], {
     env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url, AGENTRUN_EMBEDDED_GRANT: JSON.stringify(grant) },
     stdio: ["ignore", "pipe", "pipe"],
@@ -531,7 +532,7 @@ test("an events-only reservation can announce presence but cannot change profile
 });
 
 test("a signed temperature crossing can operate a separately authorized Board through a CLI runner", { timeout: 180000 }, async (t) => {
-  const model = new URL("./fixtures/faux-board-dance.mjs", import.meta.url).pathname;
+  const model = fileURLToPath(new URL("./fixtures/faux-board-dance.mjs", import.meta.url));
   const hook = await hookServer(t);
   const key = mintSecret();
   // After-hooks run in registration order. Stop the CLI before the server removes its data.
@@ -540,7 +541,7 @@ test("a signed temperature crossing can operate a separately authorized Board th
   const { owner, driver, server, enroll, status, revoke } = await lab(t, {
     runnerApart: true, faux: model, launchHook: { url: hook.url, secret: key },
   });
-  const runner = spawn(process.execPath, [new URL("../dist/cli.js", import.meta.url).pathname, "runner", "--data", server.data, "--faux", model], {
+  const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", server.data, "--faux", model], {
     env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url }, stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(runner, "exit");
