@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isMain } from "../../../../scripts/is-main.mjs";
 import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
 export async function openCodex(t, command, args, wellFormed) {
@@ -54,7 +55,7 @@ export async function openCodex(t, command, args, wellFormed) {
   return { client, threadId, answer, stderr };
 }
 
-if (import.meta.main) {
+if (isMain(import.meta)) {
   // The shell and its child both keep the pipes. Answer only enough to reach the chosen wait.
   const stub = `
     sleep 60 &
