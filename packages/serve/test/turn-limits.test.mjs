@@ -791,16 +791,24 @@ test("the store owns the reservation queue even when its settings accessor wraps
   assert.equal((await settings.get()).settled, 80000);
 });
 
-test("the replacement claim prices a handed-off model answer once and frees the unused hold", async () => {
+for (const retry of [false, true]) test("the replacement claim prices a handed-off model answer once, retry ledger write: " + retry, async () => {
   const { modelPortFor, SessionFenced } = await import("@parcha/agentrun-kernel");
-  const { claim, read, turn, store } = sharedRoom(0.1, { "a/tokens": 1 });
+  const { claim, read, turn, store } = sharedRoom(0.2, { "a/tokens": 1 });
   let epoch = 1;
   const replace = store.settings.replaceIf;
-  store.settings.replaceIf = (...args) => args[3].epoch === epoch ? replace(...args) : Promise.resolve(false);
-  const sessions = memorySessionStore({ scope: "priced-handoff" });
+  let fail = retry;
+  store.settings.replaceIf = async (...args) => {
+    if (args[3].epoch !== epoch) return false;
+    if (fail && args[2].settled === 40_000) {
+      fail = false;
+      throw new Error("ledger write failed");
+    }
+    return replace(...args);
+  };
+  const sessions = memorySessionStore({ scope: "priced-handoff-" + retry });
   const open = async () => {
     const policy = claim(epoch);
-    const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 });
+    const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.2 });
     return modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: cap.before, ...policy });
   };
   const first = await open();
@@ -811,17 +819,22 @@ test("the replacement claim prices a handed-off model answer once and frees the 
   const next = await open();
   const budget = await claim(epoch).turnBudget();
   const ask = holdUsd => budget.reserve({ meter: "tools", provider: "a", holdUsd });
-  assert.ok((await ask(0.01)).refuse, "the replacement ledger already counts the full hold");
+  assert.ok((await ask(0.100001)).refuse, "the replacement ledger already counts the full hold");
   const usage = { input: 400, output: 400, cacheRead: 0, usd: 0.04 };
   await assert.rejects(first.models.afterRequest(usage, ticket, { end: "answered", usd: usage.usd }), SessionFenced);
+  if (retry) {
+    await assert.rejects(next.bookCut(), /ledger write failed/);
+    assert.equal(read().settled, 100_000);
+  }
   await next.bookCut();
   await next.bookCut();
+  assert.equal((await sessions.read("root")).filter(r => r.kind === "runner.turn").length, 1);
   assert.equal(read().epoch, epoch);
   assert.equal(read().settled, 40_000);
   assert.equal(read().turn.settled, 40_000);
   assert.deepEqual(read().charges[id], { turnId: turn.turnId, micros: 40_000 });
   turn.spentUsd = 0.04;
   turn.ledgerCharges = { [id]: { turnId: turn.turnId, micros: 40_000 } };
-  assert.ok((await ask(0.060001)).refuse);
-  assert.ok((await ask(0.06)).id, "the next step can spend exactly the remaining room");
+  assert.ok((await ask(0.160001)).refuse);
+  assert.ok((await ask(0.16)).id, "the next step can spend exactly the remaining room");
 });
