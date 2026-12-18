@@ -4103,13 +4103,13 @@ A non-pane start, an inline agent or a shell policy is incompatible with this op
 the same access. To change access, stop the live pane and start a new one. An attach or a wake continues
 the existing pane with its original setting.
 
-The runner stores only the opt-in on the launch. Before each command it reads its current connection
-(the runner's environment first, then the sealed setting), registers the value for masking and supplies
-`OP_SERVICE_ACCOUNT_TOKEN` in that process's environment. A missing or unreadable connection refuses the command.
-AgentRun keeps the value out of arguments, files, Git configuration and the coding CLI's environment. The timeline
-records the grant by name. Ending the pane stops new grants. A command started after a disconnect or rotation
-cannot inherit an earlier command's connection lookup. Running commands keep their environment, and commands can
-write the token into workspace files. To invalidate a token already in the box, rotate it at 1Password.
+The launch stores only the opt-in. Each command gets the current `OP_SERVICE_ACCOUNT_TOKEN` in its environment
+(runner environment first, then the sealed setting). A missing or unreadable connection refuses the command.
+AgentRun masks the token, records grants by name and keeps it out of arguments, files, Git configuration and the
+coding CLI's environment. Ending the pane stops grants. Disconnects and rotations affect new commands. Running
+commands keep their environment and can save the token in the workspace. Rotate it at 1Password to invalidate it.
+Even without the opt-in, a pane masks the current token when it can read it at startup. If the lookup takes over
+ten seconds, the pane starts with the masks it has and adds the token mask when the lookup succeeds.
 
 When a command requests named keys, the keys and the token must come from the same connection. If the
 connection rotates during lookup, the runner rechecks the grants and reads both again once. A second rotation
