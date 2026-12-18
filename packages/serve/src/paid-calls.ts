@@ -26,7 +26,7 @@ import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-dura
 import { type Charge, type Fee, PaidRefused, type Sent } from "@parcha/agentrun-web";
 import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
 import { unraisedRefusal } from "@parcha/agentrun-kernel/kernel/cap";
-import { FalCostLost } from "./runner/paid-receipts.js";
+import { batchMembers, FalCostLost } from "./runner/paid-receipts.js";
 import { SPEND_CAP_REACHED } from "./cap.js";
 
 /** Where a paid request is booked: the call it is booked under, and the run's one ledger. */
@@ -391,12 +391,15 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const id = `${c.decision_id}:${index}`;
       rated.set(id, part.rated_cost_micros ?? 0);
       const holdUsd = (part.reserved_provider_micros ?? 0) / 1e6;
-      const answer = await paid.admit({
+      // The RPC can only leave after the whole decision is booked. Only
+      // earlier members of this invocation are unsent siblings.
+      const siblings = new Set("items" in c && item.carrier === "mcp" ? open.values() : []);
+      const answer = await batchMembers.run(siblings, () => paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
         holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
         // A price bounds admission. Only a receipt can turn a cut into a charge.
         pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),
-      }) as { fitUsd?: number } | undefined;
+      })) as { fitUsd?: number } | undefined;
       open.set(item.call_id, id);
       if (answer?.fitUsd !== undefined && answer.fitUsd < holdUsd) throw new Error("incomplete tool booking");
     }

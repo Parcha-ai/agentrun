@@ -40,7 +40,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
   let pending = false;
   const skipped = new Set<string>();
   for (const [id, step] of Object.entries(row.open)) {
-    if (except.has(id)) {
+    if (except.has(id) && !step.receipt) {
       if (step.ledgerId) skipped.add(step.ledgerId);
     } else if (step.fal) pending = true;
   }
