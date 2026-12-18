@@ -150,6 +150,37 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   return { row: { ...at, charges, folded }, included };
 }
 
+/** What a turn's cut `turn` leaves the ledger's row `at` to count, as admission reads it under an explicit cap
+ *  (`explicit`) or, with none, the turn's guard: `own`, what the ledger settled (the turn's, under the guard), `measured`
+ *  and `heldElsewhere`, the cut's own spend and holds, and `credit`, what of `own` the cut already counts (bookings it
+ *  names, proved by identity, and a computer's time it sampled), in micro-USD; and the row compacted to that read.
+ *  Without a cut, the ledger's own figure alone. */
+function turnSpendOf(at: Row, turn: Budget | undefined, explicit: number | undefined) {
+  const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
+  at = compact;
+  if (turn && at.turn?.id !== turn.turnId) {
+    // Only the initial turn can inherit an untagged run total.
+    const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
+    at = { ...at, turn: { id: turn.turnId, settled, ...(settled && at.compute && { compute: at.compute }) } };
+  }
+  const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
+  const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
+  const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
+  // The cut owns sampled computer time. Until it
+  // covers the latest booked stretch, keep the ledger as a lower bound.
+  // Never offset a tool, model or outstanding hold against a time sample.
+  const sample = turn?.compute;
+  let covered = 0;
+  if (turn && at.compute) {
+    const run = sampled(at.compute, sample?.through ?? 0);
+    const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
+    at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
+    covered = explicit === undefined ? Math.min(current.micros, sample?.turn ?? measured)
+      : Math.min(run.micros, sample?.run ?? measured);
+  }
+  return { at, own, measured, heldElsewhere, credit: Math.min(included + covered, own, measured) };
+}
+
 /** Provider dollars before the cap's rate. A settled total includes other steps and
  * cannot reconstruct these amounts for older runs. */
 export async function chargeMismatches(store: Pick<Store, "settings">, runId: string): Promise<readonly Mismatch[]> {
@@ -173,6 +204,11 @@ export interface RunnerLedger {
   /** What of that its open steps still hold, in USD as spentUsd says it: each paid step and computer stretch admitted and
    *  not settled yet, at what it was admitted at. */
   heldUsd(): Promise<number>;
+  /** What of that it settled in its turn that the turn's cut doesn't count yet, in USD as admission reads it under the
+   *  turn's guard (turnSpendOf: its settled less what the cut proves of it by booking identity and a computer's sampled
+   *  time): a runner-only step (an operator decision, which books nothing in the run's journal) the cut hasn't caught up
+   *  with. Null on a ledger with no turn's read, or where it can't be read. */
+  settledSinceCutUsd?(): Promise<number | null>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -388,34 +424,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
       const explicit = await capNow(at, request.tag);
-      const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
-      at = compact;
-      if (turn && at.turn?.id !== turn.turnId) {
-        // Only the initial turn can inherit an untagged run total.
-        const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
-        at = { ...at, turn: { id: turn.turnId, settled, ...(settled && at.compute && { compute: at.compute }) } };
-      }
+      const read = turnSpendOf(at, turn, explicit);
+      at = read.at;
       const cap = explicit ?? turn?.guardUsd;
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
         // The runner only sees a subset of all charges. Never subtract
-        // unrelated, earlier model spend from this ledger's open holds.
-        const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
-        const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
-        const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
-        // The cut owns sampled computer time. Until it
-        // covers the latest booked stretch, keep the ledger as a lower bound.
-        // Never offset a tool, model or outstanding hold against a time sample.
-        const sample = turn?.compute;
-        let covered = 0;
-        if (turn && at.compute) {
-          const run = sampled(at.compute, sample?.through ?? 0);
-          const current = sampled(at.turn!.compute ?? {}, sample?.through ?? 0);
-          at = { ...at, compute: run.pending, turn: { ...at.turn!, compute: current.pending } };
-          covered = explicit === undefined ? Math.min(current.micros, sample?.turn ?? measured)
-            : Math.min(run.micros, sample?.run ?? measured);
-        }
-        const settledCredit = Math.min(included + covered, own, measured);
+        // unrelated, earlier model spend from this ledger's open holds (turnSpendOf).
+        const { own, measured, heldElsewhere, credit: settledCredit } = read;
         // The turn cut already includes the journal. For ordinary capped runs read it under the
         // same lock as admission, since a direct Jev decision has no child-side cap check.
         const beside = !turn && request.tag === "operator_jev" && childSpend ? await childSpend() : 0;
@@ -730,6 +746,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       await writes;
       const at = row ?? (await load());
       return (spentOf(at) - at.settled) / 1e6;
+    },
+    async settledSinceCutUsd() {
+      await queue;
+      await writes;
+      const at = row ?? (await load());
+      const turn = turnBudget ? await turnBudget().catch(() => undefined) : undefined;
+      if (!turn) return null;
+      const { own, credit } = turnSpendOf(at, turn, launchCapUsd);
+      return Math.max(0, own - credit) / 1e6;
     },
     async flush(boundMs) {
       if (pending === 0) return true;

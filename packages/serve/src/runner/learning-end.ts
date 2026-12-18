@@ -389,9 +389,11 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
  *  holds, never below nothing. The runner's side of that is only what its ledger's read is sure to hold: the stretches
  *  open, unchanged, from before that read to after it (`runnerStretches`, stretchHolds snapshot; heldThroughout). One
  *  admitted, held again or let go meanwhile is counted in full on the process's side, and never more is taken off than
- *  the runner's figure itself holds. Before it is handed, or where it
+ *  the runner's figure itself holds. Beside them, what the runner's ledger settled that the turn's cut doesn't count yet
+ *  (`runnerSettled`, runner-ledger.ts settledSinceCutUsd): a runner-only step, an operator decision, books nothing in
+ *  the run's journal, so until the cut catches up nothing else counts it. Unread: no room. Before it is handed, or where it
  *  can't be read: no room. */
-export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch> = () => new Map()): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch>, runnerSettled: () => Promise<number | null>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
   let processHeld: (() => Promise<unknown>) | undefined;
   return {
     roomReads: {
@@ -399,16 +401,16 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
       openHoldsUsd: async () => {
         if (!processHeld) return null;
         const before = runnerStretches();
-        const [own, handed] = await Promise.all([runnerHeld(), processHeld()]);
+        const [own, handed, settled] = await Promise.all([runnerHeld(), processHeld(), runnerSettled()]);
         const theirs = processHoldsOf(handed);
-        if (theirs === null) return null;
+        if (theirs === null || settled === null) return null;
         const mine = heldThroughout(before, runnerStretches());
         let both = 0;
         // Never more taken off than the runner's own figure holds; one below nothing holds nothing, never room, and one
         // that isn't a number leaves none (guardRoomOf).
         const held = Math.max(0, own);
         for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
-        return held + Math.max(0, theirs.heldUsd - Math.min(both, held));
+        return held + Math.max(0, theirs.heldUsd - Math.min(both, held)) + Math.max(0, settled);
       },
     },
     hand: (openHolds) => {
