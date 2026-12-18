@@ -142,6 +142,56 @@ for (const lost of [false, true]) for (const excluded of ["anthropic", "azure"])
   });
 }
 
+for (const meter of ["tools", "tokens", "browser", "compute"]) {
+  for (const separate of [false, true]) for (const routed of [false, true]) {
+    test(`the key keeps the ${meter} meter on a shared card (separate key rate: ${separate}, routed: ${routed})`, async () => {
+      const sessions = memorySessionStore();
+      const writer = await sessions.open("prior");
+      const paid = meter !== "tokens";
+      await writer.append([
+        { kind: RUNNER_RECORDS.request, data: { turn: 1, charged_by: "a", model: paid ? "paid:tool" : "m", paid, ...(paid && { tool: meter }) } },
+        { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 0.1 } },
+      ]);
+      const run = capOf(sessions, 10, {
+        modelKeyUsd: () => 0.25,
+        rateOf: (by, channel) => by === "a" && channel === meter ? 2 : 1,
+        ...(routed && { servedBy: () => undefined }),
+        ...(separate && { keyRateOf: (_by, channel) => { assert.equal(channel, undefined); return 1; } }),
+        judged({ spentUsd, spentByUsd, keySpentUsd }) {
+          assert.equal(spentUsd, 0.2);
+          assert.deepEqual(spentByUsd, { a: 0.2 });
+          assert.equal(keySpentUsd ?? spentUsd, separate ? 0.1 : 0.2);
+        },
+      });
+      assert.equal(refused(await ask(run, 1, 0.1)), !separate);
+    });
+  }
+}
+
+for (const primary of [false, true]) {
+  test(`a lost model keeps its token meter on the key (known primary: ${primary})`, async () => {
+    const sessions = memorySessionStore();
+    const writer = await sessions.open("prior");
+    await writer.append([
+      { kind: RUNNER_RECORDS.request, data: { turn: 1, model: "m", heldUsd: 0.1, charged_by: "a" } },
+      { kind: RUNNER_RECORDS.turn, data: {
+        turn: 1, usd: null, bookedUsd: 0.1, rule: "lost:gateway_timeout", servedHost: primary ? "a.example" : "unknown.example",
+      } },
+    ]);
+    const run = capOf(sessions, 10, {
+      modelKeyUsd: () => 0.25,
+      servedBy: host => host === "a.example" ? "a" : undefined,
+      rateOf: (by, meter) => meter === "tokens" && by === undefined ? 2 : 1,
+      judged({ spentUsd, spentByUsd, keySpentUsd }) {
+        assert.equal(spentUsd, 0.1);
+        assert.deepEqual(spentByUsd, { a: 0.1 });
+        assert.equal(keySpentUsd, primary ? 0.1 : 0.2);
+      },
+    });
+    assert.equal(refused(await ask(run, 1, 0.1)), !primary);
+  });
+}
+
 test("without rates, the same $10 cap admits $10 of model cost, as ever", async () => {
   const ten = await verdictOf(10, {}, 10);
   assert.ok(!refused(ten), JSON.stringify(ten));

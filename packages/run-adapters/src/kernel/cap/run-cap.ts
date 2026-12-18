@@ -300,7 +300,8 @@ export function runCap(options: RunCapOptions): RunCap {
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
   // Even with one rate card, a lost routed answer can count at a different rate against the key.
   const turnRate = options.rateOf ?? (() => 1);
-  const keyRate = options.modelKeyUsd && (options.keyRateOf ?? (options.servedBy && turnRate));
+  const separate = options.keyRateOf;
+  const keyRate: RateOf | undefined = options.modelKeyUsd && (separate ? by => separate(by) : options.servedBy && turnRate);
   const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
@@ -313,7 +314,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(keyRate && { keyPricing: {
       turn: turnRate,
       ...(options.servedBy && { servedBy: options.servedBy }),
-      key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
+      key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
     reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 

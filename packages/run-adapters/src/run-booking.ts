@@ -51,7 +51,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, chargersOf, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, metersOf, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import { DECISION_KEY } from "./kernel/cap/port.js";
 import type { PendingCharges } from "./reported-charge.js";
@@ -209,10 +209,11 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         const chargers = charging || prices ? chargersOf(records, options.servedBy) : undefined;
         if (prices) {
           const lost = prices.servedBy && lostRoutes(raw, spend.turns, prices.servedBy);
+          const meters = metersOf(raw);
           for (const { turn, usd } of sessionSpendOf(raw).figures) {
             if (usd === null || (!spend.answered.has(turn) && admitted.has(idOf(key, turn)))) continue;
             // An excluded primary does not prove the deployment that served a lost request was excluded.
-            keySpentUsd += usd * prices.key(lost?.has(turn) ? lost.get(turn) : chargers?.get(turn));
+            keySpentUsd += usd * prices.key(lost?.has(turn) ? lost.get(turn) : chargers?.get(turn), meters.get(turn));
           }
         }
         const proven = journal && bookingNumbersValid(spend.turns);
