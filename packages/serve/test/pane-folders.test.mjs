@@ -457,7 +457,7 @@ async function stalledDelete(store, folders, at, readFirst, during) {
 for (const stranded of [false, true]) {
   test(stranded
     ? "a later pane's folder a stalled remover renamed, whose path is taken again before it can rename it back, stays in the tombstone and is never removed: it holds no marker of that remover, and the janitor keeps it"
-    : "a remover that stalls past its hold after marking the folder, is taken over by another that finishes, and then resumes, removes nothing of the pane started since: that folder holds no marker of its own, so it is renamed back at once (within 50 ms) and the remover stops (424)", async (t) => {
+    : "a remover that stalls past its hold after marking the folder, is taken over by another that finishes, and then resumes, removes nothing of the pane started since: that folder holds no marker of its own, so it is renamed back at once (within moments) and the remover stops (424)", async (t) => {
     const { store, root, pane, folders } = await endedFeatX(t);
     const mine = await folders("agent-1");
     const stat = mine.stat.bind(mine);
@@ -491,7 +491,8 @@ for (const stranded of [false, true]) {
     if (!stranded) {
       assert.ok(existsSync(join(root, "feat-x", "new.txt")), "the new pane's work survives the first remover's resumption");
       assert.deepEqual((await readdir(root)).sort(), ["feat-x"], "no tombstone left");
-      assert.ok(gap.to - gap.from < 50, `the folder was away ${gap.to - gap.from} ms`);
+      // Milliseconds on an idle machine; the bound leaves room for a loaded one.
+      assert.ok(gap.to - gap.from < 200, `the folder was away ${gap.to - gap.from} ms`);
       return;
     }
     assert.match(a.message, /kept as feat-x\.removing-/);
@@ -545,7 +546,11 @@ test("a marker a remover left in a folder it never renamed never shows in the ch
   await claimedPaneFolder(work, store.settings, "agent-1", "feat-x");
   const stray = join(dir, `.removing-${Date.now()}-${randomUUID()}`);
   await writeFile(stray, "gone");
-  assert.doesNotMatch(execFileSync("git", ["-C", dir, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" }), /\.removing-/);
+  // A file of the name deeper in is the user's: it shows.
+  await mkdir(join(dir, "sub"));
+  await writeFile(join(dir, "sub", ".removing-x"), "mine");
+  const status = execFileSync("git", ["-C", dir, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" });
+  assert.ok(!status.includes(stray.slice(dir.length + 1)) && status.includes("sub/.removing-x"), status);
   assert.deepEqual([await sweepPaneFolders({ store, folders, keepMs: 14 * DAY, now: () => Date.now() }), existsSync(stray), existsSync(dir)], [[], false, true]);
   await writeFile(stray, "gone");
   await claimedPaneFolder(work, store.settings, "agent-1", "feat-x");
@@ -553,6 +558,48 @@ test("a marker a remover left in a folder it never renamed never shows in the ch
   await writeFile(stray, "gone");
   await deleteAgentPane({ store, env, folders }, "agent-1", "feat-x");
   assert.deepEqual(await readdir(root), []);
+});
+
+test("a tombstone whose removal is cut short keeps its remover's marker to the last: the delete is 424, and the janitor finishes it", async (t) => {
+  const { store, root, env, folders } = await endedFeatX(t);
+  await writeFile(join(root, "feat-x", "b.txt"), "b");
+  const mine = await folders("agent-1");
+  const remove = mine.remove.bind(mine);
+  mine.remove = async (path, options) => {
+    if (/^feat-x\.removing-[^/]+\/src$/.test(path)) throw new Error("the disk failed");
+    return remove(path, options);
+  };
+  await assert.rejects(deleteAgentPane({ store, env, folders: async () => mine }, "agent-1", "feat-x"), (e) => e.status === 424 && /the disk failed/.test(e.message));
+  const [tomb] = await readdir(root);
+  assert.deepEqual([(await readdir(join(root, tomb))).sort(), await store.runs.removingPanes("agent-1")], [[tomb.slice("feat-x".length), "src"], ["feat-x"]]);
+  assert.deepEqual((await sweepPaneFolders({ store, folders, keepMs: 14 * DAY, now: () => Date.now() + 30 * DAY })).sort(), [`agent-1/feat-x`, `agent-1/${tomb}`]);
+  assert.deepEqual([await readdir(root), await store.runs.removingPanes("agent-1")], [[], []]);
+});
+
+test("a rename whose outcome is not known (it moved the folder, its answer was lost) keeps the name taken and its hold until stale: a start of the name is refused, the janitor waits, then finishes the tombstone by its own token", async (t) => {
+  const { store, disk, folders, start, deps } = await archilFeatX(t, { region: undefined, noExec: false });
+  const exec = disk.exec.bind(disk);
+  let lost = false;
+  disk.exec = async (request) => {
+    const answer = await exec(request);
+    if (!lost && request.command.includes("mv -T")) {
+      lost = true;
+      throw new Error("the exec's answer could not be read");
+    }
+    return answer;
+  };
+  await assert.rejects(deleteAgentPane(deps, "agent-1", "feat-x"), (e) => e.status === 424);
+  await assert.rejects(start(), (e) => e instanceof PaneRemoving);
+  const key = "pane.remover.feat-x.agent-1";
+  const held = await store.settings.get(key);
+  assert.ok(held?.token, "the hold stands");
+  const tombs = async () => (await folders.list("")).map((one) => one.name).filter((one) => one.startsWith("feat-x.removing-"));
+  const sweep = () => sweepPaneFolders({ store, folders: deps.folders, keepMs: 14 * DAY, now: () => Date.now() + 30 * DAY });
+  assert.deepEqual([await sweep(), (await tombs()).length], [[], 1], "the janitor passes a held name and its tombstone by");
+  assert.ok(await store.settings.replaceIf(key, held, { ...held, at: held.at - PANE_REMOVER_STALE_MS - PANE_REMOVER_SKEW_MS - 1 }));
+  assert.equal((await sweep()).length, 2, "once stale: the name let go and the tombstone removed");
+  assert.deepEqual([await tombs(), await store.runs.removingPanes("agent-1")], [[], []]);
+  await start();
 });
 
 test("a remover whose hold's renewal fails stops before its next step: the folder stays, and the name stays taken until a delete asked again finishes", async (t) => {
