@@ -94,6 +94,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly billableDisk?: boolean;
 	/** Minimum start window for a slow boot, still bounded by the caller's cap. */
 	readonly startMs?: number;
+	/** A GPU boot can take longer than an ordinary start on the same provider. */
+	readonly gpuStartMs?: number;
 	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
 	readonly usdPerHour?: number;
 	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */

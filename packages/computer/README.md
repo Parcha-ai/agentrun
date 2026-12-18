@@ -2523,6 +2523,9 @@ A check neither starts nor reserves a machine.
   count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
   and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
   totals do not determine sandbox availability. This check does not measure remaining quota.
+  The capacity and organization reads provide no hourly price. Each row explains that in
+  `billing` and omits `usd_per_hour`. GPU starts have a three-minute default window.
+  CPU starts keep their existing window.
 * [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
   regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
   is two shared CPUs. A sized request checks the smallest supported shape that fits.
@@ -2564,6 +2567,11 @@ It can list and terminate an instance even after losing the entire local store. 
 prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
 requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
 and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
+
+If the runner stops while waiting for confirmation, the janitor checks the instance ID directly.
+It compares the current API endpoint and credential with a fingerprint saved at launch.
+A changed credential or missing fingerprint leaves the usage interval open, even if the current
+account reports that the ID is absent.
 
 ## Agent37
 

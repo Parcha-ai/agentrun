@@ -662,6 +662,9 @@ export interface ComputerProvider {
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */
 	list(labels: Record<string, string>, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** Read this provider id without attaching or releasing. Only a confirmed absence or final termination
+	 *  answers true. An empty listing or unreadable ownership labels cannot prove an interval ended. */
+	confirmGone?(id: string, context?: CallContext): Promise<Result<boolean>>;
 	listForBulkRecovery?(filter: BulkRecoveryFilter, context?: CallContext): Promise<Result<ComputerInfo[]>>;
 	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
 	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */

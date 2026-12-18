@@ -127,3 +127,148 @@ test("computers_port is the route: the port's URL and guard as structured conten
   assert.match(listed.description, /Start the server first/);
   assert.ok(listed.description.length < 300, `a short description: ${listed.description.length} chars`);
 });
+
+function launchMachine(provider, runId, name, deadline, ctx) {
+  return provider.host.create({
+    gpu: { type: "H100", count: 1 }, image: "lambda-stack", name, lifetimeMs: 3_600_000, backstopAt: deadline, egress: true,
+    labels: { "agentrun.run": runId, "agentrun.epoch": "1", "agentrun.agent": "trainer",
+      "agentrun.computer": "1", "agentrun.computer.name": name, "agentrun.computer.deadline": deadline },
+  }, ctx);
+}
+
+// A child can commit its end while the runner still waits for its vendor's delete
+// to disappear. SIGTERM sees no active runs then, but waits for the same claim.
+test("after a held port and release, a stop cuts the vendor confirmation wait but sends the delete", { timeout: 60_000 }, async (t) => {
+  const { serve } = await import("./support.mjs");
+  const { fakeLambda } = await import("../../computer/test/fake-lambda.mjs");
+  const { stopOnSignals } = await import("../dist/stop-signals.js");
+  const { endingDeletes, figuresOf, intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { sweepServerComputers } = await import("../dist/workspace/computer-janitor.js");
+  const { PROVIDERS } = await import("@parcha/agentrun-computer");
+  const { create } = await import("@parcha/agentrun-computer/lambda");
+  const f = fakeLambda();
+  const ctx = { timeoutMs: 30_000 };
+  const name = "computer-0123456789ab";
+  const deadline = new Date(f.now + 3_600_000).toISOString();
+  const seam = claimSeam(await scratch(t));
+  const polling = Promise.withResolvers();
+  let release;
+  const server = await serve(t, {
+    childRuns: {},
+    computerForClaim: async (launch, store, deps) => {
+      const provider = await deps.providers.lambda({
+        ...f.options, timeouts: { goneMs: 10_000 },
+        fetch: async (url, init) => {
+          if (f.killed.length && url.endsWith("/instances/1")) {
+            polling.resolve();
+            return Response.json({ data: { ...row, status: "terminating" } });
+          }
+          return f.options.fetch(url, init);
+        },
+      }, {});
+      const { id } = await launchMachine(provider, launch.runId, name, deadline, ctx);
+      const [row] = f.instances;
+      const writes = intervalWrites(store);
+      await writes.opened(provider.id, id, launch.runId, "sandbox", figuresOf({ gpu: { type: "H100", count: 1 } }));
+      const metered = endingDeletes(provider, provider.id, writes);
+      return {
+        ...await seam.computerForClaim(launch, store),
+        port: async (port) => ({ ok: true, value: await provider.host.port(id, port, ctx) }),
+        release: () => release ??= metered.release({ id, name }, "delete"),
+      };
+    },
+  });
+  const got = await server.api("POST", "/computers/held", { kind: "desktop" });
+  assert.equal(got.status, 201, got.body.error?.message);
+  const path = `/computers/held/${got.body.id}`;
+  const opened = await server.api("POST", path + "/ports", { port: 8765 });
+  assert.equal((await fetch(opened.body.url)).status, 403);
+  assert.equal((await server.api("DELETE", path)).body.released, true);
+  await polling.promise;
+  const exit = Promise.withResolvers();
+  const stop = stopOnSignals({ close: server.stop, stopping: server.stopping, done: exit.resolve, say() {} });
+  stop("SIGTERM");
+  assert.equal(await exit.promise, 0);
+  assert.deepEqual(f.killed, ["1"]);
+  assert.equal((await release).error?.code, "aborted", "the runner stopped polling without claiming the instance was gone");
+  await assert.rejects(fetch(opened.body.url), /fetch failed/);
+
+  // The next runner sees an empty listing. Only a read of this id can confirm the end.
+  const next = await serve(t, { data: server.data, runner: false });
+  const interval = async () => (await next.store.computerIntervals.forRun(got.body.id))[0];
+  const seconds = async () => (await next.api("GET", path)).body.gpu_seconds;
+  const open = await interval();
+  assert.equal(open.endedAt, null);
+  assert.deepEqual(f.instances, []);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 120_000 });
+  const before = await seconds();
+  t.mock.timers.tick(10_000);
+  assert.equal(await seconds(), before + 10, "the interrupted delete left the GPU meter running");
+  f.reads.length = 0;
+  const { bootSealKey } = await import("../dist/seal-key.js");
+  const { providerSecretsOf } = await import("../dist/workspace/computer-providers.js");
+  const seal = await bootSealKey(next.store, next.data, { role: "runner" });
+  t.after(() => seal.release());
+  const secrets = providerSecretsOf(next.store, seal.key, "lambda");
+  const computers = {
+    kinds: { PROVIDERS }, keyOf: async () => f.options.apiKey,
+    providers: { lambda: () => create({ ...f.options, secrets, fetch: async (url, init) => {
+      const response = await f.options.fetch(url, init);
+      if (url.endsWith("/instances/1")) t.mock.timers.tick(3_000);
+      return response;
+    } }) },
+  };
+  await sweepServerComputers({ store: next.store, computers });
+  const confirmed = Date.now();
+  const after = await seconds();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual({ endedAt: (await interval()).endedAt, seconds: await seconds() }, { endedAt: confirmed, seconds: after });
+  assert.equal(after, before + 13);
+  assert.deepEqual(f.reads.map(({ path }) => path), ["/instances", "/instances/1"]);
+  assert.deepEqual(f.killed, ["1"]);
+});
+
+test("an expired drain keeps the Lambda session available to the held claim's final folder sync before delete", { timeout: 60_000 }, async (t) => {
+  const { serve } = await import("./support.mjs");
+  const { fakeLambda } = await import("../../computer/test/fake-lambda.mjs");
+  const { storedFolder, holdSynced } = await import("../dist/workspace/synced-folder.js");
+  const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+  const { archilWorkspace, runKey } = await import("../dist/workspace/index.js");
+  const disk = new FakeArchilDisk();
+  const root = runKey("acme", "r1");
+  const synced = archilWorkspace(disk, root).syncStore();
+  const seam = claimSeam(await scratch(t));
+  const f = fakeLambda();
+  const name = "computer-0123456789ab";
+  const ctx = { timeoutMs: 30_000 };
+  let beforeDelete, release;
+  const server = await serve(t, {
+    runnerTiming: { drainMs: 1 },
+    computerForClaim: async (launch, store, deps) => {
+      const claim = await seam.computerForClaim(launch, store);
+      const provider = await deps.providers.lambda(f.options, {});
+      const { id } = await launchMachine(provider, launch.runId, name, new Date(f.now + 3_600_000).toISOString(), ctx);
+      const { client } = claim.computer.computer;
+      // Every folder read needs the provisioned computer's session, including the last one.
+      const folder = await holdSynced(synced, { ...client, call: async (...args) => {
+        await provider.host.session(id, ctx);
+        return client.call(...args);
+      } }, await storedFolder(synced));
+      const end = async () => {
+        try {
+          await folder.sync();
+        } finally {
+          beforeDelete = disk.files.get(root + "/late.log");
+          await provider.release({ id, name }, "delete");
+        }
+      };
+      return { ...claim, release: () => release ??= end() };
+    },
+  });
+  const got = await server.api("POST", "/computers/held", { kind: "desktop" });
+  assert.equal(got.status, 201, got.body.error?.message);
+  seam.boxes[0].plant.file("/workspace/late.log", "last change");
+  await server.closeRunner();
+  assert.deepEqual(f.killed, ["1"]);
+  assert.equal(beforeDelete && Buffer.from(beforeDelete).toString(), "last change");
+});

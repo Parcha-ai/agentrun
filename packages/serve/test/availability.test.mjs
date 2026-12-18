@@ -311,6 +311,11 @@ test("Daytona discovery shows on-demand shapes beyond the snapshot without makin
 
   // Even if the descriptor grows another GPU, the selected snapshot still has to support it.
   capacity[0].availableSandboxes[0].onDemand = 1;
+  const listed = await f.list({ live: "true", gpu_type: "H100", gpu_count: "1" });
+  const [offer] = listed.picks[0].availability.rows;
+  assert.equal(offer.startable, undefined);
+  assert.equal(Object.hasOwn(offer, "usd_per_hour"), false);
+  assert.match(offer.billing, /without an hourly price/);
   const entry = PROVIDERS.find((p) => p.id === "daytona");
   const capabilities = entry.capabilities.map((c) => c.gpu ? { ...c, gpu: { ...c.gpu, types: ["H200", "H100"] } } : c);
   for (const provider of ["daytona", "auto"]) {

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { create, DaytonaProvider } from "../dist/daytona.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
-import { AttachHub, checkLifetime, DAYTONA, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf, readFile } from "../dist/index.js";
+import { AttachHub, checkLifetime, DAYTONA, HostedProvider, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf, readFile } from "../dist/index.js";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -1606,3 +1606,65 @@ test("the provider writes nowhere but its results, and reads no environment: its
 	assert.doesNotMatch(source, /console\.|process\.std(out|err)/);
 	assert.doesNotMatch(source, /process\.env/);
 });
+
+test("a GPU sandbox that reports running at 120 seconds reaches setup, with an explicit create timeout still respected", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	for (const explicit of [false, true]) {
+		const { createMs, ...timeouts } = TIMEOUTS;
+		const { provider } = setup({}, { timeouts: { ...timeouts, listedStableMs: 0, ...(explicit ? { createMs } : {}) } });
+		const { host } = fakeHostFor(provider, { starting: 2 });
+		const get = host.get.bind(host);
+		let polls = 0;
+		host.get = async (...args) => {
+			const machine = await get(...args);
+			if (machine && ++polls <= 2) t.mock.timers.tick(polls === 1 ? 119_999 : 1);
+			return machine;
+		};
+		const made = await provider.create({ ...SPEC, image: "default", gpu: GPU }, { requestId: "slow-gpu" });
+		if (explicit) assert.match(made.error.message, /did not start within 2 s/);
+		else {
+			assert.equal(made.ok, true, made.error?.message);
+			assert.ok(polls >= 2);
+			assert.equal((await provider.release(made.value, "delete")).ok, true);
+		}
+	}
+});
+
+for (const { runningAt, createMs, timeout } of [
+	{ runningAt: 150_000 },
+	{ runningAt: 180_001, timeout: /not up within 180 s/ },
+	{ runningAt: 150_000, createMs: TIMEOUTS.createMs, timeout: /not up within 2 s/ },
+]) {
+	test(`a second provider retries the same GPU request, running at ${runningAt} ms with ${createMs ?? "default"} createMs`, async (t) => {
+		t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+		const { createMs: _, ...defaults } = TIMEOUTS;
+		const timeouts = { ...defaults, listedStableMs: 0, ...(createMs ? { createMs } : {}) };
+		const { provider } = setup({}, { timeouts });
+		const { host, fake } = fakeHostFor(provider, {
+			onStep(step, machine) {
+				if (step !== "get") return;
+				// The conflict lookup sees it starting. The retry polls just before and at the transition to running.
+				if (machine?.startingReads === 2) t.mock.timers.tick(runningAt - 1);
+				if (machine?.startingReads === 1) t.mock.timers.tick(1);
+			},
+		});
+		const spec = { ...SPEC, image: "default", gpu: GPU };
+		const request = { requestId: "gpu-retry" };
+		const made = await provider.create(spec, request);
+		assert.equal(made.ok, true, made.error?.message);
+		// Replay the original sandbox's boot with its labels and daemon intact for the eventual attach.
+		Object.assign(fake.machines.get(made.value.id), { state: "starting", startingReads: 3 });
+		const retry = new HostedProvider(host, { daemonPath: DAEMON, timeouts });
+		const result = await retry.create(spec, request);
+		assert.equal(fake.calls.filter(([call]) => call === "create").length, 2);
+		assert.equal(fake.machines.size, 1);
+		if (timeout) {
+			assert.equal(result.error?.code, "timeout");
+			assert.match(result.error.message, timeout);
+		} else {
+			assert.equal(result.ok, true, result.error?.message);
+			assert.equal(result.value.id, made.value.id);
+		}
+		assert.equal((await provider.release(made.value, "delete")).ok, true);
+	});
+}

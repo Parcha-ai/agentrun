@@ -283,6 +283,9 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only create may use this, once it has the vendor id and can delete on failure.
+	 * Never cancel the request that obtains the id. */
+	afterLaunchSignal?: AbortSignal;
 	/** Only used by create(): report a change in boot phase. */
 	onProgress?: (words: string) => void;
 	/** Only used by list(): the create knows which version of the name it wrote. */
@@ -389,7 +392,7 @@ export interface MachineProcess {
  * What the host reads of its provider's descriptor: its id and label, its network forms and mounts, and its
  * configurations, each kind's groups and GPUs.
  */
-export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports">;
+export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports" | "gpuStartMs">;
 
 /**
  * What a vendor's machines are, static: with its descriptor (network, mounts, each kind's groups and GPUs) and the

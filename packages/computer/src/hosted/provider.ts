@@ -551,6 +551,7 @@ export class HostedProvider implements ComputerProvider {
 	readonly #uid: string;
 	readonly #gid: string;
 	readonly #timeouts: HostedTimeouts;
+	readonly #gpuStartMs: number;
 	readonly #probeTargets: string[];
 	readonly #onNote: ProviderNote | undefined;
 	readonly #archilEgress: ArchilEgress | undefined;
@@ -671,6 +672,9 @@ export class HostedProvider implements ComputerProvider {
 		this.#maxLifetimeMs = maxLifetimeMs;
 		[this.#uid, this.#gid] = [String(Number(user[1])), String(Number(user[2]))];
 		this.#timeouts = merged;
+		// The held start and the wait for the vendor to report running share
+		// the GPU window. A caller's explicit create timeout still wins.
+		this.#gpuStartMs = timeouts.createMs ?? host.descriptor.gpuStartMs ?? merged.createMs;
 		this.#probeTargets = [...probeTargets];
 		this.#dial = host.facts.connect === "dial" ? options.dial : undefined;
 		// The descriptor's keyed mounts are the host's already (Daytona's): no key is read here.
@@ -930,7 +934,7 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Makes a computer, once per request: context.requestId names it (computerNameFor), and a create of a request already made
-	 * finds that computer instead of making another. One still starting is waited for (within createMs); one up is
+	 * finds that computer instead of making another. One still starting is waited for within its start window; one up is
 	 * returned once its labels and daemon read back as attach reads them, else refused as exists; one that ended (or
 	 * that this provider gave up on) is refused as exists, in words. A second create of a request still in flight waits
 	 * for the first and answers what it does.
@@ -1281,7 +1285,8 @@ export class HostedProvider implements ComputerProvider {
 	 * listing may leave its network out); see create.
 	 */
 	async #again(spec: ComputerSpec, name: string, first: Machine, signal?: AbortSignal): Promise<Result<CreatedComputer>> {
-		const until = Date.now() + this.#timeouts.createMs;
+		const startMs = this.#startMs(spec);
+		const until = Date.now() + startMs;
 		const read = await this.#get(first.id, signal);
 		if (!read.ok) return read;
 		let machine = read.value;
@@ -1304,11 +1309,11 @@ export class HostedProvider implements ComputerProvider {
 				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
 				if (attached.error.code === "aborted") return attached;
 				// Its daemon is not up yet, or not yet as declared (a desktop whose display the first create is still
-				// starting): the first create is still making it. A refusal that holds past createMs is exists.
+				// starting): the first create is still making it. A refusal that holds past the start window is exists.
 				last = attached.error;
 			}
 			if (Date.now() + this.#startPollMs() >= until) {
-				const within = seconds(this.#timeouts.createMs);
+				const within = seconds(startMs);
 				if (last?.code === "refused") return this.#fail("exists", `${name} was made for this request, and after ${within} still ${last.message}`);
 				return this.#fail("timeout", `${name}, made for this request, was not up within ${within}${last ? `: ${last.message}` : ""}`);
 			}
@@ -1426,12 +1431,16 @@ export class HostedProvider implements ComputerProvider {
 		const { createMs } = this.#timeouts;
 		// The vendor's create request, sent to answered.
 		const sent = performance.now();
-		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
+		// The launch itself is only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
 		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
 		let progress = onProgress;
 		const report = (words: string) => { if (!signal?.aborted) progress?.(words); };
-		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs, ...(onProgress ? { onProgress: report } : {}) }), createMs, signal, (made) =>
+		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, {
+			timeoutMs: ctx.timeoutMs,
+			...(ctx.signal ? { afterLaunchSignal: ctx.signal } : {}),
+			...(onProgress ? { onProgress: report } : {}),
+		}), createMs, signal, (made) =>
 			made.ok ? this.#kill(made.value.id) : mayHaveMade(made.error.code) ? this.#deleteNamed(name, nameAsk(this.host, spec)) : undefined,
 		);
 		progress = undefined;
@@ -1624,7 +1633,7 @@ export class HostedProvider implements ComputerProvider {
 		if (!created.ok) throw new BakeFailed(created.error);
 		const ref = { id: created.value.id, name };
 		try {
-			const running = await this.#running(ref);
+			const running = await this.#running(ref, this.#timeouts.createMs);
 			if (!running.ok) throw new BakeFailed(running.error);
 			// Atomic on every host: the daemon is moved into place only once it reads sha256, so an image never holds another.
 			const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, atomic: true, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
@@ -1750,7 +1759,12 @@ export class HostedProvider implements ComputerProvider {
 		return ok(undefined);
 	}
 
-	/** The pause between two reads of a machine that is starting: the next read comes after it, within createMs. */
+	/** How long to wait for the vendor to report running on create, retry or resume. */
+	#startMs(spec: Pick<ComputerSpec, "gpu">): number {
+		return spec.gpu ? this.#gpuStartMs : this.#timeouts.createMs;
+	}
+
+	/** The pause between two reads of a machine that is starting. */
 	#startPollMs(): number {
 		return Math.min(START_POLL_MS, this.#timeouts.pollMs * 10);
 	}
@@ -1760,19 +1774,19 @@ export class HostedProvider implements ComputerProvider {
 		return readMachine(this.host, id, this.#timeouts.requestMs, signal);
 	}
 
-	/** The machine running, read while it starts (within createMs); gone or failed is refused in words. */
-	async #running(ref: ComputerRef, signal?: AbortSignal): Promise<Result<Machine>> {
-		const until = Date.now() + this.#timeouts.createMs;
+	/** The machine running, read within its start window; gone or failed is refused in words. */
+	async #running(ref: ComputerRef, startMs: number, signal?: AbortSignal): Promise<Result<Machine>> {
+		const until = Date.now() + startMs;
 		for (;;) {
 			// Its labels are read after this, as written (#prepare).
 			const read = await readMachine(this.host, ref.id, this.#timeouts.requestMs, signal);
 			if (!read.ok) return read;
 			const machine = read.value;
-			// A machine the vendor failed, gone or stopped in its words: the create stops in them, not at createMs.
+			// A machine the vendor failed, gone or stopped in its words: the create stops in them before the deadline.
 			if (machine?.why !== undefined && (machine.state === "gone" || machine.state === "stopped")) return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
 			if (machine === undefined || machine.state === "gone") return this.#fail("gone", `${ref.name} was gone before it ran`);
 			if (machine.state !== "starting") return ok(machine);
-			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(startMs)}`);
 			await pause(this.#startPollMs(), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while the machine started");
 		}
@@ -1800,7 +1814,7 @@ export class HostedProvider implements ComputerProvider {
 		// while it starts.
 		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
 		const asAnswered = answered !== undefined && this.#machineDrift(answered, labels).length === 0;
-		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
+		const running = asAnswered ? ok(answered) : await this.#running(ref, this.#startMs(spec), signal);
 		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
@@ -3228,20 +3242,21 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * A parked machine run again (host.resume), then read until it runs, within createMs: the machine as read then. One
+	 * A parked machine run again (host.resume), then read until it runs, within its start window: the machine as read then. One
 	 * that does not come back is refused in words and left as it is.
 	 */
 	async #resumed(machine: Machine, signal?: AbortSignal): Promise<Result<Machine>> {
 		const name = machine.labels[NAME_LABEL] as string;
 		const resumed = await this.#call(`the resume of ${name}`, (ctx) => this.host.resume!(machine.id, ctx), this.#timeouts.requestMs, signal);
 		if (!resumed.ok) return resumed;
-		const until = Date.now() + this.#timeouts.createMs;
+		const startMs = this.#startMs(gpuOf(machine));
+		const until = Date.now() + startMs;
 		for (;;) {
 			const read = await this.#get(machine.id, signal);
 			if (!read.ok) return read;
 			if (read.value === undefined) return this.#fail("not_found", `${name} was gone after its resume`);
 			if (read.value.state === "running") return ok(read.value);
-			if (read.value.state === "gone" || Date.now() + this.#startPollMs() >= until) return this.#fail("refused", `${name} did not run again within ${seconds(this.#timeouts.createMs)} of its resume: it reads ${read.value.state}`);
+			if (read.value.state === "gone" || Date.now() + this.#startPollMs() >= until) return this.#fail("refused", `${name} did not run again within ${seconds(startMs)} of its resume: it reads ${read.value.state}`);
 			await pause(this.#startPollMs(), signal);
 		}
 	}

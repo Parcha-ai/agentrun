@@ -1280,6 +1280,29 @@ test("a retry is held to the GPUs its computer's label records, on a host that r
 	assert.equal(made(await after.create({ ...SPEC, gpu: H100 }, { requestId: "gpu-first" })).id, withGpu.id);
 });
 
+test("attach gives a parked GPU computer its GPU boot window on resume", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const { createMs, ...timeouts } = TIMEOUTS;
+	const { provider, fake } = setup({ descriptor: { ...WITH_GPU.descriptor, gpuStartMs: 180_000 }, timeouts }, { facts: { parks: "pause" } });
+	const ref = made(await create(provider, { ...SPEC, gpu: H100 }));
+	const get = fake.host.get;
+	let state = "stopped";
+	fake.host.pause = async () => {};
+	fake.host.resume = async () => { state = "starting"; };
+	fake.host.get = async (...args) => {
+		const machine = await get(...args);
+		if (state === "stopped") return { ...machine, state, parked: true };
+		if (state === "starting") {
+			t.mock.timers.tick(150_000);
+			state = "running";
+			return { ...machine, state: "starting" };
+		}
+		return machine;
+	};
+	assert.equal(made(await provider.attach({ id: ref.id })).id, ref.id);
+	made(await provider.release(ref, "delete"));
+});
+
 test("a retry is held to the named volumes its computer's label records: a fresh provider instance retrying the request with other volumes, or none, is refused as exists, never handed the computer that mounts the first", async () => {
 	const descriptor = { ...FAKE_DESCRIPTOR, capabilities: FAKE_DESCRIPTOR.capabilities.map((one) => (one.kind === "linux" ? { ...one, volumes: { via: "fake volumes" } } : one)) };
 	const { provider, fake } = setup({ descriptor }, { deleteVolume: async () => true });

@@ -1969,7 +1969,7 @@ export interface ComputerLedgerRow {
 
 /** One computer a run's claim made through its provider (store schema `computer_intervals`): by the provider's own id
  *  for it (`providerId`), what its create asked for (null where it asked none), when it was made, whether the run's park
- *  kept it past its claim, and when the provider's delete of it answered ok (`endedAt`; null while none did). */
+ *  kept it past its claim, and when the provider confirmed its end (`endedAt`, null while unknown). */
 export interface ComputerIntervalRow {
   readonly runId: string;
   /** The provider's id in this server's registry (its setting's provider: "docker", "e2b", ...). */
@@ -2001,9 +2001,10 @@ export interface ComputerIntervals {
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs">): Promise<void>;
   /** The computer was kept past its claim (the run's park). */
   kept(provider: string, providerId: string): Promise<void>;
-  /** The provider's delete of the computer answered ok at `at`: its end, written only while none is (a later delete of
-   *  one already ended never moves it). A computer with no row is left without one. */
-  ended(provider: string, providerId: string, at: number): Promise<void>;
+  /** A page of open intervals of terminal, unheld runs, by provider id, for a read-only check after a lost delete. */
+  pendingEnds(provider: string, after: string, limit: number): Promise<{ providerId: string; runId: string; startedAt: number; epoch: number }[]>;
+  /** The first confirmation wins. A janitor read must still match the same interval and terminal, unheld run. */
+  ended(provider: string, providerId: string, at: number, expected?: { runId: string; startedAt: number; epoch: number }): Promise<void>;
   /** A claim booked `ms` more of the computer's time on its run's ledger: added to its booked time (a figure that is not
    *  a whole number of ms above 0 adds nothing). A computer with no row is left without one. */
   booked(provider: string, providerId: string, ms: number): Promise<void>;

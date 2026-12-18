@@ -110,10 +110,10 @@ test("the GPU model selects the daemon architecture and the vendor gives a whole
 	assert.equal(provider.hostFor(gpu).facts.arch, "amd64");
 });
 
-async function sshMachine(t, mismatch = false) {
+async function sshMachine(t, mismatch = false, shutdown) {
 	const f = fakeLambda();
 	let dial;
-	const host = (await create({ ...f.options, connect: (...args) => dial(...args) })).host;
+	const host = (await create({ ...f.options, shutdown, connect: (...args) => dial(...args) })).host;
 	const { id } = await host.create(req, ctx);
 	t.after(() => host.delete(id, ctx));
 	const key = f.launches[0].user_data.match(/-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]+?-----END OPENSSH PRIVATE KEY-----/)[0].replace(/^\s+/gm, "");
@@ -263,14 +263,15 @@ for (const recorded of [true, false]) {
 }
 
 
-test("only SSH material reaches the store, and a restarted connect and attach select the actual instance architecture", async (t) => {
+test("the store holds SSH material and a launch fingerprint, and a restarted connect and attach select the actual instance architecture", async (t) => {
 	const f = fakeLambda();
 	const saved = [];
 	const put = f.options.secrets.putIfAbsent;
 	f.options.secrets.putIfAbsent = (name, value) => { saved.push([name, value]); return put(name, value); };
 	const { id } = await (await create(f.options)).host.create(req, ctx);
-	assert.equal(saved.length, 2);
-	assert.match(saved.find(([key]) => key !== "lambda-login")[1], /^SHA256:[A-Za-z0-9+/]{43}$/);
+	assert.equal(saved.length, 3);
+	assert.match(saved.find(([key]) => key.startsWith("lambda-account-"))[1], /^[a-f0-9]{64}$/);
+	assert.match(saved.find(([key]) => /^lambda-[a-f0-9]{64}$/.test(key))[1], /^SHA256:[A-Za-z0-9+/]{43}$/);
 	for (const method of ["connect", "attach"]) {
 		t.mock.method(HostedProvider.prototype, method, async function () { return this.host.facts.arch; });
 	}
@@ -523,4 +524,112 @@ test("Lambda streams the exact packed daemon bytes over one sudo SSH channel on 
 	await assert.rejects(host.upload(id, path, bytes.subarray(0, 10), ctx), /exited with 1/);
 	const provider = await create(f.options);
 	assert.equal(typeof provider.hostFor({ type: "GH200", count: 1 }).upload, "function");
+});
+
+test("delete closes the relay, its SSH connection and even a refused upgrade whose peer never closes", async (t) => {
+	const { connect } = await import("node:net");
+	const { Server } = await import("node:http");
+	const { once } = await import("node:events");
+	const { host, id, log } = await sshMachine(t);
+	const { url, auth } = await host.port(id, 8765, ctx);
+	const port = Number(new URL(url).port);
+	const response = await fetch(url, { headers: { [auth.header]: auth.value } });
+	assert.equal(await response.text(), "ok");
+	const emit = Server.prototype.emit;
+	let upgraded;
+	t.mock.method(Server.prototype, "emit", function (event, ...args) {
+		if (event === "upgrade" && args[1].localPort === port) upgraded = args[1];
+		return emit.call(this, event, ...args);
+	});
+	const peer = connect({ host: "127.0.0.1", port, allowHalfOpen: true });
+	t.after(() => peer.destroy());
+	peer.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+	assert.match(String((await once(peer, "data"))[0]), /403 Forbidden/);
+	assert.equal(log.destinations.length, 1);
+	await host.delete(id, ctx);
+	await log.closed;
+	assert.equal(upgraded.destroyed, true);
+	await assert.rejects(once(connect(port, "127.0.0.1"), "connect"), { code: "ECONNREFUSED" });
+});
+
+test("runner shutdown drops a remaining relay and SSH session without deleting a machine", async (t) => {
+	const shutdown = new AbortController();
+	const { host, id, log, f } = await sshMachine(t, false, shutdown.signal);
+	const { url, auth } = await host.port(id, 8765, ctx);
+	assert.equal(await (await fetch(url, { headers: { [auth.header]: auth.value } })).text(), "ok");
+	shutdown.abort();
+	await assert.rejects(fetch(url), /fetch failed/);
+	await log.closed;
+	assert.deepEqual(f.killed, []);
+	await assert.rejects(host.port(id, 8765, ctx), /shut down/);
+});
+
+test("only a missing instance or that id terminated proves a Lambda interval ended", async () => {
+	const f = fakeLambda();
+	const provider = await create(f.options);
+	await provider.host.create(req, ctx);
+	f.instances[0].tags = [];
+	for (const status of ["active", "terminating", "unknown", "terminated"]) {
+		f.instances[0].status = status;
+		const read = await provider.confirmGone("1");
+		assert.equal(read.ok, true, read.error?.message);
+		assert.equal(read.value, status === "terminated", "a row with unreadable ownership can still be running");
+	}
+	f.instances.length = 0;
+	assert.deepEqual(await provider.confirmGone("1"), { ok: true, value: true });
+	for (const answer of [Response.json({ data: { id: "2", status: "terminated" } }), Response.json({}, { status: 503 })]) {
+		const other = await create({ ...f.options, fetch: async () => answer });
+		const read = await other.confirmGone("1");
+		assert.ok(!read.ok || !read.value, "a mismatched or failed read proves nothing");
+	}
+	assert.deepEqual(f.killed, []);
+});
+
+test("a Lambda interval cannot be closed by a different account's 404 or without the launch record", async () => {
+	const f = fakeLambda();
+	const { id } = await (await create(f.options)).host.create(req, ctx);
+	f.instances.length = 0;
+	f.reads.length = 0;
+	for (const change of [{ apiKey: "not-a-secret" }, { apiUrl: "https://other.example.test" }, { secrets: fakeLambda().options.secrets }]) {
+		const read = await (await create({ ...f.options, ...change })).confirmGone(id);
+		assert.equal(read.error?.code, "refused", "the launch account cannot be verified");
+	}
+	assert.equal(f.reads.length, 0);
+	assert.deepEqual(await (await create(f.options)).confirmGone(id), { ok: true, value: true });
+	assert.equal(f.reads.length, 1);
+});
+
+for (const stop of ["timeout", "aborted", "failed"]) test("Lambda terminates the new instance when the fingerprint write cannot finish (" + stop + ")", async (t) => {
+	if (stop === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = fakeLambda();
+	const began = Promise.withResolvers();
+	const blocked = Promise.withResolvers();
+	const save = f.options.secrets.putIfAbsent;
+	f.options.secrets.putIfAbsent = (key, value) => {
+		if (!f.launches.length) return save(key, value);
+		began.resolve();
+		return blocked.promise;
+	};
+	const controller = new AbortController();
+	const provider = await create({ ...f.options, timeouts: { createMs: 30_000 } });
+	const startedAt = f.now;
+	const result = stop === "failed"
+		? provider.host.create(req, ctx).catch(error => ({ error }))
+		: provider.create({ gpu, image: "lambda-stack", lifetimeMs: 600_000, network: "none" }, {
+			requestId: "launch-record", signal: controller.signal,
+		});
+	await Promise.race([began.promise, result]);
+	assert.equal(f.instances.length, 1);
+	if (stop === "aborted") controller.abort();
+	else if (stop === "failed") blocked.reject(new Error("store unavailable"));
+	else t.mock.timers.tick(30_000 - (f.now - startedAt));
+	await new Promise(setImmediate);
+	assert.deepEqual(f.killed, ["1"], "cleanup must not wait for the store");
+	assert.equal(f.instances.length, 0);
+	const { error } = await result;
+	if (stop === "failed") assert.match(error.message, /store unavailable/);
+	else assert.equal(error.code, stop);
+	blocked.resolve();
+	await new Promise(setImmediate);
+	assert.deepEqual(f.killed, ["1"]);
 });

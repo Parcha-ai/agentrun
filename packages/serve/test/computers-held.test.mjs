@@ -2003,3 +2003,27 @@ test("a GPU order too large for a saved run label is refused before starting a r
   });
   assert.equal(routes.bodies.length, 0);
 });
+
+test("Daytona gives a GPU three minutes to start, including a sandbox still starting at two minutes, and a CPU 90 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const start = async (needs) => {
+    const script = { daytona: [STARTING] };
+    const routes = fakeRoutes({ kind: "sandbox", providers: async () => PROVIDERS, ready: ["daytona"], script });
+    const body = { kind: "sandbox", provider: "daytona", wait: false, needs };
+    const { id } = (await routes.route("startHeldComputer", { body }, {})).body;
+    return { run: routes.runs.get(id), read: () => routes.route("getHeldComputer", { id }, {}), script };
+  };
+  const gpu = await start({ gpu: { type: "H100", count: 1 } });
+  assert.equal(gpu.run.body.labels[WALK.windows], "180000");
+  t.mock.timers.tick(120_000);
+  assert.equal((await gpu.read()).status, 202);
+  gpu.script.daytona = [UP];
+  assert.equal((await gpu.read()).status, 200);
+  assert.equal(gpu.run.cancelled, false);
+  const cpu = await start({});
+  t.mock.timers.tick(89_999);
+  assert.equal((await cpu.read()).status, 202);
+  t.mock.timers.tick(1);
+  await assert.rejects(cpu.read(), /not up within 90 s/);
+  assert.equal(cpu.run.cancelled, true);
+});

@@ -1226,7 +1226,7 @@ export const runOverIn = (runs: Pick<Runs, "get">) => async (runId: string): Pro
  *  caller's scoped read: these rows are every workspace's, and another workspace's run reads to a caller as none. */
 async function sweepWalks(deps: ComputersDeps, providers: readonly ProviderEntry[]): Promise<void> {
   // The longest walk gets the larger of the image and provider windows on every attempt.
-  const longest = deps.timing?.startMs ?? Math.max(IMAGE_START_MS, ...providers.map((entry) => entry.startMs ?? 0));
+  const longest = deps.timing?.startMs ?? Math.max(IMAGE_START_MS, ...providers.map((entry) => Math.max(entry.startMs ?? 0, entry.gpuStartMs ?? 0)));
   const keep = 2 * (deps.timing?.walkMs ?? MAX_TRIES * (longest + END_MS) + 60_000);
   const now = Date.now();
   // A run gone or over; a read refused another way says nothing of the run: kept for the next sweep.
@@ -1660,7 +1660,10 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   }
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
-  const windows = plan.map((id) => providers.find((entry) => entry.id === id)?.startMs ?? START_MS);
+  const windows = candidates.map(({ provider, needs }) => {
+    const entry = providers.find((one) => one.id === provider);
+    return (needs.gpu ? entry?.gpuStartMs : undefined) ?? entry?.startMs ?? START_MS;
+  });
   if (ask.order && ([...plan.join(" ")].length > MAX_LABEL_VALUE || windows.join(" ").length > MAX_LABEL_VALUE)) throw invalid([issue("needs.gpu", "not_an_option", "This gpu list has too many matching providers. Pass fewer choices or name a provider.")]);
   const sizeAsk = sizeAskOf(ask.needs);
   const labels: Record<string, string> = {

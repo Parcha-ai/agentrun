@@ -509,6 +509,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
+      stopComputers: computers.stopComputers,
       ...(runnerTiming ?? {}),
       store,
       // Each end's census of what its caller handed the run, as the CLI's runner beside it makes it (runner/beside.ts);

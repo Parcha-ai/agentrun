@@ -1466,3 +1466,128 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep reco
   await sweepServerComputers(deps, undefined, { state: 0, before: {} });
   assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
 });
+
+test("only a positive id check ends a terminal run's interval, even without a listing hit", async (t) => {
+  const server = await sweptStore(t);
+  await server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
+  const [claim] = await server.runs.claimMany("runner-other", 1, { leaseMs: 600_000 });
+  assert.equal(await server.runs.heldAt(claim.runId), claim.epoch);
+  const intervals = server.computerIntervals;
+  const open = (providerId, runId = "run-over") => intervals.opened({
+    runId, provider: "boxes", providerId, kind: "sandbox", gpuType: "H100", gpuCount: 1,
+    cpus: null, memoryMb: null, diskGb: null, startedAt: START,
+  });
+  for (const id of ["failed", "gone", "present", "unread"]) await open(id);
+  await open("held", claim.runId);
+  const boxes = provider("boxes", []);
+  const reads = [];
+  boxes.made.confirmGone = async id => {
+    reads.push(id);
+    if (id === "failed") throw new Error("connection lost");
+    if (id === "unread") return { ok: false, error: { code: "timeout", message: "no answer" } };
+    return { ok: true, value: id !== "present" };
+  };
+  const pass = keys => sweepServerComputers({ store: server, computers: computers([boxes], keys), now: () => NOW });
+  await pass({});
+  assert.deepEqual(reads, [], "no key configured");
+  await pass({ BOXES_KEY: "fake-test-key" });
+  assert.deepEqual(reads, ["failed", "gone", "present", "unread"]);
+  assert.deepEqual(boxes.released, [], "confirmation never calls release");
+  assert.equal((await intervals.forRun(claim.runId))[0].endedAt, null);
+  assert.deepEqual((await intervals.forRun("run-over")).map(row => [row.providerId, row.endedAt]),
+    [["failed", null], ["gone", NOW], ["present", null], ["unread", null]]);
+});
+
+test("a run reclaimed while absence is checked keeps its interval open", async (t) => {
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, clock } = await storeOn(t);
+  await queued(store);
+  const first = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.computerIntervals.opened({ runId: first.runId, provider: "boxes", providerId: "one", kind: "sandbox",
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: clock.now });
+  await store.runs.update(first, { state: "ended", costUsd: 0 });
+  const boxes = provider("boxes", []);
+  boxes.made.confirmGone = async () => {
+    await store.runs.reopen(first.runId, { kind: "steer", body: { text: "Continue." } });
+    await store.claim(first.runId, "runner-b", { leaseMs: 30_000 });
+    return { ok: true, value: true };
+  };
+  await sweepServerComputers({ store, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => clock.now });
+  assert.ok(await store.runs.heldAt(first.runId), "another claim took the run during confirmation");
+  assert.equal((await store.computerIntervals.forRun(first.runId))[0].endedAt, null);
+});
+
+test("one sweep checks all pages of terminal intervals, even past an inconclusive first page", async (t) => {
+  const server = await sweptStore(t);
+  const boxes = provider("boxes", []);
+  const reads = [];
+  boxes.made.confirmGone = async id => {
+    reads.push(id);
+    return { ok: true, value: id >= "08" };
+  };
+  const ids = Array.from({ length: 64 }, (_, i) => String(i).padStart(2, "0"));
+  for (const providerId of ids) await server.computerIntervals.opened({
+    runId: "run-over", provider: "boxes", providerId, kind: "sandbox", startedAt: START,
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null,
+  });
+  await sweepServerComputers({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => NOW });
+  assert.deepEqual(reads, ids);
+  assert.deepEqual((await server.computerIntervals.forRun("run-over")).map(row => row.endedAt), ids.map(id => id >= "08" ? NOW : null));
+});
+
+test("closing the janitor cuts a pending confirmation even when the provider ignores cancellation", async (t) => {
+  const server = await sweptStore(t);
+  await server.computerIntervals.opened({
+    runId: "run-over", provider: "boxes", providerId: "one", kind: "sandbox", startedAt: START,
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null,
+  });
+  const boxes = provider("boxes", []);
+  const began = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  boxes.made.confirmGone = async (_id, { signal }) => {
+    began.resolve(signal);
+    return waiting.promise;
+  };
+  const janitor = startJanitor({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), env: {}, log() {}, now: () => NOW });
+  t.after(() => janitor.close());
+  const signal = await began.promise;
+  await janitor.close();
+  await janitor.first;
+  assert.equal(signal.aborted, true);
+  waiting.resolve({ ok: true, value: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await server.computerIntervals.forRun("run-over"))[0].endedAt, null);
+});
+
+test("a slow Lambda interval read waits for orphan cleanup at the next provider's own sweep time", async () => {
+  let now = NOW;
+  const lambda = provider("lambda", []);
+  const list = lambda.made.list;
+  lambda.made.list = async () => {
+    now += 60_000;
+    return list();
+  };
+  const pending = Promise.withResolvers();
+  const confirming = Promise.withResolvers();
+  lambda.made.confirmGone = async () => {
+    confirming.resolve("checking");
+    return pending.promise;
+  };
+  const orphan = (name, offset) => ({ name, labels: labels("run-parked", 2), deadline: new Date(NOW + offset) });
+  const boxes = provider("boxes", [orphan("expired", -1), orphan("during-first-list", 30_000), orphan("future", 90_000)]);
+  const computerIntervals = {
+    pendingEnds: async () => [{ providerId: "missing" }],
+    ended: async () => {},
+  };
+  const pass = sweepServerComputers({
+    store: { ...store(), computerIntervals }, now: () => now,
+    computers: computers([lambda, boxes], { LAMBDA_KEY: "fake-test-key", BOXES_KEY: "fake-test-key" }),
+  });
+  try {
+    assert.equal(await Promise.race([confirming.promise, pass]), "checking");
+    assert.deepEqual(boxes.released, [["expired", "delete"], ["during-first-list", "delete"]]);
+  } finally {
+    pending.resolve({ ok: true, value: false });
+    await pass;
+  }
+});

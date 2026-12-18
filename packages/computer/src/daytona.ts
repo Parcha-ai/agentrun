@@ -951,7 +951,7 @@ function gpuCapacity(data: { observedAt: string; capacity: {
 			if (onDemand === 0) continue;
 			rows.push({
 				type: gpuType, gpu: { type: gpuType, count: gpuCount }, arch, observed_at: observedAt,
-				regions_with_capacity: [DAYTONA_GPU_REGION],
+				regions_with_capacity: [DAYTONA_GPU_REGION], billing: "Daytona reports capacity without an hourly price.",
 				...(connect === "exec" && gpuType === snapshot.type && gpuCount === snapshot.count ? {} : { startable: false }),
 			});
 		}
