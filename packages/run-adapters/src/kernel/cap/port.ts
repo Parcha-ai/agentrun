@@ -26,7 +26,7 @@ export interface TurnBudget {
   /** Worst serving rate for a routed model hold, in turn dollars only. */
   routedRate?(provider?: string): number;
   /** Host admission after key and allowance checks. A null price needs the remaining room exclusively. */
-  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string; absorbed?: true; absorbedAs?: string }, compiling?: () => boolean): Promise<Reservation | Refusal | undefined>;
+  reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string; absorbed?: true; absorbedAs?: readonly string[] }, compiling?: () => boolean): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;

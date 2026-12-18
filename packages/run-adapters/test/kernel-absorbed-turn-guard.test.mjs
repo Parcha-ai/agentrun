@@ -199,6 +199,27 @@ function routed(capUsd, turn, stopped, more = {}) {
     servedBy, turnBudget: async () => turn(), stopped, ...more });
   return { sessions, run, tools: async () => run.tools(await sessions.open(TOOL_SESSION)) };
 }
+// What an unknown charger's reservation names as `absorbedAs`: the providers absorbed on its turn (the server's set, as the
+// runner absorbs it), whatever its model's provider; none when the server names no set, so its answer is billable.
+const lists = [
+  ["the server's set as the runner absorbs it", ["openai", "azure"], (by) => by === "openai" || by === "azure", ["openai", "azure"]],
+  ["only what the runner absorbs of the server's set", ["openai", "azure"], (by) => by === "openai", ["openai"]],
+  ["its model's provider absorbed by the runner, never by the server", ["azure"], (by) => by === "azure" || by === "openai", ["azure"]],
+  ["none when the server names no set", undefined, (by) => by === "openai", undefined],
+];
+for (const [name, set, absorbs, expected] of lists) test(`behind a gateway, a model request's absorbedAs: ${name}`, async (t) => {
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const asks = [];
+  const turn = { ...reading({}, {}, set ?? []), ...(set === undefined && { absorbed: undefined }), reserve: async (ask) => { asks.push(ask); return undefined; } };
+  const { run } = routed(5, () => turn, stop.signal, { absorbs });
+  const first = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 1_000_000, outputTokensAsked: 10 });
+  assert.ok(first && !("refuse" in first), JSON.stringify(first));
+  assert.equal(asks.length, 1);
+  assert.deepEqual(asks[0].absorbedAs, expected);
+  assert.equal(asks[0].absorbed, undefined, "never absorbed before it answers");
+});
+
 /** What `promise` answers within `ms`: "admitted", the refusal, or "waiting". */
 const within = (promise, ms = 1500) => Promise.race([promise.then((answer) => (answer && "refuse" in answer ? answer : "admitted"), (error) => error),
   new Promise((resolve) => setTimeout(() => resolve("waiting"), ms))]);
@@ -304,7 +325,7 @@ for (const known of [true, false]) test(`${known ? "a direct route" : "behind a 
   const first = await run.before({ key: "a", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 });
   assert.ok(first && !("refuse" in first), JSON.stringify(first));
   assert.deepEqual(asks.map(({ absorbed, absorbedAs, routed: r }) => ({ absorbed, absorbedAs, routed: r })),
-    [known ? { absorbed: true, absorbedAs: undefined, routed: true } : { absorbed: undefined, absorbedAs: "openai", routed: true }],
+    [known ? { absorbed: true, absorbedAs: undefined, routed: true } : { absorbed: undefined, absorbedAs: ["openai"], routed: true }],
     "the kernel decides once; main's `routed` (its hold rate) is asked as ever");
   const second = await within(run.before({ key: "b", turn: 1, model: "m", inputTokensMax: 4_000_000, outputTokensAsked: 10 }));
   assert.equal(second === "admitted", known, `a second $4 beside the first in flight under a $5 cap: ${second?.message ?? JSON.stringify(second)}`);

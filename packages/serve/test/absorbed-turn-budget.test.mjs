@@ -357,7 +357,7 @@ test("under a $500 cap, $50 of other billable spend beside a $400 answer the ser
 // A routed model request's deployment is its gateway's pick: until it answers, who charges for it is unknown. Asked of a
 // provider the host absorbs, it holds on the cap as billable, and settles absorbed only once the deployment that served
 // it is known to be that provider. An unknown charger never reads as absorbed.
-const routedAsk = { meter: "tokens", provider: "openai", holdUsd: 4, routed: true, absorbedAs: "openai" };
+const routedAsk = { meter: "tokens", provider: "openai", holdUsd: 4, routed: true, absorbedAs: ["openai"] };
 
 test("two routed requests of an absorbed provider under a $5 cap: the second is refused before either answers", async () => {
   const turn = reading();
@@ -399,6 +399,48 @@ for (const [servedBy, absorbed] of [["openai", true], ["azure", false], [undefin
   assert.deepEqual(row.charges[first.id], { turnId: "one", micros: 3_000_000, ...(absorbed && { absorbed: true }) });
   const step = await next.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 2.5 });
   assert.equal("id" in step, absorbed, `a $2.50 billable step beside the recovered $3: ${JSON.stringify(step)}`);
+});
+
+// Its `absorbedAs` names every provider absorbed on its turn (the kernel's: the server's set, as the runner absorbs it),
+// whatever its model's provider: the answer is absorbed when the deployment that served it is any of them, and billable
+// when it is none of them, or when the server named no set (none asked).
+const served = [
+  ["an openai model served by azure, both absorbed", { provider: "openai", absorbedAs: ["openai", "azure"] }, "azure", true],
+  ["an openai model served by azure, only openai absorbed", { provider: "openai", absorbedAs: ["openai"] }, "azure", false],
+  ["a model of a provider not absorbed, served by absorbed azure", { provider: "mistral", absorbedAs: ["azure"] }, "azure", true],
+  ["a model asked with no absorbed set (the server named none), served by azure", { provider: "openai" }, "azure", false],
+  ["an openai model served by an unrelated provider", { provider: "openai", absorbedAs: ["openai", "azure"] }, "google", false],
+];
+for (const [name, ask, servedBy, absorbed] of served) for (const recovered of [false, true]) test(`${name}${recovered ? ", recovered by the next claim" : ""}: its charge is ${absorbed ? "the guard's alone" : "the cap's"}`, async () => {
+  const turn = reading();
+  const { open, read } = ledgers(5, () => turn);
+  const admitting = open(1);
+  const first = await admitting.reserveTurn({ meter: "tokens", holdUsd: 4, routed: true, ...ask });
+  assert.ok("id" in first, `a routed $4 request fits the $5 cap: ${JSON.stringify(first)}`);
+  // Settled by the claim that admitted it, or by the next one after the first was lost before its settle was written.
+  if (recovered) await open(2).settleTurn(first.id, 3, servedBy, true);
+  else await admitting.settleTurn(first.id, 3, servedBy);
+  const row = read();
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 3_000_000);
+  assert.equal(row.absorbed ?? 0, absorbed ? 3_000_000 : 0, "the run's absorbed part");
+  assert.equal(row.turn.absorbed ?? 0, absorbed ? 3_000_000 : 0, "the turn's absorbed part");
+});
+
+test("an answer recovered twice: the second recovery changes neither the charge nor its absorbed part", async () => {
+  const turn = reading();
+  const { open, read } = ledgers(5, () => turn);
+  const first = await open(1).reserveTurn(routedAsk);
+  const next = open(2);
+  await next.settleTurn(first.id, 3, "openai", true);
+  const once = read();
+  assert.equal(once.absorbed, 3_000_000);
+  await next.settleTurn(first.id, 2, "openai", true);
+  const twice = read();
+  assert.equal(twice.settled, once.settled, "the run's settled");
+  assert.equal(twice.absorbed, once.absorbed, "the run's absorbed part");
+  assert.equal(twice.turn.absorbed, once.turn.absorbed, "the turn's absorbed part");
+  assert.deepEqual(twice.charges[first.id], once.charges[first.id]);
 });
 
 test("a pending model request's hold is the cap's whatever provider it names; a pending paid call's of an absorbed provider is the guard's alone", () => {
@@ -512,7 +554,7 @@ test("one run on direct routes: an absorbed provider's answer with no deployment
 
 // Main's hold for a routed model request is at the highest rate a deployment may serve it at (routedTokenRate); one whose
 // charger is unknown and asked for an absorbed provider (`absorbedAs`) is held the same, on the cap as well as the guard.
-for (const absorbedAs of [undefined, "openai"]) test(`a routed model request ${absorbedAs ? "of an absorbed provider, its charger unknown," : ""} is held at the highest serving rate`, async () => {
+for (const absorbedAs of [undefined, ["openai"]]) test(`a routed model request ${absorbedAs ? "of an absorbed provider, its charger unknown," : ""} is held at the highest serving rate`, async () => {
   let row;
   const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value), replaceIf: async (_, old, value) => old === row && Boolean(row = value) };
   const rate = (provider) => (provider === "azure" ? 3 : 1);
@@ -520,6 +562,6 @@ for (const absorbedAs of [undefined, "openai"]) test(`a routed model request ${a
   const held = await ledger.reserveTurn({ meter: "tokens", provider: "openai", holdUsd: 1, routed: true, ...(absorbedAs && { absorbedAs }) });
   assert.ok("id" in held, JSON.stringify(held));
   assert.equal(row.open[held.id].usd, 3_000_000, "$1 at azure's rate of 3, the highest serving rate");
-  assert.equal(row.open[held.id].absorbedAs, absorbedAs);
+  assert.deepEqual(row.open[held.id].absorbedAs, absorbedAs);
   assert.equal(row.open[held.id].absorbed, undefined);
 });

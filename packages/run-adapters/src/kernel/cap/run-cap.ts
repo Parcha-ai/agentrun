@@ -260,14 +260,16 @@ export function runCap(options: RunCapOptions): RunCap {
       const provider = request.paid?.charged_by ?? by;
       // A step the host absorbs reserves too, against the turn's guard only (never the cap): a second process then sees
       // it, so two absorbed steps cannot each pass the guard.
-      // One whose charger is unknown until it answers is the cap's until then: `absorbedAs` its model's provider, absorbed
-      // at its settle only if the deployment that served it is that provider.
+      // One whose charger is unknown until it answers is the cap's until then, whatever its model's provider: `absorbedAs`
+      // the providers absorbed on this turn (the server's set, as absorbedOn reads it; none when the server names none),
+      // absorbed at its settle only if the deployment that served it is one of them.
       const absorbed = absorbedOn(options.absorbs, turn)(provider);
       const model = !request.paid && !request.model.startsWith(DECISION_KEY);
       const unknown = model && unknownCharger(!!options.servedBy, request.model, undefined, options.chargerKnown);
+      const absorbedAs = unknown ? (turn.absorbed ?? []).filter((by) => options.absorbs?.(by) === true) : [];
       const reservation = await turn.reserve({
         ...(absorbed && !unknown && { absorbed: true as const }),
-        ...(absorbed && unknown && provider !== undefined && { absorbedAs: provider }),
+        ...(absorbedAs.length > 0 && { absorbedAs }),
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
         ...(model && options.servedBy && { routed: true as const }),
