@@ -1,3 +1,4 @@
+import { UsageCutUnavailable } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
 import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
@@ -120,12 +121,7 @@ export interface UsageTurnBoundary {
   readonly afterEpoch: number;
 }
 
-export class UsageCutUnavailable extends Error {
-  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown") {
-    super("The run has no usable usage cut at this revision.");
-    this.name = "UsageCutUnavailable";
-  }
-}
+export { UsageCutUnavailable };
 
 const sources = ["journal", "tools", "gateway", "compute_time", "browser_time"] as const;
 type Source = typeof sources[number];
