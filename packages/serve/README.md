@@ -308,7 +308,7 @@ that stops waits at most 2 s to send what is left, and a process that exits at o
 A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
 has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
 <n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
-off (or when its record could not be sent in time) that note is written once to the other stream instead, when that
+off (or when no collector took its record within the bound: not sent in time, dropped by a full queue, or refused) that note is written once to the other stream instead, when that
 stream is a file with nothing still being written, a pipe or a socket. When both hold bytes, the other is a terminal (a
 write to a paused one waits) or a file with a write that has not returned, it is said nowhere: there is no channel left,
 and the exit code is the same either way. A file's note is waited for at least 100 ms, past the bound if a record that

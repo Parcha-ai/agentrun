@@ -404,3 +404,24 @@ test("a runner's gauge and its renew keeper's start are records under a deploy's
     "the gauge's runner, runs held, memory and loop delay",
   );
 });
+
+test("watch: a line's record counts as taken once an export that carried it succeeded; a failed export, or a record never exported, is not taken, though flush answers true", async () => {
+  const { otlpLogs } = await import("../dist/otel/logs.js");
+  let answer = 0;
+  const exporter = { export: (records, done) => setImmediate(() => done({ code: answer })), shutdown: async () => {} };
+  const env = { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:1/v1/logs" };
+  const shipper = await otlpLogs(env, { exporter, log: () => {} }, {});
+  assert.ok(shipper);
+  const sent = shipper.watch("agentrun-serve runner: a note that is sent");
+  shipper.ship("agentrun-serve runner: a note that is sent", "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(sent(), true);
+  answer = 1;
+  const failed = shipper.watch("agentrun-serve runner: a note whose export fails");
+  shipper.ship("agentrun-serve runner: a note whose export fails", "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(failed(), false);
+  const never = shipper.watch("agentrun-serve runner: a note never shipped");
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(never(), false);
+});

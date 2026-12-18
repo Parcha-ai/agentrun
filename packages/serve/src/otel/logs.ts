@@ -114,6 +114,10 @@ export interface LogShipper {
   ship(line: string, level: LogLevel, writtenAt: number, run?: string): void;
   /** Resolves true once every record shipped so far is sent (or its export failed), or false `boundMs` from now. */
   flush(boundMs: number): Promise<boolean>;
+  /** Watches the record of `line` (shipped after this, or before it with no export answered yet): the answer says
+   *  whether an export that carried it was taken by a collector. A record a queue dropped (one past its room) or whose
+   *  export failed is never taken, though flush answers true. */
+  watch(line: string): () => boolean;
 }
 
 /** For tests: the exporter in place of the first endpoint's OTLP exporter, and where the `[otel]` lines go. */
@@ -156,10 +160,21 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest, own: Nod
   try {
     const [api, sdk, resources] = await Promise.all([import("@opentelemetry/api"), import("@opentelemetry/sdk-logs"), import("@opentelemetry/resources")]);
     const wheres = configs.map((config) => shownEndpoint(config.url));
+    // Each body watched (watch), and whether an export that carried it was taken.
+    const watched = new Map<string, boolean>();
     const processors = await Promise.all(
       configs.map(async (config, at) => {
-        const exporter = (at === 0 ? test?.exporter : undefined) ?? new (await import("@opentelemetry/exporter-logs-otlp-http")).OTLPLogExporter(config);
-        return new sdk.BatchLogRecordProcessor({ exporter: safeExporter(exporter, log, wheres[at]!, Date.now, LOG_WORDS) });
+        const exporter = safeExporter((at === 0 ? test?.exporter : undefined) ?? new (await import("@opentelemetry/exporter-logs-otlp-http")).OTLPLogExporter(config), log, wheres[at]!, Date.now, LOG_WORDS);
+        const taken: LogRecordExporter = {
+          export: (records, done) =>
+            exporter.export(records, (result) => {
+              if (result.code === 0 && watched.size > 0) for (const record of records) if (watched.has(String(record.body))) watched.set(String(record.body), true);
+              done(result);
+            }),
+          shutdown: () => exporter.shutdown(),
+          forceFlush: () => exporter.forceFlush?.() ?? Promise.resolve(),
+        };
+        return new sdk.BatchLogRecordProcessor({ exporter: taken });
       }),
     );
     const provider = new sdk.LoggerProvider({ resource: otelResource(env, resources), processors });
@@ -179,6 +194,11 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest, own: Nod
     for (const where of wheres) log(`[otel] logs are on: records export to ${where}`);
     return {
       flush,
+      watch: (line) => {
+        const body = cut(line);
+        if (!watched.has(body)) watched.set(body, false);
+        return () => watched.get(body) === true;
+      },
       ship: (line, level, writtenAt, run) => {
         try {
           const record = logRecordOf(cut(line), level, writtenAt, run);

@@ -288,17 +288,36 @@ const SHIP_WAITING = 1_000;
 /** This process's log records: undefined until its first log line, null when logs are off (or failed to start). */
 let shipping: { ready?: LogShipper; loading: Promise<LogShipper | undefined>; waiting: [string, LineLevel, number, string | undefined][]; left: number } | null | undefined;
 
+/** This process's log records, started at its first line (or watch) when logs are on. */
+const shippingNow = (): typeof shipping => (shipping === undefined ? (shipping = logsOn(otelEnv(process.env)) ? startShipping() : null) : shipping);
+
 /** `line` as a log record at `level`, when logs are on: never throws, never waits. */
 function ship(line: string, level: LineLevel, run?: string): void {
   try {
-    if (shipping === undefined) shipping = logsOn(otelEnv(process.env)) ? startShipping() : null;
-    if (!shipping) return;
-    if (shipping.ready) return shipping.ready.ship(line, level, Date.now(), run);
-    if (shipping.waiting.length < SHIP_WAITING) shipping.waiting.push([line, level, Date.now(), run]);
-    else shipping.left++;
+    const state = shippingNow();
+    if (!state) return;
+    if (state.ready) return state.ready.ship(line, level, Date.now(), run);
+    if (state.waiting.length < SHIP_WAITING) state.waiting.push([line, level, Date.now(), run]);
+    else state.left++;
   } catch {
     // A record that fails is never its line's failure, nor the process's.
   }
+}
+
+/** Whether the record of `line` (shipped after this) was taken by a collector (LogShipper.watch): false while logs are
+ *  off, while its shipper loads (watched once it has loaded, before any export of it is answered), or with none. */
+function watchLine(line: string): () => boolean {
+  let state: typeof shipping;
+  try {
+    state = shippingNow();
+  } catch {
+    return () => false;
+  }
+  if (!state) return () => false;
+  if (state.ready) return state.ready.watch(line);
+  let taken: (() => boolean) | undefined;
+  state.loading.then((shipper) => (taken = shipper?.watch(line)), () => undefined);
+  return () => taken?.() ?? false;
 }
 
 function startShipping(): NonNullable<typeof shipping> {
@@ -502,12 +521,15 @@ export async function flushLines(boundMs: number, { keepOff = [] }: { keepOff?: 
     await noteWithoutLogs(note, letGo, deadline);
     return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
   }
+  // Watched before it is shipped: once its record is shipped, only an export a collector took says it was said.
+  const taken = watchLine(note);
   shipLine(note, "warn");
   const sent = await flushLogRecords(Math.max(0, deadline - Date.now()));
-  // A note whose record was not sent within the bound goes where it would with logs off, since the process exits next:
-  // the note may have been the first record, its module loading only now and ending with no shipper (it did not load, or
-  // every endpoint was refused, which flushLogRecords answers as nothing left to send), or not loaded or sent in time.
+  // A note whose record no collector took within the bound goes where it would with logs off, since the process exits
+  // next: its module did not load in time, or ended with no shipper (it did not load, or every endpoint was refused,
+  // which flushLogRecords answers as nothing left to send); a queue dropped it (the one that waits for the module to
+  // load, or the exporter's), or its export failed (flushLogRecords answers both as sent); or it was not sent in time.
   // A file's write is waited for FILE_NOTE_MS at least, though the record took the rest of the bound.
-  if (!sent || !shipping?.ready) await noteWithoutLogs(note, letGo, deadline);
+  if (!sent || !taken()) await noteWithoutLogs(note, letGo, deadline);
   return [...(await filesWritten), ...streamsWritten, await records, sent].every(Boolean);
 }
