@@ -803,3 +803,75 @@ for (const raises of ["never", undefined]) test(`local web cap records a refusal
   if (raises) assert.equal(refused[0].call, "query");
   else assert.equal(pauses[0].code, "spend_cap_reached");
 });
+
+function pricedSearch(direct, onSend) {
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000, refuseOn: [],
+    feeOf: () => ({ name: "priced", by: "example", usd: 0.05, basis: "catalog" }),
+    billedOf: () => 0.07, chargeOf: () => ({ usd: 0.07, basis: "reported" }) },
+    async () => { onSend(); return Response.json({}); }, webPay(web, false));
+  return () => client.post("/search", {});
+}
+
+for (const outage of ["dispatch", "release", "restart"]) test("a web receipt survives an outage at " + outage, async t => {
+  const { startUsageCoverage } = await import("../dist/usage-coverage.js");
+  const { flushDirect } = await import("../dist/direct-tools.js");
+  const { direct, paid, store, file, clock } = await fixture(t);
+  let sends = 0, failures = 0;
+  const delivered = [];
+  const host = { async toolOutcome(event) { delivered.push(event); return event; } };
+  direct.host.toolOutcome = async () => { failures++; throw new Error("offline"); };
+  direct.log = () => {};
+  await bookedIn({ call: "search", paid }, pricedSearch(direct, () => sends++));
+  const before = await store.toolAdmissions.pending(key);
+  assert.equal(before.length, 1);
+  assert.equal(failures, 1);
+  if (outage === "dispatch") direct.host.toolOutcome = host.toolOutcome;
+  await flushDirect(direct);
+  assert.equal(failures, outage === "dispatch" ? 1 : 2);
+  await store.runs.update(claim, { state: "ended", costUsd: 0.05 });
+  let db = store;
+  if (outage === "restart") {
+    await store.close();
+    db = (await storeOn(t, { file, clock })).store;
+  }
+  const errors = [];
+  const scan = webOutcomeHost => startUsageCoverage(db, { tools() {}, gateway() {}, usageChanged: async () => {},
+    mcpOutcomeHost: { toolOutcome: async () => { errors.push("wrong sink"); } }, webOutcomeHost },
+    new AbortController().signal, () => errors.push("scan failed")).stop();
+  await scan(undefined);
+  assert.equal(delivered.length, outage === "dispatch" ? 1 : 0);
+  await scan(host);
+  await scan(host);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(delivered.map(e => [e.call_id, e.sequence, e.actual_provider_micros]), [[before[0].call_id, before[0].sequence, 70000]]);
+  assert.equal(Object.hasOwn(delivered[0], "web_settled_micros"), false);
+  assert.deepEqual(await db.toolAdmissions.pending(key), []);
+  assert.equal(sends, 1);
+});
+
+for (const capUsd of [0.06, 0.07]) test("a web overrun keeps the child price and checks a cap of " + capUsd + " immediately", async t => {
+  const { capRun, rootEntries, specCap, quiet } = await import("./adapter-pi-cap-support.mjs");
+  const { piAdapterSpec, scriptedOrigin, closeOpenSessions } = await import("./conformance-pi-adapter.mjs");
+  t.after(closeOpenSessions);
+  const { direct, events } = await fixture(t);
+  let sends = 0;
+  const search = pricedSearch(direct, () => sends++);
+  const pay = { name: "pay", replaySafe: false, run: async () => { await search(); return "done"; } };
+  const script = [{ call: "pay" }, { say: "finished" }];
+  const model = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 0, output: 0 }, outputCeiling: 8192 };
+  const run = await capRun(t, { script, cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => model },
+    specOf: sent => piAdapterSpec({ script, tools: { pay }, hooks: quiet }, { fetch: scriptedOrigin(script, sent) }) });
+  assert.equal(sends, 1);
+  assert.deepEqual(events.map(e => e.actual_provider_micros), [70000]);
+  assert.equal(await direct.runner.spentUsd(), 0.07);
+  const { journalRecords } = await import("../dist/runner/journal-reader.js");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { entries } = await journalRecords(run.server.readJournal("run-1"), BACKGROUND_CONTEXT);
+  const paid = entries.find(e => e.kind === "runner.request" && e.data.paid);
+  assert.deepEqual(entries.filter(e => e.kind === "runner.turn" && e.conversationId === paid.conversationId).map(e => e.data.usd), [0.05]);
+  const [end] = await rootEntries(run.server, "agentrun.end");
+  assert.equal(end.state, capUsd < 0.07 ? "failed" : "ended");
+  assert.equal(run.sent.length, capUsd < 0.07 ? 1 : 2);
+});
