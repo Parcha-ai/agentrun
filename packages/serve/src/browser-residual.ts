@@ -14,12 +14,11 @@ const PICO = 1e12;
 export const withResidual = (a: number | null, b: number | null) =>
   a === null || b === null ? null : Math.round((a + b) * PICO) / PICO;
 
-/** Add only a proved residual. Preserve any known portion of an unpriced total. */
-export function residualWords(cost: CostWords, extra: number | null): CostWords {
-  if (extra === 0) return cost;
-  return costWordsOf([usageParts(cost), usageParts(extra === null
-    ? { usd: null, so_far_usd: 0, unpriced: 1 }
-    : { usd: extra })]);
+/** Each session contributes its own known cost or one unpriced item. */
+export function residualWords(cost: CostWords, parts: readonly { usd: number | null }[]): CostWords {
+  if (parts.length === 0) return cost;
+  return costWordsOf([usageParts(cost), ...parts.map(({ usd }) =>
+    usageParts(usd === null ? { usd, so_far_usd: 0, unpriced: 1 } : { usd }))]);
 }
 
 /** A missing key means no release owns the session. An explicit undefined
@@ -35,7 +34,6 @@ export function browserResiduals<T extends Session>(
     if (typeof opening?.tag === "string") opens.set(opening.tag, opening);
   }
   const parts: Part<T>[] = [];
-  let usd: number | null = 0;
   for (const session of sessions) {
     const { tag, started_at, charged_seconds } = session;
     if (!ends.has(tag) || session.provider_record_status === "no_session") continue;
@@ -47,7 +45,6 @@ export function browserResiduals<T extends Session>(
     if (end === undefined || start === undefined || end < start || before < 0 || minimum < 0 ||
         ![end, start, end - start, before, minimum].every(Number.isSafeInteger)) {
       parts.push({ session, quantity: null, usd: null });
-      usd = null;
       continue;
     }
     const ms = Math.max(end - start, minimum) - before;
@@ -57,9 +54,8 @@ export function browserResiduals<T extends Session>(
     const hourly = rate == null || rate < 0 ? NaN : Math.round(rate * PICO);
     const cost = Number.isSafeInteger(hourly) ? Number(BigInt(ms) * BigInt(hourly) / 3600000n) / PICO : null;
     parts.push({ session, quantity: ms / 1000, usd: cost });
-    usd = withResidual(usd, cost);
   }
-  return { parts, usd };
+  return { parts, ...residualWords({ usd: 0 }, parts) };
 }
 
 /** Return a fresh set of lines so repeated reads never accumulate earlier adjustments. */
@@ -68,7 +64,7 @@ export function residualLines(lines: readonly RunUsageLine[], parts: readonly Pa
   for (const { session: { provider, attempt }, quantity, usd } of parts) {
     const i = result.findIndex(l => l.meter === "browser_time" && l.billable && l.provider === provider && l.attempt === attempt);
     const line = result[i];
-    const words = residualWords(line ?? { usd: 0 }, usd);
+    const words = residualWords(line ?? { usd: 0 }, [{ usd }]);
     if (line) {
       const seconds = quantity === null || line.quantity === null ? null : Math.round((line.quantity + quantity) * 1e6) / 1e6;
       const { upper_bound, ...original } = line;

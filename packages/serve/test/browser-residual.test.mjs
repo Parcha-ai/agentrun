@@ -47,10 +47,10 @@ test("a different session on the same provider cannot cover the missing time", (
 
 test("an unpriced residual keeps the known portion open on every read", () => {
   const known = { usd: 0.0002 };
-  assert.deepEqual(residualWords(known, read().usd), { usd: 0.0005 });
-  const unknown = residualWords(known, read({ end: null }).usd);
+  assert.deepEqual(residualWords(known, read().parts), { usd: 0.0005 });
+  const unknown = residualWords(known, read({ end: null }).parts);
   assert.deepEqual(unknown, { usd: null, so_far_usd: 0.0002, unpriced: 1 });
-  assert.deepEqual(residualWords(unknown, 0.0003), { ...unknown, so_far_usd: 0.0005 });
+  assert.deepEqual(residualWords(unknown, [{ usd: 0.0003 }]), { ...unknown, so_far_usd: 0.0005 });
 });
 
 test("the remainder joins only the matching billable line and never mutates the input", () => {
@@ -67,7 +67,7 @@ test("the remainder joins only the matching billable line and never mutates the 
 
 const bounded = { usd: 10, so_far_usd: 2, unpriced: 1, upper_bound: true };
 test("an unknown remainder never turns a bound into known spend", () => {
-  assert.deepEqual(residualWords(bounded, null), { usd: null, so_far_usd: 2, unpriced: 2 });
+  assert.deepEqual(residualWords(bounded, [{ usd: null }]), { usd: null, so_far_usd: 2, unpriced: 2 });
   const line = { meter: "browser_time", provider: "sample", attempt: 1, billable: true, quantity: 2, ...bounded };
   const [adjusted] = residualLines([line], read({ end: null, session: { attempt: 1 } }).parts);
   assert.equal(adjusted.upper_bound, undefined);
@@ -75,9 +75,23 @@ test("an unknown remainder never turns a bound into known spend", () => {
 });
 
 test("a priced remainder adds to both known spend and its bound", () => {
-  assert.deepEqual(residualWords(bounded, 3), { ...bounded, usd: 13, so_far_usd: 5 });
-  assert.deepEqual(residualWords({ usd: 10, upper_bound: true }, 3), { ...bounded, usd: 13, so_far_usd: 3 });
+  assert.deepEqual(residualWords(bounded, [{ usd: 3 }]), { ...bounded, usd: 13, so_far_usd: 5 });
+  assert.deepEqual(residualWords({ usd: 10, upper_bound: true }, [{ usd: 3 }]), { ...bounded, usd: 13, so_far_usd: 3 });
   const unknown = { usd: null, unpriced: 1, so_far_usd: 2 };
-  assert.deepEqual(residualWords(unknown, 3), { ...unknown, so_far_usd: 5 });
-  assert.deepEqual(residualWords(unknown, null), { ...unknown, unpriced: 2 });
+  assert.deepEqual(residualWords(unknown, [{ usd: 3 }]), { ...unknown, so_far_usd: 5 });
+  assert.deepEqual(residualWords(unknown, [{ usd: null }]), { ...unknown, unpriced: 2 });
 });
+
+for (const tags of [["priced", "pending"], ["pending", "priced"], ["pending", "priced", "other"]]) {
+  test("the total retains known spend for " + tags.join(", "), () => {
+    const entries = tags.map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, price } }));
+    const sessions = tags.map(tag => ({ tag, provider: "sample", attempt: 1, charged_seconds: 2 }));
+    const ends = new Map(tags.map(tag => [tag, tag === "priced" ? 5000 : undefined]));
+    const extra = browserResiduals(entries, sessions, ends);
+    assert.deepEqual([extra.usd, extra.so_far_usd, extra.unpriced], [null, 0.0003, tags.length - 1]);
+    const total = residualWords({ usd: 0.0002 }, extra.parts);
+    assert.deepEqual(total, { usd: null, so_far_usd: 0.0005, unpriced: tags.length - 1 });
+    const [line] = residualLines([], extra.parts);
+    assert.deepEqual([line.usd, line.so_far_usd, line.unpriced], [null, 0.0003, tags.length - 1]);
+  });
+}
