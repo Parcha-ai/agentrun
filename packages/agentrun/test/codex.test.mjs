@@ -951,6 +951,31 @@ test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names
   assert.deepEqual(first.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"], ["widget", "feat-x"]]);
 });
 
+test("agentrun codex: the --effort given is in the exit line, and run again it is sent; none given (Codex's own config's effort included), none in the line", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-again-effort");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const { codex, env } = codexIn(dir, base0);
+  const server = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  const out = await cli(env, ["codex", "--pane", "feat-x", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
+  assert.equal(out.code, 0, out.err);
+  const said = `codex --agent widget --pane feat-x --effort high --base-url ${server.base}`;
+  assert.ok(out.err.includes(`To attach again: agentrun ${said}\n`), out.err);
+  const again = await cli(env, [...said.split(" "), "--codex", codex], { cwd: dir });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(server.seen.runs.map((run) => [run.body.pane_name, run.body.effort]), [["feat-x", "high"], ["feat-x", "high"]]);
+
+  // No --effort: none in the line, even with an effort in the person's Codex config (the start sends that one).
+  const home = join(dir, "codex-home");
+  mkdirSync(home);
+  writeFileSync(join(home, "config.toml"), 'model_reasoning_effort = "low"\n');
+  const plain = await cli({ ...env, CODEX_HOME: home }, ["codex", "--pane", "feat-x", "--base-url", server.base, "--codex", codex], { cwd });
+  assert.equal(plain.code, 0, plain.err);
+  assert.equal(server.seen.runs.at(-1).body.effort, "low", "the start sends the config's effort");
+  assert.ok(plain.err.includes(`To attach again: agentrun codex --agent widget --pane feat-x --base-url ${server.base}\n`), plain.err);
+  assert.doesNotMatch(plain.err, /--effort/);
+});
+
 test("agentrun codex: the exit line never carries the token, whether it comes from the environment or from the config kept for the server; only --base-url and --data", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-token");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);

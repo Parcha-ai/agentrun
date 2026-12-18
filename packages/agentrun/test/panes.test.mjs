@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { claudePane } from "../lib/claude.mjs";
 import { CLAUDE } from "../lib/claude.mjs";
-import { PANE_NAME } from "../lib/pane.mjs";
+import { againCommand, PANE_NAME } from "../lib/pane.mjs";
 import { piPane } from "../lib/pi.mjs";
 import { checkout, paneOf, projectServer } from "./pane-support.mjs";
 import { cli, scratch } from "./support.mjs";
@@ -179,6 +179,16 @@ test("--pane NAME on an agent there whose panes read is refused (a 500, a 429): 
   assert.equal(out.code, 1, out.said);
   assert.match(out.said, /agentrun pi: --pane feat-x: the server's panes were not read: not_found: no agent pi\. Run agentrun pi in a checkout whose origin is on GitHub/);
   assert.deepEqual(none.seen.runs, []);
+});
+
+test("the exit line of every pane command (pi, claude, agy, codex) carries the --effort given, named or by run, and none not given", () => {
+  for (const say of ["agentrun pi", "agentrun claude", "agentrun agy", "agentrun codex"]) {
+    assert.equal(againCommand(say, { pane: "feat-x", effort: "high" }, "run-7", "widget"), `${say} --agent widget --pane feat-x --effort high`);
+    assert.equal(againCommand(say, { pane: "feat-x", effort: "low", "max-cost-usd": "3", "base-url": "http://h/v2" }, "run-7", "widget"), `${say} --agent widget --pane feat-x --max-cost-usd 3 --effort low --base-url http://h/v2`);
+    assert.equal(againCommand(say, { effort: "medium" }, "run-7"), `${say} --run run-7 --effort medium`);
+    assert.equal(againCommand(say, { pane: "feat-x" }, "run-7", "widget"), `${say} --agent widget --pane feat-x`);
+    assert.equal(againCommand(say, {}, "run-7"), `${say} --run run-7`);
+  }
 });
 
 test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
