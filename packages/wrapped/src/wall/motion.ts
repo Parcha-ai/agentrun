@@ -103,6 +103,14 @@ function drawRectCover(context: CanvasRenderingContext2D, layer: HTMLCanvasEleme
   context.drawImage(layer, rect.x, rect.y, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
 }
 
+function drawStrip(context: CanvasRenderingContext2D, layer: HTMLCanvasElement, x: number, width: number, height: number, alpha = 1): void {
+  if (width <= 0) return;
+  context.save();
+  context.globalAlpha = alpha;
+  context.drawImage(layer, x, 0, width, height, x, 0, width, height);
+  context.restore();
+}
+
 function setComposite(context: CanvasRenderingContext2D, operation: GlobalCompositeOperation): void {
   try { context.globalCompositeOperation = operation; } catch { context.globalCompositeOperation = "lighter"; }
 }
@@ -130,7 +138,7 @@ function makeBloom(still: HTMLCanvasElement, width: number, height: number): HTM
 
 function drawHoldOverlays(
   context: CanvasRenderingContext2D,
-  layers: { bloom: HTMLCanvasElement; grain: HTMLCanvasElement; sprites: HTMLCanvasElement[] },
+  layers: { sprites: HTMLCanvasElement[] },
   width: number,
   height: number,
   elapsedMs: number,
@@ -160,13 +168,17 @@ function drawHoldOverlays(
     context.globalAlpha = 0.12 + level * 0.18;
     context.drawImage(sprite, Math.round(width * (0.2 + band * 0.55)), Math.round(height * 0.42), 12, 12);
   }
+  context.restore();
+}
+
+function drawStaticHoldLayers(context: CanvasRenderingContext2D, layers: { bloom: HTMLCanvasElement; grain: HTMLCanvasElement }, width: number, height: number): void {
   drawBloom(context, layers.bloom, width, height);
   const pattern = context.createPattern(layers.grain, "repeat");
-  if (pattern) {
-    context.globalAlpha = 0.018;
-    context.fillStyle = pattern;
-    context.fillRect(0, 0, width, height);
-  }
+  if (!pattern) return;
+  context.save();
+  context.globalAlpha = 0.018;
+  context.fillStyle = pattern;
+  context.fillRect(0, 0, width, height);
   context.restore();
 }
 
@@ -195,6 +207,10 @@ export function createWrappedCardPlayer(
   let bloom: HTMLCanvasElement | undefined;
   let grain: HTMLCanvasElement | undefined;
   let sprites: HTMLCanvasElement[] = [];
+  let holdCanvasReady = false;
+  let entryRevealPx = 0;
+  let entryTypeAlpha = 0;
+  let exitDarkPx = 0;
   const reducedMotion = settings.reducedMotion ?? prefersReducedMotion();
 
   canvas.width = size.width;
@@ -214,53 +230,45 @@ export function createWrappedCardPlayer(
   const drawEntry = (progress: number): void => {
     if (!context || !still || !unlit) return;
     const clamped = Math.max(0, Math.min(1, progress));
-    context.globalAlpha = 1;
-    context.globalCompositeOperation = "source-over";
-    context.drawImage(unlit, 0, 0);
     const ambientProgress = Math.min(1, clamped / 0.28);
     const figureProgress = Math.min(1, Math.max(0, (clamped - 0.12) / 0.47));
     const flicker = figureProgress < 1 ? [0.25, 0.7, 0.38, 0.9, 0.55, 1][Math.floor(phaseElapsed / 90) % 6] ?? 1 : 1;
-    context.save();
-    context.beginPath();
-    context.rect(0, 0, Math.ceil(size.width * ambientProgress), size.height);
-    context.clip();
-    context.globalAlpha = 0.22 + ambientProgress * 0.5;
-    context.drawImage(still, 0, 0);
-    context.restore();
-    context.save();
-    context.beginPath();
-    context.rect(0, 0, Math.ceil(size.width * figureProgress), size.height);
-    context.clip();
-    context.globalAlpha = flicker;
-    context.drawImage(still, 0, 0);
-    context.restore();
-    const typeProgress = Math.max(0, Math.min(1, (clamped - 0.7) / 0.24));
-    if (typeProgress < 1) {
+    const revealPx = Math.min(size.width, Math.ceil(size.width * Math.max(ambientProgress, figureProgress)));
+    if (revealPx > entryRevealPx) {
+      const stripWidth = revealPx - entryRevealPx;
+      drawStrip(context, still, entryRevealPx, stripWidth, size.height, Math.max(0.22 + ambientProgress * 0.5, flicker));
+      const rect = typeRect(options);
       context.save();
+      context.globalCompositeOperation = "source-over";
       context.globalAlpha = 1;
-      drawRectCover(context, unlit, typeRect(options));
-      if (typeProgress > 0) {
-        const rect = typeRect(options);
-        context.globalAlpha = typeProgress;
-        context.drawImage(still, rect.x, rect.y, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
-      }
+      context.drawImage(unlit, entryRevealPx, rect.y, stripWidth, rect.height, entryRevealPx, rect.y, stripWidth, rect.height);
       context.restore();
+      entryRevealPx = revealPx;
     }
-    if (bloom) drawBloom(context, bloom, size.width, size.height);
+    const typeProgress = Math.max(0, Math.min(1, (clamped - 0.7) / 0.24));
+    if (typeProgress > entryTypeAlpha) {
+      const rect = typeRect(options);
+      context.save();
+      context.globalCompositeOperation = "source-over";
+      context.globalAlpha = Math.min(1, typeProgress - entryTypeAlpha);
+      context.drawImage(still, 0, rect.y, entryRevealPx, rect.height, 0, rect.y, entryRevealPx, rect.height);
+      context.restore();
+      entryTypeAlpha = typeProgress;
+    }
   };
 
   const drawExit = (progress: number): void => {
-    if (!context || !still || !unlit) return;
+    if (!context) return;
     const clamped = Math.max(0, Math.min(1, progress));
+    const darkPx = Math.min(size.width, Math.ceil(size.width * clamped));
+    if (darkPx <= exitDarkPx) return;
+    context.save();
     context.globalAlpha = 1;
     context.globalCompositeOperation = "source-over";
-    context.drawImage(unlit, 0, 0);
-    context.save();
-    context.beginPath();
-    context.rect(Math.ceil(size.width * clamped), 0, size.width, size.height);
-    context.clip();
-    context.drawImage(still, 0, 0);
+    context.fillStyle = INK;
+    context.fillRect(exitDarkPx, 0, darkPx - exitDarkPx, size.height);
     context.restore();
+    exitDarkPx = darkPx;
   };
 
   const stopFrame = (): void => {
@@ -280,15 +288,23 @@ export function createWrappedCardPlayer(
         drawStill();
         phase = "hold";
         phaseElapsed = 0;
+        holdCanvasReady = false;
         enterDeferred?.resolve();
         enterDeferred = undefined;
       } else drawEntry(phaseElapsed / WRAPPED_CARD_ENTRY_MS);
     } else if (phase === "hold") {
-      drawStill();
-      if (bloom && grain) drawHoldOverlays(context!, { bloom, grain, sprites }, size.width, size.height, phaseElapsed);
+      if (!holdCanvasReady) {
+        drawStill();
+        if (bloom && grain) drawStaticHoldLayers(context!, { bloom, grain }, size.width, size.height);
+        holdCanvasReady = true;
+      }
+      drawHoldOverlays(context!, { sprites }, size.width, size.height, phaseElapsed);
     } else if (phase === "exit") {
       if (phaseElapsed >= WRAPPED_CARD_EXIT_MS) {
-        context?.drawImage(unlit!, 0, 0);
+        if (context) {
+          context.fillStyle = INK;
+          context.fillRect(0, 0, size.width, size.height);
+        }
         phase = "dark";
         phaseElapsed = 0;
         exitDeferred?.resolve();
@@ -330,6 +346,8 @@ export function createWrappedCardPlayer(
     if (phase === "entry") return enterDeferred?.promise ?? Promise.resolve();
     phase = "entry";
     phaseElapsed = 0;
+    entryRevealPx = 0;
+    entryTypeAlpha = 0;
     lastTimestamp = undefined;
     enterDeferred = deferred();
     if (!paused) frame = requestAnimationFrame(tick);
@@ -346,6 +364,7 @@ export function createWrappedCardPlayer(
     stopFrame();
     phase = "exit";
     phaseElapsed = 0;
+    exitDarkPx = 0;
     exitDeferred = deferred();
     if (!paused) frame = requestAnimationFrame(tick);
     return exitDeferred.promise;
