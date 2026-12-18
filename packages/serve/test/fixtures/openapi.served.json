@@ -61,6 +61,13 @@
         "PATCH /runs/{run_id}",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
+        "GET /embedded-device",
+        "GET /embedded-device/reservations",
+        "POST /embedded-device/pairings",
+        "POST /embedded-device/pair",
+        "POST /embedded-device/events",
+        "GET /embedded-device/attach",
+        "DELETE /embedded-device/{provider}",
         "GET /computers",
         "GET /computers/running",
         "GET /computers/providers",
@@ -80,6 +87,7 @@
         "GET /computers/{provider}/choices",
         "POST /computers/pairings",
         "POST /computers/pair",
+        "POST /computers/events",
         "GET /computers/attach",
         "GET /computers/daemon",
         "DELETE /computers/{computer_id}",
@@ -333,6 +341,7 @@
         "Cost.learning_spend",
         "Cost.plan",
         "RunCreate.host_scope",
+        "RunCreate.turn_rates",
         "RunCreate.operator_system",
         "RunCreate.media_program",
         "RunCreate.revision",
@@ -9901,6 +9910,799 @@
         "x-agentrun-audience": "customer"
       }
     },
+    "/embedded-device": {
+      "get": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "getEmbeddedDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Read the workspace's assigned embedded device",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+            },
+            "description": "Required when the workspace has multiple reservations."
+          }
+        ],
+        "description": "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller. Returns 404 unless the workspace has an exact grant for a valid, current embedded pairing. For its own retired reservation, the backend sees details.reason reservation_retired and details.provider on that 404. Only a driver handshake confirmed by this server counts as online.",
+        "responses": {
+          "200": {
+            "description": "The assigned device and its connection status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "provider",
+                    "online"
+                  ],
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                    },
+                    "online": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/embedded-device/reservations": {
+      "get": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "listEmbeddedReservations",
+        "tags": [
+          "local"
+        ],
+        "summary": "List the workspace's embedded reservations in grant order",
+        "description": "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller. Send no query or body. Returns 404 without a reservation in AGENTRUN_EMBEDDED_GRANTS for this workspace. An unpaired id has no pairing. Only an eligible pairing can be online (confirmed handshake here) or offline. Retired means this exact reservation was revoked. Any other existing pairing is unavailable, including after a grant change.",
+        "responses": {
+          "200": {
+            "description": "Only this workspace's reservations. Cache-Control is no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "devices"
+                  ],
+                  "properties": {
+                    "devices": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 16,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "provider",
+                          "profile",
+                          "status"
+                        ],
+                        "properties": {
+                          "provider": {
+                            "type": "string",
+                            "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                          },
+                          "profile": {
+                            "type": "string",
+                            "enum": [
+                              "board.v1",
+                              "thermometer.v1"
+                            ]
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "unpaired",
+                              "online",
+                              "offline",
+                              "retired",
+                              "unavailable"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/embedded-device/pairings": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "createEmbeddedPairing",
+        "tags": [
+          "local"
+        ],
+        "summary": "Issue a code for a reserved board",
+        "description": "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller. The expected provider must match the reservation. Replaces the previous code. A used or revoked reservation returns 409.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "A single-use pairing code and its expiry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "pattern": "^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/embedded-device/pair": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "pairEmbeddedDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Exchange a reservation code for a board token",
+        "description": "API-only server with a reserved provider. The board sends only its code, name and hello. The code is its sole credential. Unknown, stale and used codes return 404.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code",
+                  "name",
+                  "hello"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "hello": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "protocol",
+                          "version",
+                          "os",
+                          "arch",
+                          "kind",
+                          "groups",
+                          "device",
+                          "features"
+                        ],
+                        "properties": {
+                          "protocol": {
+                            "const": "0.3"
+                          },
+                          "version": {
+                            "const": "0.3.0"
+                          },
+                          "os": {
+                            "const": "esp-idf"
+                          },
+                          "arch": {
+                            "const": "xtensa"
+                          },
+                          "kind": {
+                            "const": "embedded"
+                          },
+                          "groups": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 1,
+                            "items": {
+                              "const": "events"
+                            }
+                          },
+                          "device": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "maker",
+                              "model"
+                            ],
+                            "properties": {
+                              "maker": {
+                                "const": "Lab"
+                              },
+                              "model": {
+                                "const": "Thermometer"
+                              }
+                            }
+                          },
+                          "features": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "events.temperature_f"
+                            ],
+                            "properties": {
+                              "events.temperature_f": {
+                                "const": true
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "protocol",
+                          "version",
+                          "os",
+                          "arch",
+                          "kind",
+                          "groups",
+                          "device",
+                          "features"
+                        ],
+                        "properties": {
+                          "protocol": {
+                            "const": "0.3"
+                          },
+                          "version": {
+                            "const": "0.3.0"
+                          },
+                          "os": {
+                            "enum": [
+                              "linux",
+                              "macos",
+                              "windows"
+                            ]
+                          },
+                          "arch": {
+                            "enum": [
+                              "x64",
+                              "arm64",
+                              "arm",
+                              "ia32"
+                            ]
+                          },
+                          "kind": {
+                            "const": "embedded"
+                          },
+                          "groups": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 1,
+                            "items": {
+                              "const": "events"
+                            }
+                          },
+                          "device": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "maker",
+                              "model"
+                            ],
+                            "properties": {
+                              "maker": {
+                                "const": "Lab"
+                              },
+                              "model": {
+                                "const": "Thermometer"
+                              }
+                            }
+                          },
+                          "features": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "events.temperature_f"
+                            ],
+                            "properties": {
+                              "events.temperature_f": {
+                                "const": true
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "protocol",
+                          "version",
+                          "os",
+                          "kind",
+                          "arch",
+                          "groups",
+                          "device",
+                          "features"
+                        ],
+                        "properties": {
+                          "protocol": {
+                            "const": "0.3"
+                          },
+                          "version": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "os": {
+                            "const": "esp-idf"
+                          },
+                          "kind": {
+                            "const": "embedded"
+                          },
+                          "arch": {
+                            "const": "xtensa"
+                          },
+                          "groups": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 1,
+                            "items": {
+                              "const": "wasm"
+                            }
+                          },
+                          "device": {
+                            "type": "object",
+                            "required": [
+                              "maker",
+                              "model"
+                            ],
+                            "properties": {
+                              "maker": {
+                                "const": "M5Stack"
+                              },
+                              "model": {
+                                "const": "StackChan K151"
+                              }
+                            }
+                          },
+                          "features": {
+                            "type": "object",
+                            "required": [
+                              "wasm.named",
+                              "wasm.mic_event"
+                            ],
+                            "properties": {
+                              "wasm.named": {
+                                "const": true
+                              },
+                              "wasm.mic_event": {
+                                "const": true
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The assigned provider and its private board token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "computer",
+                    "token"
+                  ],
+                  "properties": {
+                    "computer": {
+                      "type": "string",
+                      "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                    },
+                    "token": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/embedded-device/events": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "receiveEmbeddedEvent",
+        "tags": [
+          "local"
+        ],
+        "summary": "Report one event from a reserved device",
+        "description": "API-only with a launch hook. Use the device's bearer and a fresh event of its reserved profile. Readings use Unix milliseconds, at most 120 seconds old and 5 seconds ahead. A retry uses the same id. A single legacy grant returns accepted. Profile reservations return only matching firing keys.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "type",
+                      "gap_ms",
+                      "peak"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{32}$"
+                      },
+                      "type": {
+                        "const": "board.double_clap"
+                      },
+                      "gap_ms": {
+                        "type": "integer",
+                        "minimum": 140,
+                        "maximum": 750
+                      },
+                      "peak": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 32768
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "type",
+                      "metric",
+                      "unit",
+                      "value",
+                      "observed_at"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{32}$"
+                      },
+                      "type": {
+                        "const": "sensor.reading"
+                      },
+                      "metric": {
+                        "const": "temperature"
+                      },
+                      "unit": {
+                        "const": "F"
+                      },
+                      "value": {
+                        "type": "number"
+                      },
+                      "observed_at": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Report accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "accepted"
+                      ],
+                      "properties": {
+                        "accepted": {
+                          "const": true
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "firings"
+                      ],
+                      "properties": {
+                        "firings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "key"
+                            ],
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "pattern": "^fir_[0-9a-f]{32}$"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/embedded-device/attach": {
+      "get": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "attachEmbeddedDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Connect the assigned board over WebSocket",
+        "description": "The granted board upgrades with its own bearer token and the native attach subprotocol. It sends no workspace or caller header.",
+        "responses": {
+          "101": {
+            "description": "Switching to the board WebSocket."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/embedded-device/{provider}": {
+      "delete": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "deleteEmbeddedDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Revoke the workspace's assigned board",
+        "description": "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller. The provider must match the current pairing. Closes its socket and permanently retires the provider id.",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
     "/computers": {
       "get": {
         "x-agentrun-serve": "computer/1",
@@ -9909,7 +10711,7 @@
           "local"
         ],
         "summary": "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved",
-        "description": "Each kind an agent's `computer` may name (none, sandbox, desktop, phone, browser): whether this server offers it now and why not, the capability groups and model tools it brings, and each provider that serves it, with its key names and whether each is saved (never a value), whether it is metered, and whether a run could have it here now. A sandbox holds the run's folder: on this server's own disk (Mode 1) only a provider that binds a local folder serves it; on the owner's Archil disk (Mode 2, PUT /workspace/archil) only one that mounts the disk.",
+        "description": "Each kind an agent's `computer` may name (none, sandbox, desktop, phone, browser, embedded): whether this server offers it now and why not, the capability groups and model tools it brings, and each provider that serves it, with its key names and whether each is saved (never a value), whether it is metered, and whether a run could have it here now. A sandbox holds the run's folder: on this server's own disk (Mode 1) only a provider that binds a local folder serves it; on the owner's Archil disk (Mode 2, PUT /workspace/archil) only one that mounts the disk.",
         "responses": {
           "200": {
             "description": "The kinds, each with its providers.",
@@ -9973,7 +10775,8 @@
                                 "sandbox",
                                 "desktop",
                                 "phone",
-                                "browser"
+                                "browser",
+                                "embedded"
                               ]
                             },
                             "description": "The kinds of an agent's computer setting it serves, from its driver's last hello: an agent's `computer` names it under one of these."
@@ -10169,7 +10972,8 @@
                               "sandbox",
                               "desktop",
                               "phone",
-                              "browser"
+                              "browser",
+                              "embedded"
                             ]
                           },
                           "offered": {
@@ -16797,6 +17601,106 @@
         "x-agentrun-audience": "machine"
       }
     },
+    "/computers/events": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "receiveBoardEvent",
+        "tags": [
+          "local"
+        ],
+        "summary": "Report a double clap from a paired board",
+        "description": "Send Authorization: Bearer with the board's pairing token. Only an embedded StackChan K151 with wasm.mic_event can report. Send only the four event fields (512 bytes maximum), never samples. Each enabled operator trigger for this board receives the measurements as untrusted input. Retry with the same event id to coalesce delivery.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "type",
+                  "gap_ms",
+                  "peak"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
+                  },
+                  "type": {
+                    "const": "board.double_clap"
+                  },
+                  "gap_ms": {
+                    "type": "integer",
+                    "minimum": 140,
+                    "maximum": 750
+                  },
+                  "peak": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 32768
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Matching firing keys, empty when none matched.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "firings"
+                  ],
+                  "properties": {
+                    "firings": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "key"
+                        ],
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
     "/computers/attach": {
       "get": {
         "x-agentrun-serve": "attach/1",
@@ -18795,7 +19699,7 @@
                               "length",
                               "count"
                             ],
-                            "description": "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A video model whose length no input is known to set is not listed."
+                            "description": "A catalog model: how a job of it is priced at fal's list price. `length`: from the input that sets the length fal bills it by. `count`: from the count its input states, only where fal bills it per image, megapixel, audio or 1000 characters (fal's pricing says which when a job is made; another unit is refused unsent). A direct listing also offers a video model by length when fal's OpenAPI names its duration for per-second pricing. Each listing reads up to 6 uncached schemas. Models awaiting a rule can appear on a later listing."
                           },
                           "category": {
                             "type": "string",
@@ -18845,7 +19749,7 @@
                     },
                     "note": {
                       "type": "string",
-                      "description": "Why no model, or only the operator's, is offered: operator prices that do not read or a catalog fal did not answer on the gateway, or no route to fal."
+                      "description": "On a direct listing, some video models could not be checked. Repeat the same query and cursor to check that page again. Otherwise, a problem with the catalog, operator prices or route."
                     }
                   }
                 }
@@ -30514,6 +31418,7 @@
                           "llm",
                           "desktop",
                           "phone",
+                          "embedded",
                           "jev",
                           "parallel",
                           "openrouter"
@@ -30759,6 +31664,7 @@
                         "llm",
                         "desktop",
                         "phone",
+                        "embedded",
                         "jev",
                         "parallel",
                         "openrouter"
@@ -31089,6 +31995,19 @@
                       }
                     }
                   },
+                  "embedded": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
                   "jev": {
                     "type": "object",
                     "additionalProperties": false,
@@ -31263,6 +32182,7 @@
                           "llm",
                           "desktop",
                           "phone",
+                          "embedded",
                           "jev",
                           "parallel",
                           "openrouter"
@@ -40344,9 +41264,65 @@
                                     }
                                   }
                                 }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "computer",
+                                  "event"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "const": "device"
+                                  },
+                                  "computer": {
+                                    "type": "string",
+                                    "pattern": "^cmp-[a-z0-9]{16}$"
+                                  },
+                                  "event": {
+                                    "const": "board.double_clap"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "computer",
+                                  "event",
+                                  "metric",
+                                  "unit",
+                                  "above"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "const": "device"
+                                  },
+                                  "computer": {
+                                    "type": "string",
+                                    "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                                  },
+                                  "event": {
+                                    "const": "sensor.reading"
+                                  },
+                                  "metric": {
+                                    "const": "temperature"
+                                  },
+                                  "unit": {
+                                    "const": "F"
+                                  },
+                                  "above": {
+                                    "type": "number",
+                                    "minimum": -100,
+                                    "maximum": 250
+                                  }
+                                }
                               }
                             ],
-                            "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                            "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                           },
                           "target": {
                             "oneOf": [
@@ -40656,7 +41632,8 @@
                                       "manual",
                                       "webhook",
                                       "github",
-                                      "composio"
+                                      "composio",
+                                      "device"
                                     ],
                                     "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                                   },
@@ -41657,9 +42634,65 @@
                             }
                           }
                         }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "computer",
+                          "event"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "device"
+                          },
+                          "computer": {
+                            "type": "string",
+                            "pattern": "^cmp-[a-z0-9]{16}$"
+                          },
+                          "event": {
+                            "const": "board.double_clap"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "computer",
+                          "event",
+                          "metric",
+                          "unit",
+                          "above"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "device"
+                          },
+                          "computer": {
+                            "type": "string",
+                            "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                          },
+                          "event": {
+                            "const": "sensor.reading"
+                          },
+                          "metric": {
+                            "const": "temperature"
+                          },
+                          "unit": {
+                            "const": "F"
+                          },
+                          "above": {
+                            "type": "number",
+                            "minimum": -100,
+                            "maximum": 250
+                          }
+                        }
                       }
                     ],
-                    "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                    "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                   },
                   "target": {
                     "oneOf": [
@@ -42633,9 +43666,65 @@
                               }
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[a-z0-9]{16}$"
+                            },
+                            "event": {
+                              "const": "board.double_clap"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event",
+                            "metric",
+                            "unit",
+                            "above"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                            },
+                            "event": {
+                              "const": "sensor.reading"
+                            },
+                            "metric": {
+                              "const": "temperature"
+                            },
+                            "unit": {
+                              "const": "F"
+                            },
+                            "above": {
+                              "type": "number",
+                              "minimum": -100,
+                              "maximum": 250
+                            }
+                          }
                         }
                       ],
-                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                     },
                     "target": {
                       "oneOf": [
@@ -42945,7 +44034,8 @@
                                 "manual",
                                 "webhook",
                                 "github",
-                                "composio"
+                                "composio",
+                                "device"
                               ],
                               "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                             },
@@ -43953,9 +45043,65 @@
                               }
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[a-z0-9]{16}$"
+                            },
+                            "event": {
+                              "const": "board.double_clap"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event",
+                            "metric",
+                            "unit",
+                            "above"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                            },
+                            "event": {
+                              "const": "sensor.reading"
+                            },
+                            "metric": {
+                              "const": "temperature"
+                            },
+                            "unit": {
+                              "const": "F"
+                            },
+                            "above": {
+                              "type": "number",
+                              "minimum": -100,
+                              "maximum": 250
+                            }
+                          }
                         }
                       ],
-                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                     },
                     "target": {
                       "oneOf": [
@@ -44265,7 +45411,8 @@
                                 "manual",
                                 "webhook",
                                 "github",
-                                "composio"
+                                "composio",
+                                "device"
                               ],
                               "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                             },
@@ -45267,9 +46414,65 @@
                             }
                           }
                         }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "computer",
+                          "event"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "device"
+                          },
+                          "computer": {
+                            "type": "string",
+                            "pattern": "^cmp-[a-z0-9]{16}$"
+                          },
+                          "event": {
+                            "const": "board.double_clap"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "computer",
+                          "event",
+                          "metric",
+                          "unit",
+                          "above"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "device"
+                          },
+                          "computer": {
+                            "type": "string",
+                            "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                          },
+                          "event": {
+                            "const": "sensor.reading"
+                          },
+                          "metric": {
+                            "const": "temperature"
+                          },
+                          "unit": {
+                            "const": "F"
+                          },
+                          "above": {
+                            "type": "number",
+                            "minimum": -100,
+                            "maximum": 250
+                          }
+                        }
                       }
                     ],
-                    "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                    "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                   },
                   "target": {
                     "oneOf": [
@@ -46224,9 +47427,65 @@
                               }
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[a-z0-9]{16}$"
+                            },
+                            "event": {
+                              "const": "board.double_clap"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "computer",
+                            "event",
+                            "metric",
+                            "unit",
+                            "above"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "device"
+                            },
+                            "computer": {
+                              "type": "string",
+                              "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                            },
+                            "event": {
+                              "const": "sensor.reading"
+                            },
+                            "metric": {
+                              "const": "temperature"
+                            },
+                            "unit": {
+                              "const": "F"
+                            },
+                            "above": {
+                              "type": "number",
+                              "minimum": -100,
+                              "maximum": 250
+                            }
+                          }
                         }
                       ],
-                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
+                      "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
                     },
                     "target": {
                       "oneOf": [
@@ -46536,7 +47795,8 @@
                                 "manual",
                                 "webhook",
                                 "github",
-                                "composio"
+                                "composio",
+                                "device"
                               ],
                               "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                             },
@@ -46874,7 +48134,8 @@
                         "manual",
                         "webhook",
                         "github",
-                        "composio"
+                        "composio",
+                        "device"
                       ],
                       "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                     },
@@ -46998,7 +48259,8 @@
                         "manual",
                         "webhook",
                         "github",
-                        "composio"
+                        "composio",
+                        "device"
                       ],
                       "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                     },
@@ -47347,7 +48609,8 @@
                             "manual",
                             "webhook",
                             "github",
-                            "composio"
+                            "composio",
+                            "device"
                           ],
                           "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                         },
@@ -47499,7 +48762,8 @@
                         "manual",
                         "webhook",
                         "github",
-                        "composio"
+                        "composio",
+                        "device"
                       ],
                       "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                     },
@@ -47688,7 +48952,8 @@
                               "manual",
                               "webhook",
                               "github",
-                              "composio"
+                              "composio",
+                              "device"
                             ],
                             "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                           },
@@ -47867,7 +49132,8 @@
                         "manual",
                         "webhook",
                         "github",
-                        "composio"
+                        "composio",
+                        "device"
                       ],
                       "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                     },
@@ -48162,7 +49428,8 @@
                         "manual",
                         "webhook",
                         "github",
-                        "composio"
+                        "composio",
+                        "device"
                       ],
                       "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                     },
@@ -52302,7 +53569,8 @@
                                   "github",
                                   "composio",
                                   "email",
-                                  "feed"
+                                  "feed",
+                                  "device"
                                 ],
                                 "description": "Its source's kind (GET /triggers/{trigger_id} `source.kind`)."
                               },
@@ -52641,7 +53909,8 @@
                               "github",
                               "composio",
                               "email",
-                              "feed"
+                              "feed",
+                              "device"
                             ],
                             "description": "Its source's kind (GET /triggers/{trigger_id} `source.kind`)."
                           },
@@ -52915,7 +54184,8 @@
                                       "manual",
                                       "webhook",
                                       "github",
-                                      "composio"
+                                      "composio",
+                                      "device"
                                     ],
                                     "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                                   },
@@ -53109,7 +54379,8 @@
                                   "manual",
                                   "webhook",
                                   "github",
-                                  "composio"
+                                  "composio",
+                                  "device"
                                 ],
                                 "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                               },
@@ -53329,7 +54600,8 @@
                                       "manual",
                                       "webhook",
                                       "github",
-                                      "composio"
+                                      "composio",
+                                      "device"
                                     ],
                                     "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                                   },
@@ -53497,7 +54769,8 @@
                                   "manual",
                                   "webhook",
                                   "github",
-                                  "composio"
+                                  "composio",
+                                  "device"
                                 ],
                                 "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time."
                               },
@@ -63833,7 +65106,8 @@
                     "sandbox",
                     "desktop",
                     "phone",
-                    "browser"
+                    "browser",
+                    "embedded"
                   ]
                 },
                 "description": "The kinds of computer this server offers now (GET /computers says why another is not)."
@@ -64174,7 +65448,8 @@
                     "github",
                     "composio",
                     "email",
-                    "feed"
+                    "feed",
+                    "device"
                   ]
                 }
               },
@@ -64869,7 +66144,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {
@@ -64997,7 +66273,7 @@
                 "description": "The programs a sandbox must have on its PATH for the agent's work, such as `[\"chrome\", \"ffmpeg\", \"ffprobe\", \"hyperframes\"]` to render video, or the libraries its code loads: a Python package by the name pip installs it by, which the box's `python3` has installed, or a Node package a script of the box's `node` requires, such as `[\"python-pptx\", \"pptxgenjs\"]` to make decks. It says what the box must hold, never which image it is: a Docker box's image is the server's `AGENTRUN_DOCKER_IMAGE` (else the default recipe's), another provider's its own. Each run's claim asks the box it started (`command -v` of each, else `python3` and `node` for a library, in one `sh`) before the run's first model request; a box that lacks one, or that cannot be asked, is let go and the run ends `failed` (`run_failed`, as a claim's refusal of its computer is), its words naming the programs it lacks and how to give the box an image that has them (on Docker, the media image of the computer package's `media/Dockerfile`, or its documents image, `documents/`). Nothing is installed and nothing falls back. Only a sandbox takes it (422 not_allowed on another kind)."
               }
             },
-            "description": "The computer the revision's runs are given (Settings → Computers): its kind, the provider that serves it, the image it starts from, a sandbox's GPUs, whether the agent keeps it between runs, and, for a desktop or a phone, how the agent drives it, whether it may run programs on it and whether its runs record its screen. `place` is its v2 view where it can say it: `{kind: none}` is `place {mode: runner}`, `{kind: sandbox, provider: X}` is `place {mode: sandbox, box: X}`; a desktop, phone or browser computer leaves the run's folder on the runner, so its place reads runner. Writing either sets both, and both given must agree (422). Absent on a create, the server's default (as `place`); an edit that names neither keeps the agent's.",
+            "description": "For an embedded computer, use the paired computer ID as provider on a server without workspace scope. The run gets `computer_wasm_run` under the `embedded` permission. The computer the revision's runs are given (Settings → Computers): its kind, the provider that serves it, the image it starts from, a sandbox's GPUs, whether the agent keeps it between runs, and, for a desktop or a phone, how the agent drives it, whether it may run programs on it and whether its runs record its screen. `place` is its v2 view where it can say it: `{kind: none}` is `place {mode: runner}`, `{kind: sandbox, provider: X}` is `place {mode: sandbox, box: X}`; a desktop, phone or browser computer leaves the run's folder on the runner, so its place reads runner. Writing either sets both, and both given must agree (422). Absent on a create, the server's default (as `place`); an edit that names neither keeps the agent's.",
             "x-agentrun-serve": "computer/1"
           },
           "tool_settings": {
@@ -65027,6 +66303,7 @@
                     "llm",
                     "desktop",
                     "phone",
+                    "embedded",
                     "jev",
                     "parallel",
                     "openrouter"
@@ -65427,6 +66704,19 @@
                 }
               },
               "phone": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  }
+                }
+              },
+              "embedded": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -66944,6 +68234,16 @@
             },
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
           },
           "operator_system": {
             "type": "string",
@@ -69379,7 +70679,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {
@@ -71065,7 +72366,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {
@@ -72782,7 +74084,8 @@
                   "github",
                   "composio",
                   "email",
-                  "feed"
+                  "feed",
+                  "device"
                 ],
                 "description": "What fired it, by the trigger's definition."
               },
@@ -74285,6 +75588,16 @@
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
           },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
+          },
           "labels": {
             "type": "object",
             "maxProperties": 16,
@@ -74464,6 +75777,16 @@
             },
             "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "turn_rates": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+            "x-agentrun-serve": "turnrates/1"
           },
           "operator_system": {
             "type": "string",

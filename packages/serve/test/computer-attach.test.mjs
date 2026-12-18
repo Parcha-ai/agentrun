@@ -97,6 +97,7 @@ test("a paired computer is one more provider of the registry: its id, its name, 
       sandbox: "it is a computer of your own, and only a Linux box paired with computerd and no display can be a sandbox computer; give this agent vesper-mac as a desktop computer",
       phone: "it is a computer of your own, and it says desktop, which no phone computer is; update the driver on vesper-mac",
       browser: "it is a computer of your own, and a paired computer can't be a browser computer yet; give this agent vesper-mac as a desktop computer",
+      embedded: "it is a computer of your own, and it says desktop, which no embedded computer is; update the driver on vesper-mac",
     },
   });
   const phone = pairedEntry({ ...row, hello: { ...HELLO, os: "android", kind: "android", groups: ["screen", "input.touch", "apps", "ui"] } }, registry);

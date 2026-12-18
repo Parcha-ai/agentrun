@@ -78,6 +78,7 @@ import { type Claim, Fenced, type Store } from "../store/store.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
+import { type EmbeddedGrants, grantedDevice, grantsEmbedded } from "./embedded-grant.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
@@ -187,6 +188,7 @@ export type OpenComputerView = (args: {
 }) => Promise<{ readonly ok: true; readonly view: { close(why: ViewEnd): unknown } } | { readonly ok: false; readonly refused: "fenced" | "bad_tag" | "kind" | "failed"; readonly message: string }>;
 
 export interface ComputerForClaimDeps {
+  readonly embeddedGrant?: EmbeddedGrants;
   /** The server's folder mode: 1, a folder of this machine; 2, Archil. */
   readonly mode: 1 | 2;
   /** Whether this server serves its owner alone (serves-others.ts), read only when a claim's end could name the
@@ -536,13 +538,14 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
 /** The kind of the claim's computer `setting` when every tool it serves the run is set to deny (tool-gate.ts
  *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
  *  the run's gate reads them. `shell`: where
- *  the run's shell would be with it. A store with no settings, or settings that do not read, deny nothing. */
+ *  the run's shell would be with it. An embedded device requires a readable grant before acquisition. */
 async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
-  if (setting.kind === "none" || !store.settings || !launch.revisionId) return undefined;
+  const unavailable = setting.kind === "embedded" ? setting.kind : undefined;
+  if (setting.kind === "none" || !store.settings || !launch.revisionId) return unavailable;
   const revision = await store.agents.revision(launch.revisionId);
-  if (!revision || revision.kind !== "agentic") return undefined;
+  if (!revision || revision.kind !== "agentic") return unavailable;
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
-  if (!server || server.unreadable) return undefined;
+  if (!server || server.unreadable) return unavailable;
   const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
   return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
 }
@@ -2387,9 +2390,16 @@ export async function computerForClaim(
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
   if (owner === undefined) throw unavailable("The held computer's owner could not be read. No computer was started.");
   const labelsOfLaunch = () => ({ ...claimLabels(launch), ...(owner === null ? {} : { "agentrun.workspace": ownerTag(owner) }) });
-  // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
-  // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).
-  if (namesPaired(setting) && typeof (await claimWorkspaceOf(launch, store)) === "string") throw unavailable(scopedPairedWords(setting.provider));
+  if (setting && namesPaired(setting)) {
+    const workspace = await claimWorkspaceOf(launch, store);
+    // A held computer can have a workspace of its own. A grant requires the run and agent to share the owner.
+    const agentOwner = launch.agentId === undefined ? undefined : await store.agents.workspace(launch.agentId);
+    if ((typeof workspace === "string" || typeof agentOwner === "string" || (store.runs && workspace === undefined)) &&
+        (deps.noFolder || agentOwner !== workspace || !grantsEmbedded(deps.embeddedGrant, workspace, setting) ||
+         !grantedDevice(deps.embeddedGrant, paired.find(row => row.id === setting.provider)))) {
+      throw unavailable(scopedPairedWords(setting.provider));
+    }
+  }
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other
   // kind is refused before anything is rented, never run without them.
   const needs = (setting as { needs?: readonly string[] } | undefined)?.needs;

@@ -366,6 +366,28 @@ registerLabel(
   { name: "Look at the computer", saysFailure: true },
 );
 registerLabel("computer_screenshot", (_a, result) => callWords({ method: "screen.shot", started_at: "", ms: 0, ok: result?.isError !== true }), { many: (n) => `Took ${n} screenshots` }, { name: "Take screenshots of the computer", saysFailure: true });
+registerLabel("computer_wasm_run", ({ tool }) => typeof tool === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(tool) ? `Run ${tool} on the device` : "Run WebAssembly on the device",
+  { many: (n) => `Sent ${n} WebAssembly programs to the device` }, { name: "Run WebAssembly on the device" });
+registerOutcome("computer_wasm_run", (result) => {
+  const receipt = json(result.text);
+  const us = receipt?.runtimeUs;
+  const simulated = receipt?.simulated === true;
+  const timed = typeof us === "number" && Number.isSafeInteger(us) && us >= 0;
+  const timing = timed ? ` · ${us < 1000 ? `${us} us` : `${(us / 1000).toFixed(3)} ms`} ${simulated ? "in simulator" : "on device"}` : "";
+  const location = simulated && !timed ? " · in simulator" : timing;
+  if (receipt?.outcome === "rejected") {
+    const reason = str(receipt.reason);
+    const label = reason && reason.length <= 256 && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) && reason.trim();
+    return { failed: true, text: `${label || "module stopped"}${location}` };
+  }
+  if (receipt?.outcome === "completed" && typeof receipt.result === "number") {
+    const effects = !Array.isArray(receipt.effects) || !receipt.effects.length ? location
+      : timing + (simulated ? " · simulated effects" : receipt.effectsApplied === true ? " · device confirmed effects" : " · effects unconfirmed");
+    return { failed: false, text: `returned ${receipt.result}${effects}` };
+  }
+  return undefined;
+});
+
 /** A computer_op's op as the computer's record names the call it makes (the surface's SURFACE_OPS). */
 const OP_METHODS: Readonly<Record<string, string>> = { "input.act": "input.actions", "apps.list": "apps.list", "apps.open": "apps.launch", "shell.run": "exec.run", "processes.start": "process.start", "files.read": "files.read", "files.write": "files.write", "files.list": "files.list", "files.stat": "files.stat" };
 // A script's computer op (computer.apps, .shell, .files, .input, .processes), said as the call it makes on the computer.

@@ -76,11 +76,11 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
       return;
     },
 
-    machineUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string) {
+    machineUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, mode?: "embedded") {
       return attach.upgrade(req, socket, head, (status, words, headers) => {
         if (status.startsWith("401")) authFailed(raw, "attach_token");
         denyAttach(socket, status, words, headers);
-      });
+      }, mode);
     },
   };
 }
