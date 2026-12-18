@@ -252,6 +252,41 @@ for (const [status, outcome] of [[404, "unsupported"], [302, "failed"], [500, "f
   });
 }
 
+test("a full image queue rejects a 4 MiB PNG without checking held values on the tool path", async t => {
+  const { deps, observer, got, logs } = await beside(t);
+  let scans = 0;
+  deps.redact = Object.assign(text => text, { heldValues: () => { scans++; return []; } });
+  const seen = observer();
+  const limit = png(4 * 1024 * 1024 - pixel.length);
+  assert.equal(limit.length, 4 * 1024 * 1024);
+  seen.observe("read", Array(4).fill(image()));
+  const before = scans;
+  seen.observe("read", [image(limit)]);
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=busy count=1"]);
+  assert.equal(scans - before, 0);
+  assert.equal(scans, 0);
+  await t.waitFor(() => assert.equal(logs.length, 5));
+  assert.equal(scans, 4);
+  assert.equal(got.length, 4);
+});
+
+test("withheld images release their slots for the next read", async t => {
+  const { deps, observer, got, logs, secret } = await beside(t);
+  const key = "synthetic-" + randomBytes(32).toString("hex");
+  deps.redact.hold([key]);
+  const seen = observer();
+  const held = image(Buffer.concat([pixel, Buffer.from(key)]));
+  await call(seen, "read", Array(4).fill(held));
+  await tick();
+  assert.deepEqual(logs, Array(4).fill("run_image_observation runner=local source=read outcome=withheld count=1"));
+  assert.equal(got.length, 0);
+  await call(seen, "read", [image()]);
+  await t.waitFor(() => assert.equal(logs.length, 5));
+  assert.match(logs[4], /outcome=sent/);
+  assert.equal(got.length, 1);
+  checkPost(got[0], secret, "run", "read");
+});
+
 test("one run cannot monopolize the observer, even across separate bindings, and cancellation releases slots", async t => {
   const { observer, got, logs } = await beside(t, 0);
   const stop = new AbortController();
