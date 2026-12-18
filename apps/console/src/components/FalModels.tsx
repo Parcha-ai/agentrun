@@ -34,6 +34,10 @@ const why = (e: unknown): string => (e instanceof ClientError || e instanceof Er
 /** The price a gateway model's job is held at where the operator sets one, read-only: never the agent's. */
 const perJob = (usd: number) => `${dollars(usd)} a job`;
 
+type PartialPage = { number: number; cursor?: string; note: string };
+const partialPage = (page: FalModelsPage, number: number, cursor?: string): PartialPage[] =>
+  page.route === "direct" && page.note ? [{ number, cursor, note: page.note }] : [];
+
 /** The Tools step's fal models, for an agent that grants `fal`: the models it may make a job on, and the priced models to
  *  pick more from (GET /v2/settings/fal/models). A pick adds an id alone. Each model's price is the server's: fal's list
  *  price for each job's input, priced when it runs (on the model gateway, the operator's price of one job where it sets
@@ -45,7 +49,7 @@ export function FalModels({ settings, onChange, search }: {
   const before = falPricedBefore(settings);
   const [text, setText] = useState("");
   const [query, setQuery] = useState<FalModelsQuery>({});
-  const [found, setFound] = useState<{ page: FalModelsPage; models: FalModel[]; cursor?: string } | null>(null);
+  const [found, setFound] = useState<{ page: FalModelsPage; number: number; models: FalModel[]; partial: PartialPage[] } | null>(null);
   // The operator's prices as the listing last answered them, by id: the agent's own models are shown at these.
   const [prices, setPrices] = useState<Map<string, number>>(new Map());
   // The server's route as the listing last answered it, kept while a new search loads or fails: the controls it shows
@@ -66,7 +70,7 @@ export function FalModels({ settings, onChange, search }: {
     search(query, controller.signal).then(
       (page) => {
         if (controller.signal.aborted) return;
-        setFound({ page, models: page.models });
+        setFound({ page, number: 1, models: page.models, partial: partialPage(page, 1) });
         setRoute(page.route);
         // A search or a category answers part of the operator's list: the prices it names are added to those known.
         if (page.route === "gateway") setPrices((was) => new Map([...(query.q || query.category ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
@@ -76,8 +80,8 @@ export function FalModels({ settings, onChange, search }: {
     return () => controller.abort();
   }, [search, query]);
 
-  // A partial listing can be retried at the current cursor, including on the first or last page.
-  const readPage = (cursor?: string) => {
+  // Retrying an earlier page must leave More models at the furthest page reached.
+  const readPage = (number: number, cursor?: string) => {
     const controller = listing.current;
     if (!search || more || !controller) return;
     setMore(true);
@@ -85,11 +89,16 @@ export function FalModels({ settings, onChange, search }: {
     search(cursor ? { ...query, cursor } : query, controller.signal).then(
       (page) => {
         if (controller.signal.aborted) return;
-        setFound((was) => ({
-          page,
-          ...(cursor ? { cursor } : {}),
-          models: [...(was?.models ?? []), ...page.models.filter((m) => !was?.models.some((w) => w.id === m.id))],
-        }));
+        setFound((was) => {
+          if (!was) return was;
+          const partial = partialPage(page, number, cursor);
+          return {
+            page: number < was.number ? was.page : page,
+            number: Math.max(number, was.number),
+            partial: [...was.partial.filter((p) => p.number !== number), ...partial].sort((a, b) => a.number - b.number),
+            models: [...was.models, ...page.models.filter((m) => !was.models.some((w) => w.id === m.id))],
+          };
+        });
       },
       (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
     ).finally(() => { if (!controller.signal.aborted) setMore(false); });
@@ -163,8 +172,8 @@ export function FalModels({ settings, onChange, search }: {
           </form>
           {failed && <p className="font-mono text-small text-destructive-text" role="alert">{failed}</p>}
           {!failed && found === null && <p className="text-small text-muted-foreground" role="status">Reading the models this server prices…</p>}
-          {found?.page.note && <p className="font-mono text-small text-warning-text" role="status">{found.page.note}</p>}
-          {found && !found.page.note && found.models.length === 0 && <p className="text-small text-muted-foreground" role="status">fal's catalog has no priced image, video or audio model for this search.</p>}
+          {found?.page.route !== "direct" && found?.page.note && <p className="font-mono text-small text-warning-text" role="status">{found.page.note}</p>}
+          {found && !found.page.note && !found.partial.length && found.models.length === 0 && <p className="text-small text-muted-foreground" role="status">fal's catalog has no priced image, video or audio model for this search.</p>}
           {found && found.models.length > 0 && (
             <ul aria-label="fal's priced models" className="divide-y border">
               {found.models.map((m) => {
@@ -185,10 +194,15 @@ export function FalModels({ settings, onChange, search }: {
               })}
             </ul>
           )}
-          {found?.page.route === "direct" && found.page.note && (
-            <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(found.cursor)}>Check this page again</Button>
-          )}
-          {found?.page.next_cursor && <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(found.page.next_cursor)}>{more ? "Reading…" : "More models"}</Button>}
+          {found?.partial.map(({ number, cursor, note }) => (
+            <div key={number} className="flex flex-wrap items-center gap-2">
+              <p className="font-mono text-small text-warning-text" role="status">{note}</p>
+              <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(number, cursor)}>
+                {number === found.number ? "Check this page again" : `Check page ${number} again`}
+              </Button>
+            </div>
+          ))}
+          {found?.page.next_cursor && <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(found.number + 1, found.page.next_cursor)}>{more ? "Reading…" : "More models"}</Button>}
         </div>
       )}
     </section>

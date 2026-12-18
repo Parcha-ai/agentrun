@@ -67,6 +67,46 @@ async function render(initial: ToolSettings, pages: (FalModelsPage | Error | ((s
 }
 
 describe("FalModels", () => {
+  it("can finish an earlier page after reaching the end without reopening forward pagination", async () => {
+    const page = await render({}, [
+      { ...DIRECT, models: [], note: "First page incomplete" },
+      { route: "direct", models: [] },
+      { ...DIRECT, models: [{ id: "recovered" }] },
+    ]);
+    await click(page.byText("More models")!);
+    expect(page.host.textContent).toContain("First page incomplete");
+    expect(page.host.textContent).not.toContain("no priced image");
+    await click(page.byText("Check page 1 again")!);
+    expect(page.asked).toEqual([{}, { cursor: "Mg" }, {}]);
+    expect(page.row("recovered")).toBeTruthy();
+    expect(page.byText("More models")).toBeUndefined();
+    expect(page.host.textContent).not.toContain("First page incomplete");
+  });
+
+  it("retries incomplete pages independently while keeping the latest forward cursor", async () => {
+    const page = await render({}, [
+      { ...DIRECT, note: "First incomplete" },
+      { route: "direct", models: [], note: "Second incomplete", next_cursor: "Mw" },
+      { route: "direct", models: [], next_cursor: "NA" },
+      new Error("Try again"),
+      { route: "direct", models: [{ id: "from-second" }], next_cursor: "Mw" },
+      DIRECT,
+      { route: "direct", models: [{ id: "last" }] },
+    ]);
+    await click(page.byText("More models")!);
+    await click(page.byText("More models")!);
+    await click(page.byText("Check page 2 again")!);
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("Try again");
+    await click(page.byText("Check page 2 again")!);
+    expect(page.host.textContent).not.toContain("Second incomplete");
+    expect(page.row("from-second")).toBeTruthy();
+    await click(page.byText("Check page 1 again")!);
+    expect(page.host.querySelectorAll('[data-model="fal-ai/flux/schnell"]')).toHaveLength(1);
+    await click(page.byText("More models")!);
+    expect(page.asked).toEqual([{}, { cursor: "Mg" }, { cursor: "Mw" }, { cursor: "Mg" }, { cursor: "Mg" }, {}, { cursor: "NA" }]);
+    expect(page.row("last")).toBeTruthy();
+  });
+
   it("can check an incomplete first page again even without a next cursor", async () => {
     const page = await render({}, [
       { route: "direct", models: [], note: "Some video models still need checking." },
