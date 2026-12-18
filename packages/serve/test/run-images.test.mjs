@@ -7,9 +7,10 @@ import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
+import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { bindTools } from "../dist/workspace/run-tools.js";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 function chunk(type, bytes) {
   const part = Buffer.alloc(12 + bytes.length);
@@ -115,9 +116,42 @@ async function beside(t, status = 202) {
   const { besideRunImages, runImagesFor } = await import("../dist/run-images.js");
   t.after(besideRunImages(data, launchHook));
   const logs = [];
-  const deps = { data, env, log: line => logs.push(line) };
+  const deps = { data, env, redact: heldRedactor(keepText), log: line => logs.push(line) };
   return { got, secret: launchHook.secret, logs, deps, observer: (id = "run", signal) => runImagesFor(deps, id, signal) };
 }
+
+test("a held value after a valid PNG stays out of the image hook without changing the read", async t => {
+  const { deps, observer, got, logs } = await beside(t);
+  const seen = observer();
+  const key = "synthetic-" + randomBytes(32).toString("hex");
+  deps.redact.hold([key]);
+  const images = [image(Buffer.concat([pixel, Buffer.from(key)]))];
+  const expected = structuredClone(await call(undefined, "read", images));
+  assert.deepEqual(await call(seen, "read", images), expected);
+  await t.waitFor(() => assert.ok(logs.length || got.length));
+  assert.equal(got.length, 0);
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+});
+
+test("a standalone runner on the closed server's data finds no image hook", async t => {
+  const { got, launchHook } = await receiver(t);
+  const { runImagesFor } = await import("../dist/run-images.js");
+  const { data, stop } = await serve(t, { runner: false, launchHook });
+  const logs = [];
+  const deps = { data, env, redact: keepText, log: line => logs.push(line) };
+  assert.equal(runImagesFor(deps, "before").channel, "available");
+  await stop();
+  const close = await startInProcessRunner(data, { envWith: env });
+  try {
+    const observer = runImagesFor(deps, "after");
+    assert.equal(observer.channel, "standalone");
+    await call(observer, "read", [image()]);
+    assert.deepEqual(logs, ["run_image_observation runner=standalone source=read outcome=unsupported count=1"]);
+    assert.equal(got.length, 0);
+  } finally {
+    await close();
+  }
+});
 
 test("a silent receiver cannot delay a screenshot or change its result, and queued blocks are snapshots", async t => {
   const { got, secret, observer } = await beside(t, 0);
@@ -176,7 +210,7 @@ test("standalone runners and a server without a hook count unsupported without s
   const { runImagesFor } = await import("../dist/run-images.js");
   const logs = [];
   for (const [dir, kind] of [[data, "local"], [await scratch(t), "standalone"]]) {
-    const observer = runImagesFor({ env, data: dir, log: s => logs.push(s) }, "run");
+    const observer = runImagesFor({ env, data: dir, redact: keepText, log: s => logs.push(s) }, "run");
     await call(observer, "read", [image()]);
     assert.ok(logs.some(s => s.includes("runner=" + kind) && s.includes("unsupported")));
   }
