@@ -83,7 +83,7 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
-export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string, claimEpoch = 1): Promise<NodeJS.ProcessEnv> {
+export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId: string | undefined, claimEpoch: number): Promise<NodeJS.ProcessEnv> {
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   // A recovered learning step must not fall back to the run's account
   // when the previous runner had an operator binding and this one does not.

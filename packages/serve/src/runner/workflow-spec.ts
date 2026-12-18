@@ -303,8 +303,8 @@ function capRuleOf(capUsd: () => number): WorkflowCapRule {
   };
 }
 
-/** The claim the loop hands the builder: the run, the runner that claimed it and the claim's epoch (absent in a test's). */
-type WorkflowClaim = Claim | { readonly runId: string; readonly runner?: string; readonly epoch?: number };
+/** The loop supplies the run and epoch. Test claims can omit the runner. */
+type WorkflowClaim = Claim | { readonly runId: string; readonly runner?: string; readonly epoch: number };
 
 /** The claim-time builder: `specOf(claim)` the loop calls. Reads the run's launch and revision, resolves each tier's
  *  provider, and returns the spec. The model proxies and the booking are started per claim (release closes them). */
