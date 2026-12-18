@@ -1,10 +1,11 @@
-import type { WrappedSharePayload, WrappedShareVariant } from "@parcha/agentrun-wrapped";
-import { renderWrappedCardPng } from "@parcha/agentrun-wrapped/wall";
+import type { WrappedSharePayload, WrappedShareVariant, WrappedSummary } from "@parcha/agentrun-wrapped";
+import { adaptWrappedSummaryToStoryCards, renderWrappedCardPng, type WrappedStoryCardId } from "@parcha/agentrun-wrapped/wall";
 import { UNWRAPPED_CAMPAIGN_URL } from "@/lib/wrappedCopy";
 
 export type WrappedCardLayout = "portrait" | "square";
 export type RenderedWrappedCard = { src: string; blob: Blob };
 export type WrappedCardRenderer = (payload: WrappedSharePayload, layout: WrappedCardLayout) => Promise<RenderedWrappedCard>;
+export type WrappedStoryCardRenderer = (summary: WrappedSummary, cardId: WrappedStoryCardId) => Promise<RenderedWrappedCard | null>;
 
 const VARIANT_KEY = "agentrun.unwrapped.variant";
 const variants: readonly WrappedShareVariant[] = ["type_led", "stats_led"];
@@ -39,6 +40,14 @@ const blobDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
 /** Render the approved LED share card. Preview and download use the same PNG bytes. */
 export const renderLedWrappedCard: WrappedCardRenderer = async (payload, layout) => {
   const blob = await renderWrappedCardPng({ cardId: "share", format: layout, data: payload });
+  return { src: await blobDataUrl(blob), blob };
+};
+
+/** Render one approved private story card. A missing package adaptation stays absent instead of inventing a fact. */
+export const renderLedWrappedStoryCard: WrappedStoryCardRenderer = async (summary, cardId) => {
+  const adaptation = adaptWrappedSummaryToStoryCards(summary)[cardId];
+  if (adaptation.status !== "ready") return null;
+  const blob = await renderWrappedCardPng(adaptation.options);
   return { src: await blobDataUrl(blob), blob };
 };
 

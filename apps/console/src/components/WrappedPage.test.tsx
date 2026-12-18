@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { route } from "@/App";
 import { ClientError, type Client } from "@/lib/client";
 import type { Wrapped } from "@/lib/v2";
-import { wrappedVariant, type WrappedCardRenderer } from "@/lib/wrappedShare";
+import { wrappedVariant, type WrappedCardRenderer, type WrappedStoryCardRenderer } from "@/lib/wrappedShare";
 import { WrappedPage } from "./WrappedPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -69,7 +69,7 @@ const counts: WrappedSummaryCounts = {
 };
 
 const year = (summary: Wrapped["summary"] = deriveWrappedSummary(counts) as Wrapped["summary"]): Wrapped => ({
-  summary: summary as Wrapped["summary"],
+  summary,
   year: 2025,
   sessions: 12,
   turns: 40,
@@ -92,11 +92,14 @@ const year = (summary: Wrapped["summary"] = deriveWrappedSummary(counts) as Wrap
   imported: [{ source: "claude-code", runs: 7 }],
 });
 
-async function mount(answer: () => Promise<Wrapped> = async () => year(), options: { go?: (hash: string) => void; cards?: WrappedCardRenderer; shownYear?: number } = {}) {
+const fakeCard: WrappedCardRenderer = vi.fn(async () => ({ src: "data:image/png;base64,AA==", blob: new Blob(["card"], { type: "image/png" }) }));
+const fakeStoryCard: WrappedStoryCardRenderer = vi.fn(async () => ({ src: "data:image/png;base64,AA==", blob: new Blob(["story-card"], { type: "image/png" }) }));
+
+async function mount(answer: () => Promise<Wrapped> = async () => year(), options: { go?: (hash: string) => void; cards?: WrappedCardRenderer; storyCards?: WrappedStoryCardRenderer; shownYear?: number } = {}) {
   const go = options.go ?? vi.fn<(hash: string) => void>();
   const v2 = { wrapped: vi.fn(answer) } as unknown as Client;
   root = createRoot(document.body.appendChild(document.createElement("div")));
-  await act(async () => { root!.render(createElement(WrappedPage, { v2, year: options.shownYear ?? 2025, go, cards: options.cards })); });
+  await act(async () => { root!.render(createElement(WrappedPage, { v2, year: options.shownYear ?? 2025, go, cards: options.cards, storyCards: options.storyCards ?? fakeStoryCard })); });
   return { go, v2 };
 }
 
@@ -105,39 +108,81 @@ const chooseView = async (name: "Story" | "Details") => {
   const input = [...document.querySelectorAll<HTMLInputElement>('input[name="unwrapped-view"]')].find((item) => item.parentElement?.textContent === name)!;
   await act(async () => { input.click(); });
 };
-const fakeCard: WrappedCardRenderer = vi.fn(async () => ({ src: "data:image/png;base64,AA==", blob: new Blob(["card"], { type: "image/png" }) }));
-
 describe("WrappedPage", () => {
   it("keeps personal metrics behind the start coverage and privacy briefing", async () => {
     const { v2 } = await mount();
     expect(v2.wrapped).toHaveBeenCalledTimes(1);
-    expect(v2.wrapped).toHaveBeenCalledWith(2025, expect.any(AbortSignal));
+    expect(v2.wrapped).toHaveBeenCalledWith(2025, expect.any(String), expect.any(AbortSignal));
     const text = document.body.textContent ?? "";
     expect(text).toContain("America/Los_Angeles");
-    expect(text).toContain("claude-code");
-    expect(text).toContain("codex");
+    expect(text).toContain("Selected source 1");
+    expect(text).toContain("Selected source 2");
+    expect(text).not.toContain("claude-agent");
     expect(text).toContain("Partly read");
     expect(text).toContain("Nothing is uploaded");
     expect(text).not.toContain("6.3M");
     expect(text).not.toContain("12 sessions");
+    await act(async () => {});
+    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 01"]')).not.toBeNull();
   });
 
   it("reveals the year, toolkit and observed work style without treating volume as impact", async () => {
-    await mount();
+    await mount(async () => year(), { cards: fakeCard });
     await act(async () => { button("See my year").click(); });
+    await act(async () => {});
     expect(document.body.textContent).toContain("5days");
     expect(document.body.textContent).toContain("12sessions");
+    expect(document.body.textContent).toContain("Selected source 2 is missing from this recap");
+    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 02"]')).not.toBeNull();
     expect(document.querySelector('ul[aria-label="Recorded sessions by month"]')).not.toBeNull();
     await act(async () => { button("Next").click(); });
+    await act(async () => {});
     const toolkit = document.body.textContent ?? "";
     expect(toolkit).toContain("Most recorded usage");
-    expect(toolkit).toContain("Claude");
+    expect(toolkit).toContain("Recorded toolkit 1");
+    expect(toolkit).not.toContain("claude-agent");
     expect(toolkit).toContain("Not recorded");
     expect(toolkit).not.toContain("impact");
+    expect(toolkit).not.toContain("Cache hit rate");
+    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 01"]')).not.toBeNull();
     await act(async () => { button("Next").click(); });
+    await act(async () => {});
     expect(document.body.textContent).toContain("The Daylight Double Agent.");
     expect(document.body.textContent).toContain("not a personality assessment");
+    expect(document.body.textContent).toContain("Shift basis");
+    expect(document.body.textContent).toContain("5 active days across 12 recorded sessions.");
+    expect(document.body.textContent).toContain("Role basis");
+    expect(document.body.textContent).toContain("2 toolkits had substantial recorded use across 12 sessions.");
     expect(document.body.textContent).toContain("Mar 2, 2025 to Jun 3, 2025");
+    expect(document.querySelector('img[alt="AgentRun Unwrapped LED story card 07"]')).not.toBeNull();
+    await act(async () => { button("Next").click(); });
+    await act(async () => {});
+    expect(document.body.textContent).toContain("Selected source 2 is missing from this recap");
+    expect(document.querySelector('img[alt="Preview of your AgentRun Unwrapped share card"]')).not.toBeNull();
+  });
+
+  it("uses the summary session metric for both the story and the share payload when legacy totals differ", async () => {
+    const summary = deriveWrappedSummary({
+      ...counts,
+      qualifying_sessions: 408,
+      harnesses: [{ harness: "claude-agent", qualifying_sessions: 200 }, { harness: "codex", qualifying_sessions: 208 }],
+      sources: [
+        { ...counts.sources[0]!, qualifying_sessions: 200 },
+        { ...counts.sources[1]!, qualifying_sessions: 208 },
+      ],
+    });
+    const payloads: WrappedSharePayload[] = [];
+    const cards: WrappedCardRenderer = async (payload) => { payloads.push(payload); return fakeCard(payload, "portrait"); };
+    await mount(async () => ({ ...year(summary as Wrapped["summary"]), sessions: 409 }), { cards });
+    await act(async () => { button("See my year").click(); });
+    expect(document.body.textContent).toContain("408sessions");
+    expect(document.body.textContent).not.toContain("409sessions");
+    await act(async () => { button("Skip to share card").click(); });
+    await act(async () => {});
+    const sessions = [...document.querySelectorAll<HTMLElement>('[role="switch"]')][1]!;
+    await act(async () => { sessions.click(); });
+    await act(async () => {});
+    expect(payloads.at(-1)?.stats?.qualifying_sessions).toBe(408);
   });
 
   it("shows low activity as an observed low-data snapshot, not as a failure", async () => {
@@ -145,7 +190,7 @@ describe("WrappedPage", () => {
     await mount(async () => year(low as Wrapped["summary"]));
     await act(async () => { button("Your work style").click(); });
     expect(document.body.textContent).toContain("The New Recruit.");
-    expect(document.body.textContent).toContain("2 sessions");
+    expect(document.body.textContent).toContain("2 recorded sessions");
     expect(document.body.textContent).not.toMatch(/failed|failure/i);
     expect(button("Make it yours").disabled).toBe(true);
     expect(button("Skip to share card")).toBeUndefined();
@@ -284,10 +329,18 @@ describe("WrappedPage", () => {
   it("keeps retrying a 503 without replacing the loading state with an error", async () => {
     vi.useFakeTimers();
     let calls = 0;
-    const busy = () => Object.assign(new ClientError(503, "unavailable", "still being read", true), { retryAfterMs: 5_000 });
+    const busy = () => Object.assign(new ClientError(503, "unavailable", "still being read", true), {
+      retryAfterMs: 5_000,
+      details: { sources: [
+        { source: "claude-code", display_name: "Claude Code", status: "read" },
+        { source: "codex", display_name: "Codex", status: "reading" },
+      ] },
+    });
     await mount(async () => { calls += 1; if (calls < 2) throw busy(); return year(); });
     expect(document.querySelector('[role="alert"]')).toBeNull();
-    expect(document.body.textContent).toContain("Reading your year");
+    expect(document.body.textContent).toContain("See how you worked with agents this year.");
+    expect(document.body.textContent).toContain("Private by default");
+    expect(document.body.textContent).toContain("CodexReading");
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect(calls).toBe(2);
     expect(document.body.textContent).toContain("Source coverage");

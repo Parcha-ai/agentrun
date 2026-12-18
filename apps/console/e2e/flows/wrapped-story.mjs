@@ -38,7 +38,7 @@ const response = {
     observed_window: { first_day: "2026-03-02", last_day: "2026-09-03" },
     coverage: { sources: [
       { source: "claude-code", harness: "claude-agent", status: "read", qualifying_sessions: 7, requests: 140, unread_files: 0, observed_window: { first_day: "2026-03-02", last_day: "2026-09-03" } },
-      { source: "codex-with-a-source-label-that-is-intentionally-long-enough-to-wrap", harness: "codex", status: "partial", qualifying_sessions: 5, requests: 100, unread_files: 1, observed_window: { first_day: "2026-03-03", last_day: "2026-08-03" } },
+      { source: "codex", harness: "codex", status: "partial", qualifying_sessions: 5, requests: 100, unread_files: 1, observed_window: { first_day: "2026-03-03", last_day: "2026-08-03" } },
     ] },
     metrics: {
       active_days: metric(5, "days"),
@@ -89,6 +89,7 @@ export default {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#/wrapped`);
     await page.getByRole("heading", { name: "See how you worked with agents this year." }).waitFor();
+    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 01" }).waitFor();
     check(wrappedReads === 1, `the story read Wrapped ${wrappedReads} times`);
     check(await page.getByText("Nothing is uploaded.").isVisible(), "the privacy promise is missing");
     check(await page.getByText("Partly read").isVisible(), "partial source coverage is hidden");
@@ -101,9 +102,12 @@ export default {
       if (new URL(request.url()).pathname.startsWith("/v2/")) laterApiRequests.push(request.url());
     });
     await page.getByRole("button", { name: "See my year" }).click();
+    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 02" }).waitFor();
     await page.getByRole("button", { name: "Your toolkit" }).click();
+    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 01" }).waitFor();
     check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
     await page.getByRole("button", { name: "Your work style" }).click();
+    await page.getByRole("img", { name: "AgentRun Unwrapped LED story card 07" }).waitFor();
     check(await page.getByText("The Daylight Double Agent.").isVisible(), "the work style was not revealed");
     await page.locator('section[aria-label*="Left and Right Arrow"]').focus();
     await page.keyboard.press("ArrowRight");

@@ -2,6 +2,7 @@ import {
   WRAPPED_WORK_STYLE_COPY,
   type WrappedRoleId,
   type WrappedShiftId,
+  type WrappedWorkStyle,
 } from "@parcha/agentrun-wrapped";
 
 export const UNWRAPPED_CAMPAIGN_URL = "https://agentrun.ai/unwrapped";
@@ -52,6 +53,8 @@ export const UNWRAPPED_COPY = {
   evidenceTitle: "What this is based on",
   lowDataTaglineTwo: "This recap still shows what was counted.",
   counted: "Counted",
+  shiftBasis: "Shift basis",
+  roleBasis: "Role basis",
   observedWindow: "Observed window",
   shareIntro: "Preview the exact card before you save or share it.",
   formatLabel: "Card format",
@@ -68,6 +71,11 @@ export const UNWRAPPED_COPY = {
   shareUnavailable: "File sharing is not available in this browser. You can download the PNG instead.",
   shareCancelled: "The card was not shared. You can download it instead.",
   cardAlt: "Preview of your AgentRun Unwrapped share card",
+  storyCardPreview: "LED story card",
+  storyCardAlt: (cardId: string) => `AgentRun Unwrapped LED story card ${cardId}`,
+  storyCardCaption: (cardId: string) => `Decorative LED story card ${cardId}. The same facts are written as text on this step.`,
+  cardReading: "Drawing the LED story card",
+  missingSources: (sources: string[]) => `${sources.join(", ")} ${sources.length === 1 ? "is" : "are"} missing from this recap because the source was not fully read.`,
   previous: "Previous",
   next: "Next",
   skip: "Skip to share card",
@@ -77,12 +85,26 @@ export const UNWRAPPED_COPY = {
   previousYear: "Previous year",
   nextYear: "Next year",
   reading: "Reading your year",
+  waitingForSources: "Reading the selected sources on this machine. Source progress will appear here.",
+  sourcePending: (index: number) => `Selected source ${index}`,
+  recordedToolkit: (index: number) => `Recorded toolkit ${index}`,
+  readStatus: (status: string) => ({ pending: "Waiting", reading: "Reading", read: "Read", partial: "Partly read", timed_out: "Timed out", unavailable: "Unavailable", not_found: "Not found" }[status] ?? "Reading"),
   observedRange: (first: string, last: string) => `${first} to ${last}`,
   monthlyFigure: (month: string, value: string | number, unit: string) => `${month} ${value} ${unit}`,
   peakFigure: (month: string, value: string, unit: string) => `Peak month by recorded requests ${month} with ${value} ${unit}`,
   styleName: (shift: string, role: string) => `The ${shift} ${role}.`,
   lowDataStyleName: (name: string) => `The ${name}.`,
   countedFigure: (days: number, daysUnit: string, sessions: number, sessionsUnit: string) => `${days} ${daysUnit} and ${sessions} ${sessionsUnit}`,
+  activityBasis: (days: number, sessions: number) => `${days.toLocaleString("en-US")} active days across ${sessions.toLocaleString("en-US")} recorded sessions.`,
+  hourBandBasis: (share: number, band: "after dark" | "before the day began") => `${share}% of timed requests landed ${band}.`,
+  weekendBasis: (share: number) => `${share}% of timed requests landed on weekends.`,
+  concentrationBasis: (share: number) => `${share}% of requests landed on the busiest days.`,
+  steadyBasis: (active: number, calendar: number) => `Active in ${active.toLocaleString("en-US")} of ${calendar.toLocaleString("en-US")} calendar weeks.`,
+  multiHarnessBasis: (harnesses: number, sessions: number) => `${harnesses.toLocaleString("en-US")} toolkits had substantial recorded use across ${sessions.toLocaleString("en-US")} sessions.`,
+  requestPromptBasis: (requests: number, prompts: number) => `${requests.toLocaleString("en-US")} requests across ${prompts.toLocaleString("en-US")} prompts.`,
+  longSessionBasis: (long: number, sessions: number) => `${long.toLocaleString("en-US")} of ${sessions.toLocaleString("en-US")} sessions lasted at least one active hour.`,
+  shortSessionBasis: (prompts: number, sessions: number) => `Median ${prompts.toLocaleString("en-US")} prompts across ${sessions.toLocaleString("en-US")} sessions.`,
+  dominantHarnessBasis: (dominant: number, sessions: number) => `${dominant.toLocaleString("en-US")} of ${sessions.toLocaleString("en-US")} sessions used the most recorded toolkit.`,
   shareCaption: (name: string, activeDays?: number, sessions?: number) => [
     name,
     activeDays === undefined ? "" : `${activeDays} active days.`,
@@ -102,6 +124,28 @@ export const UNWRAPPED_COPY = {
   secretRunsHolding: "Sessions with a key or token",
   secretRunsChecked: "Sessions checked",
 } as const;
+
+const percentage = (share: number | null) => Math.round((share ?? 0) * 100);
+
+export function wrappedShiftBasisFact(style: WrappedWorkStyle): string {
+  const { id, basis } = style.shift;
+  if (id === "night") return UNWRAPPED_COPY.hourBandBasis(percentage(basis.night_share), "after dark");
+  if (id === "early") return UNWRAPPED_COPY.hourBandBasis(percentage(basis.early_share), "before the day began");
+  if (id === "weekend") return UNWRAPPED_COPY.weekendBasis(percentage(basis.weekend_share));
+  if (id === "burst") return UNWRAPPED_COPY.concentrationBasis(percentage(basis.busiest_fifth_share));
+  if (id === "steady") return UNWRAPPED_COPY.steadyBasis(basis.active_weeks, basis.calendar_weeks);
+  return UNWRAPPED_COPY.activityBasis(basis.active_days, basis.qualifying_sessions);
+}
+
+export function wrappedRoleBasisFact(style: WrappedWorkStyle): string {
+  const { id, basis } = style.role;
+  if (id === "multi_harness") return UNWRAPPED_COPY.multiHarnessBasis(basis.qualifying_harnesses, basis.qualifying_sessions);
+  if (id === "delegator" && basis.total_requests !== null && basis.total_prompts !== null) return UNWRAPPED_COPY.requestPromptBasis(basis.total_requests, basis.total_prompts);
+  if (id === "long_session" && basis.long_sessions !== null) return UNWRAPPED_COPY.longSessionBasis(basis.long_sessions, basis.qualifying_sessions);
+  if (id === "short_session" && basis.median_prompts_per_session !== null) return UNWRAPPED_COPY.shortSessionBasis(basis.median_prompts_per_session, basis.qualifying_sessions);
+  if (id === "single_harness") return UNWRAPPED_COPY.dominantHarnessBasis(basis.dominant_harness_sessions, basis.qualifying_sessions);
+  return UNWRAPPED_COPY.activityBasis(basis.active_days, basis.qualifying_sessions);
+}
 
 export const CACHE_CAUSE_WORDS = {
   model: "Model change",

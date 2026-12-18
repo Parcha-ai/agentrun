@@ -1,19 +1,21 @@
 import { buildWrappedSharePayload, type WrappedShareChoices, type WrappedSourceStatus, type WrappedSummary } from "@parcha/agentrun-wrapped";
+import type { WrappedStoryCardId } from "@parcha/agentrun-wrapped/wall";
 import { useEffect, useMemo, useState } from "react";
 import { Button, Chip, Segmented, Switch } from "@/components/ui";
-import { harnessLabel } from "@/lib/agentForm";
 import { compact } from "@/lib/format";
 import type { Wrapped } from "@/lib/v2";
-import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedStyleWords } from "@/lib/wrappedCopy";
+import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedRoleBasisFact, wrappedShiftBasisFact, wrappedStyleWords } from "@/lib/wrappedCopy";
 import {
   downloadWrappedCard,
   renderLedWrappedCard,
+  renderLedWrappedStoryCard,
   wrappedCampaignLink,
   wrappedShareFile,
   wrappedVariant,
   type RenderedWrappedCard,
   type WrappedCardLayout,
   type WrappedCardRenderer,
+  type WrappedStoryCardRenderer,
 } from "@/lib/wrappedShare";
 
 const panel = "border bg-card p-4";
@@ -31,15 +33,18 @@ const statusWords: Record<WrappedSourceStatus, string> = {
   not_found: copy.sourceNotFound,
 };
 const statusTone = (status: WrappedSourceStatus) => status === "read" ? "success" : status === "partial" ? "warning" : "muted";
+const packageDisplayName = (value: object): string | undefined => {
+  const named = value as { display_name?: unknown; displayName?: unknown; name?: unknown; label?: unknown };
+  return [named.display_name, named.displayName, named.name, named.label].find((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)?.trim();
+};
 
 function Coverage({ data }: { data: Wrapped }) {
   return (
     <ul className="mt-3 grid gap-2" aria-label={copy.sources}>
-      {data.summary.coverage.sources.map((source) => (
+      {data.summary.coverage.sources.map((source, index) => (
         <li key={source.source} className="grid min-w-0 gap-1 border bg-background p-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
           <div className="min-w-0">
-            <p className="break-words font-mono text-body font-semibold">{source.source}</p>
-            <p className="break-words font-sans text-small text-muted-foreground">{harnessLabel(source.harness)}</p>
+            <p className="break-words font-mono text-body font-semibold">{packageDisplayName(source) ?? copy.sourcePending(index + 1)}</p>
           </div>
           <Chip tone={statusTone(source.status)}>{statusWords[source.status]}</Chip>
           <p className="break-words font-sans text-small text-muted-foreground md:col-span-2">
@@ -70,7 +75,33 @@ function MonthBars({ data }: { data: Wrapped }) {
   );
 }
 
-function Start({ data, onNext, onSetup }: { data: Wrapped; onNext: () => void; onSetup: () => void }) {
+function StoryCardVisual({ summary, cardId, renderer }: { summary: WrappedSummary; cardId: WrappedStoryCardId; renderer: WrappedStoryCardRenderer }) {
+  const [card, setCard] = useState<RenderedWrappedCard | null | undefined>();
+  useEffect(() => {
+    let current = true;
+    setCard(undefined);
+    void renderer(summary, cardId).then(
+      (rendered) => { if (current) setCard(rendered); },
+      () => { if (current) setCard(null); },
+    );
+    return () => { current = false; };
+  }, [cardId, renderer, summary]);
+  if (card === null) return null;
+  return (
+    <figure className={panel} aria-label={copy.storyCardPreview}>
+      {card ? <img className="mx-auto h-auto max-h-[60vh] max-w-full border object-contain" src={card.src} alt={copy.storyCardAlt(cardId)} /> : <div className="h-80 bg-muted" role="status" aria-label={copy.cardReading} />}
+      <figcaption className="sr-only">{copy.storyCardCaption(cardId)}</figcaption>
+    </figure>
+  );
+}
+
+function MissingSources({ data }: { data: Wrapped }) {
+  const missing = data.summary.coverage.sources.filter((source) => source.status === "partial" || source.status === "timed_out" || source.status === "unavailable");
+  if (!missing.length) return null;
+  return <p className="border border-warning/50 bg-warning/5 p-3 font-sans text-small text-warning-text" role="status">{copy.missingSources(missing.map((source) => packageDisplayName(source) ?? copy.sourcePending(data.summary.coverage.sources.indexOf(source) + 1)))}</p>;
+}
+
+function Start({ data, onNext, onSetup, storyCards }: { data: Wrapped; onNext: () => void; onSetup: () => void; storyCards: WrappedStoryCardRenderer }) {
   const empty = !data.summary.cards.year.eligible;
   const cutoff = new Date(data.summary.cutoff);
   const cutoffYear = Number(new Intl.DateTimeFormat("en-US", { year: "numeric", timeZone: data.summary.timezone }).format(cutoff));
@@ -95,6 +126,7 @@ function Start({ data, onNext, onSetup }: { data: Wrapped; onNext: () => void; o
         <h3 id="unwrapped-privacy" className={label}>{copy.privacyTitle}</h3>
         <p className="mt-2 max-w-prose font-sans text-body text-muted-foreground">{copy.privacyBody}</p>
       </section>
+      <StoryCardVisual summary={data.summary as WrappedSummary} cardId="01" renderer={storyCards} />
       {empty ? (
         <section className={panel} role="status">
           <h3 className="text-lg font-semibold">{copy.emptyTitle}</h3>
@@ -106,12 +138,13 @@ function Start({ data, onNext, onSetup }: { data: Wrapped; onNext: () => void; o
   );
 }
 
-function Year({ data }: { data: Wrapped }) {
+function Year({ data, storyCards }: { data: Wrapped; storyCards: WrappedStoryCardRenderer }) {
   const summary = data.summary;
   const peak = summary.metrics.peak_month;
   return (
     <div className="grid gap-4">
       <h2 className="text-2xl font-semibold">{copy.yearTitle}</h2>
+      <StoryCardVisual summary={summary as WrappedSummary} cardId="02" renderer={storyCards} />
       <div className="grid gap-4 sm:grid-cols-2">
         {[{ label: copy.activeDays, metric: summary.metrics.active_days }, { label: copy.recordedSessions, metric: summary.metrics.qualifying_sessions }].map(({ label: name, metric }) => (
           <section key={name} className={panel}>
@@ -131,19 +164,20 @@ function Year({ data }: { data: Wrapped }) {
   );
 }
 
-function Toolkit({ data }: { data: Wrapped }) {
+function Toolkit({ data, storyCards }: { data: Wrapped; storyCards: WrappedStoryCardRenderer }) {
   const mix = data.summary.metrics.harness_mix;
   const known = mix.filter((entry) => entry.harness !== "unknown" && entry.value !== null && entry.value > 0).sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
   const favorite = known[0];
   return (
     <div className="grid gap-4">
       <div><h2 className="text-2xl font-semibold">{copy.toolkitTitle}</h2><p className="mt-2 font-sans text-body text-muted-foreground">{copy.toolkitIntro}</p></div>
-      {favorite && <section className={panel}><h3 className={label}>{copy.mostRecorded}</h3><p className="mt-2 break-words font-mono text-xl font-semibold">{harnessLabel(favorite.harness)}</p><p className="mt-1 font-sans text-small text-muted-foreground">{copy.mostRecordedNote}</p></section>}
+      <StoryCardVisual summary={data.summary as WrappedSummary} cardId="01" renderer={storyCards} />
+      {favorite && <section className={panel}><h3 className={label}>{copy.mostRecorded}</h3><p className="mt-2 break-words font-mono text-xl font-semibold">{packageDisplayName(favorite) ?? copy.recordedToolkit(1)}</p><p className="mt-1 font-sans text-small text-muted-foreground">{copy.mostRecordedNote}</p></section>}
       <section className={panel}>
         <ul className="grid gap-3" aria-label={copy.toolkitTitle}>
-          {mix.map((entry) => (
+          {mix.map((entry, index) => (
             <li key={entry.harness} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-3 border-b pb-3 last:border-0 last:pb-0">
-              <span className="break-words font-mono text-body">{entry.harness === "unknown" ? copy.notRecorded : harnessLabel(entry.harness)}</span>
+              <span className="break-words font-mono text-body">{entry.harness === "unknown" ? copy.notRecorded : packageDisplayName(entry) ?? copy.recordedToolkit(index + 1)}</span>
               {entry.harness !== "unknown" && <span className="font-mono text-body tabular-nums text-muted-foreground">{entry.value ?? copy.notRecorded} {entry.unit}</span>}
             </li>
           ))}
@@ -151,14 +185,13 @@ function Toolkit({ data }: { data: Wrapped }) {
       </section>
       <div className="grid gap-4 sm:grid-cols-2">
         <section className={panel}><h3 className={label}>{copy.tokensDetail}</h3><p className="mt-2 font-mono text-figure font-semibold">{data.summary.metrics.tokens.value === null ? copy.noPersonalDetail : compact(data.summary.metrics.tokens.value)}</p></section>
-        <section className={panel}><h3 className={label}>{copy.cacheDetail}</h3><p className="mt-2 font-mono text-figure font-semibold">{data.cache?.hit_rate === null || data.cache?.hit_rate === undefined ? copy.noPersonalDetail : `${Math.round(data.cache.hit_rate * 100)}%`}</p></section>
       </div>
       <section className={panel}><h3 className={label}>{copy.sources}</h3><Coverage data={data} /></section>
     </div>
   );
 }
 
-function Style({ data }: { data: Wrapped }) {
+function Style({ data, storyCards }: { data: Wrapped; storyCards: WrappedStoryCardRenderer }) {
   const style = data.summary.work_style;
   const words = style.shift.id && style.role.id ? wrappedStyleWords(style.shift.id, style.role.id) : null;
   const name = words ? copy.styleName(words.shift, words.role) : wrappedLowDataWords.name;
@@ -166,10 +199,12 @@ function Style({ data }: { data: Wrapped }) {
   return (
     <div className="grid gap-4">
       <div><p className={label}>{copy.styleTitle}</p><h2 className="mt-2 break-words text-display font-semibold">{name}</h2><p className="mt-3 max-w-prose font-sans text-lead">{tagline[0]} {tagline[1]}</p><p className="mt-3 max-w-prose font-sans text-body text-muted-foreground">{copy.styleSnapshot}</p></div>
+      <StoryCardVisual summary={data.summary as WrappedSummary} cardId="07" renderer={storyCards} />
       <section className={panel} aria-labelledby="unwrapped-evidence">
         <h3 id="unwrapped-evidence" className={label}>{copy.evidenceTitle}</h3>
-        <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div><dt className="font-sans text-small text-muted-foreground">{copy.counted}</dt><dd className="mt-1 break-words font-mono text-body">{copy.countedFigure(style.shift.basis.active_days, data.summary.metrics.active_days.unit, style.shift.basis.qualifying_sessions, data.summary.metrics.qualifying_sessions.unit)}</dd></div>
+        <dl className="mt-3 grid gap-3">
+          <div><dt className="font-sans text-small text-muted-foreground">{copy.shiftBasis}</dt><dd className="mt-1 break-words font-mono text-body">{wrappedShiftBasisFact(style)}</dd></div>
+          <div><dt className="font-sans text-small text-muted-foreground">{copy.roleBasis}</dt><dd className="mt-1 break-words font-mono text-body">{wrappedRoleBasisFact(style)}</dd></div>
           <div><dt className="font-sans text-small text-muted-foreground">{copy.observedWindow}</dt><dd className="mt-1 break-words font-mono text-body">{style.window ? copy.observedRange(day(style.window.first_day, data.summary.timezone), day(style.window.last_day, data.summary.timezone)) : copy.noObservedDates}</dd></div>
         </dl>
       </section>
@@ -195,7 +230,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
     );
     return () => { current = false; };
   }, [layout, payload, renderer]);
-  if (!payload) return <Style data={data} />;
+  if (!payload) return <Style data={data} storyCards={renderLedWrappedStoryCard} />;
   const fileName = `agentrun-unwrapped-${payload.year}-${layout}.png`;
   const file = card ? wrappedShareFile(card, fileName) : null;
   const shareSupported = Boolean(file && typeof navigator.share === "function" && (typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] })));
@@ -236,7 +271,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
   );
 }
 
-export function WrappedStory({ data, go, cards = renderLedWrappedCard }: { data: Wrapped; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
+export function WrappedStory({ data, go, cards = renderLedWrappedCard, storyCards = renderLedWrappedStoryCard }: { data: Wrapped; go: (hash: string) => void; cards?: WrappedCardRenderer; storyCards?: WrappedStoryCardRenderer }) {
   const [step, setStep] = useState(0);
   const shareEligible = data.summary.cards.share.eligible;
   const lastStep = shareEligible ? steps.length - 1 : steps.length - 2;
@@ -246,15 +281,16 @@ export function WrappedStory({ data, go, cards = renderLedWrappedCard }: { data:
       <ol className="grid grid-cols-2 gap-1 sm:flex" aria-label={copy.stepLabel}>
         {steps.map((name, index) => <li key={name} className="min-w-0 last:col-span-2 sm:last:col-span-1 sm:flex-1"><Button className="w-full min-w-0 overflow-hidden text-ellipsis" size="sm" title={name} variant={index === step ? "primary" : "outline"} aria-current={index === step ? "step" : undefined} disabled={index > lastStep} onClick={() => move(index)}>{name}</Button></li>)}
       </ol>
+      <MissingSources data={data} />
       <section tabIndex={0} aria-label={copy.keyboard} onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === "ArrowLeft") { event.preventDefault(); move(step - 1); }
         if (event.key === "ArrowRight") { event.preventDefault(); move(step + 1); }
       }}>
-        {step === 0 ? <Start data={data} onNext={() => move(1)} onSetup={() => go("#/agents/connect")} />
-          : step === 1 ? <Year data={data} />
-            : step === 2 ? <Toolkit data={data} />
-              : step === 3 ? <Style data={data} />
+        {step === 0 ? <Start data={data} onNext={() => move(1)} onSetup={() => go("#/agents/connect")} storyCards={storyCards} />
+          : step === 1 ? <Year data={data} storyCards={storyCards} />
+            : step === 2 ? <Toolkit data={data} storyCards={storyCards} />
+              : step === 3 ? <Style data={data} storyCards={storyCards} />
                 : <Share data={data} renderer={cards} />}
       </section>
       {data.summary.cards.year.eligible && <div className="flex flex-wrap justify-between gap-2">

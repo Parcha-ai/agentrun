@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { ProblemCard } from "@/components/Problem";
-import { ListSkeleton } from "@/components/Skeleton";
-import { Button, Segmented } from "@/components/ui";
+import { Button, Chip, Segmented } from "@/components/ui";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { WrappedStory } from "@/components/WrappedStory";
 import { harnessLabel } from "@/lib/agentForm";
@@ -11,7 +10,7 @@ import { type Problem, problem } from "@/lib/problem";
 import { cn } from "@/lib/utils";
 import type { Wrapped } from "@/lib/v2";
 import { CACHE_CAUSE_WORDS, UNWRAPPED_COPY as copy } from "@/lib/wrappedCopy";
-import type { WrappedCardRenderer } from "@/lib/wrappedShare";
+import type { WrappedCardRenderer, WrappedStoryCardRenderer } from "@/lib/wrappedShare";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const card = "border bg-card p-4";
@@ -72,6 +71,32 @@ const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
 const monthOf = (day: string) => Number(day.slice(5, 7)) - 1;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 type CacheCause = keyof typeof CACHE_CAUSE_WORDS;
+type WrappedReadSource = { source: string; display_name?: string; name?: string; status: string };
+
+function readProgress(error: ClientError): WrappedReadSource[] {
+  const details = error.details as { sources?: unknown; coverage?: unknown } | undefined;
+  const value = Array.isArray(details?.sources) ? details.sources : Array.isArray(details?.coverage) ? details.coverage : [];
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const source = entry as Record<string, unknown>;
+    return typeof source.source === "string" && typeof source.status === "string"
+      ? [{ source: source.source, ...(typeof source.display_name === "string" ? { display_name: source.display_name } : {}), ...(typeof source.name === "string" ? { name: source.name } : {}), status: source.status }]
+      : [];
+  });
+}
+
+function LoadingStart({ timezone, sources }: { timezone: string; sources: WrappedReadSource[] }) {
+  return <div className="mx-auto grid w-full max-w-4xl gap-4 p-5 md:p-6">
+    <div><h2 className="text-2xl font-semibold">{copy.promise}</h2><p className="mt-2 max-w-prose font-sans text-lead text-muted-foreground">{copy.startScope}</p></div>
+    <section className={card}><h3 className={heading}>{copy.timezone}</h3><p className="mt-2 break-words font-mono text-lg font-semibold">{timezone}</p></section>
+    <section className={card} aria-labelledby="unwrapped-reading-sources">
+      <h3 id="unwrapped-reading-sources" className={heading}>{copy.sources}</h3>
+      {sources.length ? <ul className="mt-3 grid gap-2">{sources.map((source, index) => <li key={source.source} className="flex min-w-0 items-center justify-between gap-3 border bg-background p-3"><span className="break-words font-mono text-body font-semibold">{source.display_name ?? source.name ?? copy.sourcePending(index + 1)}</span><Chip tone={source.status === "read" ? "success" : source.status === "timed_out" || source.status === "unavailable" ? "warning" : "muted"}>{copy.readStatus(source.status)}</Chip></li>)}</ul>
+        : <p className="mt-3 font-sans text-body text-muted-foreground" role="status">{copy.waitingForSources}</p>}
+    </section>
+    <section className={card}><h3 className={heading}>{copy.privacyTitle}</h3><p className="mt-2 max-w-prose font-sans text-body text-muted-foreground">{copy.privacyBody}</p></section>
+  </div>;
+}
 
 /** Figures kept in the store after source session files are gone. These stay private and have no export control. */
 function StoredDetails({ data }: { data: Wrapped }) {
@@ -103,28 +128,35 @@ function StoredDetails({ data }: { data: Wrapped }) {
 
 /** Wrapped: a year of the work under this machine's session files, as the server counted it (GET /v2/wrapped). Numbers
  *  and names only; each section is plain, and a year with nothing in it says so. */
-export function WrappedPage({ v2, year, go, cards }: { v2: Client; year?: number; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
+export function WrappedPage({ v2, year, go, cards, storyCards }: { v2: Client; year?: number; go: (hash: string) => void; cards?: WrappedCardRenderer; storyCards?: WrappedStoryCardRenderer }) {
   const now = new Date().getFullYear();
   const shown = year ?? now;
   const [data, setData] = useState<Wrapped | null>(null);
   const [error, setError] = useState<Problem | null>(null);
   const [tries, setTries] = useState(0);
+  const [readingSources, setReadingSources] = useState<WrappedReadSource[]>([]);
   const [view, setView] = useState<"story" | "details">("story");
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   useEffect(() => {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     setData(null);
     setError(null);
-    const ask = () => v2.wrapped(shown, abort.signal).then(setData, (e: unknown) => {
+    setReadingSources([]);
+    const ask = () => v2.wrapped(shown, timezone, abort.signal).then(setData, (e: unknown) => {
       if (abort.signal.aborted) return;
       // A long home: the server goes on reading and says when to ask again. The skeleton stays until the year comes.
       // A read refused while its caller has as many under way as it takes (429) is asked again the same way.
-      if (e instanceof ClientError && (e.status === 503 || (e.status === 429 && e.retryable))) return void (timer = setTimeout(ask, e.retryAfterMs ?? 5_000));
+      if (e instanceof ClientError && (e.status === 503 || (e.status === 429 && e.retryable))) {
+        const sources = readProgress(e);
+        if (sources.length) setReadingSources(sources);
+        return void (timer = setTimeout(ask, e.retryAfterMs ?? 5_000));
+      }
       setError(wrappedProblem(e));
     });
     void ask();
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [v2, shown, tries]);
+  }, [v2, shown, tries, timezone]);
   const to = (y: number) => go(`#/wrapped?year=${y}`);
 
   const total = data ? data.tokens.input + data.tokens.output + data.tokens.cache_read + data.tokens.cache_write : 0;
@@ -182,8 +214,8 @@ export function WrappedPage({ v2, year, go, cards }: { v2: Client; year?: number
       </header>
       <div className="min-h-0 flex-1 overflow-auto" data-page-body>
         {error ? <ProblemCard problem={error} onRetry={() => setTries((n) => n + 1)} />
-          : !data ? <ListSkeleton label={copy.reading} rows={5} />
-          : view === "story" ? <WrappedStory data={data} go={go} cards={cards} />
+          : !data ? <LoadingStart timezone={timezone} sources={readingSources} />
+          : view === "story" ? <WrappedStory data={data} go={go} cards={cards} storyCards={storyCards} />
           : data.requests === 0 ? (
             <div className="mx-auto grid max-w-4xl gap-4 p-5 md:p-6">
               <p className="font-sans text-small text-muted-foreground">{copy.detailsIntro}</p>
