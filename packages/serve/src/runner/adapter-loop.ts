@@ -2920,7 +2920,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
           }, context) };
         }
-        if (spec.computer?.hold && spec.computer.kind !== "sandbox") {
+        if (spec.computer?.hold && (spec.computer.kind === "desktop" || spec.computer.kind === "phone")) {
           const [journalOf, rootOf] = [harness, root];
           computerNow = journalHold(claim.runId, { kind: spec.computer.kind, hold: spec.computer.hold }, (entries) => journalOf.commit(async (tx) => {
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });

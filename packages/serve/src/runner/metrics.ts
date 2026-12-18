@@ -407,6 +407,23 @@ export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<R
   return proven;
 }
 
+/** The rest of the run beside the host ledger. A delegated paid tool is already held there, as is
+ *  Jev itself (including the request the kernel may have just opened). Count all other child work
+ *  with the kernel cap reader, including the holds on outstanding model requests. */
+export function besideHostSpend(entries: readonly EntryLike[], absorbed: ReadonlySet<string>, rateOf?: RateOf) {
+  const sessions = sessionConversations(entries);
+  const paid = sessions.get(TOOL_SESSION), decisions = sessions.get(DECISION_SESSION);
+  const omit = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.request) continue;
+    const data = entry.data as { charged_by?: string; ledgerId?: string };
+    const id = Number(entry.conversationId);
+    if ((id === paid && data.ledgerId) || (data.charged_by && (absorbed.has(data.charged_by) ||
+        (data.charged_by === "typesafe" && (id === paid || id === decisions))))) omit.add(turnOf(entry));
+  }
+  return bookedCapSpend(entries.filter(e => !omit.has(turnOf(e))), rateOf);
+}
+
 /** What a run whose cost is its booking has spent, as the runs list says it while the run goes on: every booked request at
  *  what it was booked at, never the hold of a request still out (a hold is no spend: the request settles at what it cost,
  *  which the cap's own reading, bookedCapSpend, holds it to meanwhile). Null when a booked request's figure is unknown. */
