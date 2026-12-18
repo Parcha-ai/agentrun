@@ -76,7 +76,10 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
       const node = nodeAt(workflow, entry.path);
-      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node "${node.label}" uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
+      if (node?.via === "tool" && !tools.includes(node.tool)) {
+        const name = node.label?.trim() ? ` "${node.label}"` : "";
+        warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node${name} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
+      }
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.
