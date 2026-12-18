@@ -112,6 +112,15 @@ test("on a wake the runner with room claims first despite its longer path to the
   // reach the real store before A, despite a further 30 ms on B's path.
   const port = (raw, slow) => {
     const store = observed(raw, record);
+    // Postgres can send a second hint for the same in-process enqueue.
+    // Race one wake on each runner, starting the clock once both heard it.
+    store.watchCommands = (listen) => raw.watchCommands((event) => {
+      if (event.what !== "queued") return listen(event);
+      if (!race || event.runId !== race.id || race.heard.has(store)) return;
+      race.heard.add(store);
+      listen(event);
+      if (race.heard.size === 2) race.awake.resolve();
+    });
     const claimMany = store.runs.claimMany;
     store.runs.claimMany = async (...args) => {
       const round = race;
@@ -138,8 +147,14 @@ test("on a wake the runner with room claims first despite its longer path to the
     await ready.promise;
     await drain();
     for (const id of ["run-1", "run-2", "run-3"]) {
-      race = { id, arrivals: [], released: Promise.withResolvers(), polled: Promise.withResolvers() };
+      race = {
+        id, arrivals: [], heard: new Set(),
+        awake: Promise.withResolvers(),
+        released: Promise.withResolvers(),
+        polled: Promise.withResolvers(),
+      };
       await queue(opened.server, id);
+      await race.awake.promise;
       // Let B's immediate wake arm its delay before advancing past it.
       clock.tick(1);
       await drain();
