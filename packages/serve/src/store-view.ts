@@ -975,13 +975,17 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const computers = { rows, at: Date.now() };
   const book = (journal: EntryLike[]) => {
     const absorbedRanks = new Map<number, Set<string>>();
-    const booked = { absorbedRanks, ...usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator, absorbedRanks }) };
-    includeOperatorDecisions(booked, operator, attempts);
-    return booked;
+    return { absorbedRanks, ...usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator, absorbedRanks }) };
   };
   const booked = checkBound ? book(paid) : undefined;
-  const whole = booked && entries.length !== full.length ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
-  const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
+  const split = entries.length !== full.length;
+  const whole = booked && split ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
+  // The host settles a whole claim, including learning. Only the full journal can
+  // match that total. Without a booking we cannot assign the excess to either part.
+  const journal = whole?.total;
+  if (whole) includeOperatorDecisions(whole, operator, attempts);
+  const unassigned = split && (whole?.total.usd !== journal?.usd || whole?.total.unpriced !== journal?.unpriced);
+  const bill = !unassigned && booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;

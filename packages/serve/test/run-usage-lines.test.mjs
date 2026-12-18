@@ -924,10 +924,12 @@ async function retryBill(t, extra, prepare, learning = [], { streamed = false, d
   const next = await store.claim(runId, "second", { leaseMs: 60_000 });
   const retry = reported(7, 2, "m", 0.25, usage(2, 1));
   if (streamed) Object.assign(retry[1].data, { rule: "stopped", usd: null, streamed: true });
-  await append(next, [...(duplicate ? [cut()] : []), ...retry, ...await prepare(store, next),
+  const reflection = learning === null ? [] : [
     e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }), ...learning,
-    ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })]);
-  const usd = 1.75 + extra;
+    ...reported(7, 3, "m", 0.5, usage(4, 1))];
+  await append(next, [...(duplicate ? [cut()] : []), ...retry, ...await prepare(store, next),
+    ...reflection, e(1, "agentrun.end", { status: "completed" })]);
+  const usd = (learning === null ? 1.25 : 1.75) + extra;
   await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
   const bound = { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 };
   const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
@@ -981,25 +983,42 @@ for (const learning of [true, false]) test(`a retry bound checks the only missin
   assert.deepEqual(parts.exactBill, learning ? { usd: 1.25, billable_usd: 0.25 } : { usd: 1.375, billable_usd: 0.375 });
 });
 
-for (const billable of [false, true]) test(`a retry bill follows the decision receipt and operator payer (billable: ${billable})`, async t => {
+for (const where of ["job", "learning", "both"]) for (const billable of [false, true]) test(`a retry bill follows the decision receipt and operator payer (billable: ${billable}, ${where})`, async t => {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { decisionKey } = await import("../dist/workflow/decisions.js");
   const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
-  const { parts, usage } = await retryBill(t, 0.125, async (store, claim) => {
-    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
-    await settle(0.125, billable);
+  const count = where === "both" ? 2 : 1;
+  const learning = where === "job" ? [] : decision(count, "d" + count, 0.125);
+  const { parts, usage } = await retryBill(t, count * 0.125, async (store, claim) => {
+    const reserve = jevAllowance(store, claim, {}, assert.fail);
     const journal = store.journal(claim);
     const doc = async (kind, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind,
       scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
-    await commitWrites(journal, [
-      await doc("agentrun.decisions.count", { count: 1 }),
-      await doc("agentrun.decisions", { decision_id: "d1", provider: "jev", model: "jev-1.14.0" }, decisionKey(0)),
-    ], BACKGROUND_CONTEXT);
-    return decision(1, "d1", 0.125);
-  });
+    const writes = [await doc("agentrun.decisions.count", { count })];
+    for (let i = 0; i < count; i++) {
+      const settle = await reserve(0.125);
+      await settle(0.125, billable);
+      writes.push(await doc("agentrun.decisions", { decision_id: "d" + (i + 1), provider: "jev", model: "jev-1.14.0" }, decisionKey(i)));
+    }
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+    return where === "learning" ? [] : decision(1, "d1", 0.125);
+  }, learning);
   assert.equal(usage.lines.find(l => l.charged_by === "typesafe").billable, billable);
-  assert.deepEqual(parts.exactBill, { usd: 1.375, billable_usd: billable ? 0.375 : 0.25 });
+  assert.deepEqual(parts.exactBill, where === "learning"
+    ? { usd: 1.25, billable_usd: 0.25 }
+    : { usd: 1.375, billable_usd: billable ? 0.375 : 0.25 });
+});
+
+for (const split of [true, false]) test(`a matching bound assigns a host-only decision only without a learning turn (split: ${split})`, async t => {
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { parts, usage } = await retryBill(t, 0.125, async (store, claim) => {
+    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
+    await settle(0.125, true);
+    return [];
+  }, split ? [] : null);
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").usd, 0.125);
+  assert.deepEqual(parts.exactBill, split ? undefined : { usd: 1.375, billable_usd: 0.375 });
 });
 
 for (const booked of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked})`, async t => {
