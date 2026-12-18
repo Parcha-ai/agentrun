@@ -321,6 +321,13 @@ const hosted = (gw, route = "operator_gateway") => ({
   TYPESAFE_BASE_URL: gw.url, AGENT_MODEL_API_KEY: SERVER_KEY,
 });
 
+async function captureGateway(t) {
+  const gw = await gatewayFor(t, { keys: [OPERATOR, RUN_KEY] });
+  const send = globalThis.fetch;
+  const transport = t.mock.method(globalThis, "fetch", (url, init) => send(gw.url + new URL(url).pathname, init));
+  return { gw, transport };
+}
+
 for (const [name, base, forwards = false, direct] of [
   ["trailing dot", "https://api.typesafe.ai."],
   ["double trailing dot", "https://api.typesafe.ai.."],
@@ -329,25 +336,60 @@ for (const [name, base, forwards = false, direct] of [
   ["userinfo", "https://user@api.typesafe.ai"],
   ["vendor subdomain", "https://any.sub.typesafe.ai"],
   ["vendor apex", "https://typesafe.ai"],
+  ["dotted apex", "https://typesafe.ai."],
   ["invalid gateway", "bad URL"],
   ["empty base", ""],
   ["empty gateway host", "https://..."],
+  ["single dot host", "https://."],
   ["gateway", "https://gateway.example", true],
   ["shared API and gateway host", "https://shared.example", true, "https://shared.example/api"],
   ["lookalike", "https://xtypesafe.ai", true],
   ["IP gateway", undefined, true],
 ]) test(`hosted Jev gateway host: ${name}`, async t => {
   const { hostedJev } = await import("../dist/jev-operator.js");
-  const gw = await gatewayFor(t, { keys: [OPERATOR] });
+  const { gw, transport } = await captureGateway(t);
   const gateway = base ?? gw.url;
-  const send = globalThis.fetch;
-  const transport = t.mock.method(globalThis, "fetch", (url, init) => send(gw.url + new URL(url).pathname, init));
   const binding = hostedJev({ ...hosted(gw), AGENT_MODEL_BASE_URL: gateway, TYPESAFE_BASE_URL: direct });
   await binding.provider?.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
   assert.deepEqual(gw.requests.map(r => [r.path, r.bearer]), forwards ? [[SYSTEMONE_PATH, OPERATOR]] : []);
   assert.deepEqual(transport.mock.calls.map(c => String(c.arguments[0])), forwards ? [gateway + SYSTEMONE_PATH] : []);
   assert.equal(binding.route, forwards ? "operator_gateway" : "unavailable");
   if (!forwards) assert.equal(binding.guard, undefined);
+});
+
+test("hosted Jev gateway host: web ranking cannot fall through a refused binding", async t => {
+  const { jevWebOf } = await import("../dist/web-run.js");
+  const { transport } = await captureGateway(t);
+  const env = withJevRunKey(hosted({ url: "https://api.typesafe.ai." }), () => RUN_KEY);
+  const web = jevWebOf(env);
+  const decider = typeof web?.decider === "function" ? web.decider() : web?.decider;
+  await decider?.judge("https://example.test", "Find the answer", ["passage"], CTX());
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(web, undefined);
+});
+
+test("hosted Jev gateway host: a refused claim cannot lay a run key or send a decision", async t => {
+  const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
+  const { transport } = await captureGateway(t);
+  const origin = "https://api.typesafe.ai.";
+  const env = hosted({ url: origin }, "run_gateway");
+  const claim = await claimSecrets({ env, store: {} }, { kind: "agentic", body: { tools: ["web_fetch"] } }, { plane: { web_fetch: "kernel" } });
+  layJevRunKey(claim, { origin, key: () => RUN_KEY });
+  const jev = (await decisionProvidersIn(claim))?.providers.jev;
+  await jev?.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(jevRunKeyOf(claim), undefined);
+  assert.equal(jev, undefined);
+});
+
+test("hosted Jev gateway host: with the route unset only the run key reaches the exact API host", async t => {
+  const { gw, transport } = await captureGateway(t);
+  const origin = "https://api.typesafe.ai";
+  const env = layJevRunKey({ AGENT_MODEL_BASE_URL: origin, AGENTRUN_JEV_OPERATOR_KEY: OPERATOR }, { origin, key: () => RUN_KEY });
+  const { providers } = await decisionProvidersIn(env);
+  await providers.jev.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  assert.deepEqual(transport.mock.calls.map(c => String(c.arguments[0])), [origin + SYSTEMONE_PATH]);
+  assert.deepEqual(gw.requests.map(r => r.bearer), [RUN_KEY]);
 });
 
 for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${route} selects the configured payer even with saved provider keys`, async t => {
