@@ -127,13 +127,13 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     if (data.length > 4 * Math.ceil(MAX_IMAGE / 3)) return record(tool, "oversize");
     const size = Buffer.byteLength(data, "base64");
     if (size > MAX_IMAGE) return record(tool, "oversize");
-    // Check before either a child relay or a signed POST. The signing host checks its own held values too.
-    if (holds(Buffer.from(data, "base64").toString("latin1"))) return record(tool, "withheld");
     const release = reserve(runId, size);
     if (!release) return record(tool, "busy");
     setImmediate(async () => {
       try {
         if (stop.aborted) return record(tool, "cancelled");
+        // Check before either a child relay or a signed POST. The signing host checks its own held values too.
+        if (holds(Buffer.from(data, "base64").toString("latin1"))) return record(tool, "withheld");
         if (typeof relay === "function") {
           await relay(tool, { data, mimeType });
         } else if (server?.hook) {
