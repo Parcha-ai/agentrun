@@ -1028,19 +1028,23 @@ for (const loaded of [false, true]) test(`the successor releases only the frozen
     const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
     const next = await store.claim("run", "next");
     successor = runnerLedger(store, next, 1);
-    if (loaded) assert.ok(await successor.spentUsd() > 0.1);
+    if (loaded) {
+      assert.ok(await successor.spentUsd() > 0.1);
+      assert.equal((await f.ledger()).settled, 100_000);
+    }
   } finally {
     f.gw.release();
     await answer;
   }
   assert.equal((await f.operator()).spent, 10_000);
   const [id] = Object.keys((await f.operator()).late);
-  assert.equal(await successor.spentUsd(), 0.1);
+  if (!loaded) assert.equal(await successor.spentUsd(), 0.1);
   await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding/);
   const paid = successor.over(undefined);
   await paid.admit(toolStep("fits", 0.9));
   assert.equal(await successor.spentUsd(), 1);
-  await assert.rejects(paid.admit(toolStep("extra", 0.001)), CapRefused);
+  assert.deepEqual(Object.keys((await f.ledger()).open), ["fits"]);
+  await assert.rejects(paid.admit(toolStep("extra", 0.001)), /spend_cap_reached/);
 });
 
 for (const unknown of [false, true]) test(`a decision outstanding at the job-end marker settles during learning as operator spend (unknown=${unknown})`, async t => {

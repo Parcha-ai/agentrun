@@ -162,6 +162,6 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
       return change(id, reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId, digest } : undefined);
     };
-    return Object.assign(settle, { operatorOnly });
+    return Object.assign(settle, { id, operatorOnly });
   };
 }
