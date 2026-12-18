@@ -876,3 +876,17 @@ for (const [capUsd, rate] of [[0.06, 1], [0.07, 1], [0.12, 2], [0.14, 2]]) test(
   assert.equal(end.state, capUsd < 0.07 * rate ? "failed" : "ended");
   assert.equal(run.sent.length, capUsd < 0.07 * rate ? 1 : 2);
 });
+
+test("a protected scrape below its one-page minimum never reaches Firecrawl", async t => {
+  const { firecrawlFeeOf } = await import("@parcha/agentrun-web/server");
+  const { direct, store, paid, booked } = await fixture(t);
+  const path = "/v2/scrape", body = { url: "https://example.org/page.pdf", proxy: "basic", parsers: [{ type: "pdf", maxPages: 200 }] };
+  const fee = firecrawlFeeOf(path, body), web = {};
+  direct.runner = runnerLedger(store, claim, fee.least.usd / 2);
+  bindDirectWeb(web, direct);
+  let sends = 0;
+  await assert.rejects(bookedIn({ call: "pdf", paid, raises: "never" }, () =>
+    webPay(web, false)(fee, async () => { sends++; return { billed: true }; }, { path, body })), /cap|budget/i);
+  assert.equal(sends, 0);
+  assert.deepEqual(booked, []);
+});
