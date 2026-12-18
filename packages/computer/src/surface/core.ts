@@ -2,10 +2,13 @@
 // computer_screenshot) and a claim's MCP endpoint all call `surface.call(op, args)`, so they get the same value and the
 // same text. On a computer with the ui group, observe and act are ui.observe and ui.act; on one without it, observe is
 // a screenshot and act maps the steps at points onto input.actions (route "input", unverified, no states).
-import type { ComputerClient, DaemonMethod, DaemonMethods, FileEntry, FileStat, HelloResult, InputAction, Point, UiImage, UiObserveResult, UiStep } from "../protocol.js";
-import { MAX_CHUNK_BYTES } from "../protocol.js";
+import { createHash } from "node:crypto";
+import type { ComputerClient, DaemonMethod, DaemonMethods, FileEntry, FileStat, HelloResult, InputAction, Point, UiImage, UiObserveResult, UiStep, WasmEffect, WasmRunResult } from "../protocol.js";
+import { isWasmToolName, MAX_CHUNK_BYTES, MAX_WASM_MODULE_BYTES, wasmModuleOf } from "../protocol.js";
+import { vendorSdk } from "../vendor-sdk.js";
 import type { ActArgs, ActResult, AppInfo, Card, FileInfo, Image, ObserveArgs, RunResult, ScreenshotArgs, State, StepResult } from "./api.js";
 import { outlineOf, quoted } from "./outline.js";
+import { containsVoice, voiceSection } from "./voice.js";
 
 /** What a surface can be asked, by name: the members of Computer and the tools' calls. */
 export type SurfaceOp =
@@ -20,9 +23,73 @@ export type SurfaceOp =
 	| "files.read"
 	| "files.write"
 	| "files.list"
-	| "files.stat";
+	| "files.stat"
+	| "wasm.run";
 
-export const SURFACE_OPS: readonly SurfaceOp[] = ["observe", "act", "screenshot", "input.act", "apps.list", "apps.open", "shell.run", "processes.start", "files.read", "files.write", "files.list", "files.stat"];
+interface WatCompiler {
+	parseWat(filename: string, source: string): {
+		validate(): void;
+		toBinary(options: object): { buffer: Uint8Array };
+		destroy(): void;
+	};
+}
+
+const loadWatCompiler = () => vendorSdk<{ default(): Promise<WatCompiler> }>("WAT compilation", "wabt").then((sdk) => sdk.default());
+
+// A folded control opens with "(" and a flat one with its keyword. Skip WAT comments,
+// quoted names and strings before counting tokens, so labels and literal text do not nest.
+function checkWatNesting(source: string): void {
+	const stack: ("folded" | "flat")[] = [];
+	let comment = 0, head = false;
+	for (let i = 0; i < source.length; i++) {
+		if (source.startsWith("(;", i)) { comment++; i++; }
+		else if (comment) {
+			if (source.startsWith(";)", i)) { comment--; i++; }
+		} else if (source.startsWith(";;", i)) {
+			while (i < source.length && source[i] !== "\r" && source[i] !== "\n") i++;
+		} else if (source[i] === '"') {
+			head = false;
+			while (++i < source.length && source[i] !== '"') if (source[i] === "\\") i++;
+		} else if (source[i] === "(") {
+			stack.push("folded");
+			head = true;
+		} else if (source[i] === ")") {
+			if (stack.at(-1) === "folded") stack.pop();
+			head = false;
+		} else if (!/\s/.test(source[i])) {
+			const start = i;
+			while (i + 1 < source.length && !/[\s();"]/.test(source[i + 1])) i++;
+			const word = source.slice(start, i + 1);
+			if (!head && ["block", "loop", "if", "try", "try_table"].includes(word)) stack.push("flat");
+			if ((word === "end" || word === "delegate") && stack.at(-1) === "flat") stack.pop();
+			head = false;
+		}
+		if (stack.length > 64 || comment > 64) throw new SurfaceError("invalid", "wat nesting exceeds 64 levels");
+	}
+}
+
+async function compileWat(source: unknown): Promise<string> {
+	if (typeof source !== "string" || source.length > MAX_WASM_MODULE_BYTES || Buffer.byteLength(source) > MAX_WASM_MODULE_BYTES || !source.trim()) {
+		throw new SurfaceError("invalid", "wat must be nonempty WebAssembly text of at most 16 KiB");
+	}
+	checkWatNesting(source);
+	// Each call gets its own compiler state, including after a failed parse.
+	const wabt = await loadWatCompiler();
+	try {
+		const parsed = wabt.parseWat("module.wat", source);
+		try {
+			parsed.validate();
+			return Buffer.from(parsed.toBinary({}).buffer).toString("base64");
+		} finally {
+			parsed.destroy();
+		}
+	} catch (error) {
+		const detail = (error instanceof Error ? error.message : String(error)).trim().slice(0, 600);
+		throw new SurfaceError("invalid", `could not compile wat: ${detail}`);
+	}
+}
+
+export const SURFACE_OPS: readonly SurfaceOp[] = ["observe", "act", "screenshot", "input.act", "apps.list", "apps.open", "shell.run", "processes.start", "files.read", "files.write", "files.list", "files.stat", "wasm.run"];
 
 /** One call's answer: the value a script gets, the text a model reads, and the images that go with it. */
 export interface SurfaceAnswer {
@@ -47,6 +114,58 @@ export interface Surface {
 	/** The ops this computer answers, from its groups. */
 	readonly ops: readonly SurfaceOp[];
 	call(op: string, args: unknown, options?: { signal?: AbortSignal }): Promise<SurfaceAnswer>;
+}
+
+const inRange = (value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): boolean =>
+	typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+
+function validEffect(effect: WasmEffect, voice: boolean): boolean {
+	switch (effect?.kind) {
+		case "display": return inRange(effect.value, 0, 9999);
+		case "led": return inRange(effect.value, 0, 255);
+		case "pan": return inRange(effect.value, -45, 45);
+		case "clip": return inRange(effect.value, 0, voice ? 3 : 2);
+		default: return false;
+	}
+}
+
+/** A call has already been dispatched. An invalid receipt cannot tell us whether it changed the device. */
+function receiptOf(value: WasmRunResult, bytes: Buffer, tool: string | undefined, { named, voice, simulated }: {
+	named: boolean;
+	voice: boolean;
+	simulated: boolean;
+}): WasmRunResult {
+	const uncertain = (what: string) => new SurfaceError("refused", `The device did not confirm ${what}. The execution outcome is uncertain. Do not retry automatically.`);
+	if (value?.moduleSha256 !== createHash("sha256").update(bytes).digest("hex")
+		|| ((named || voice || value.moduleBytes !== undefined) && value.moduleBytes !== bytes.length)) throw uncertain("the uploaded module");
+	if ((named || value.tool !== undefined) && value.tool !== (tool ?? "wasm.run")) throw uncertain("the tool name");
+	if (!inRange(value.elapsedMs, 0) || (value.runtimeUs !== undefined && !inRange(value.runtimeUs, 0))
+		|| ((named || value.sequence !== undefined) && !inRange(value.sequence, 1, 0xffffffff))
+		|| (value.screenRendered !== undefined && value.screenRendered !== true)) throw uncertain("the call details");
+	if (typeof value.effectsApplied !== "boolean" || (simulated && value.effectsApplied)
+		|| !Array.isArray(value.effects) || value.effects.length > 8
+		|| !value.effects.every((effect) => validEffect(effect, voice)) || value.effects.filter((effect) => effect.kind === "clip").length > 1) throw uncertain("the effects");
+	if (value.outcome === "completed") {
+		if (!inRange(value.result, -2147483648, 2147483647) || value.reason !== undefined) throw uncertain("the result");
+		if (voice && ((!simulated && !value.effectsApplied) || !value.effects.some((effect) => effect.kind === "clip" && effect.value === 3))) {
+			throw uncertain("playback of the requested voice (clip 3)");
+		}
+	} else if (value.outcome !== "rejected" || value.result !== undefined || value.effects.length || value.effectsApplied
+		|| typeof value.reason !== "string" || !value.reason.trim() || value.reason.length > 256) throw uncertain("the rejection");
+
+	// Protocol results are open to new fields. Return only the bounded receipt the caller knows.
+	const { moduleSha256, elapsedMs, runtimeUs, sequence, moduleBytes, screenRendered, outcome, effectsApplied } = value;
+	return {
+		moduleSha256, elapsedMs, outcome, effectsApplied,
+		...(simulated && { simulated }),
+		...(runtimeUs !== undefined && { runtimeUs }),
+		...(value.tool !== undefined && { tool: value.tool }),
+		...(sequence !== undefined && { sequence }),
+		...(moduleBytes !== undefined && { moduleBytes }),
+		...(screenRendered && { screenRendered }),
+		...(outcome === "completed" ? { result: value.result } : { reason: value.reason }),
+		effects: value.effects.map(({ kind, value }) => ({ kind, value })),
+	};
 }
 
 /** The most bytes files.read gathers into one answer. */
@@ -95,6 +214,7 @@ export function opsOf(groups: readonly string[]): SurfaceOp[] {
 		"files.write": has("files"),
 		"files.list": has("files"),
 		"files.stat": has("files"),
+		"wasm.run": has("wasm"),
 	};
 	return SURFACE_OPS.filter((op) => offered[op]);
 }
@@ -164,8 +284,13 @@ export const chordKeys = (chord: string): string[] => chord.split(/\+(?=.)/).fil
  * The surface of one computer, over its connection. `cwd`: where shell.run and processes.start start a program whose
  * call names no folder (the run's folder, where the computer mounts it); absent, where the computer starts it.
  */
-export function createSurface(client: ComputerClient, hello: HelloResult, { cwd }: { readonly cwd?: string } = {}): Surface {
+export function createSurface(client: ComputerClient, hello: HelloResult, { cwd, readVoice }: {
+	readonly cwd?: string;
+	/** Read an authorized run-local WAV basename, enforcing the run boundary and a 66,000-byte read limit. */
+	readonly readVoice?: (file: string, signal?: AbortSignal) => Promise<Uint8Array>;
+} = {}): Surface {
 	const card = cardOf(hello);
+	const simulated = hello.features?.["wasm.simulated"] === true;
 	const has = (group: string) => card.groups.includes(group);
 	const ops = opsOf(card.groups);
 	const touchOnly = has("input.touch") && !has("input.pointer");
@@ -509,6 +634,59 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd 
 			case "files.stat": {
 				const path = pathOf(args);
 				const value = infoOf(path, await call("files.stat", { path }, signal));
+				return { value, text: jsonText(value), images: [] };
+			}
+			case "wasm.run": {
+				if (Object.keys(args).some((key) => !["wat", "module", "tool", "event", "voice_file"].includes(key))) {
+					throw new SurfaceError("invalid", "wasm.run takes only wat, module, tool, event and voice_file");
+				}
+				const { tool } = args;
+				const event = args.event === "" ? undefined : args.event;
+				// Some model adapters fill an unused optional string with an empty value.
+				const wat = args.wat === "" ? undefined : args.wat;
+				const binary = args.module === "" ? undefined : args.module;
+				if ((wat === undefined) === (binary === undefined)) throw new SurfaceError("invalid", "give exactly one of wat (WebAssembly text) or module (standard base64)");
+				if (tool !== undefined && !isWasmToolName(tool)) throw new SurfaceError("invalid", "tool must be 1–40 letters, digits, dots, dashes or underscores, starting with a letter or digit");
+				if (tool !== undefined && hello.features?.["wasm.named"] !== true) throw new SurfaceError("unsupported", "This device needs a firmware and driver update to run named tools");
+				if (event !== undefined && (typeof event !== "string" || !/^[0-9a-f]{32}$/.test(event))) throw new SurfaceError("invalid", "event must be the 32-digit lowercase hex device event id");
+				if (event !== undefined && hello.features?.["wasm.mic_event"] !== true) throw new SurfaceError("unsupported", "This board does not bind microphone input to an event id");
+				const file = args.voice_file === "" ? undefined : args.voice_file;
+				if (file !== undefined && (wat === undefined || typeof file !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav$/.test(file))) {
+					throw new SurfaceError("invalid", "voice_file requires wat and a plain .wav basename");
+				}
+				const supported = hello.features?.["wasm.voice_ulaw8"] === true;
+				if (file !== undefined && (!supported || !readVoice)) throw new SurfaceError("unsupported", "Voice playback requires wasm.voice_ulaw8 and a run file reader");
+				const module = wat === undefined ? binary : await compileWat(wat);
+				const bytes = wasmModuleOf(module);
+				if (typeof module !== "string" || !bytes || !WebAssembly.validate(bytes)) throw new SurfaceError("invalid", "module must be a WebAssembly 1.0 binary of at most 16 KiB in standard base64");
+				signal?.throwIfAborted();
+				if (containsVoice(bytes)) throw new SurfaceError("invalid", "Use voice_file with wat instead of embedded voice data");
+				// Only the surface can supply the reserved section. Keep its bytes for the receipt check.
+				let section: Buffer | undefined;
+				if (file !== undefined && readVoice) {
+					let wav: Uint8Array;
+					try {
+						wav = await readVoice(file, signal);
+					} catch {
+						signal?.throwIfAborted();
+						throw new SurfaceError("refused", "Could not read the requested voice_file in this run");
+					}
+					signal?.throwIfAborted();
+					section = voiceSection(wav);
+					if (!section) throw new SurfaceError("invalid", "voice_file must be a complete mono PCM16 WAV at 8000 or 16000 Hz, up to two seconds and 66,000 bytes");
+					if (bytes.length + section.length > MAX_WASM_MODULE_BYTES) throw new SurfaceError("invalid", "The compiled module with voice must fit in 16 KiB");
+				}
+				const upload = section ? Buffer.concat([bytes, section]) : bytes;
+				const params = { module: section ? upload.toString("base64") : module, ...(tool !== undefined && { tool }), ...(event !== undefined && { event }) };
+				const reply = await client.call("wasm.run", params, { signal });
+				if (!reply.ok) {
+					const { code, message } = reply.error;
+					const uncertain = code === "gone" || code === "timeout" || code === "aborted";
+					throw new SurfaceError(code, uncertain ? `${message}. The execution outcome is uncertain. Do not retry automatically.` : message);
+				}
+				const value = receiptOf(reply.value, upload, tool, {
+					named: hello.features?.["wasm.named"] === true, voice: section !== undefined, simulated,
+				});
 				return { value, text: jsonText(value), images: [] };
 			}
 		}

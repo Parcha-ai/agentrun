@@ -98,7 +98,8 @@ export interface UsageExposure {
 }
 
 /** Private evidence attached only to the journal replacement that booked it. */
-export type LedgerProof = { count: number; hash: string; after?: string };
+export type LedgerProof = { count: number; hostCount?: number; hash: string; after?: string };
+/** Negative entry numbers belong to host settlements, in their own append order. */
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
 // Only the admission reader may substitute a kept reservation for
