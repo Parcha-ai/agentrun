@@ -778,3 +778,32 @@ for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judg
   assert.equal(allowance.spent, 10_000);
   assert.equal(allowance.decisions, undefined);
 });
+
+for (const [placement, absorbed, sends, bill, infra] of [
+  ["documents", "typesafe", 0, 0, 0],
+  ["documents", "parallel, typesafe", 0, 0, 0],
+  ["documents", "parallel", 1, 0.01, 0],
+  ["documents", "", 1, 0.01, 0],
+  ["child", "typesafe", 1, 0, 0.01],
+]) test(`operator decision payer on ${placement} (absorbed=${absorbed})`, async t => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { cost: 0.01, keys: [OPERATOR] });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed };
+  const { rows, store, journal } = await workflowRuns(t, { gw, env, isolated: [], placement, runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
+  assert.equal(gw.requests.length, sends);
+  assert.equal(rows["run-1"].state, sends ? "ended" : "failed");
+  if (!sends) {
+    assert.match(JSON.stringify(journal), /this decision runs in process, and the operator route can't record its payer there/);
+    assert.equal(await store.settings.get("runner-jev.run-1"), undefined);
+  }
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const { runReadRoutes } = await import("../dist/routes/run-read.js");
+  const { runRead } = runReadRoutes({ ctx: BACKGROUND_CONTEXT, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }) });
+  const { cost } = await runRead("run-1", "");
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.deepEqual(usage.lines.map(line => [line.usd, line.billable]), sends ? [[0.01, bill > 0]] : []);
+  assert.equal((await paidPartsOverStore(store, "run-1")).absorbed_usd, infra);
+  assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill + infra, bill, bill]);
+});
