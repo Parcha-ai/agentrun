@@ -1093,9 +1093,10 @@ class JournalPrefixes {
 
   /** Each session's proven prefix into `result`. Its request numbers are read over `all`, every entry of the run, its
    *  compile rounds' too (`compile`: whether an entry is in one), as the runner numbers them, so a compile round leaves no
-   *  gap. A compile request's number is a slot in the prefix that adds $0 to it: compile spend is never in usage, so a
-   *  reader of the prefix (the kernel's admission, learning's guard room) still charges it, and ordinary requests on
-   *  either side of the round stay proven. Any other number with no settled figure still ends the prefix. */
+   *  gap. A compile request's number is a slot in the prefix that adds $0 to it, named in its `free`: compile spend is
+   *  never in usage, so a reader of the prefix (the kernel's admission, learning's guard room) still charges it, never
+   *  credits it against the prefix's amount, and ordinary requests on either side of the round stay proven. Any other
+   *  number with no settled figure still ends the prefix. */
   write(entries: readonly EntryLike[], result: JournalThrough, all: readonly EntryLike[] = entries, compile: (id: number) => boolean = () => false) {
     const requests = new Map<number, number[]>();
     const slots = new Map<number, Set<number>>();
@@ -1113,7 +1114,8 @@ class JournalPrefixes {
       const free = slots.get(id);
       let through = 0, rated = 0;
       while (figures.has(through + 1) || free?.has(through + 1)) rated += figures.get(++through) ?? 0;
-      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
+      const proved = [...(free ?? [])].filter((n) => n <= through).sort((a, b) => a - b);
+      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated, ...(proved.length && { free: proved }) };
       this.figures.delete(id);
     }
   }

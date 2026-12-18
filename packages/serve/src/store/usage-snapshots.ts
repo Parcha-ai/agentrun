@@ -7,7 +7,7 @@ import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
 
 export type UsageSequence = number;
-export type JournalThrough = Record<string, { through: number; rated: number }>;
+export type JournalThrough = Record<string, { through: number; rated: number; free?: number[] }>;
 export type TimeSource = "compute_time" | "browser_time";
 
 export interface UsageTimeLine {

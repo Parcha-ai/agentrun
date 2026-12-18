@@ -412,11 +412,11 @@ test("a compile round's request takes its number in the journal proof at $0: the
   const { usageJournalSample } = await import("../dist/run-usage.js");
   const warned = t.mock.method(console, "warn", () => {});
   const settled = await usageJournalSample(await compileBetween(t), runId, T0);
-  assert.deepEqual({ ...settled.journalThrough }, { "example-session": { through: 4, rated: (1 + 2 + 4) * 1e6 } });
+  assert.deepEqual({ ...settled.journalThrough }, { "example-session": { through: 4, rated: (1 + 2 + 4) * 1e6, free: [3] } });
   assert.equal(warned.mock.calls.filter(call => /Invalid journal request numbers/.test(String(call.arguments[0]))).length, 0, "no gap");
   // Request 4 not settled yet: the prefix ends at the compile round's slot, which proves nothing of its own.
   const open = await usageJournalSample(await compileBetween(t, { fourth: false }), runId, T0);
-  assert.deepEqual({ ...open.journalThrough }, { "example-session": { through: 3, rated: (1 + 2) * 1e6 } });
+  assert.deepEqual({ ...open.journalThrough }, { "example-session": { through: 3, rated: (1 + 2) * 1e6, free: [3] } });
 });
 
 test("on that proof, the next turn's admission charges the compile request's spend and none of the session's ordinary history", async t => {
@@ -444,6 +444,26 @@ test("on that proof, the next turn's admission charges the compile request's spe
   // With no proof the whole session's $10 is charged again, and the same $7 step is refused.
   t.mock.method(console, "warn", () => {});
   await assert.rejects((await toolsOn(undefined)).admit(step("fits", 7)), CapRefused);
+});
+
+test("a proven request amended down after the cut never lets the compile request's spend take its place in the credit", async t => {
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const journalThrough = (await usageJournalSample(await compileBetween(t), runId, T0)).journalThrough;
+  const model = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "provider" };
+  const step = (name, holdUsd) => ({ id: name, name, tool: name, holdUsd, basis: "quoted" });
+  // Request 1, $1 at the cut, now holds $0.50; the compile request's $3 still sits in the prefix.
+  const sessions = memorySessionStore();
+  await (await sessions.open("example-session")).append([[1, 0.5], [2, 2], [3, 3], [4, 4]].flatMap(([turn, usd]) => [
+    { kind: "runner.request", data: { turn, model: "m", heldUsd: 10 } },
+    { kind: "runner.turn", data: { turn, usd, bookedUsd: usd } },
+  ]));
+  const turn = { guardUsd: 1000, spentUsd: 990, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, journalThrough };
+  const tools = await runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => turn }).tools(await sessions.open(TOOL_SESSION));
+  // Credited: requests 1, 2 and 4 at what they hold now ($6.50). Charged: $3 compile + $0 left of the rest, $993: $7 left.
+  await assert.rejects(tools.admit(step("over", 7.01)), CapRefused);
+  await tools.admit(step("fits", 7));
 });
 
 test("a paid meter booking stops overlap credit, including for later tool calls", async t => {
