@@ -11,6 +11,7 @@ import { metersOverStore, spendOverStore } from "../dist/store-reads/cap.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { readAheadOf } from "../dist/read-ahead.js";
+import { reflectRequestId } from "../dist/runner/end-of-run.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { listRuns, readRun, readRunReads } from "../dist/store-reads/runs.js";
@@ -19,9 +20,8 @@ import { timelineOverStore, viewOverStore } from "../dist/store-view.js";
 import { decisionKey } from "../dist/workflow/decisions.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
-async function working(t) {
-  const { store, clock } = await storeOn(t);
-  const id = "working";
+async function working(t, id = "working", env) {
+  const { store, clock } = env ?? await storeOn(t);
   await queued(store, id);
   const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
   const journal = store.journal(claim);
@@ -42,6 +42,7 @@ async function working(t) {
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    usage: () => usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09")),
     meters: () => metersOverStore(store, id, context),
     async decisions(...charges) {
       const doc = (kind, key, value) => ({
@@ -93,10 +94,11 @@ async function working(t) {
         await ahead.release();
       }
     },
-    async startTurn() {
+    endRound: () => append([entry(1, "agentrun.end", { outcome: "completed" })]),
+    async startTurn(requestId) {
       const user = entry(1, "pi.user", {});
       user.value.model = [{ role: "user", content: "Continue.", timestamp: 0 }];
-      const input = { type: "input", id: ++next, conversationId: 1, entry: user.value.id };
+      const input = { type: "input", id: ++next, conversationId: 1, entry: user.value.id, requestId };
       await append([user, entry(1, "agentrun.request_started", {}), { type: "submission", value: { ...input, status: "placed" } }]);
       return () => append([{ type: "submission", value: { ...input, status: "unanswered", reason: "aborted" } }]);
     },
@@ -179,7 +181,7 @@ async function working(t) {
       const read = await readRun(store, id, context);
       const { cost } = await viewOverStore(store, id, { origin: "", serverSecrets: () => [] });
       const { cost: served } = await runRead(id, "");
-      const report = await usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09"));
+      const report = await this.usage();
       assert.deepEqual({
         listed: listed.costUsd ?? null, single: read.costUsd ?? null, detail: cost.usd, get: served.usd,
         billable: served.billable_usd, usage: report.total_usd, unpriced: report.unpriced_runs,
@@ -231,6 +233,20 @@ test("mixed decisions leave an exact token subtotal before usage rounds its line
   const meters = await run.meters();
   assert.equal(meters.known.tokens, 0.1);
   assert.equal(meters.tools, 0.2);
+});
+
+test("usage rounds sub-micro decision charges after summing live runs", async t => {
+  const env = await storeOn(t);
+  const a = await working(t, "first", env);
+  const b = await working(t, "second", env);
+  for (const run of [a, b]) {
+    await run.request(1);
+    await run.book(1, null);
+    await run.decisions({ parallel: false, usd: 0.0000006 });
+  }
+  const report = await a.usage();
+  assert.deepEqual([report.total_usd, report.unpriced_runs], [0.000001, 2]);
+  assert.equal(report.lines.find(line => line.meter === "tokens").usd, 0.000001);
 });
 
 test("a cut request is unpriced from the abort until its booking arrives", async t => {
@@ -315,6 +331,25 @@ test("a live timeline counts a booking before its answer without changing a budg
   await run.park();
   await run.check(0.25, 0.25, "parked");
   await run.checkTimeline(0.25, 1);
+});
+
+test("live timeline pricing resumes on the follow-up after a learning round closes", async t => {
+  const run = await working(t);
+  await run.startTurn();
+  await run.request(1);
+  await run.book(1, 0.25);
+  await run.answer(1, 0.25);
+  await run.startTurn(reflectRequestId("working"));
+  await run.request(2);
+  await run.book(2, 0.125);
+  await run.checkTimeline(0.25, 2);
+  await run.answer(2, 0.125);
+  await run.endRound();
+  await run.startTurn();
+  await run.request(3);
+  await run.book(3, 0.125);
+  await run.check(0.5);
+  await run.checkTimeline(0.5, 3);
 });
 
 test("a cut with every request booked keeps the exact total", async t => {
