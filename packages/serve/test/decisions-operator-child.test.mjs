@@ -1128,7 +1128,7 @@ for (const hostSpend of [false, true]) test(`an independent Jev decision keeps i
 
 // A lost runner's end names no cost. Until the run read uses the stored total,
 // its bill still subtracts the absorbed host decision from the journal alone.
-test("a lost runner on a mixed claim leaves the settlement read at the journal figure", async t => {
+for (const unread of [false, true]) test(`a lost runner on a mixed claim ends once (pricing unreadable=${unread})`, async t => {
   const schema = PG_URL && await freshSchema();
   if (schema) {
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
@@ -1147,21 +1147,49 @@ test("a lost runner on a mixed claim leaves the settlement read at the journal f
     if (lost < MAX_LOST_RUNNERS) claim = await store.claim("run", "lost-" + lost, STEADY_LEASE);
   }
   const ended = Promise.withResolvers();
+  let losses = 0, ends = 0, failures = 0;
+  const { scanTasks } = Object.getPrototypeOf(store.readJournal("run"));
+  if (unread) t.mock.method(Object.getPrototypeOf(store.readJournal("run")), "scanTasks", async function (...args) {
+    if (this.keep === undefined) return scanTasks.apply(this, args);
+    failures++;
+    throw new Error("tasks unreadable");
+  });
   const runner = startRunner({
     store, name: "last", live: false, ...STEADY_LEASE, now: () => clock.now,
     createLoop() { throw new Error("the lost-runner limit must end this turn"); },
-    onEvent(event) { if (event.type === "ended") ended.resolve(event); },
+    onEvent(event) {
+      if (event.type === "lost-too-often") losses++;
+      if (event.type === "ended") { ends++; ended.resolve(event); }
+      if (event.type === "error" && event.step === "lost runners") ended.resolve(event);
+    },
   });
   try {
-    assert.equal((await within(ended.promise, "lost-runner end", 20_000)).costUsd, 0.02);
+    const event = await within(ended.promise, "lost-runner end", 20_000);
     const row = await store.runs.get("run");
+    assert.deepEqual([losses, ends, row.state], [1, 1, "failed"]);
     assert.equal(row.summary, lostTooOftenWords(MAX_LOST_RUNNERS));
+    assert.equal(event.costUsd, unread ? null : 0.02);
+    if (unread) {
+      assert.ok(failures > 0);
+      assert.deepEqual([row.costUsd, row.costAtMostUsd], [null, null]);
+      return;
+    }
     assert.equal(row.costUsd, 0.02);
     const { body: usage } = await server.api("GET", "/runs/run/usage");
     assert.equal(usage.total.usd, 0.02);
     const { body: { cost } } = await server.api("GET", "/runs/run");
     assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0.01, 0, 0]);
   } finally { await runner.close(); }
+});
+
+test("a failed end on a superseded claim still fails the fence", async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  await explicitCapTurn(f, claim).decide();
+  await f.store.release(claim);
+  await f.firstClaim();
+  await assert.rejects(f.store.runs.update(claim, { state: "failed", costUsd: 0.01 }), { name: "Fenced" });
+  assert.equal((await f.store.runs.get("run")).state, "running");
 });
 
 for (const mode of ["before", "after", "same price", "unrelated"]) test(`one host charge per decision when a crash loses the receipt (${mode})`, async t => {
