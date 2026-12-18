@@ -1035,13 +1035,21 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               : undefined;
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
             // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
-            // slow 1Password never holds the pane back.
+            // slow 1Password never holds the pane back. `keysUnread`: what this read left uncut, which an open pane's start
+            // waits on before it keeps its layers (below).
+            let keysUnread: string[] = [];
             if (secrets) {
+              const primeMs = host.paneTimes?.primeMs ?? PRIME_MS;
               let timer: ReturnType<typeof setTimeout> | undefined;
-              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), primeMs); })]);
               clearTimeout(timer);
-              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
-              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              if (!primed) {
+                keysUnread = [`not read in ${primeMs / 1000} s`];
+                paneLog(`the keys granted to this agent were not read in ${primeMs / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              } else if (primed.unread.length) {
+                keysUnread = primed.unread;
+                paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+              }
             }
             const read = layersRead === undefined ? undefined : await layersRead;
             let layers = read?.layers;
@@ -1050,13 +1058,21 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
               // (no turn has run), so the next claim reads the disk again as this pane's start. Handed back as unstarted (the
               // interrupted backoff, never a self-close), LAYER_READ_RETRIES times; the miss after them ends the run.
-              if (read?.unread.length) {
+              // So too when a key granted to the agent was not read (keysUnread) and there are layers to keep: the journal
+              // cuts only what the run carries, so a value in a layer is kept cut only once its key is read.
+              const layersUnread = read?.unread ?? [];
+              const keysMissed = read !== undefined && (read.layers.workspace !== undefined || read.layers.agent !== undefined) && keysUnread.length > 0;
+              if (layersUnread.length || keysMissed) {
                 const missed = previous.filter((e) => e.kind === PANE_LAYERS_UNREAD && atRoot(e)).length + 1;
                 if (missed > LAYER_READ_RETRIES) {
-                  throw new PaneUnstarted(new Error(`The pane's instruction layers could not be read on the workspace disk (${read.unread.join(" and ")}) on ${missed} claims in a row. A pane with open egress keeps the instructions its start read for good, so it does not start without them.`));
+                  throw new PaneUnstarted(new Error(layersUnread.length
+                    ? `The pane's instruction layers could not be read on the workspace disk (${layersUnread.join(" and ")}) on ${missed} claims in a row. A pane with open egress keeps the instructions its start read for good, so it does not start without them.`
+                    : `The keys granted to this pane's agent could not be read in 1Password (${keysUnread.join(", ")}) on ${missed} claims in a row, so they could not be cut from the instruction layers it keeps. A pane with open egress keeps the instructions its start read for good, so it does not start before they are cut.`));
                 }
-                await append(PANE_LAYERS_UNREAD, { unread: read.unread });
-                paneLog(`open egress: the instructions in ${read.unread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`);
+                await append(PANE_LAYERS_UNREAD, { unread: layersUnread, ...(keysMissed ? { keys: keysUnread } : {}) });
+                paneLog(layersUnread.length
+                  ? `open egress: the instructions in ${layersUnread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`
+                  : `open egress: the keys granted to this agent (${keysUnread.join(", ")}) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim (${missed} of ${LAYER_READ_RETRIES} handed back); the next claim reads them again`);
                 await paneSlot?.release();
                 return { state: "interrupted" as const, unstarted: true as const };
               }

@@ -597,7 +597,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -652,7 +652,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
     computerForClaim: sandbox.computerForClaim,
     computerDeps: {},
     log: (line) => logged.push(line),
-    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}), ...(layerMs !== undefined ? { layerMs } : {}) },
+    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}), ...(layerMs !== undefined ? { layerMs } : {}), ...(primeMs !== undefined ? { primeMs } : {}) },
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
     ...hosted,
   };
@@ -3215,6 +3215,75 @@ test("an open-egress pane's first claim is told its layers as the journal kept t
   assert.equal(woken.instructionsSha256, first.instructionsSha256, "a woken claim is given the same bytes");
   const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
   assert.ok(kept.length === 1 && !JSON.stringify(kept[0].data).includes(secret), "the snapshot is kept cut");
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, 0, "the key read at the start: no claim handed back");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// An open pane's start keeps its layers only once every key granted to the agent is read and carried (pane-secrets.ts
+// prime), so the journal cuts each from the snapshot. A read of them that did not finish (past primeMs, 1Password down, or a
+// key left unread) keeps none and starts no CLI, the claim handed back as one whose layer read missed; once 1Password
+// answers, a claim keeps the layers cut of the key and starts on them.
+const KEY_GRANTS = [{ agent: "*", name: "LINEAR_API_KEY", reference: "op://Panes/Linear/credential" }];
+for (const how of ["stalls", "fails"]) test(`an open-egress pane whose first claim's read of the agent's 1Password keys ${how} keeps no snapshot and starts no CLI, handed back; once 1Password answers, a claim keeps its layers cut of the key and starts on them`, { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  fx.edit((fixture) => (how === "stalls" ? (fixture.stallMs = 30_000) : (fixture.down = true)));
+  const secret = fx.values.linear;
+  const { server, entries, told, said, selfCloses } = await openLayersPane(t, new FakeArchilDisk(), `Say MARK-FIRST, then ${secret}.`, {
+    primeMs: 500,
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: KEY_GRANTS,
+  });
+  await until(async () => (await entries()).some((e) => e.kind === PANE_LAYERS_UNREAD), `a claim handed back: ${said()}`, 60_000);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "no snapshot while the key is unread");
+  assert.deepEqual(await told(), [], "no CLI started");
+  assert.match(said(), /the keys granted to this agent \([^)]+\) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim/, said());
+  fx.edit((fixture) => {
+    delete fixture.stallMs;
+    delete fixture.down;
+  });
+  await until(async () => (await told()).length === 1, `a claim's CLI told its instructions: ${said()}`, 60_000);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.equal(kept.length, 1, "one snapshot");
+  assert.ok(/MARK-FIRST/.test(kept[0].data.workspace) && !JSON.stringify(kept[0].data).includes(secret), `kept cut of the key: ${JSON.stringify(kept[0].data)}`);
+  assert.ok(!(await told())[0].includes(secret), "the CLI is told the cut words");
+  assert.equal(await selfCloses(), 0, "no self-close spent");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// Unread on every claim, the keys end the run as a layer that could not be read does: LAYER_READ_RETRIES claims handed back,
+// then failed in words that say why, with no snapshot and no CLI.
+test("an open-egress pane whose agent's 1Password keys are unread on every claim is handed back LAYER_READ_RETRIES times, then fails saying they could not be cut, with no snapshot and no CLI", { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  fx.edit((fixture) => (fixture.down = true));
+  const { server, entries, told, said, selfCloses } = await openLayersPane(t, new FakeArchilDisk(), `Say MARK-FIRST, then ${fx.values.linear}.`, {
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: KEY_GRANTS,
+  });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now;
+  }, `the pane fails: ${said()}`, 60_000);
+  assert.match(JSON.stringify(row), /keys granted to this pane's agent could not be read in 1Password/, JSON.stringify(row));
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, LAYER_READ_RETRIES, "LAYER_READ_RETRIES claims handed back");
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "no snapshot");
+  assert.equal(await selfCloses(), 0, "the self-close count is untouched");
+  assert.deepEqual(await told(), [], "no CLI started");
+});
+
+// The control: with no key granted there is nothing to read, and 1Password is never asked (down here): the first claim
+// keeps its layers and starts at once.
+test("an open-egress pane whose agent has no 1Password keys granted keeps its snapshot and starts on the first claim, 1Password never asked", { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  fx.edit((fixture) => (fixture.down = true));
+  const { server, entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), "Say MARK-FIRST.", {
+    primeMs: 500,
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+  });
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, 0, "no claim handed back");
+  assert.deepEqual((await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => /MARK-FIRST/.test(e.data.workspace)), [true], "kept at the start");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });

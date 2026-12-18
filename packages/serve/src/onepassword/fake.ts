@@ -15,7 +15,8 @@
 //                                                        "purpose"?: "USERNAME" | "PASSWORD" | "NOTES" }] }] }],
 //     "environments": [{ "id", "name", "variables": [{ "name", "value", "masked"? }] }],
 //     "rateLimit"?: { "requests": <n>, "windowMs": <ms> },   // per token; past it, RateLimitExceededError
-//     "down"?: true }                                         // every call fails, as 1Password out of reach
+//     "down"?: true,                                          // every call fails, as 1Password out of reach
+//     "stallMs"?: <ms> }                                      // each read of a secret answers only after this long
 //
 // The words of a revoked or unknown token's error are this fake's: which error the real core gives for each is checked
 // in the live test. The server treats every connection error alike (vault.ts failureOf): it fails closed.
@@ -29,7 +30,7 @@ type Item = { id: string; title: string; sections?: { id: string; label: string 
 type Vault = { id: string; name: string; items: Item[] };
 type Environment = { id: string; name: string; variables: { name: string; value: string; masked?: boolean }[] };
 type Token = { vaults?: string[]; environments?: string[]; revoked?: boolean; expired?: boolean };
-type Fixture = { tokens?: Record<string, Token>; vaults?: Vault[]; environments?: Environment[]; rateLimit?: { requests: number; windowMs: number }; down?: boolean };
+type Fixture = { tokens?: Record<string, Token>; vaults?: Vault[]; environments?: Environment[]; rateLimit?: { requests: number; windowMs: number }; down?: boolean; stallMs?: number };
 
 /** One of `list` that `part` names: by ID, else by name, case-insensitively; none, or `many` when two share the name. */
 function named<T>(list: readonly T[], part: string, id: (t: T) => string, name: (t: T) => string): T | "many" | undefined {
@@ -112,17 +113,24 @@ export function fakeMaker(path: string): ClientMaker {
       }
       return { fixture, grant: grant! };
     };
+    // A slow 1Password: a read of a secret answers `stallMs` after it was asked (the timer never holds the process open).
+    const stalled = async (): Promise<void> => {
+      const ms = read().stallMs;
+      if (ms) await new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
+    };
     const vaultsOf = ({ fixture, grant }: { fixture: Fixture; grant: Token }) => (fixture.vaults ?? []).filter((v) => (grant.vaults ?? []).some((name) => name === v.id || name.toLowerCase() === v.name.toLowerCase()));
     // Signing in reads the token as every call does: an unknown or revoked one fails at createClient, as the SDK's does.
     admit();
     const client: VaultClient = {
       secrets: {
         resolve: async (ref: string) => {
+          await stalled();
           const one = resolveOne(vaultsOf(admit()), ref);
           if (!one.content) raise("Other", `error resolving secret reference: ${one.error?.type ?? "other"}`);
           return one.content!.secret;
         },
         resolveAll: async (refs: string[]): Promise<ResolveAllResponse> => {
+          await stalled();
           const vaults = vaultsOf(admit());
           return { individualResponses: Object.fromEntries(refs.map((ref) => [ref, resolveOne(vaults, ref)])) };
         },
