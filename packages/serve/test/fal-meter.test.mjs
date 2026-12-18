@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
+async function setup(t, { server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -142,8 +142,8 @@ async function setup(t, { booking, omitCallId, resultGuard, redact = keepText, s
     resultGuard,
     run: runId,
     redact,
-    pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
-    credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
+    pin: { [server]: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
+    credentials: { [server]: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
@@ -169,7 +169,7 @@ async function setup(t, { booking, omitCallId, resultGuard, redact = keepText, s
   });
   let calls = 0;
   const call = (tool, args, sending, callId = omitCallId ? undefined : `c${(calls += 1)}`) => {
-    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
+    const send = () => gateway.call(server, tool, args, { signal: new AbortController().signal, callId, sending });
     return ledger ? bookedIn({ call: callId, paid: booking ?? paid }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
@@ -2988,10 +2988,10 @@ for (const pauseAt of ["send", "remember"]) test(`the first job blocks another s
   assert.equal((await run.snapshot(true)).row.settled, 5000000);
 });
 
-for (const omitCallId of [true, false]) test(`only one batch owns its members and a confirmed duplicate settles just its own step (omitCallId=${omitCallId})`, async t => {
+for (const server of ["fal", "images"]) for (const omitCallId of [true, false]) test(`only one batch owns its members and a confirmed duplicate settles just its own step (server=${server}, omitCallId=${omitCallId})`, async t => {
   const run = await protectedRun(t, 20);
   const pause = Promise.withResolvers(), resume = Promise.withResolvers();
-  const mcp = await setup(t, { booking: run.paid, omitCallId, runId, capUsd: 20, run: async ({ requests }) => {
+  const mcp = await setup(t, { server, booking: run.paid, omitCallId, runId, capUsd: 20, run: async ({ requests }) => {
     assert.deepEqual(requests.map(j => j.index), [0, 1]);
     pause.resolve();
     await resume.promise;
@@ -3004,7 +3004,7 @@ for (const omitCallId of [true, false]) test(`only one batch owns its members an
     await Promise.race([pause.promise, sent.then(reply => assert.fail(textOf(reply)))]);
     const before = await run.snapshot(false);
     assert.equal(Object.keys(before.row.open).length, 2);
-    const other = await setup(t, { booking: run.paid, omitCallId, runId, capUsd: 20 });
+    const other = await setup(t, { server, booking: run.paid, omitCallId, runId, capUsd: 20 });
     await other.call("submit_jobs", args);
     assert.equal(other.received("submit_jobs"), 0);
     await assert.rejects(spend(run.paid, 1), /still unknown/);
@@ -3022,9 +3022,9 @@ for (const omitCallId of [true, false]) test(`only one batch owns its members an
   }
 });
 
-test("a keyless outcome keeps the priced member at its hold and the unpriced member unknown", async t => {
+for (const server of ["fal", "images"]) test(`a keyless outcome keeps the priced member at its hold and the unpriced member unknown (${server})`, async t => {
   const run = await protectedRun(t, 8);
-  const mcp = await setup(t, { booking: run.paid, runId, capUsd: 8,
+  const mcp = await setup(t, { server, booking: run.paid, runId, capUsd: 8,
     run: () => asText({ results: [0, 1].map(index => ({ index, status: "unknown" })) }) });
   await mcp.call("submit_jobs", { requests: [smallJob, unknownJob].map((job, index) => ({ ...job, index })) });
   await mcp.settleOpen();
@@ -3700,8 +3700,79 @@ for (const tool of singleTools) test(`an outstanding single ${tool} member stays
   await spend(run.paid, 1);
 });
 
-for (const tool of singleTools) for (const n of [1, 2]) test(`a single ${tool} counts separately from a second call sharing its id (jobs=${n})`, async t => {
-  const run = await setup(t, { run: args => args.requests ? submittedBatch(args) : submittedReply(jobId, smallJob.endpoint_id) });
+for (const tool of singleTools) for (const closed of [false, true]) for (const fresh of [false, true]) {
+  test(`a fal meter under another server name protects ${tool} (closed=${closed}, fresh=${fresh})`, async t => {
+    const run = await protectedRun(t);
+    const mcp = await setup(t, { server: "images", booking: run.paid, runId, capUsd: 5,
+      run: () => tool === "submit_job" ? submittedReply(jobId, whisper) : asText({ results: [
+        { index: 0, endpoint_id: whisper, request_id: jobId, status: "submitted" },
+      ] }), ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) });
+    const reply = await mcp.call(tool, tool === "submit_job" ? unknownJob : { requests: [{ ...unknownJob, index: 0 }] });
+    assert.ok(!reply.isError, textOf(reply));
+    if (closed) await mcp.settleOpen();
+    const before = await run.snapshot(fresh);
+    assert.equal(before.child, 3);
+    if (!closed && fresh) await assert.rejects(run.policy.turnBudget(), /no usable usage cut/);
+    await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+    if (!closed) assert.equal(Object.values(before.row.open)[0].fal, true);
+    const request = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+    assert.equal(request.charged_by, "images");
+    assert.equal(request.tool, `fal.${tool}.single`);
+    assert.equal((await run.snapshot(false)).child, 3);
+    for (let i = 0; i < 2; i++) {
+      await mcp.call("wait_for_jobs", { request_ids: [jobId] });
+      const end = await run.snapshot(true);
+      assert.equal(end.child, 4);
+      assert.equal(end.row.settled, 4000000);
+    }
+    await spend(run.paid, 1);
+  });
+}
+
+test("a submitted job id on a different MCP server cannot clear the original receipt", async t => {
+  const run = await protectedRun(t);
+  const settings = { booking: run.paid, runId, capUsd: 5, run: () => submittedReply(jobId, whisper),
+    ends: () => waitedReply({ ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } }) };
+  const first = await setup(t, { ...settings, server: "images" });
+  const other = await setup(t, { ...settings, server: "video" });
+  await first.call("submit_job", unknownJob);
+  await first.settleOpen();
+  await other.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(false)).child, 3);
+  await assert.rejects(spend(run.paid, 1.5), /still unknown/);
+  await first.call("wait_for_jobs", { request_ids: [jobId] });
+  assert.equal((await run.snapshot(false)).child, 4);
+});
+
+test("a fixed-price namesake without the fal meter has no submit marker", async t => {
+  const run = await protectedRun(t);
+  const other = await setup(t, { server: "images", entry: { prices: { submit_job: 1 } }, booking: run.paid, runId,
+    run: () => submittedReply(jobId, whisper) });
+  const reply = await other.call("submit_job", unknownJob);
+  assert.ok(!reply.isError, textOf(reply));
+  const request = (await run.writer.read()).find(e => e.kind === "runner.request").data;
+  assert.equal(request.tool, undefined);
+  await spend(run.paid, 1);
+  assert.equal((await run.snapshot(false)).child, 2);
+});
+
+test("a fal submit marker fences a new request even without a ledger id", async t => {
+  const run = await protectedRun(t);
+  const counts = onAdmission(t, run, n => n === 1 && appendTail(run, "runner.request",
+    { paid: true, turn: 44, tool: "fal.submit_jobs.single", charged_by: "images", pending: true }));
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.deepEqual(counts, { attempts: 1, scans: 2 });
+});
+
+test("an old unmarked server alias supplies no evidence that the pending request belongs to fal", async t => {
+  const run = await protectedRun(t);
+  await appendTail(run, "runner.request", { paid: true, turn: 44, charged_by: "images", pending: true,
+    model: "paid:mcp:images/submit_job", ledgerId: "other" });
+  await spend(run.ledger.over(), 1);
+});
+
+for (const server of ["fal", "images"]) for (const tool of singleTools) for (const n of [1, 2]) test(`a single ${server} ${tool} counts separately from a second call sharing its id (jobs=${n})`, async t => {
+  const run = await setup(t, { server, run: args => args.requests ? submittedBatch(args) : submittedReply(jobId, smallJob.endpoint_id) });
   for (const length of [1, n]) {
     const requests = Array.from({ length }, (_, index) => ({ ...smallJob, index }));
     const reply = length === 1 && tool === "submit_job" ? await run.call(tool, smallJob, undefined, "c1")
@@ -3711,6 +3782,7 @@ for (const tool of singleTools) for (const n of [1, 2]) test(`a single ${tool} c
   }
   const calls = (await run.records()).filter(e => e.kind === "runner.request" && !e.data.hold);
   assert.deepEqual(calls.map(e => e.data.call), Array(n + 1).fill("c1"));
+  assert.deepEqual(calls.map(e => e.data.charged_by), Array(n + 1).fill(server));
   const line = await batchUsage(run);
   assert.equal(line.quantity, 2);
   assert.equal(line.usd, n === 1 ? 0.06 : 0.09);

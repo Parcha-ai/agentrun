@@ -1120,7 +1120,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     }
     // A single submit has its own receipt. The batch marker groups members
     // sharing a call id, which would merge independent single submissions.
-    const single = server === "fal" && (tool === "submit_job" ||
+    const single = quote.openOf && (tool === "submit_job" ||
       (tool === "submit_jobs" && Array.isArray(leaving.requests) && leaving.requests.length === 1));
     const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by,
       ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {

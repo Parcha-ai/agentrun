@@ -11,6 +11,14 @@ import { UsageCutUnavailable } from "../turn-rates.js";
 // Keep this out of both the child protocol and the persistent ledger.
 export const batchMembers = new AsyncLocalStorage<ReadonlySet<string>>();
 
+const falSubmit = (tool?: string) => tool === "fal.submit_jobs" || tool === "fal.submit_jobs.single" || tool === "fal.submit_job.single";
+
+// Built-in and host-rated steps name their provider. A metered MCP submit
+// keeps its server's own billing name and carries the meter's tool marker.
+export function isFalBooking(chargedBy?: string, tool?: string) {
+  return chargedBy === "fal" || falSubmit(tool);
+}
+
 type Entry = Awaited<ReturnType<typeof journalEntries>>[number];
 type Data = {
   turn?: number; ledgerId?: string; paid?: boolean; pendingEstimate?: boolean; pending?: boolean;
@@ -93,7 +101,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
   const falTurns = new Set<string>();
   for (const [turnKey, group] of steps) {
     const starts = group.filter(e => e.kind === "runner.request");
-    const start = starts.find(e => data(e).paid && data(e).charged_by === "fal" && !data(e).hold);
+    const start = starts.find(e => data(e).paid && isFalBooking(data(e).charged_by, data(e).tool) && !data(e).hold);
     if (!start) continue;
     falTurns.add(turnKey);
     const request = data(start);
@@ -132,7 +140,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     // current collector cannot reach its child. An active write can finish.
     if (turn.usd === null && !link && charge && charge.turnId === row.turn?.id &&
         request.pending && request.pendingEstimate &&
-        (request.tool === "fal.submit_jobs" || request.tool === "fal.submit_jobs.single" || request.tool === "fal.submit_job.single") &&
+        falSubmit(request.tool) &&
         tools.length === 1 && (tools[0]!.data as { conversation: number }).conversation === Number(start.conversationId) &&
         !group.some(e => e.kind === "runner.pending" || e.kind === "runner.charge") && store.runAttempts) {
       const from = await attempt(start), to = await attempt(turns[0]!);
@@ -157,9 +165,9 @@ export async function receiptsChanged(journal: JournalReads, scan: { position: n
     if (commits.length !== count || commits.some((c, i) => c.seq !== scan.position + i)) throw pendingCost(journal.runId);
     return commits.some(c => c.entries.some(e => {
       const d = data(e);
-      if (e.kind === "runner.request" && (d.ledgerId || (d.paid && d.charged_by === "fal"))) return true;
+      if (e.kind === "runner.request" && (d.ledgerId || (d.paid && isFalBooking(d.charged_by, d.tool)))) return true;
       if (e.kind !== "runner.request" && e.kind !== "runner.turn" && e.kind !== "runner.pending" && e.kind !== "runner.charge") return false;
-      return d.charged_by === "fal" || scan.falTurns.has(e.conversationId + ":" + d.turn);
+      return isFalBooking(d.charged_by, d.tool) || scan.falTurns.has(e.conversationId + ":" + d.turn);
     }));
   } finally {
     await journal.close(BACKGROUND_CONTEXT);

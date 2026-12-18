@@ -380,10 +380,14 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   const paid = runner.over(wrapped?.runner === runner ? wrapped.child : child, rated);
   const open = new Map<string, string>();
   const release = async () => {
+    let first: { error: unknown } | undefined;
     for (const [call, id] of open) {
-      await paid.settle(id, 0, { givenBack: true });
-      open.delete(call);
+      try {
+        await paid.settle(id, 0, { givenBack: true });
+        open.delete(call);
+      } catch (error) { first ??= { error }; }
     }
+    if (first) throw first.error;
   };
   try {
     for (const [index, item] of items.entries()) {

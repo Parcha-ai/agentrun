@@ -127,7 +127,7 @@ async function protectedBatch(t, capUsd = 1) {
     await runner.flush(5000);
     return store.settings.get(runnerLedgerKey(runId));
   };
-  return { ...f, invoke: f.open({ ...f.bridge, paid: child, runner }), paid: runner.over(child), writer, snapshot };
+  return { ...f, child, invoke: f.open({ ...f.bridge, paid: child, runner }), paid: runner.over(child), writer, snapshot };
 }
 
 const falStep = (id, call) => ({ id, call, name: "sample/render", chargedBy: "fal", basis: "catalog", holdUsd: 0.01, pending: true });
@@ -187,6 +187,37 @@ test("the second rated member still needs room and the first is returned without
   await paid.admit(falStep(id + ":0", "model-call"));
   await assert.rejects(paid.admit(falStep(id + ":1", "model-call")), /still unknown/);
   await paid.settle(id + ":0", 0, { givenBack: true });
+});
+
+for (const failures of [0, 1, 2]) test(`a refused MCP batch attempts every give-back in order (failures=${failures})`, async t => {
+  const { child, paid, invoke, assessed, sent, snapshot, writer } = await protectedBatch(t);
+  const settle = child.settle.bind(child);
+  const returned = [];
+  t.mock.method(child, "settle", async (...args) => {
+    returned.push(args);
+    if (returned.length <= failures) throw new Error("give-back failure " + returned.length);
+    return settle(...args);
+  });
+  const reply = await invoke(batch, { sending: async () => "denied" });
+  assert.equal(sent.length, 0);
+  assert.match(reply.content[0].text, failures ? /give-back failure 1/ : /not approved/);
+  const id = assessed[0].decision_id;
+  assert.deepEqual(returned, [0, 1].map(i => [id + ":" + i, 0, { givenBack: true }]));
+  const row = await snapshot();
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  const { sessionSpendOf } = await import("../../run-adapters/dist/runner.js");
+  const records = await writer.read();
+  assert.equal(sessionSpendOf(records).spentUsd, failures * 0.01);
+  const turns = records.filter(e => e.kind === "runner.turn");
+  assert.deepEqual(turns.map(e => [e.data.turn, e.data.usd, e.data.givenBack]),
+    records.filter(e => e.kind === "runner.request").slice(failures).map(e => [e.data.turn, 0, true]));
+  const next = paid.admit(falStep("later", "other"));
+  if (failures) await assert.rejects(next, /still unknown/);
+  else {
+    await next;
+    await paid.settle("later", 0, { givenBack: true });
+  }
 });
 
 test("positive shortfall refuses the whole batch before consuming approval", async t => {
