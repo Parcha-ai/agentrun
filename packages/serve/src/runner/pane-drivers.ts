@@ -44,7 +44,9 @@ export const PANE_STATE_CEILING = 64 * 1024 * 1024;
 
 /** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS).
  *  `generationWaitMs`: how long a stopped request's booking waits for OpenRouter's record of it (GENERATION_WAIT_MS). */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number };
+/** `layerMs`: how long a claim waits for each instruction layer on the workspace disk (pane-folder.ts LAYER_MS).
+ *  `primeMs`: how long it waits for the keys granted to its agent (pane-loop.ts PRIME_MS). */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number; readonly layerMs?: number; readonly primeMs?: number };
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
@@ -99,6 +101,9 @@ export type PaneCommon = {
   readonly log: (line: string) => void;
   /** The agent's own instructions, then what the claim found or made of the agent's repository (agent-repo.ts). */
   readonly instructions?: string;
+  /** The run's computer has open egress (or keeps an egress this server does not read): a CLI that would read
+   *  instructions or settings from its working folder reads none (codex-attach.ts sessionConfig). */
+  readonly openEgress?: boolean;
 };
 
 /** The agentrun MCP server as the session is given it (pane-mcp.ts), with the agent's own MCP servers it serves. */

@@ -21,7 +21,7 @@ import { requestHeaderRefusal } from "./request-headers.js";
 import type { requestReporting } from "./request-reporting.js";
 import type { attachUpgradeRoutes } from "./routes/attach.js";
 import type { liveViewRoutes } from "./routes/live-view.js";
-import { asCaller } from "./run-caller.js";
+import { asCaller, CALLER_HEADER } from "./run-caller.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { SHARE_HOST_ROUTES } from "./share-host.js";
 import { answerSkill } from "./skill-route.js";
@@ -37,6 +37,7 @@ interface ListenerDeps extends ReturnType<typeof requestReporting>, ReturnType<t
   readonly shareHost: boolean | undefined;
   readonly servesMcp: boolean;
   readonly hasLaunchHook: boolean;
+  readonly hasEmbeddedGrant: boolean;
   readonly fixedOperations: ReadonlyMap<string, string>;
   readonly upgrades: Pick<ReturnType<typeof attachUpgradeRoutes>, "paneUpgrade" | "machineUpgrade">;
   readonly fileContent: PathHandler;
@@ -182,6 +183,12 @@ export function httpListener(deps: ListenerDeps) {
     const agentAttach = attachRoute(raw);
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
       return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);
+    }
+    // The attach handler checks the pairing against the API server's reservations.
+    if (raw === "/v2/embedded-device/attach") {
+      if (!deps.apiOnly || !deps.hasEmbeddedGrant) return deny("404 Not Found");
+      if (req.headers[WORKSPACE_HEADER] !== undefined || req.headers[CALLER_HEADER] !== undefined) return deny("403 Forbidden");
+      return upgrades.machineUpgrade(req, socket, head, raw, "embedded");
     }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes

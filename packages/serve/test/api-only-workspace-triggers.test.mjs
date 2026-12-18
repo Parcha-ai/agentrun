@@ -128,7 +128,7 @@ test("a scoped request on an API-only server makes a schedule, a feed or a webho
   const server = await scopedServer(t, { hook });
   const agent = await agentIn(server, W1);
   const target = { kind: "start_run", agent_id: agent, input: { content: "Answer." }, max_cost_usd: 1 };
-  for (const source of [{ kind: "github", repo: "acme/app", events: ["push"] }, { kind: "composio", trigger: "GITHUB_COMMIT_EVENT" }, { kind: "email" }]) {
+  for (const source of [{ kind: "github", repo: "acme/app", events: ["push"] }, { kind: "composio", trigger: "GITHUB_COMMIT_EVENT" }, { kind: "email" }, { kind: "device", computer: "cmp-abcdefghijklmnop", event: "board.double_clap" }]) {
     const answer = await send(server, "POST", "/v2/triggers", W1, { body: { name: "refused", source, target } });
     assert.equal(answer.status, 422, `${source.kind}: ${answer.text}`);
     assert.deepEqual(answer.body.error.fields.map((one) => [one.field, one.reason]), [["source.kind", "not_an_option"]], `${source.kind}: ${answer.text}`);
