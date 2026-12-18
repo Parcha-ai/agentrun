@@ -97,7 +97,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -1998,17 +1998,6 @@ export function heldComputeLedgers(given: unknown, own: RunnerLedger): { readonl
   // While the process's cap cannot judge (its spec still built), nothing is held before a computer's create, as the
   // process's own meter holds nothing then: the computer is made as before, its first stretch held owed on the runner's
   // ledger once it is, and the run pauses at its cap. Past that, the runner refuses a computer its ledger has no room for.
-  if (own.sharesTurn && run) {
-    const independent = own.over(undefined);
-    const paired = own.over(run.paid);
-    // The parent can judge the protected turn even before the child has a
-    // spec. Once ready, ask the child under the very same booking id.
-    return {
-      ledger: { ...run, advance: () => undefined },
-      runner: { paid: independent, judges: () => true, advance: () => run.judges?.() ? paired : independent,
-        ...(run.pause && { pause: run.pause }) },
-    };
-  }
   const runner: ComputeLedger = { paid: own.over(undefined), judges: () => true, ...(run ? { holdsAhead: () => run.judges?.() === true } : {}), ...(run?.pause ? { pause: run.pause } : {}) };
   return run ? { ledger: run, runner } : { ledger: runner };
 }
@@ -2295,7 +2284,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
         refuseIsolatedMoney(launch);
-        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, launch, revisionRow as unknown as Revision);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.
@@ -2838,5 +2826,5 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
 // The process cannot attest the price of its own requests.
 function refuseIsolatedMoney(launch: RunLaunch) {
   const flags = launch.features;
-  if (flags?.turn_budget_v1 || flags?.tool_admission_v1 || flags?.live_usage_v1) throw new Error("An isolated runner cannot enforce a protected launch.");
+  if (flags?.turn_budget_v1 || flags?.tool_admission_v1) throw new Error("An isolated runner cannot enforce a protected launch.");
 }

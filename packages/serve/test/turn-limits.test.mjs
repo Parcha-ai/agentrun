@@ -735,9 +735,58 @@ test("review: the ordinary turn response never substitutes the admission project
   assert.equal(turnBudget({ ...cut, admission: { ...cut, complete: true } }, 1).turn_budget.cap_remaining_micros, 0);
 });
 
-for (const flag of ["turn_budget_v1", "live_usage_v1", "tool_admission_v1"]) test("no protected reservation can be handed to an isolated process with " + flag, async () => {
+for (const flag of ["turn_budget_v1", "tool_admission_v1"]) test("no protected reservation can be handed to an isolated process with " + flag, async () => {
   const { heldFor } = await import("../dist/runner/run-child-host.js");
   const launch = { features: { [flag]: true }, turnRates: { "*": 1 } };
   assert.throws(() => heldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
     /isolated runner/i);
+});
+
+test("concurrent MCP admissions only share their own parent booking once", { timeout: 10000 }, async () => {
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { bookToolDecision } = await import("../dist/paid-calls.js");
+  const { store, launch, claim, read } = sharedRoom(0.1, { "*": 1 });
+  const owner = protectedLedger(store, { runId: "r", epoch: 1 }, launch);
+  const policy = claim(1);
+  const { reserve } = await policy.turnBudget();
+  const ready = [Promise.withResolvers(), Promise.withResolvers()];
+  const release = Promise.withResolvers();
+  const both = [0, 1].map(async i => {
+    const sessions = memorySessionStore();
+    const child = await runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 }).tools(await sessions.open(TOOL_SESSION));
+    return bookToolDecision(owner, { ...child, async admit(request) {
+      const echo = { ledgerId: request.ledgerId, provider: "a", meter: "tools", holdUsd: 0.05 };
+      ready[i].resolve(echo);
+      await release.promise;
+      await assert.rejects(reserve(await ready[1 - i].promise), /parent booking/);
+      const result = await child.admit(request);
+      await assert.rejects(reserve(echo), /parent booking/);
+      return result;
+    } }, { provider: "a", operation: "search", carrier: "mcp", decision_id: "d" + i, call_id: "c" + i,
+      quote_basis: "catalog" }, { rated_cost_micros: 50000, reserved_provider_micros: 50000 });
+  });
+  const done = Promise.all(both);
+  const echoes = await Promise.all(ready.map(p => p.promise));
+  assert.notEqual(echoes[0].ledgerId, echoes[1].ledgerId);
+  const outside = reserve(echoes[0]);
+  release.resolve();
+  await Promise.all([assert.rejects(outside, /parent booking/), done]);
+  assert.equal(Object.keys(read().open).length, 2);
+  for (const booking of await done) await booking.release();
+  assert.equal(await owner.spentUsd(), 0);
+});
+
+test("the store owns the reservation queue even when its settings accessor wraps each read", async () => {
+  const { store, claim } = sharedRoom(0.1, { "*": 1 });
+  const settings = store.settings;
+  Object.defineProperty(store, "settings", { get: () => ({ ...settings }) });
+  const ask = async () => (await claim(1).turnBudget()).reserve({ meter: "tokens", holdUsd: 0.05 });
+  const first = await ask();
+  const second = await ask();
+  await first.settle(0.04);
+  await second.settle(0.04);
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const owner = protectedLedger(store, { runId: "r", epoch: 1 }, { turnRates: { "*": 1 }, maxCostUsd: 0.1 });
+  await owner.flush(5000);
+  assert.equal((await settings.get()).settled, 80000);
 });

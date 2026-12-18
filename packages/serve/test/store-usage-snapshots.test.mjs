@@ -674,7 +674,7 @@ test("a missing operator answer shares one epoch with a priced retry and a separ
   assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
 });
 
-for (const amount of [0, 25]) test("review: priced stopped stream beside a lost request held at " + amount, async t => {
+for (const [amount, cut] of [[0, false], [25, false], [25, true]]) test("priced stream or cut beside a lost request, hold " + amount + ", cut " + cut, async t => {
   const { store, turnId } = await started(t);
   const { usageJournalSample } = await import("../dist/run-usage.js");
   const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
@@ -689,18 +689,19 @@ for (const amount of [0, 25]) test("review: priced stopped stream beside a lost 
     { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
     await entry("agentrun.session.key", { key: "root", conversation }, 1),
     await entry("runner.request", { turn: 1, model: "demo", ledgerId: "stream", heldUsd: 0.01 }),
-    await entry("runner.turn", { turn: 1, usd: null, bookedUsd: 0.002, rule: "stopped", streamed: true }),
+    await entry("runner.turn", cut ? { turn: 1, usd: null, bookedUsd: 0.01, rule: "cut", cut: true, atMost: true }
+      : { turn: 1, usd: null, bookedUsd: 0.002, rule: "stopped", streamed: true }),
     await entry("runner.request", { turn: 2, model: "demo", ledgerId: "lost", heldUsd: amount / 1e6 }),
     await entry("runner.turn", { turn: 2, usd: null }),
   ], BACKGROUND_CONTEXT);
   await store.settings.putIfAbsent(runnerLedgerKey(runId), { charges: {
-    stream: { turnId, micros: 2000 }, lost: { turnId, micros: amount },
+    stream: { turnId, micros: cut ? 10000 : 2000 }, lost: { turnId, micros: amount },
   } });
   const sample = await usageJournalSample(store, runId, T0);
   assert.equal(sample.complete, false);
-  assert.equal(sample.admissionJournal?.reserved, amount || undefined);
+  assert.equal(sample.admissionJournal?.reserved, cut ? 10025 : amount || undefined);
   if (amount) {
-    assert.equal(sample.admissionJournal.lines[0].providerMicros, 2000);
-    assert.deepEqual(Object.keys(sample.admissionJournal.overlap), ["lost"]);
+    assert.equal(sample.admissionJournal.lines[0].providerMicros, cut ? 0 : 2000);
+    assert.deepEqual(Object.keys(sample.admissionJournal.overlap), cut ? ["stream", "lost"] : ["lost"]);
   }
 });

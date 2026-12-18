@@ -577,8 +577,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
       // When an unanswered request still has a reservation, priced
       // siblings in the same group still prove their own overlap.
-      const billed = group.at.billable && !group.absorbed && !words.upper_bound
-        ? words.usd ?? (options.unknowns ? words.so_far_usd ?? null : null) : null;
+      const billed = group.at.billable && !group.absorbed
+        ? (words.upper_bound ? null : words.usd) ?? (options.unknowns ? words.so_far_usd ?? null : null) : null;
       options.prefixes?.include(requests, provider ?? undefined, billed, group.meter);
       // A request alone proves no overlap. Attribute at most the amount in
       // this billed line, and only to steps with a matching settled turn.
@@ -592,7 +592,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           const id = ids.get(turnOf(entry));
           const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
           if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn) continue;
-          const amount = data.streamed && options.unknowns ? turnCostOf(data).usd : data.usd;
+          const cost = options.unknowns && turnCostOf(data);
+          const amount = cost ? cost.atMost ? null : cost.usd : data.usd;
           if (typeof amount !== "number") continue;
           const providerMicros = Math.min(left, actualMicros(amount) ?? 0);
           if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }) });
@@ -652,7 +653,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
             // Keep a gap for an unbacked request. No other reservation can fill it.
             pending.set(key, data.ledgerId && (data.heldUsd ?? 0) > 0 ? data.ledgerId : "");
           }
-          if (entry.kind === RUNNER_RECORDS.turn && turnCostOf(data).usd !== null) pending.delete(key);
+          if (entry.kind === RUNNER_RECORDS.turn) {
+            const cost = turnCostOf(data);
+            if (cost.usd !== null && !cost.atMost) pending.delete(key);
+          }
         }
         options.unknowns.set(line, [...pending.values()]);
       }

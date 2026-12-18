@@ -37,7 +37,7 @@ const FORGED = { call: "forged-call", paid: { admit: async () => ({}), settle: a
 
 /** The runner's side of a claimed run with a cap of `cap` and its process's side, on one channel: the process carries
  *  `carried()` with each call (run-child.ts carries its tool call's ledger). */
-async function claimed(t, { cap = 1, carried = () => FORGED, store: given, fake: givenFake } = {}) {
+async function claimed(t, { features, cap = 1, carried = () => FORGED, store: given, fake: givenFake } = {}) {
   const fake = givenFake ?? (await startFakeMcp({ token: TOKEN }));
   if (!givenFake) {
     t.after(() => fake.close());
@@ -56,7 +56,7 @@ async function claimed(t, { cap = 1, carried = () => FORGED, store: given, fake:
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-checks-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: SETTINGS } };
-  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." }, ...(cap === null ? {} : { maxCostUsd: cap }) }, revision, claimed: {} };
+  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { features, input: { content: "Hello." }, ...(cap === null ? {} : { maxCostUsd: cap }) }, revision, claimed: {} };
   const side = host.heldFor({ store, sealKey: SEAL_KEY, env: {}, data, mcpLoopback: true }, reads, heldRedactor((text) => text), () => {});
   const [runnerEnd, childEnd] = duplexPair();
   // The runner wires its channel with its ledger of the claim (as childLoop does), when it has one.
@@ -404,7 +404,7 @@ test("a fixed-price monid call whose price can't be read before it is sent never
   assert.equal(runs() - before, 0, "it was never run");
 });
 
-test("a protected computer holds one stretch across both meters, before the child is ready too", async t => {
+test("an in-process computer holds one stretch on the shared cap, including a runner-only hold", async t => {
   const { turnAdmission } = await import("../dist/runner/turn-limits.js");
   const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
@@ -419,13 +419,7 @@ test("a protected computer holds one stretch across both meters, before the chil
   const sessions = memorySessionStore();
   const cap = runCap({ ...policy, sessions, modelOf: () => undefined, capUsd: () => launch.maxCostUsd });
   const paid = await cap.tools(await sessions.open(TOOL_SESSION));
-  const make = async judged => {
-    const { ledger: run, runner } = host.heldComputeLedgers({ paid, judged }, ledger);
-    const on = who => computeMeter({ env: PRICES, ledger: who, now: () => 0, every: () => () => {} });
-    await run.judged();
-    return teeMeter(on(runner), on(run));
-  };
-  const meter = await make(async () => {});
+  const meter = computeMeter({ env: PRICES, ledger: { paid }, now: () => 0, every: () => () => {} });
   const hold = await meter.before("daytona", FIGURES);
   assert.equal(await ledger.spentUsd(), 0.024);
   assert.equal(paid.heldUsd(), 0.012);
@@ -433,9 +427,14 @@ test("a protected computer holds one stretch across both meters, before the chil
   await hold.drop();
   assert.equal(await ledger.spentUsd(), 0);
   assert.equal(paid.heldUsd(), 0);
-  const waiting = host.heldComputeLedgers({ paid, judged: () => new Promise(() => {}) }, ledger);
-  const runner = computeMeter({ env: PRICES, ledger: waiting.runner });
+  const runner = computeMeter({ env: PRICES, ledger: { paid: ledger.over(undefined) } });
   const ahead = await runner.before("daytona", FIGURES);
   assert.equal(await ledger.spentUsd(), 0.024);
   await ahead.drop();
+});
+
+test("an isolated metering-only claim can still use its tools", async t => {
+  const { tool, sent } = await claimed(t, { features: { live_usage_v1: true } });
+  await tool("buy").call({ to: "test@example.com" }, ctx("live"));
+  assert.equal(sent("buy").length, 1);
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { turnRate, type Meter, type Rate } from "../turn-rates.js";
 // The runner's own ledger of the paid steps it makes for a claimed run's process: an MCP tool's priced call (mcp-gateway.ts)
 // and the claim's computers' time (compute-cost.ts). The run's one ledger (the kernel cap's RunTools) lives in the run's
@@ -158,7 +159,6 @@ export interface TurnReservations {
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
-  readonly sharesTurn?: true;
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
    *  first, then on `child`; each settle recorded here, then on `child`. */
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
@@ -216,13 +216,15 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
 // through the whole epoch, including a parent admission across renewal.
 // Completed claims must not keep a store or its journal alive.
 type Owner = RunnerLedger & TurnReservations;
-const owners = new WeakMap<Store["settings"], Map<string, WeakRef<Owner>>>();
-export function protectedLedger(store: Pick<Store, "runs" | "settings" | "commands">, claim: Claim,
+type LedgerStore = Pick<Store, "runs" | "settings" | "commands">;
+const owners = new WeakMap<LedgerStore, Map<string, WeakRef<Owner>>>();
+const admitting = new AsyncLocalStorage<{ owner: object; request?: TurnAsk }>();
+export function protectedLedger(store: LedgerStore, claim: Claim,
     launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd">, log?: (line: string) => void) {
   const rate = turnRate(launch.turnRates, claim.runId, true);
   const key = JSON.stringify([claim.runId, claim.epoch]);
-  let ledgers = owners.get(store.settings);
-  if (!ledgers) owners.set(store.settings, ledgers = new Map());
+  let ledgers = owners.get(store);
+  if (!ledgers) owners.set(store, ledgers = new Map());
   const active = ledgers.get(key)?.deref();
   if (active) return active;
   if (ledgers.size > 64) for (const [id, ref] of ledgers) if (!ref.deref()) ledgers.delete(id);
@@ -532,17 +534,17 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   const kernel = new Map<string, Meter>();
   // Accept the echo once, only during this exact child admission. An id
   // from another session or an earlier claim grants no spending room.
-  const admitting = new Map<string, TurnAsk>();
+  const owner = {};
   return {
-    ...(turnBudget && { sharesTurn: true as const }),
     async reserveTurn(ask) {
       if (!turnBudget || !rateOf || !Number.isFinite(ask.holdUsd) || ask.holdUsd < 0 ||
           !["tokens", "tools", "compute", "browser"].includes(ask.meter)) throw new Error("Invalid turn reservation.");
       if (ask.ledgerId !== undefined) {
-        const parent = admitting.get(ask.ledgerId);
-        if (!parent || parent.meter !== ask.meter || parent.provider !== ask.provider || ask.holdUsd > parent.holdUsd)
+        const calling = admitting.getStore();
+        const parent = calling?.request;
+        if (!calling || calling.owner !== owner || !parent || parent.ledgerId !== ask.ledgerId || parent.meter !== ask.meter || parent.provider !== ask.provider || ask.holdUsd > parent.holdUsd)
           throw new Error("Missing parent booking.");
-        admitting.delete(ask.ledgerId);
+        delete calling.request;
         return { shared: true };
       }
       const id = randomUUID();
@@ -725,20 +727,19 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const end = turnBudget && !child && request.owed && !request.hold
             ? request.ref ? computeStretchOf(request.ref, request.tag ?? "")?.to : 0 : undefined;
           const held = await take(booking, request.holdUsd, rated?.get(request.id), end);
-          const echo = turnBudget && child && !request.owed ? booking.ledgerId : undefined;
-          if (echo) admitting.set(echo, {
-            meter: request.tool === "compute" || request.tool === "browser" ? request.tool : "tools",
-            ...(request.chargedBy !== undefined && { provider: request.chargedBy }), holdUsd: request.holdUsd,
-          });
+          const binding: { owner: object; request?: TurnAsk } | undefined = turnBudget && child && !request.owed && booking.ledgerId ? { owner, request: {
+            ledgerId: booking.ledgerId, meter: request.tool === "compute" || request.tool === "browser" ? request.tool : "tools",
+            provider: request.chargedBy, holdUsd: request.holdUsd,
+          } } : undefined;
           let answer: unknown;
           try {
-            answer = child ? await child.admit(booking) : undefined;
+            answer = binding ? await admitting.run(binding, () => child!.admit(booking)) : await child?.admit(booking);
           } catch (error) {
             // The run's ledger refused it: the runner's hold is given back, nothing sent.
             await close(request.id, 0, { givenBack: true });
             throw error;
           } finally {
-            if (echo) admitting.delete(echo);
+            if (binding) binding.request = undefined;
           }
           const given = (answer ?? {}) as { booked?: unknown; fitUsd?: unknown } & Record<string, unknown>;
           // A replay of a booked ref opens no new step. The earlier claim
