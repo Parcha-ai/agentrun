@@ -301,7 +301,7 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 /** The run read from the store: the row, its launch, its timeline, its agent's revision count for the version, its
  *  learning end, and the sign-in cut it serves through. Undefined for an unknown run. */
 // Shared only within one GET. A follow-up claim must read its own reports.
-export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null };
+export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null; readonly storedCeiling: boolean };
 
 // Undefined needs a read. Null preserves a failed check in this epoch.
 function reportsFor(row: RunRow, checked?: CheckedReceipts): ReceiptReports | null | undefined {
@@ -869,7 +869,7 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // read heals on the next GET and never reads as a null with no reason. An end that wrote no cost (a spec that reads
   // none) left the column alone: the booking is the answer then too.
   const booked = run.endCost;
-  const said = booked !== undefined && run.endSaidCost === true;
+  const said = booked !== undefined && run.endSaidCost === true && !run.checked?.storedCeiling;
   // Its cost in the Cost's words (CostWords), each figure by the one rule (costWordsOf): a hold is never spend, so while
   // the total is unknown each held request counts as not priced, and a bound says its exact part and held count beside it.
   // A run still going or ended unbooked: its usage row joined with its decisions' booking (costWordsOfView). An imported
@@ -1048,9 +1048,13 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     // Live usage treats that raw gap as pending, so it need not have an absorbed line.
     const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
       ? await knownLinesOverStore(snapshot, runId, checked) : undefined;
-    return { mine, ...parts, ...(known_lines ? { known_lines } : {}) };
+    // An ended run's ledger falls back to its stored cost for a null view.
+    // Keep an unchecked ceiling out of that fallback in the same epoch.
+    const unchecked = checked?.storedCeiling && checked.reports === null && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
+    return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
-  return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
+  const all = read.mine && await runAllInOf(store, read.mine);
+  return { all: all && read.unchecked ? { ...all, usd: null, all_in_usd: null } : all, tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
 }
 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
@@ -1119,14 +1123,15 @@ function bookingTotal(entries: readonly EntryLike[]): RunCost {
  *  stayed at the original price. */
 function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly EntryLike[]): StoreRun["checkCost"] {
   if (!cost || row.endedAt === null || row.costAtMostUsd !== null) return;
-  // Two unknown totals say nothing about the price of a receipt in the known subtotal.
-  if (cost.usd !== null && row.costUsd === cost.usd) return;
+  // A stored total can match the journal because both still include the
+  // ceiling. In that case the checked projection supersedes both figures.
+  const storedCeiling = cost.usd !== null && row.costUsd === cost.usd;
   const project = receiptProjection(entries);
   if (!project) return;
   return async store => {
     const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
     const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
-    return { endCost, checked: { epoch: row.epoch, reports } };
+    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
   };
 }
 

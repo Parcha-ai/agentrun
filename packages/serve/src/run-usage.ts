@@ -927,12 +927,14 @@ function hasReceipts(entries: readonly EntryLike[]): boolean {
   return entries.some(e => e.kind === RUNNER_RECORDS.turn && (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge);
 }
 
-export async function usageReports(store: Pick<Store, "settings">, runId: string, entries: readonly EntryLike[]): Promise<ReceiptReports | null> {
+export async function usageReports(store: Pick<Store, "settings">, runId: string, entries: readonly EntryLike[], sampling = false): Promise<ReceiptReports | null> {
   if (!hasReceipts(entries)) return { committed: [], mismatches: [] };
   try {
     return await receiptReports(store.settings, runId);
   } catch (error) {
-    if (!receiptProjection(entries)) throw error;
+    // A sample can finalize the cut from its lines. Only a display read may
+    // retain a receipt at its ceiling while the report is unavailable.
+    if (sampling || !receiptProjection(entries)) throw error;
     return null;
   }
 }
@@ -1101,7 +1103,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const turns = reflectRanges(records.submissions ?? [], records.entries);
   const job = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
   // An active sample keeps its original mismatch-only read and failure semantics.
-  const reports = ended ? await usageReports(snapshot, runId, job) : undefined;
+  const reports = ended ? await usageReports(snapshot, runId, job, boundaries !== undefined) : undefined;
   const entries = reports !== undefined ? await billedEntries(snapshot, runId, job, reports)
     : reportedTools(job, hasReceipts(job) ? (await receiptReports(snapshot.settings, runId)).mismatches : []);
   if (pending) {
