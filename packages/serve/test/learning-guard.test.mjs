@@ -140,22 +140,47 @@ test("what the run booked past the prefix the turn's cut proves counts against t
 
 const attempt = (epoch, journalFrom) => ({ epoch, turn: 1, attempt: 1, journalFrom, claimedAt: epoch * 1000, from: epoch === 1 ? "queued" : "ended" });
 
-/** A run over two turns with a compile round in each. Turn "one" (claim 1): $200 of work, then a $30 compile round, then
- *  its end. A follow-up opened turn "two" (claim 2): $100 of work, a $20 compile round, its end; a grader's feedback steer
- *  reopened it on the same turn (claim 3): a $10 round. The cut proves the $300 of work (journalThrough) and counts turn
- *  two's $100; it never counts a round. */
+/** A run over two turns with a compile round in each, in one model session as its runner numbers it. Turn "one" (claim 1,
+ *  from entry 1): $200 of work (request 1), then a $30 compile round (request 2) and its end. A follow-up opened turn
+ *  "two" (claim 2, from entry 7): $100 of work (request 3), a $20 round (request 4), its end; a grader's feedback steer
+ *  reopened it on the same turn (claim 3, from entry 13): a $10 round (request 5). The cut counts turn two's $100. */
 function twoTurns() {
   const end = { kind: KINDS.end, data: {} };
-  const round = (name, entry) => ({ type: "input", requestId: `${REFLECT_PREFIX}${name}`, entry });
-  const journal = [...booking(1, 200), ...booking(2, 30), end, ...booking(3, 100), ...booking(4, 20), end, ...booking(5, 10), end];
-  const submissions = [round("a", 3), round("b", 8), round("c", 11)];
-  const turn = { ...BUDGET, turnId: "two", spentUsd: 100, journalThrough: { model: { through: 3, rated: 300_000_000 } } };
-  const attempts = [attempt(1, 1), attempt(2, 6), attempt(3, 11)];
-  return { journal, submissions, turn, attempts, entries: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) };
+  const round = (name) => ({ kind: KINDS.endOfRunTurn, data: { role: "person", requestId: `${REFLECT_PREFIX}${name}` } });
+  const journal = [...booking(1, 200), round("a"), ...booking(2, 30), end, ...booking(3, 100), round("b"), ...booking(4, 20), end, round("c"), ...booking(5, 10), end];
+  const turn = { ...BUDGET, turnId: "two", spentUsd: 100 };
+  const attempts = [attempt(1, 1), attempt(2, 7), attempt(3, 13)];
+  return { journal, submissions: [], turn, attempts, entries: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) };
 }
 
-test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async () => {
-  const { journal, submissions, turn, attempts } = twoTurns();
+/** The journal proof the usage cut makes of `journal` (run-usage.ts usageJournalSample, over a store of its own): its
+ *  booking records in one model session, its compile rounds and ends beside it, as a runner writes them. */
+async function cutProofOf(t, journal) {
+  const { storeOn, agentWithRevision, T0 } = await import("./store-helpers.mjs");
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "Two turns", place: { mode: "runner" }, max_cost_usd: 1000, host_scope: SCOPE, features: { live_usage_v1: true, turn_budget_v1: true } } });
+  const writer = store.journal(await store.claim("run-1", "runner", { leaseMs: 60_000 }));
+  const session = await writer.mintId();
+  const entry = async ({ kind, data }) => ({ type: "entry", value: { id: await writer.mintId(), conversationId: kind === RUNNER_RECORDS.request || kind === RUNNER_RECORDS.turn ? session : 1, kind, data } });
+  await commitWrites(writer, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: session } },
+    await entry({ kind: "agentrun.session.key", data: { key: "model", conversation: session } }),
+    ...await Promise.all(journal.map(entry)),
+  ], BACKGROUND_CONTEXT);
+  return (await usageJournalSample(store, "run-1", T0)).journalThrough;
+}
+
+test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async (t) => {
+  const { journal, submissions, turn: counted, attempts } = twoTurns();
+  // The cut's own proof of that journal: every request number in the prefix, the rounds' at $0, so its $300 of ordinary
+  // work is proven on both sides of turn one's round.
+  const journalThrough = await cutProofOf(t, journal);
+  assert.deepEqual({ ...journalThrough }, { model: { through: 5, rated: 300_000_000 } });
+  const turn = { ...counted, journalThrough };
   const placed = storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts });
   assert.equal(await guardRoomOf(placed.store, "run-1"), 1000 - 100 - 20 - 10);
   assert.equal(await keyedCapOf({ store: placed.store, runId: "run-1", launch: guarded }, 10), 87);
@@ -164,7 +189,7 @@ test("an earlier turn's compile rounds never count against a later turn's guard;
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions }).store, "run-1"), all, "no boundaries or attempts kept");
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }] }).store, "run-1"), all, "no attempts");
   assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }, { turnId: "three", afterEpoch: 3 }], attempts }).store, "run-1"), all, "newest boundary not this turn's");
-  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts: [attempt(2, 6), attempt(3, 11)] }).store, "run-1"), all, "a round no attempt places stays counted");
+  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts: [attempt(2, 7), attempt(3, 13)] }).store, "run-1"), all, "a round no attempt places stays counted");
 });
 
 test("an explicit cap's learning room never reads the guard: every compile round counts, earlier turns' too, as the cap is the run's", async () => {

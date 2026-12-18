@@ -963,7 +963,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
   const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes });
-  if (prefixes) prefixes.write(entries, journalThrough!);
+  if (prefixes) prefixes.write(entries, journalThrough!, records.entries as unknown as readonly EntryLike[], (id) => inReflect(turns, id));
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
@@ -1091,19 +1091,28 @@ class JournalPrefixes {
     }
   }
 
-  write(entries: readonly EntryLike[], result: JournalThrough) {
+  /** Each session's proven prefix into `result`. Its request numbers are read over `all`, every entry of the run, its
+   *  compile rounds' too (`compile`: whether an entry is in one), as the runner numbers them, so a compile round leaves no
+   *  gap. A compile request's number is a slot in the prefix that adds $0 to it: compile spend is never in usage, so a
+   *  reader of the prefix (the kernel's admission, learning's guard room) still charges it, and ordinary requests on
+   *  either side of the round stay proven. Any other number with no settled figure still ends the prefix. */
+  write(entries: readonly EntryLike[], result: JournalThrough, all: readonly EntryLike[] = entries, compile: (id: number) => boolean = () => false) {
     const requests = new Map<number, number[]>();
-    for (const e of entries) {
+    const slots = new Map<number, Set<number>>();
+    for (const e of all) {
       if (e.kind !== RUNNER_RECORDS.request || e.conversationId === undefined) continue;
+      const n = (e.data as { turn?: number })?.turn ?? NaN;
       const numbers = requests.get(e.conversationId) ?? [];
-      numbers.push((e.data as { turn?: number })?.turn ?? NaN);
+      numbers.push(n);
       requests.set(e.conversationId, numbers);
+      if (compile(Number(e.id))) slots.set(e.conversationId, (slots.get(e.conversationId) ?? new Set<number>()).add(n));
     }
     for (const [key, id] of sessionConversations(entries)) {
       const figures = this.figures.get(id);
       if (!bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
+      const free = slots.get(id);
       let through = 0, rated = 0;
-      while (figures.has(through + 1)) rated += figures.get(++through)!;
+      while (figures.has(through + 1) || free?.has(through + 1)) rated += figures.get(++through) ?? 0;
       if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
       this.figures.delete(id);
     }
