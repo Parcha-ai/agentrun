@@ -2521,6 +2521,9 @@ export interface Store {
   readonly runs: Runs;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
+  /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
+   *  them here on Postgres, in place of its data root's file. */
+  readonly replays: import("./replay-records.js").ReplayRecords;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;

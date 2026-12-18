@@ -13,7 +13,10 @@ import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
-import { paidPartsOverStore } from "../dist/store-view.js";
+import { LISTING_RETRY_MS, healedOverStore, paidPartsOverStore, viewOverStore } from "../dist/store-view.js";
+import { createLister } from "../dist/run-listing.js";
+import { runListRoutes } from "../dist/routes/run-list.js";
+import { runReadRoutes } from "../dist/routes/run-read.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
 
@@ -273,9 +276,65 @@ test("a keyed booking uses its decision guard before and after the turn is cut",
   }
 });
 
+function listedCost(t, store, clock) {
+  const deps = { origin: "http://localhost", serverSecrets: () => [], now: () => clock.now };
+  const lister = createLister(store, () => deps, { now: deps.now, idleMs: Infinity });
+  t.after(() => lister.stop());
+  const { listAllRuns } = runListRoutes({
+    store, ctx, lister, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets,
+    scopeOf: () => ({}), linkOrigin: () => deps.origin,
+  });
+  return async () => {
+    let cost;
+    await listAllRuns({}, {
+      writeHead(status) { assert.equal(status, 200); },
+      end(json) { cost = JSON.parse(json).runs.find(run => run.run_id === runId).cost; },
+    }, new URL("/runs", deps.origin));
+    return [cost.usd, cost.so_far_usd, cost.unpriced];
+  };
+}
+
+// Watch the one runner ledger read, including reads inside a store snapshot.
+async function receiptRead(store, unavailable) {
+  let reads = 0;
+  const watched = source => new Proxy(source, {
+    get(target, key) {
+      if (key === "snapshot") return read => target.snapshot(inner => read(watched(inner)));
+      if (key === "settings") return { ...target.settings, async get(name) {
+        if (name === runnerLedgerKey(runId)) {
+          reads++;
+          if (unavailable) throw new Error("report unavailable");
+        }
+        return target.settings.get(name);
+      } };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const from = watched(store);
+  const { runRead } = runReadRoutes({
+    ctx, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    learning: "off", learningShown: async () => ({ name: x => x }),
+  });
+  const { cost } = await runRead(runId, "");
+  assert.equal(reads, 1, "GET shares the report read with its tools breakdown");
+  return { cost, from };
+}
+
+async function checkReceiptRead(store, expected, unavailable = false) {
+  const { cost, from } = await receiptRead(store, unavailable);
+  const parts = await paidPartsOverStore(from, runId);
+  const { lines, total } = await runUsageOverStore(from, runId);
+  const [line] = lines.filter(line => line.meter === "tools");
+  assert.equal(line.billable, true);
+  assert.deepEqual([cost.tools_usd, parts.tools_usd, line.usd], [expected, expected, expected]);
+  assert.deepEqual([cost.usd, cost.billable_usd], unavailable ? [null, null] : [expected, expected]);
+  assert.deepEqual(total, unavailable ? { usd: null, so_far_usd: 0, unpriced: 1 } : { usd: expected });
+}
+
 // Leave the first claim at the settle append, or refuse that write and
 // lose the runner on the reopened session's cut. Only its journal survives.
-async function retryEnd(t, live, mode) {
+async function retryEnd(t, live, mode, end = "stop", heal) {
   const { store, file, clock } = await queued(t, live);
   const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
   const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
@@ -283,7 +342,8 @@ async function retryEnd(t, live, mode) {
   const writer = await sessions.open(TOOL_SESSION);
   const tools = runCap({ ...cap, sessions });
   const child = await tools.tools(writer);
-  const report = mode === "report" || mode === "ack";
+  const stall = mode === "stalled";
+  const report = stall || mode === "report" || mode === "ack" || mode === "above";
   const paid = report ? runnerLedger(store, claim, 20, () => {}).over(child) : child;
   const receipt = { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 };
   const batch = mode === "batch" ? { call: "one", tool: "fal.submit_jobs" } : {};
@@ -305,8 +365,10 @@ async function retryEnd(t, live, mode) {
     await paid.admit(bareHold);
     await paid.admit({ id: "E", name: "lookup", basis: "estimate", chargedBy: "bare", holdUsd: 1 });
   }
-  const stop = await store.command(runId, { kind: "stop" });
-  await store.retry(claim, stop.id);
+  if (end === "stop") {
+    const stop = await store.command(runId, { kind: "stop" });
+    await store.retry(claim, stop.id);
+  }
   const gate = Promise.withResolvers(), reached = Promise.withResolvers();
   const append = writer.append.bind(writer);
   let reopening = false;
@@ -337,31 +399,233 @@ async function retryEnd(t, live, mode) {
       return append(rows);
     };
     await assert.rejects(paid.amend("job", () => 1.5), /lost delivery/);
-    assert.equal((await store.settings.get(runnerLedgerKey(runId))).awaiting.job.reported, 1.5);
+    const key = runnerLedgerKey(runId);
+    const ledger = await store.settings.get(key);
+    assert.equal(ledger.awaiting.job.reported, 1.5);
+    if (mode === "above") {
+      // Persist an inconsistent report. The journal's priced receipt still caps it.
+      const raised = structuredClone(ledger);
+      raised.awaiting.job.reported = 3;
+      assert.ok(await store.settings.replaceIf(key, ledger, raised, claim));
+    }
+  }
+  if (heal === "bounded") {
+    const model = await sessions.open("chat");
+    await model.append([
+      { kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } },
+      { kind: "runner.turn", data: { turn: 1, usd: null, bookedUsd: 3, rule: "cut", cut: true, atMost: true } },
+    ]);
+    await model.sync();
+    await store.runs.update(claim, { state: "failed", costUsd: 5.6, costUpperBound: true, endedAt: clock.now });
+    for (const unread of [true, false]) {
+      const { cost, from } = await receiptRead(store, unread);
+      const { total, lines } = await runUsageOverStore(from, runId);
+      const tools = unread ? 2.6 : 1.5;
+      const subtotal = unread ? [0, 2] : [1.5, 1];
+      assert.deepEqual([cost.usd, cost.upper_bound, cost.tools_usd], [5.6, true, tools]);
+      assert.deepEqual([cost.so_far_usd, cost.unpriced], subtotal);
+      assert.deepEqual([total.so_far_usd, total.unpriced], subtotal);
+      assert.equal(lines.find(line => line.meter === "tools")?.usd, tools);
+      const stored = await store.runs.get(runId);
+      assert.deepEqual([stored.costUsd, stored.costAtMostUsd], [null, 5.6]);
+    }
+    return;
+  }
+  if (heal === "unpriced model") {
+    const model = await sessions.open("chat");
+    await model.append([
+      { kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } },
+      { kind: "runner.turn", data: { turn: 1, usd: null, bookedUsd: null, rule: "answered" } },
+    ]);
+  } else if (heal === "unbooked CLI") {
+    const chat = await sessions.open("chat");
+    await chat.append([{ kind: "agentrun.message", data: { role: "model", text: "Done" } }]);
+  } else if (heal === "unpriced receipt") {
+    await paid.admit(job("B", "fal", 1));
+    await paid.settle("B", null, { awaitingCharge: { key: "second" } });
+    await assert.rejects(paid.amend("second", () => 0.25), /lost delivery/);
+    assert.equal((await store.settings.get(runnerLedgerKey(runId))).awaiting.second.reported, 0.25);
+  }
+  if (end === "failure with pending") {
+    await paid.admit({ ...job("B", "fal", 2.6), pending: true });
+    await paid.rememberCharge("B", { ...receipt, key: "other" });
+  }
+  if (end === "parked stop") {
+    await store.release(claim, { state: "parked" });
+    await store.command(runId, { kind: "stop" });
   }
   clock.now += 60_001;
   const second = await storeOn(t, { file, clock, role: "runner" });
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  let refused = false;
+  if (end === "unread report" || stall) {
+    const settings = second.store.settings;
+    const get = settings.get.bind(settings);
+    t.mock.method(settings, "get", async key => {
+      if (key !== runnerLedgerKey(runId)) return get(key);
+      refused = true;
+      if (stall) {
+        reading.resolve();
+        await resume.promise;
+        return get(key);
+      }
+      throw new Error("report unavailable");
+    });
+  }
   const ended = Promise.withResolvers();
   let starts = 0;
   const runner = startRunner({ store: second.store, now: () => clock.now, name: "second", pollMs: 20,
-    createLoop() { starts++; throw new Error("unexpected loop"); },
+    ...(stall && { releaseMarginMs: 100 }),
+    createLoop() {
+      starts++;
+      if (end === "stop") throw new Error("unexpected loop");
+      return {
+        async start() { throw new Error("loop failed before writing its end"); },
+        async stop() {},
+        async deliver() { return { taken: false }; },
+      };
+    },
     onEvent(event) {
+      if (stall && event.type === "handed-back" && event.cause === "end_retry") ended.resolve();
+      if (stall && event.type === "error" && event.step === "end") return;
       if (event.type === "error") ended.reject(new Error(event.message));
       if (event.type === "ended") ended.resolve();
     },
   });
   try {
+    if (stall) {
+      await reading.promise;
+      // Keep the ledger read outstanding until the end-only claim has gone.
+      let timer;
+      try {
+        await Promise.race([ended.promise, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+        const row = await store.runs.get(runId);
+        assert.equal(row.runner, null);
+        assert.equal(row.costUsd, null);
+        assert.ok(row.backoffUntil > clock.now);
+        const stop = (await store.commands(runId, 0)).find(command => command.kind === "stop");
+        assert.deepEqual([stop.tries, stop.takenAt, starts], [2, null, 0]);
+      } finally {
+        clearTimeout(timer);
+        resume.resolve();
+      }
+      await runner.close();
+      assert.equal((await records(store)).some(e => e.kind === "runner.charge"), false);
+      return;
+    }
     await ended.promise;
     // The retry runner also finishes sampling after announcing the end.
     await runner.close();
-    assert.equal(starts, 0);
-    assert.equal((await store.runs.get(runId)).state, "stopped");
+    assert.equal(starts, end === "stop" ? 0 : 1);
+    const row = await store.runs.get(runId);
+    assert.equal(row.state, end === "stop" || end === "parked stop" ? "stopped" : "failed");
     gate.resolve();
     if (!settled) await assert.rejects(late, /no longer|fenced/i);
     const turns = (await records(store)).filter(e => e.kind === "runner.turn");
     const expected = mode === "committed" ? 1.5 : 2.6;
     if (report) {
-      const [line] = await usage(store, clock, true);
+      if (mode === "above" || end === "unread report") {
+        assert.equal(refused, end === "unread report");
+        assert.equal(row.costUsd, refused ? null : 2.6);
+        if (heal === "sample") {
+          const { from } = await receiptRead(store, true);
+          await assert.rejects(usageJournalSample(from, runId, clock.now), /report unavailable/);
+          const sample = await usageJournalSample(store, runId, clock.now);
+          assert.equal(sample.complete, true);
+          assert.deepEqual(sample.lines.map(line => [line.meter, line.providerMicros]), [["tools", 1_500_000]]);
+          return;
+        }
+        if (heal === "stored") {
+          // The close kept the receipt's ceiling before the lower price arrived.
+          assert.ok(await store.runs.healCost(runId, { epoch: row.epoch, endedAt: row.endedAt }, { costUsd: 2.6, costUpperBound: false }));
+          const fields = async unavailable => {
+            const { cost } = await receiptRead(store, unavailable);
+            return [cost.usd, cost.so_far_usd, cost.unpriced, cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd];
+          };
+          assert.deepEqual(await fields(true), [null, 0, 1, 2.6, null, null]);
+          const price = mode === "above" ? 2.6 : 1.5;
+          assert.deepEqual(await fields(false), [price, undefined, undefined, price, price, price]);
+          assert.equal((await store.runs.get(runId)).costUsd, 2.6);
+          return;
+        }
+        if (heal === "unread") {
+          await checkReceiptRead(store, 2.6, true);
+          assert.equal((await store.runs.get(runId)).costUsd, null);
+          return;
+        }
+        if (heal && heal !== "view" && heal !== "sweep") {
+          let unread = true, checks = 0;
+          const get = store.settings.get.bind(store.settings);
+          t.mock.method(store.settings, "get", async key => {
+            if (key === runnerLedgerKey(runId)) {
+              checks++;
+              if (unread) throw new Error("report still unavailable");
+            }
+            return get(key);
+          });
+          const partial = async () => {
+            const before = checks;
+            assert.equal(await healedOverStore(store, runId), false);
+            assert.equal(checks, before, "the sweep skips partial totals without reading reports");
+            const { cost } = await receiptRead(store, unread);
+            // Only an absorbed call can leave a known bill beside an unknown total.
+            const bill = heal === "unpriced receipt" ? 1.5 : null;
+            assert.deepEqual(
+              [cost.usd, cost.so_far_usd, cost.unpriced, cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd],
+              unread ? [null, 0, 2, 2.6, null, null] : [null, 1.5, 1, 1.5, bill, bill],
+            );
+            return [cost.usd, cost.so_far_usd, cost.unpriced, (await store.runs.get(runId)).costUsd];
+          };
+          const first = await partial();
+          const list = listedCost(t, store, clock);
+          const behind = async () => (await store.runs.listings([runId]))[0].behind;
+          assert.deepEqual(await list(), [null, 0, 2]);
+          unread = false;
+          assert.deepEqual([first, await partial()], [[null, 0, 2, null], [null, 1.5, 1, null]]);
+          clock.now += LISTING_RETRY_MS - 1;
+          assert.equal(await behind(), false);
+          clock.now++;
+          assert.equal(await behind(), true, "the unread report expires without a run write");
+          assert.deepEqual(await list(), [null, 1.5, 1]);
+          const cached = checks;
+          clock.now += LISTING_RETRY_MS;
+          assert.equal(await behind(), false, "a genuine partial stays cached");
+          assert.deepEqual(await list(), [null, 1.5, 1]);
+          assert.equal(checks, cached, "no report read on a repeat list");
+          const journal = await records(store);
+          assert.deepEqual(journal.filter(e => e.kind === "runner.turn"), turns);
+          assert.equal(journal.some(e => e.kind === "runner.charge"), false);
+          return;
+        }
+        if (heal) {
+          const get = store.settings.get.bind(store.settings);
+          const unavailable = t.mock.method(store.settings, "get", async key => {
+            if (key === runnerLedgerKey(runId)) throw new Error("report still unavailable");
+            return get(key);
+          });
+          const read = async () => {
+            if (heal === "sweep") return healedOverStore(store, runId);
+            return (await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd;
+          };
+          const first = await read();
+          assert.deepEqual([first, (await store.runs.get(runId)).costUsd], [heal === "sweep" ? false : null, null]);
+          unavailable.mock.restore();
+          const recovered = mode === "above" ? 2.6 : 1.5;
+          assert.equal(await read(), heal === "sweep" ? true : recovered);
+          assert.equal((await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd, recovered);
+          await checkReceiptRead(store, recovered);
+          assert.equal((await store.runs.get(runId)).costUsd, recovered);
+        }
+        assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);
+        assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 0);
+        return;
+      }
+      if (end === "failure with pending") {
+        assert.deepEqual(turns.map(turn => turn.data.usd), [1.5], "only the committed report was applied");
+        return;
+      }
+      assert.equal((await store.runs.get(runId)).costUsd, 1.5);
+      const [line] = await usage(store, clock, live ? true : undefined);
       assert.equal(line.billable, true);
       assert.deepEqual([line.usd, (await store.runs.get(runId)).costUsd, (await paidPartsOverStore(store, runId)).tools_usd], [1.5, 1.5, 1.5]);
       assert.equal((await records(store)).filter(e => e.kind === "runner.charge").length, 1);
@@ -406,6 +670,42 @@ for (const live of [true, false]) for (const mode of ["settle", "reopen"]) {
   test("retry stop after losing the " + mode + " write, live usage " + live,
     { timeout: 20_000 }, t => retryEnd(t, live, mode));
 }
+for (const live of [false, true]) {
+  test("a failed loop prices the committed lower report after lost delivery, live usage " + live,
+    t => retryEnd(t, live, "report", "failure"));
+  test("a failed loop applies the lower report without settling an unrelated pending receipt, live usage " + live,
+    t => retryEnd(t, live, "report", "failure with pending"));
+}
+for (const end of ["stop", "failure"]) {
+  test("a report above the priced ceiling cannot raise the cost on " + end, t => retryEnd(t, false, "above", end));
+}
+test("a failed loop leaves cost unknown when the committed report cannot be read",
+  t => retryEnd(t, false, "report", "unread report"));
+test("a final sample waits for the committed tool price when delivery was lost",
+  t => retryEnd(t, true, "report", "unread report", "sample"));
+for (const mode of ["report", "above"]) {
+  test("GET checks a stored receipt ceiling without rewriting it, report " + mode,
+    t => retryEnd(t, false, mode, "unread report", "stored"));
+}
+test("a stored model bound keeps the checked tool subtotal in step with usage after lost delivery",
+  t => retryEnd(t, false, "report", "unread report", "bounded"));
+test("an unread report keeps the priced tool receipt in the run and usage reads",
+  t => retryEnd(t, false, "report", "unread report", "unread"));
+for (const missing of ["unpriced model", "unbooked CLI", "unpriced receipt"]) {
+  test("the known subtotal takes a lower report without healing an " + missing,
+    t => retryEnd(t, false, "report", "unread report", missing));
+}
+for (const heal of ["view", "sweep"]) {
+  test("the " + heal + " ignores a report above the receipt ceiling when healing",
+    t => retryEnd(t, false, "above", "unread report", heal));
+  test("the " + heal + " defers healing a lost amendment until its lower report can be read",
+    t => retryEnd(t, false, "report", "unread report", heal));
+}
+test("a stop retry releases the claim while its report read is stalled", { timeout: 20_000 },
+  t => retryEnd(t, false, "stalled"));
+test("a stop during a failed parked resume applies the committed lower report",
+  t => retryEnd(t, false, "report", "parked stop"));
+test("retry stop applies the committed lower report without live usage", t => retryEnd(t, false, "report"));
 test("retry stop redelivers the runner's committed lower report once", t => retryEnd(t, true, "report"));
 test("retry stop redelivers no duplicate after a lost acknowledgement", t => retryEnd(t, true, "ack"));
 test("retry stop counts a batch with a priced and a pending job once", t => retryEnd(t, true, "batch"));

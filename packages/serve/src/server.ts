@@ -366,6 +366,9 @@ const workerArgs = (args: readonly string[]): string[] =>
 export { DEFAULT_PORT };
 const VERSION: string = JSON.parse(await readFile(serveFile("package.json"), "utf8")).version;
 const IDEMPOTENCY_FILE = ".idempotency.json";
+/** On Postgres, how long a keyed request's pending replay row outlives its server's last renewal (renewed every third of
+ *  it): a server that went down mid-request holds its key's retries at 409 idempotency_in_progress no longer than this. */
+const REPLAY_LEASE_MS = 30_000;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
@@ -685,6 +688,13 @@ export type ServeOptions = {
   /** A test's seam: awaited with a request's path and answer once its work under an Idempotency-Key is done, before the
    *  answer is kept, so a test can hold a request there while a DELETE /agents/{id} runs. */
   beforeKeep?: (path: string, answer: unknown) => void | Promise<void>;
+  /** A test's seam: on Postgres, awaited with a request's path once its answer under an Idempotency-Key is kept in the
+   *  store's replay rows, before it is written to the file and sent, so a test can stop the server there. */
+  replayKept?: (path: string) => void | Promise<void>;
+  /** On Postgres, how long a keyed request's pending replay row outlives its server's last renewal before another request
+   *  under the key may take it over (default REPLAY_LEASE_MS): a test's seam, so a test of a server killed mid-request
+   *  need not wait the default. */
+  replayLeaseMs?: number;
   /** A test's seam: awaited at each step of a keyed run create's at-work mark (keyAtWork) with the mark's settings key:
    *  "mark" before its write and "unmark" before its removal, where a throw is the store refusing that write; "work" once
    *  the mark is written (or failed), before the create reads its body, so a test can hold a create there. */
@@ -2844,8 +2854,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked } = createIdempotency({
+  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
+    // On Postgres the store keeps every server's answers (store/replay-records.ts); the file is still written, for a
+    // rollback to a build that reads only the file. SQLite keeps the file alone.
+    ...(onSqlite ? {} : { replays: { records: store.replays, leaseMs: options.replayLeaseMs ?? REPLAY_LEASE_MS, ...(options.replayKept ? { kept: options.replayKept } : {}) } }),
     beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
     keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
     linkOrigin: (req) => linkOrigin(req),
@@ -3087,8 +3100,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       scrubbed.add(slot);
     }
     if (scrubbed.size || keptDropped > 0) await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
-    if (scrubbed.size) {
-      const line = logLine("idempotency", { condition: "idempotency_records_scrubbed", count: scrubbed.size });
+    // On Postgres: the file's answers, rewritten above, written to the store where their slots hold nothing (an answer an
+    // earlier start or another server wrote wins), then each trigger create answer the store keeps checked against its
+    // trigger as the file's are. A store that refuses stops the start: its answers are the ones every retry reads.
+    let storeRewritten = 0;
+    if (!onSqlite) {
+      const { imported } = await importKept();
+      if (imported) {
+        const line = logLine("idempotency", { condition: "idempotency_records_imported", count: imported });
+        if (log) log(line);
+        else process.stderr.write(`agentrun-serve: ${line}\n`);
+      }
+      for (const id of await storedTriggers()) {
+        const row = await sealing.triggers.get(id).catch(() => undefined);
+        storeRewritten += row && isObject(row.source) ? await cachedMasked(id, row.source as Record<string, unknown>) : row ? 0 : await cachedMaskedGone(id);
+      }
+    }
+    if (scrubbed.size || storeRewritten) {
+      const line = logLine("idempotency", { condition: "idempotency_records_scrubbed", count: scrubbed.size + storeRewritten });
       if (log) log(line);
       else process.stderr.write(`agentrun-serve: ${line}\n`);
     }
@@ -4105,7 +4134,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined),
       setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field),
     },
-    maskCachedGone: (id) => maskCachedGone(id).length, keep, idempotencySaid,
+    cachedMaskedGone, idempotencySaid,
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
