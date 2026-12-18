@@ -25,7 +25,7 @@
 // only those after the reset (learn/compile.ts sinceReset).
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
+import { type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
@@ -664,7 +664,7 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const failed = new Set(rows.filter((row) => row.kind === "tool_result" && row.tool_status === "failed").map((row) => row.tool_use_id));
   const models = modelsOwn(rows);
   const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));
-  const answer = rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id)?.text;
+  const answer = rootAnswerRow(rows)?.text;
   const first = messages[0];
   const words = personWords(messages.slice(1), taken);
   return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };

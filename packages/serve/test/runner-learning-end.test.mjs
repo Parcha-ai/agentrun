@@ -31,7 +31,9 @@ const { said } = await import("../dist/learning-words.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { learningEndOfRun, messagesOf, ownerWords, traceFrom } = await import("../dist/runner/learning-end.js");
-const { CAPS, cut } = await import("../dist/timeline/index.js");
+const { CAPS, cut, rootAnswerRow } = await import("../dist/timeline/index.js");
+const { cutTurnRowOf } = await import("../dist/end-evidence.js");
+const { servedAnswerStands } = await import("../dist/runner/workflow-first.js");
 const { compilePrompt } = await import("../dist/learn/compile.js");
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -494,6 +496,25 @@ test("traceFrom: a run only a helper answered has no answer, and compile's ask t
   const prompt = compilePrompt({ mode: "new", reference: "(the reference)", traces: [only], tools: [], judges: false });
   assert.match(prompt, /Run 1\. Asked: Question 1/);
   assert.doesNotMatch(prompt, /Helper-only answer|Waiting on the helper|Helper's working|Look it up/, "compile's ask picks no answer up from a helper's row or the root's own text");
+});
+
+test("rootAnswerRow: the root's newest answer, never an earlier one of its own nor a helper's that came after it; none when only a helper answered", () => {
+  const rows = [askedRow, row("0:3", "final_answer", { text: "First root answer." }), helperCall, row("0:5", "final_answer", { text: "Root answer." }), ...helperRows("1:6", "Late helper answer.")];
+  assert.equal(rootAnswerRow(rows)?.text, "Root answer.");
+  assert.equal(rootAnswerRow([askedRow, helperCall, ...helperRows("1:4", "Helper-only answer.")]), undefined);
+});
+
+test("cutTurnRowOf: a cut run's answer is its root's, never a helper's that came after it; with only a helper's, none", () => {
+  // A failed run whose cap cut the root's last turn: the root answered in it, then its helper's prompt and answer landed.
+  assert.equal(cutTurnRowOf([askedRow, helperCall, row("0:3", "final_answer", { text: "Root answer." }), ...helperRows("1:4", "Late helper answer.")])?.text, "Root answer.");
+  assert.equal(cutTurnRowOf([askedRow, helperCall, ...helperRows("1:4", "Helper-only answer.")]), undefined);
+});
+
+test("servedAnswerStands: a workflow-served run still ends on the workflow's answer when a helper answered after it; a helper's answer alone changes nothing", () => {
+  assert.equal(servedAnswerStands("42", [askedRow, row("0:2", "final_answer", { text: "42" }), helperCall, ...helperRows("1:4", "Not 42.")]), true);
+  assert.equal(servedAnswerStands("42", [askedRow, row("0:2", "final_answer", { text: "Not 42 yet." }), row("0:3", "final_answer", { text: "42" })]), true, "the root's newest answer, not its first");
+  assert.equal(servedAnswerStands("42", [askedRow, helperCall, ...helperRows("1:4", "Not 42.")]), true, "no root answer: the workflow's stands");
+  assert.equal(servedAnswerStands("42", [askedRow, row("0:2", "final_answer", { text: "42" }), row("0:3", "user_message", { text: "And?" }), row("0:4", "final_answer", { text: "43" })]), false, "the root's own new answer is still a hand-back");
 });
 
 test("ownerWords: a grade's pending words or a person's message after the first are the owner's; the job's message, the end-of-run turn's asks and a closed round's words are not", () => {

@@ -19,6 +19,8 @@ const { codexThreadOf, mcpCallName, ownTurns, paneTranscriptsKept } = await impo
 const { forgetServed } = await import("../dist/store-view.js");
 const { traceFrom } = await import("../dist/runner/learning-end.js");
 const { compilePrompt } = await import("../dist/learn/compile.js");
+const { answerRowOf } = await import("../dist/runner/promotion.js");
+const { answerOf: storedAnswerOf } = await import("../dist/store-view.js");
 
 const T0 = Date.UTC(2026, 0, 1);
 const at = (s) => new Date(T0 + s * 1000).toISOString();
@@ -300,6 +302,50 @@ test("a Claude Code pane whose background helper answers after the root: the lea
   const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-b1.jsonl", sub)]))();
   assert.equal(rows.findLast((row) => row.kind === "final_answer").text, "The logs are quiet.", "the helper's answer is the timeline's last");
   assert.equal(traceFrom(rows, []).answer, "A helper is watching the logs.");
+});
+
+/** `rollouts` written to run-1's journal in `store` under a claim, as the pane's mirror writes them. */
+async function journaled(store, rollouts) {
+  const claim = await store.claim("run-1", "runner-a");
+  const journal = store.journal(claim);
+  const writes = [{ type: "conversation", value: { id: 1 } }];
+  for (const { kind, data } of rollouts) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
+  const result = await journal.commit([writes], () => {}, ctx);
+  if (result.kind === "refused") throw result.refused;
+  await store.release(claim).catch(() => {});
+}
+
+/** A Claude Code pane whose background helper answers after the root (`rootSays`; none: the root says nothing after it). */
+const lateHelper = (rootSays) => {
+  const prompt = "Watch the logs.";
+  const parent = lines([
+    claudeUser("u1", 1, "Watch the logs in the background"),
+    claudeAnswer("p1", 2, "m1", { type: "tool_use", id: "toolu_bg", name: "Agent", input: { prompt, run_in_background: true } }),
+    claudeUser("u2", 3, [{ type: "tool_result", tool_use_id: "toolu_bg", content: [{ type: "text", text: "Async agent launched successfully. agentId: b1 (internal ID - do not mention to user. Use SendMessage with to: 'b1')" }] }]),
+    ...(rootSays ? [claudeAnswer("p2", 4, "m2", { type: "text", text: rootSays })] : []),
+  ]);
+  const sub = lines([{ ...claudeUser("b-1", 5, prompt), isSidechain: true, agentId: "b1" }, { ...claudeAnswer("b-2", 6, "m-b", { type: "text", text: "Helper-only answer." }), isSidechain: true, agentId: "b1" }]);
+  return [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-b1.jsonl", sub)];
+};
+
+test("a pane whose helper answers after the root: the answer an audit or a replay check reads (answerRowOf) and the stored run's (store-view answerOf) are the root's", async (t) => {
+  const entries = lateHelper("Root answer.");
+  const timeline = await paneTimeline(t, "claude", entries);
+  await journaled(timeline.store, entries);
+  const rows = await timeline();
+  assert.equal(rows.findLast((row) => row.kind === "final_answer").text, "Helper-only answer.", "the helper's answer is the timeline's last");
+  assert.equal((await answerRowOf(timeline.store, "run-1", ctx))?.text, "Root answer.");
+  assert.equal(storedAnswerOf(rows), "Root answer.");
+});
+
+test("a pane only a helper answered: no run answer for an audit, a replay check or the stored run", async (t) => {
+  const entries = lateHelper();
+  const timeline = await paneTimeline(t, "claude", entries);
+  await journaled(timeline.store, entries);
+  const rows = await timeline();
+  assert.ok(rows.some((row) => row.kind === "final_answer" && row.text === "Helper-only answer."), "the helper's answer is in the timeline");
+  assert.equal(await answerRowOf(timeline.store, "run-1", ctx), null);
+  assert.equal(storedAnswerOf(rows), null);
 });
 
 test("a Codex rollout's thread is read from its session_meta: its id, its parent and its task path", () => {
