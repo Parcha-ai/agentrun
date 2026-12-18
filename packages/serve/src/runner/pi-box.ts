@@ -5,6 +5,7 @@
 // environment), in /workspace unless told: nothing of the runner's environment goes in, and no file is read or written
 // anywhere but in the sandbox.
 import { MAX_CHUNK_BYTES, MAX_READ_WAIT_MS, type ComputerClient, type Result } from "@parcha/agentrun-computer";
+import { until } from "../until.js";
 
 /** Where a program runs unless told: the sandbox's folder, the agent's workspace (codex-attach.ts BOX_CWD). */
 const CWD = "/workspace";
@@ -46,13 +47,13 @@ const abortError = (signal: AbortSignal) => (signal.reason instanceof Error ? si
 export async function boxRun(client: ComputerClient, argv: readonly string[], options: BoxRunOptions = {}): Promise<BoxEnd> {
   const { signal } = options;
   if (signal?.aborted) throw abortError(signal);
-  const call = <T>(method: string, params: unknown) => client.call(method as never, params as never) as Promise<Result<T>>;
-  const { id } = value(await call<{ id: string }>("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) }), "process.start");
-  const kill = () => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
-  signal?.addEventListener("abort", kill, { once: true });
+  const wait = <T>(pending: Promise<T>) => signal ? until(pending, signal) : pending;
+  const call = <T>(method: string, params: unknown) => wait(client.call(method as never, params as never, { signal }) as Promise<Result<T>>);
+  // Abort the wait locally. Cancelling process.start on the wire would discard the ID needed to stop a late start.
+  const started = client.call("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) });
   let stderr = "";
   try {
-    // An abort that came while the start was answered fired no listener (none was on yet): the program is killed here.
+    const { id } = value(await wait(started), "process.start");
     if (signal?.aborted) throw abortError(signal);
     const feed = async (bytes: Uint8Array) => {
       for (let at = 0; ; at += MAX_CHUNK_BYTES) {
@@ -65,6 +66,7 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
     const drain = async (stream: "stdout" | "stderr", take: (data: Buffer) => void) => {
       for (let offset = 0; ;) {
         const page = value(await call<{ data: string; nextOffset: number; dropped?: number; exited: boolean }>("process.read", { id, stream, offset, waitMs: MAX_READ_WAIT_MS }), "process.read");
+        if (signal?.aborted) throw abortError(signal);
         if (page.dropped) options.onDropped?.(stream, page.dropped);
         const data = Buffer.from(page.data, "base64");
         if (data.length) take(data);
@@ -86,10 +88,10 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
       if (!exit.running) return { exitCode: exit.exitCode, stderr };
     }
   } catch (error) {
-    kill();
+    void started.then((reply) => {
+      if (reply.ok) return client.call("process.signal", { id: reply.value.id, signal: "KILL" });
+    }).catch(() => undefined);
     throw signal?.aborted ? abortError(signal) : error;
-  } finally {
-    signal?.removeEventListener("abort", kill);
   }
 }
 
