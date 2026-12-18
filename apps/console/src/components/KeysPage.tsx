@@ -163,6 +163,9 @@ type RowProps = {
   onRemove: () => Promise<void>;
 };
 
+/** What a vault row kept by the server's host says (host-keys mode). */
+const HOST_KEPT = "This server's host keeps the 1Password connection: each run's values come from it, and none is saved here.";
+
 function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRemove }: RowProps) {
   const row = useRef<HTMLLIElement>(null);
   // Each field's secret ("tool:<KEY>"), and each secret's field (the form's input, and whether a saved one still opens).
@@ -172,6 +175,9 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
   const own = k.fields.filter((f) => secretOf(f)?.source !== "env");
   const setCount = k.secrets.filter((s) => s.set).length;
   const refusal = refusalLine(k.label, k.run_refusal);
+  // The server's host keeps this connection, per run (a vault's field served as the host's): nothing is pasted here, and
+  // Remove clears a token saved here before the host kept it.
+  const hostKept = k.fields.some((f) => f.source === "host");
   return (
     <li ref={row} className="border-b p-4 last:border-b-0">
       <div className="flex flex-wrap items-start gap-3">
@@ -179,7 +185,9 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-prose font-semibold">{k.label}</span>
-            <Chip tone={setCount === k.secrets.length ? "success" : "plain"}>{setCount === k.secrets.length ? "set" : setCount ? `${setCount} of ${k.secrets.length} set` : "not set"}</Chip>
+            {hostKept
+              ? <Chip tone="success">kept by the host</Chip>
+              : <Chip tone={setCount === k.secrets.length ? "success" : "plain"}>{setCount === k.secrets.length ? "set" : setCount ? `${setCount} of ${k.secrets.length} set` : "not set"}</Chip>}
             {again && <Chip tone="warning">enter again</Chip>}
           </p>
           <p className="mt-1.5 font-mono text-small text-muted-foreground">
@@ -188,6 +196,7 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
             {k.harnesses.length > 0 && <> · {k.harnesses.length === 1 ? "Harness" : "Harnesses"} {k.harnesses.map((h, i) => <span key={h}>{i ? ", " : ""}<HarnessName harness={h} /></span>)}{k.harnesses.length === 1 && " only"}</>}
           </p>
           {keyHelp(k.id)?.note && <p className="mt-1.5 text-small text-muted-foreground">{keyHelp(k.id)!.note}</p>}
+          {hostKept && <p className="mt-1.5 text-small text-muted-foreground">{HOST_KEPT}</p>}
           {checkLine(k.label, k.check) && <p className={`mt-1.5 text-small ${k.check?.state === "accepted" ? "text-success-text" : "text-muted-foreground"}`}>{checkLine(k.label, k.check)}</p>}
           {refusal && k.run_refusal && (
             <p role="status" className="mt-1.5 text-small text-warning-text">
@@ -200,7 +209,8 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
           <ul className="mt-3 space-y-1.5">
             {k.secrets.map((s) => (
               <SecretRow key={s.name} field={s} stateSaid={k.secrets.length === 1} writable={writable && open === null} note={fieldOf(s)?.stored_unreadable ? UNREADABLE : undefined}
-                onPaste={() => void pasteFromClipboard(() => onOpen("edit"), () => row.current?.querySelector("form")?.elements.namedItem(fieldOf(s)?.name ?? "") as HTMLInputElement | null)} onRemove={s.source === "console" ? () => onOpen("remove") : undefined} />
+                onPaste={hostKept ? undefined : () => void pasteFromClipboard(() => onOpen("edit"), () => row.current?.querySelector("form")?.elements.namedItem(fieldOf(s)?.name ?? "") as HTMLInputElement | null)}
+                onRemove={hostKept || s.source === "console" ? () => onOpen("remove") : undefined} {...(hostKept ? { stored: true } : {})} />
             ))}
           </ul>
           {!own.length && <p className="mt-3 text-small text-muted-foreground">Set when the server starts, and that one wins: change it where the server is started.</p>}
@@ -209,7 +219,7 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
       {open === "edit" && <KeyForm tool={k} fields={own} onSave={onSave} onCancel={() => onOpen(null)} />}
       {open === "remove" && (
         <div className="mt-4 flex flex-wrap items-center gap-3 border bg-card p-3">
-          <p className="min-w-0 flex-1 text-body">Remove the {k.label} key saved here?{k.secrets.some((s) => s.source === "env") ? " The one set in the environment stays." : ""}</p>
+          <p className="min-w-0 flex-1 text-body">{hostKept ? `Remove any ${k.label} token saved here before the host kept the connection?` : <>Remove the {k.label} key saved here?{k.secrets.some((s) => s.source === "env") ? " The one set in the environment stays." : ""}</>}</p>
           <Button size="sm" variant="destructive" onClick={() => void onRemove()}>Remove</Button>
           <Button size="sm" onClick={() => onOpen(null)}>Keep</Button>
         </div>

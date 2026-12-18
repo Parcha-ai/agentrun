@@ -79,7 +79,8 @@ export async function secretsMain(args: readonly string[], dataOf: () => string,
     await keys.load();
     if (verb === "disconnect") {
       await keys.remove(ROW);
-      io.out("1Password is disconnected: no run reads from it from its next read on.");
+      // In host-keys mode the host keeps the connection that runs read: removing a token saved here changes none of it.
+      io.out(hostKeysOn(io.env) ? `The 1Password token saved here is removed. Runs still read 1Password through this server's host, which keeps the connection: change it there.` : "1Password is disconnected: no run reads from it from its next read on.");
       return 0;
     }
     const body = { values: { [TOKEN_ENV]: token! } };
