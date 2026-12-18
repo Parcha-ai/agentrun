@@ -335,6 +335,8 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
   const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], created: [] };
   const listed = [...agents];
   const kept = new Map();
+  // Capabilities reads held unanswered (`capabilities: "hang"`), let go at the test's end.
+  const hung = [];
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -342,7 +344,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     const url = new URL(req.url, "http://x");
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     if (req.method === "GET" && url.pathname === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: "running", ...(cap === undefined ? {} : { cost: { usd: 0.1, ...(cap === null ? {} : { cap_usd: cap }) } }) });
-    if (req.method === "GET" && url.pathname === "/v2/capabilities") return (seen.capabilities += 1), capabilities === null ? res.writeHead(404).end() : json(200, capabilities);
+    if (req.method === "GET" && url.pathname === "/v2/capabilities") return (seen.capabilities += 1), capabilities === "hang" ? void hung.push(res) : capabilities === null ? res.writeHead(404).end() : json(200, capabilities);
     seen.requests.push(`${req.method} ${req.url}`);
     if (req.method === "GET" && url.pathname === "/v2/agents") {
       const from = Number(url.searchParams.get("cursor") ?? 0);
@@ -388,7 +390,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => server.close());
+  t.after(() => (hung.forEach((res) => res.destroy()), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
 
@@ -552,13 +554,15 @@ test("on AgentRun cloud in a GitHub checkout, agentrun codex with no --agent mak
       // Not the CLI's own: an id that ends in codex but another name, and the name codex on another harness.
       { agent_id: "wabc-hc-p0-codex", definition: { id: "wabc-hc-p0-codex", name: "hc-p0-codex", harness: "codex" } },
       { agent_id: "wabc-x-codex", definition: { id: "wabc-x-codex", name: "codex", harness: "pi" } },
+      // Named codex on the codex harness, but made by someone else (its own instructions): not the CLI's either.
+      { agent_id: "wabc-team-codex", definition: { id: "wabc-team-codex", name: "codex", harness: "codex", instructions: "Review pull requests." } },
     ],
   });
   const { codex, env } = codexIn(dir, base0);
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   assert.equal(seen.capabilities, 1, "the server's capabilities read once, before any agent");
-  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "POST /v2/agents/wabc-codex/runs"], "listed, made once, started: no repo agent asked for");
+  assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents?limit=100&cursor=2", "POST /v2/agents", "POST /v2/agents/wabc-codex/runs"], "listed, made once, started: no repo agent asked for");
   assert.deepEqual(seen.agents, [{ definition: cloudCodex({ mode: "sandbox", box: "archil" }) }], "no repo, no model (the harness's own on the server), the pane box where the server names no default");
   assert.match(seen.keys[0] ?? "", /^agentrun-codex-[0-9a-f]{32}$/, "the create carries an Idempotency-Key of its definition");
   assert.match(out.err, /agentrun codex: made agent wabc-codex, this workspace's own\n/);
@@ -619,8 +623,8 @@ test("on AgentRun cloud, two agentrun codex started at once make one agent: the 
   assert.deepEqual(seen.runs.map((run) => run.agent), ["wabc-codex", "wabc-codex"]);
 });
 
-test("a server of one's own (capabilities without hosted, or none at all): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
-  for (const capabilities of [LOCAL_CAPABILITIES, null]) {
+test("a server of one's own (capabilities without hosted, none at all, or a read not answered within its bound): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
+  for (const capabilities of [LOCAL_CAPABILITIES, null, "hang"]) {
     const { dir, env: base0 } = scratch("codex-local-same");
     const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }] });
     const { codex, env } = codexIn(dir, base0);
@@ -635,13 +639,16 @@ test("a server of one's own (capabilities without hosted, or none at all): agent
   }
 });
 
-test("the CLI's own pane agent in a list: its name and harness, its id the name or behind the workspace's prefix; the plain id first, else the first made", async () => {
-  const { ownAgentOf } = await import("../lib/pane.mjs");
-  const agent = (agent_id, name = "codex", harness = "codex") => ({ agent_id, definition: { name, harness } });
-  assert.equal(ownAgentOf([agent("wabc-codex"), agent("codex")], "codex", "codex"), "codex");
-  assert.equal(ownAgentOf([agent("wb-codex"), agent("wa-codex")], "codex", "codex"), "wa-codex", "the list is newest first");
-  assert.equal(ownAgentOf([agent("wabc-hc-codex", "hc-codex"), agent("wabc-codex", "codex", "pi"), agent("wabc-codexy"), agent("codex2")], "codex", "codex"), undefined);
-  assert.equal(ownAgentOf([{ agent_id: 7 }, null, agent("wabc-codex")], "codex", "codex"), "wabc-codex");
+test("the CLI's own pane agent in a list: its name, harness and instructions, its id the name or behind the workspace's prefix; the plain id first, else the first made", async () => {
+  const { ownAgentOf, ownInstructions } = await import("../lib/pane.mjs");
+  const own = ownInstructions("codex", "Codex");
+  const agent = (agent_id, name = "codex", harness = "codex", instructions = own) => ({ agent_id, definition: { name, harness, instructions } });
+  const of = (agents) => ownAgentOf(agents, "codex", "codex", own);
+  assert.equal(of([agent("wabc-codex"), agent("codex")]), "codex");
+  assert.equal(of([agent("wb-codex"), agent("wa-codex")]), "wa-codex", "the list is newest first");
+  assert.equal(of([agent("wabc-hc-codex", "hc-codex"), agent("wabc-codex", "codex", "pi"), agent("wabc-codexy"), agent("codex2"), agent("wabc-team-codex", "codex", "codex", "Review pull requests.")]), undefined);
+  assert.equal(of([agent("wabc-team-codex", "codex", "codex", "Review pull requests."), agent("wabc-codex")]), "wabc-codex", "another agent of the name, older, is passed over");
+  assert.equal(of([{ agent_id: 7 }, null, agent("wabc-codex")]), "wabc-codex");
 });
 
 // The Codex the TUI runs: the person's own when it is the session's version, else the pinned one.

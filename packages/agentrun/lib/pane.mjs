@@ -201,9 +201,12 @@ export async function boundAgent({ cli, target, io, repo }) {
  *  GitHub account) and keeps each workspace to agents of its own, under ids it scopes to the workspace, so neither the
  *  repo's agent nor the bare default id is the caller's there: a pane CLI with no --agent runs its own (ownAgent). */
 export async function hostedCapabilities({ cli, target, io }) {
-  const read = await call(cli, target, io, "GET", "/capabilities");
+  const read = await call(cli, target, io, "GET", "/capabilities", undefined, { signal: AbortSignal.timeout(CAPABILITIES_READ_MS) });
   return read.answer?.hosted === true ? read.answer : undefined;
 }
+
+/** How long hostedCapabilities waits for the capabilities read: one not answered by then is a server of one's own's. */
+export const CAPABILITIES_READ_MS = 5_000;
 
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
  *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
@@ -213,11 +216,15 @@ const PANE_BOX = "archil";
 const IN_FLIGHT_MS = 500;
 const IN_FLIGHT_BUDGET_MS = 60_000;
 
+/** The instructions a pane CLI `name`'s own agent (labelled `label`) is made with, which tell it apart from any other
+ *  agent of the name. */
+export const ownInstructions = (name, label) => `You are ${label}, run by agentrun ${name}: you work in /workspace.`;
+
 /** The pane CLI `name`'s own agent in `agents`, or undefined: the one it made (ownAgent), named `name`, its harness
- *  `harness`, its id `name` as the server reports it (`name` itself, or `name` behind the workspace's prefix). The
- *  plain id first, else the first made: the list is newest first. */
-export const ownAgentOf = (agents, name, harness) => {
-  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness).reverse();
+ *  `harness`, its instructions the CLI's own (`instructions`), its id `name` as the server reports it (`name` itself,
+ *  or `name` behind the workspace's prefix). The plain id first, else the first made: the list is newest first. */
+export const ownAgentOf = (agents, name, harness, instructions) => {
+  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness && agent.definition?.instructions === instructions).reverse();
   return (own.find((agent) => agent.agent_id === name) ?? own[0])?.agent_id;
 };
 
@@ -232,11 +239,11 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const say = `agentrun ${name}`;
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  const definition = { id: name, name, instructions: `You are ${label}, run by agentrun ${name}: you work in /workspace.`, harness, place, approvals: "never", tools: ["read", "write", "bash"] };
+  const definition = { id: name, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: ["read", "write", "bash"] };
   const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
   let taken = false;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
-    const listed = ownAgentOf(await agentsOf(cli, target, io), name, harness);
+    const listed = ownAgentOf(await agentsOf(cli, target, io), name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, this workspace's own\n`);
       return listed;
