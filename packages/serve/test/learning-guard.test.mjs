@@ -752,6 +752,29 @@ test("a ledger read that names no bookings takes none off the journal read: a bo
   assert.equal(await room(async () => { throw new Error("unread"); }, (turn) => ledger.settledSinceCutRead(turn)), 0);
 });
 
+test("a ledger whose row is on an earlier turn names none of its charges, even one tagged with the cut's turn: the journal keeps that request, never in neither", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const claim = await rows.claim("run-1", "runner-1", { leaseMs: 60_000 });
+  // The row's turn is an earlier one, its settled that turn's; a charge carries the cut's turn.
+  await rows.settings.put(runnerLedgerKey("run-1"), { epoch: 0, settled: 300_000_000, open: {}, turn: { id: "turn-0", settled: 300_000_000 }, charges: { "booking-1": { turnId: "turn-1", micros: 300_000_000 } } });
+  const budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, claim, undefined, () => {}, undefined, async () => budget);
+  const settled = await ledger.settledSinceCutRead(budget);
+  assert.equal(settled.usd, 0, "the cut's turn settled nothing on this row");
+  assert.deepEqual([...settled.ids], [], "so it names no booking");
+  const journal = [
+    { id: 302, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, tool: "web_fetch", charged_by: "parallel", ledgerId: "booking-1" } },
+    { id: 303, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 300 } }];
+  const reads = processRoomReads(async () => budget, () => ledger.heldRead(), () => new Map(), (turn) => ledger.settledSinceCutRead(turn));
+  reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+  const { store } = storeOf();
+  assert.equal(await guardRoomOf(store, "run-1", undefined, journal, reads.roomReads), 1000 - 300);
+});
+
 test("a hold-only step booked through the runner's ledger stays counted from the journal: twice while its claim keeps it, and once a later claim's ledger gives it back, never in neither", async () => {
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { processRoomReads } = await import("../dist/runner/learning-end.js");

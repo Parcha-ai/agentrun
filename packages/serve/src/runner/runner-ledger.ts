@@ -216,8 +216,9 @@ export interface RunnerLedger {
    *  with. Read against the caller's cut, never one of its own, so what the cut counts and what this counts are one
    *  read's two halves. Null with no cut given. */
   settledSinceCutUsd?(turn: Budget | undefined): Promise<number | null>;
-  /** settledSinceCutUsd, with the booking of each step whose settle it holds (each charge it keeps by booking, the cut's
-   *  turn's under the guard), from the same read. A charge the cut proves is in `credit` there, so the cut counts it. */
+  /** settledSinceCutUsd, with the booking of each step whose settle it holds (each charge it keeps by booking; under the
+   *  guard, the cut's turn's, and none while its row is on another turn), from the same read. A charge the cut proves is
+   *  in `credit` there, so the cut counts it. */
   settledSinceCutRead?(turn: Budget | undefined): Promise<LedgerRead | null>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
@@ -421,8 +422,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // never changes which of the run's or the turn's spend this reads.
     const explicit = await capNow(at);
     const { own, credit } = turnSpendOf(at, turn, explicit);
-    // The bookings `own` holds, from the same row: each charge kept by booking, the cut's turn's under the guard.
-    const ids = new Set(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || charge.turnId === turn.turnId).map(([id]) => id));
+    // The bookings `own` holds, from the same row: with a cap, every charge kept by booking (`own` is the run's settled);
+    // under the guard, the cut's turn's, and only while the row's own turn is the cut's (reconcileBookings keeps it), as
+    // `own` is then that turn's settled. A row on another turn names none: `own` there is reset or inherited, never
+    // those charges, so the journal keeps their requests (counted twice at worst, never in neither).
+    const sameTurn = at.turn?.id === turn.turnId;
+    const ids = new Set(Object.entries(at.charges ?? {}).filter(([, charge]) => explicit !== undefined || (sameTurn && charge.turnId === turn.turnId)).map(([id]) => id));
     return { usd: Math.max(0, own - credit) / 1e6, ids };
   };
 
