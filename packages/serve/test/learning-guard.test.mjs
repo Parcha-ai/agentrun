@@ -33,6 +33,8 @@ function prepare(body, { features = { turn_budget_v1: true }, ...options } = {})
 }
 
 const BUDGET = { guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+/** The journal's name for its one model session (conversation 1), as a runner writes it before its first booking. */
+const SESSION_KEY = { id: 0, conversationId: 1, kind: "agentrun.session.key", data: { key: "model", conversation: 1 } };
 
 /** A store with run `run-1` on its turn's counter (`turn`, or a read that throws) and learning children of its own. */
 function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [], submissions = [], turns, attempts } = {}) {
@@ -41,7 +43,7 @@ function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [], submis
     // The run's journal: one conversation holding `journal`'s booking records, and its inputs' submissions.
     readJournal: () => ({
       scanConversations: async () => ({ items: journal.length ? [{ id: 1 }] : [] }),
-      scanEntries: async () => ({ items: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) }),
+      scanEntries: async () => ({ items: [SESSION_KEY, ...journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry }))] }),
       scanSubmissions: async () => ({ items: submissions }),
     }),
     // The turn boundaries its follow-ups wrote and its claims' attempts, when the store keeps them.
@@ -132,7 +134,7 @@ test("what the run booked past the prefix the turn's cut proves counts against t
   });
   assert.equal(await guardRoomOf(caught.store, "run-1"), 700);
   // Entries already read (the audit's) are used as given.
-  assert.equal(await guardRoomOf(behind.store, "run-1", undefined, [...booking(1, 200), ...booking(2, 100), ...booking(3, 50)].map((e, i) => ({ id: i + 1, conversationId: 1, ...e }))), 650);
+  assert.equal(await guardRoomOf(behind.store, "run-1", undefined, [SESSION_KEY, ...[...booking(1, 200), ...booking(2, 100), ...booking(3, 50)].map((e, i) => ({ id: i + 1, conversationId: 1, ...e }))]), 650);
   // A booking whose cost is unknown leaves no room.
   const unknown = storeOf({ journal: [{ kind: RUNNER_RECORDS.request, data: { turn: 1, model: "cap-model" } }, { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: null } }] });
   assert.equal(await guardRoomOf(unknown.store, "run-1"), 0);
@@ -202,6 +204,35 @@ test("an explicit cap's learning room never reads the guard: every compile round
   assert.equal(await learningRoomOf(placed.store, "run-1", capped), room, "the journal read now");
   assert.equal(await keyedCapOf({ store: placed.store, runId: "run-1", launch: capped }, 10), room / 10);
   assert.deepEqual(placed.read, [], "the turn's counter is never read under a cap");
+});
+
+test("the cut's proof credits what its proven requests hold now, never more: a booking amended down after the cut frees no room", async () => {
+  // The cut counted $0.375, $0.25 of it the session's request 1. Request 1 was amended to $0 since, and request 2 booked
+  // $0.50 after the cut: only request 1's $0 is proven now, so all $0.50 counts on top.
+  const amended = storeOf({
+    turn: { ...BUDGET, spentUsd: 0.375, journalThrough: { model: { through: 1, rated: 250_000 } } },
+    journal: [...booking(1, 0), ...booking(2, 0.5)],
+  });
+  assert.equal(await guardRoomOf(amended.store, "run-1"), 1000 - 0.375 - 0.5);
+  // Amended up to $0.40 instead: the proof still credits only the $0.25 it saw, so the $0.15 more counts too.
+  const raised = storeOf({
+    turn: { ...BUDGET, spentUsd: 0.375, journalThrough: { model: { through: 1, rated: 250_000 } } },
+    journal: [...booking(1, 0.4), ...booking(2, 0.5)],
+  });
+  assert.equal(await guardRoomOf(raised.store, "run-1"), 1000 - 0.375 - 0.15 - 0.5);
+  // A compile round's request in the prefix (a $0 slot) borrows nothing request 1's amendment freed: its $0.25 counts.
+  const round = { kind: KINDS.endOfRunTurn, data: { role: "person", requestId: `${REFLECT_PREFIX}a` } };
+  const compiled = storeOf({
+    turn: { ...BUDGET, spentUsd: 0.375, journalThrough: { model: { through: 2, rated: 250_000 } } },
+    journal: [...booking(1, 0), round, ...booking(2, 0.25), { kind: KINDS.end, data: {} }],
+  });
+  assert.equal(await guardRoomOf(compiled.store, "run-1"), 1000 - 0.375 - 0.25);
+  // A proof of a session the journal names no key for proves nothing of it.
+  const unnamed = storeOf({
+    turn: { ...BUDGET, spentUsd: 300, journalThrough: { other: { through: 2, rated: 300_000_000 } } },
+    journal: [...booking(1, 200), ...booking(2, 100)],
+  });
+  assert.equal(await guardRoomOf(unnamed.store, "run-1"), 1000 - 300 - 300);
 });
 
 test("a turn counter that cannot be read, or learning work whose spend is unknown, leaves no room", async () => {

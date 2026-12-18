@@ -65,7 +65,7 @@ import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
 import { attemptTags } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, journalProvenOf, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -325,10 +325,13 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
       turn = await store.runs.turnBudget({ runId, epoch: run.epoch });
     }
     const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
-    const earlier = await earlierRoundsOf(store, runId, turn.turnId, all);
+    const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
+    const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
     const booked = bookedCapSpend(earlier ? all.filter((entry) => !inReflect(earlier, Number(entry.id))) : all, rateOf);
     if (booked === null) return 0;
-    const proven = Object.values(turn.journalThrough ?? {}).reduce((sum, one) => sum + one.rated / 1e6, 0);
+    // What the cut proves of those bookings, as the kernel's admission credits it: never a compile round's request (a $0
+    // slot in the proof), and never more than a proven request holds now.
+    const proven = journalProvenOf(all.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
     const spent = turn.spentUsd + Math.max(0, booked - proven);
@@ -339,20 +342,19 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
   }
 }
 
-/** The end-of-run turns (compile rounds) run `runId` asked in a turn before `turnId`, its current one. The usage cut never
+/** Of `ranges`, run `runId`'s end-of-run turns (compile rounds), those asked in a turn before `turnId`, its current one. The usage cut never
  *  counts a round (run-usage.ts usageIn reads none, so its journalThrough proves none), so guardRoomOf would count every
  *  earlier turn's rounds against the current guard for good. A round is placed in the turn its claim worked (run-usage.ts
  *  attemptTags over the run's attempts and the turn boundaries its follow-ups wrote): a grader's feedback steer reopens
  *  the run on the same turn, so a round before the newest reopen can still be this turn's. Undefined, every round counted,
  *  where that can't be read: no boundary (one turn so far), a store that keeps no attempts or boundaries, a newest
  *  boundary that isn't `turnId`'s. A round with no attempt to place it stays counted. */
-async function earlierRoundsOf(store: Store, runId: string, turnId: string, entries: readonly EntryLike[]): Promise<ReflectRange[] | undefined> {
+async function earlierRoundsOf(store: Store, runId: string, turnId: string, ranges: readonly ReflectRange[]): Promise<ReflectRange[] | undefined> {
   const turns = await store.usageSnapshots?.turns?.(runId);
   if (!turns?.length || turns.at(-1)!.turnId !== turnId) return undefined;
   const rows = await store.runAttempts?.forRun?.(runId);
   if (!rows?.length) return undefined;
   const tags = attemptTags(rows, turns);
-  const ranges = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), entries);
   const earlier = ranges.filter((range) => {
     const tag = tags.atEntry(range.from);
     return tag.attempt !== null && tag.turnId !== turnId;
