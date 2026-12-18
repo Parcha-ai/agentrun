@@ -34,7 +34,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -94,7 +94,8 @@ import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
 import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
 import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
-import { drainBoundMs, HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
+import { diskCheck, freeBytesAt } from "./disk-health.js";
+import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
@@ -5124,7 +5125,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   if (!options.loopWatch) loopWatch.start();
   const diagnostics = startDiagnostics({ log, quiet, shed, options, stops });
   // With a handoff, every request is counted by the drain that a stop begins with (handoff.ts HttpDrain).
-  const drain = options.handoff ? new HttpDrain() : undefined;
+  const drain = options.handoff ? new HttpDrain(() => freeBytesAt(data, statfs).then((free) => diskCheck(free, minFreeBytes))) : undefined;
   const handleRequest = drain ? drain.request(onRequest) : onRequest;
   const handleUpgrade = drain ? drain.upgrade(onUpgrade) : onUpgrade;
   if (options.listener) takeOver(server, handleRequest, handleUpgrade);
@@ -5318,8 +5319,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
-    // A handoff's drain comes first, within its own bound (handoff.ts drainBoundMs).
-    stopping: () => ({ runs: 0, boundMs: (plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0) + (options.handoff ? drainBoundMs(options.handoff) : 0) }),
+    // A handoff's drain (handOver) is not in it: whoever runs handOver before close adds drainBoundMs (cli.ts).
+    stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),
     listingSettled: () => lister.settled(),
     saveable: (revision, previous, options) => saveable(revision, previous, options),
     refuseRuns: refusal.refuseRuns,

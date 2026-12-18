@@ -141,6 +141,7 @@ function holdOn(holding: Holding, entry: Held, answer: () => void): void {
     if (at >= 0) holding.held.splice(at, 1);
   };
   entry.timer = setTimeout(() => {
+    if (entry.done) return;
     drop();
     answer();
   }, holding.hold.ms);
@@ -226,26 +227,29 @@ export async function listenFirst(o: { host: string; port: number; data: string;
 /** The server's own handlers on `server` from now on, in place of the warming ones: a request already being answered
  *  finishes as it began. The requests a standby held are answered now, in the order they came, as if each had just
  *  arrived, Hold.release at a time: all at once, one caller's reads would pass what load shedding lets a caller have in
- *  flight (load-shed.ts) and be refused after their wait. A request that arrives while some are still held takes its
- *  place behind them; once none is left, requests go straight to the server's handlers. */
+ *  flight (load-shed.ts) and be refused after their wait. Each keeps its bound until it is answered: one still queued at
+ *  its bound gets the 503 a standby gives. A request that arrives while some are still queued takes its place behind
+ *  them, with the same bound and room; once none is left, requests go straight to the server's handlers. Health and
+ *  liveness are never queued, so a platform's probe is answered within its timeout while the queue drains. */
 export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: ServerResponse) => void, onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void {
   const holding = holdings.get(server);
   holdings.delete(server);
   server.removeAllListeners("request");
   server.removeAllListeners("upgrade");
-  const queue = holding?.held.splice(0) ?? [];
-  for (const entry of queue) clearTimeout(entry.timer);
-  if (!holding || queue.length === 0) {
+  if (!holding || holding.held.length === 0) {
     server.on("request", onRequest);
     server.on("upgrade", onUpgrade);
     return;
   }
+  holding.standby = false;
+  const queue = holding.held;
   let running = 0;
   const next = (): void => {
     while (running < holding.hold.release && queue.length > 0) {
       const entry = queue.shift()!;
       if (entry.done) continue;
       entry.done = true;
+      clearTimeout(entry.timer);
       const target = entry.res ?? entry.socket!;
       if (target.destroyed) continue;
       running++;
@@ -267,9 +271,9 @@ export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: 
   };
   // Behind the queue while it lasts, then straight through.
   server.on("request", (req: IncomingMessage, res: ServerResponse) => {
-    if (queue.length === 0 && running < holding.hold.release) return onRequest(req, res);
-    queue.push({ req, res, done: false });
-    res.once("close", () => { const at = queue.findIndex((e) => e.res === res); if (at >= 0) queue.splice(at, 1); });
+    const path = rawPathOf(req);
+    if (path === "/v2/health" || path === "/v2/live" || (queue.length === 0 && running < holding.hold.release)) return onRequest(req, res);
+    holdOn(holding, { req, res, done: false }, () => handingOver(req, res));
     next();
   });
   server.on("upgrade", onUpgrade);

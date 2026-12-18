@@ -13,6 +13,8 @@ import { test } from "node:test";
 import { agent, FAUX, scratch } from "./support.mjs";
 import { client as pgClient, connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 import { front, freePort, healthStatus, load, summary } from "./fixtures/handoff-harness.mjs";
+import { schemaProblems } from "./schema-support.mjs";
+const { openapiDocument } = await import("../dist/openapi.js");
 
 const { handoffSettingsOf, HANDOFF_DEFAULTS } = await import("../dist/handoff.js");
 
@@ -31,6 +33,13 @@ async function until(what, check, ms = 60_000) {
 async function health(port) {
   const res = await fetch(`http://127.0.0.1:${port}/v2/health`);
   return { status: res.status, body: await res.json() };
+}
+
+/** Where a health answer (`health`) differs from GET /v2/health's schema for its status. */
+function healthProblems({ status, body }) {
+  const doc = openapiDocument(() => undefined);
+  const path = Object.keys(doc.paths).find((p) => /(^|\/)health$/.test(p));
+  return schemaProblems(doc, doc.paths[path].get.responses[String(status)].content["application/json"].schema, body);
 }
 
 /** A deployment on one schema: `start(name)` starts a server on a data root and a port of its own, with AGENTRUN_HANDOFF
@@ -106,14 +115,18 @@ test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service addres
   const next = await d.start("new");
   service.add(next.port);
   await until("the new server standing by", () => service.ready().includes(next.port));
-  assert.deepEqual(await health(next.port), { status: 200, body: { status: "standby", checks: { store: "standby", disk: "ok" } } });
+  const standby = await health(next.port);
+  assert.deepEqual(standby, { status: 200, body: { status: "standby", checks: { store: "standby", disk: "ok" } } });
+  assert.deepEqual(healthProblems(standby), [], "the standby's health is the contract's");
   assert.equal((await health(old.port)).body.status, "ok", "the old server still serves the store");
   // The platform stops the old one once the new one reads ready.
   const stopAt = Date.now();
   old.child.kill("SIGTERM");
   service.terminating(old.port);
   await until("the old server draining", () => old.said(/draining: serving/));
-  assert.deepEqual((await health(old.port)).body, { status: "draining", checks: { store: "draining" } }, "out of the rotation while it drains");
+  const draining = await health(old.port);
+  assert.deepEqual(draining, { status: 503, body: { status: "draining", checks: { store: "draining", disk: "ok" } } }, "out of the rotation while it drains");
+  assert.deepEqual(healthProblems(draining), [], "the draining health is the contract's");
   await until("the new server serving the store", async () => (await health(next.port)).body.status === "ok");
   const servedAt = Date.now();
   assert.equal(await old.exited, 0, old.err.join("\n"));

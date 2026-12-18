@@ -33,7 +33,7 @@ import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // The rest of the server (server.js, the runner, the harness adapters) loads after the port is bound (listen-first.ts):
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
-import { type HandoffSettings, handoffSettingsOf } from "./handoff.js";
+import { drainBoundMs, type HandoffSettings, handoffSettingsOf } from "./handoff.js";
 import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
@@ -942,8 +942,11 @@ if (process.argv[2] === "eval-template") {
         .then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
-    // and release are never cut short (besideStopping).
-    stopping: () => (runnerProc ? besideStopping(serve.stopping(), runnerProc.runner.held().length, drainMs) : serve.stopping()),
+    // and release are never cut short (besideStopping). A handoff's drain runs before all of it, so its bound is added.
+    stopping: () => {
+      const closing = runnerProc ? besideStopping(serve.stopping(), runnerProc.runner.held().length, drainMs) : serve.stopping();
+      return handoff ? { runs: closing.runs, boundMs: closing.boundMs + drainBoundMs(handoff) } : closing;
+    },
     done: (code) => (removeOwnRecord(record), process.exit(code)),
     say: (line) => console.error(line),
   });

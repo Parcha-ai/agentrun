@@ -99,6 +99,12 @@ export type DrainStore = { markDraining(): Promise<void>; standbyWaiting(): Prom
  *  (drain) when asked to stop. */
 export class HttpDrain {
   #phase: "serving" | "lingering" | "closing" = "serving";
+  /** The disk's check for health while draining, as health has it (disk-health.ts). */
+  readonly #disk: () => Promise<"ok" | "below_floor" | "cannot_check">;
+
+  constructor(disk: () => Promise<"ok" | "below_floor" | "cannot_check">) {
+    this.#disk = disk;
+  }
   /** The requests being answered now, by their response. */
   readonly #open = new Map<ServerResponse, IncomingMessage>();
 
@@ -113,7 +119,10 @@ export class HttpDrain {
     return (req, res) => {
       if (this.#phase !== "serving") {
         res.setHeader("connection", "close");
-        if (rawPathOf(req) === "/v2/health") return answer(req, res, { status: "draining", checks: { store: "draining" } }, false);
+        if (rawPathOf(req) === "/v2/health") {
+          void this.#disk().catch(() => "cannot_check" as const).then((disk) => answer(req, res, { status: "draining", checks: { store: "draining", disk } }, false));
+          return;
+        }
         if (this.#phase === "closing") return answer(req, res, { error: { code: "unavailable", message: `This AgentRun server is handing over to a new one, and did not start the request. Send it again in ${HANDOFF_RETRY_S} s.`, retryable: true } }, true);
       }
       this.#open.set(res, req);
@@ -161,6 +170,7 @@ export class HttpDrain {
 /** A drain's own answer: health's (200 never: a draining server is not ready) or the 503 to a request it did not start. */
 function answer(req: IncomingMessage, res: ServerResponse, body: unknown, retry: boolean): void {
   req.resume();
+  if (res.headersSent || res.destroyed) return;
   const id = requestIdOf(req);
   res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store", "x-request-id": id, ...(retry ? { "retry-after": String(HANDOFF_RETRY_S) } : {}) });
   const withId = retry ? { error: { ...(body as { error: object }).error, request_id: id } } : body;
