@@ -16,6 +16,7 @@ import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { listRuns, readRun, readRunReads } from "../dist/store-reads/runs.js";
 import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { timelineOverStore, viewOverStore } from "../dist/store-view.js";
+import { decisionKey } from "../dist/workflow/decisions.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 async function working(t) {
@@ -41,6 +42,16 @@ async function working(t) {
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    async decision(parallel) {
+      const doc = (kind, key, value) => ({
+        type: "document.create", record: { id: ++next, kind, scope: { kind: "session" }, history: "latest", fork: "asOf", key },
+        content: { kind: "base", version: 1, value },
+      });
+      const receipt = { id: "one", provider: "parallel", cost_basis: parallel ? "estimate" : "reported" };
+      await append([doc("agentrun.decisions.count", undefined, { count: 1 }), doc("agentrun.decisions", decisionKey(0), receipt)]);
+      const book = await this.side({ model: "decision:one" }, DECISION_SESSION);
+      await book(0.125);
+    },
     async checkReplayCache(listFirst) {
       // Both the raw and deduplicated journal now end on the same entry.
       await append([entry(1, "note", {})]);
@@ -137,10 +148,14 @@ async function working(t) {
     async settledUsage() {
       return (await runTimeline(store, id, context, { settled: true })).find(row => row.kind === "usage");
     },
-    async checkTimeline(usd, requests) {
+    async checkTimeline(usd, requests, first = false) {
       const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
       for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
         const row = rows.find(e => e.kind === "usage");
+        if (first) {
+          const start = new Date((await store.runs.get(id)).startedAt).toISOString();
+          assert.deepEqual([row.timestamp, row.created_at], [start, start]);
+        }
         assert.equal(row.usage.usd, usd);
         assert.equal(row.usage.requests, requests);
         assert.ok(row.summary.includes(usd.toFixed(4)), row.summary);
@@ -176,6 +191,24 @@ test("live reads include booked requests before answers arrive and exclude an op
   await run.request(3);
   await run.check(0.375);
 });
+
+test("a booking before any visible row dates the first usage event from the run start", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, 0.125);
+  await run.checkTimeline(0.125, 1, true);
+});
+
+for (const parallel of [false, true]) {
+  test("an unknown live model price keeps the decision subtotal once on " + (parallel ? "tools" : "tokens"), async t => {
+    const run = await working(t);
+    await run.request(1);
+    await run.book(1, null);
+    await run.decision(parallel);
+    const lines = await run.check(null, 0.125);
+    assert.deepEqual([lines.tokens, lines.tools ?? 0], parallel ? [0, 0.125] : [0.125, 0]);
+  });
+}
 
 test("a cut request is unpriced from the abort until its booking arrives", async t => {
   const run = await working(t);
