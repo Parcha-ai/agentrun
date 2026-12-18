@@ -357,7 +357,8 @@ for (const [name, base, forwards = false, direct] of [
   if (!forwards) assert.equal(binding.guard, undefined);
 });
 
-for (const host of ["openrouter.ai", "OpenRouter.ai", "openrouter.ai.", "openrouter.ai..", "OPENROUTER.AI.", "openrouter.ai.example"]) {
+for (const host of ["openrouter.ai", "OpenRouter.ai", "openrouter.ai.", "openrouter.ai..", "OPENROUTER.AI.",
+  "openrouter.ai.example", "api.openrouter.ai", "API.OpenRouter.ai.."]) {
   test(`hosted Jev refuses an OpenRouter gateway at ${host}`, async t => {
     const { hostedJev } = await import("../dist/jev-operator.js");
     const { withRunModelKey } = await import("../dist/run-model-key.js");
