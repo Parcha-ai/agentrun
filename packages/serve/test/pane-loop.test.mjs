@@ -592,7 +592,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -629,7 +629,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
   const origin = `http://127.0.0.1:${gw.address().port}`;
-  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", ...(chargedBy && { chargedBy }), outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
   const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
@@ -3530,4 +3530,28 @@ test("review: a refused pane request write gives back its reservation before a s
   await until(async () => Object.keys((await store.settings.get(runnerLedgerKey(RUN))).open).length === 0, "no open reservation");
   assert.equal((await store.settings.get(runnerLedgerKey(RUN))).settled, 0);
   assert.equal(requests.length, 0);
+});
+
+test("a protected pane books the serving provider's token rate", { timeout: 120_000 }, async t => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { entries, store } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+      turn_rates: { "*": 1, "azure/tokens": 3 }, features: { turn_budget_v1: true } },
+    storeOpen: async options => {
+      const db = await openSqliteStore(options);
+      db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return db;
+    },
+    chargedBy: "openai",
+    answer(res) {
+      res.setHeader("x-litellm-model-api-base", "https://example.openai.azure.com/v1");
+      return false;
+    },
+  });
+  const row = () => store.settings.get(runnerLedgerKey(RUN));
+  await until(async () => (await row())?.settled > 0, "the serving deployment's charge");
+  const turn = (await entries()).find(e => e.kind === "runner.turn").data;
+  assert.equal(turn.usd, 0.00014);
+  assert.equal((await row()).settled, 420);
+  assert.equal(turn.servedHost, "example.openai.azure.com");
 });
