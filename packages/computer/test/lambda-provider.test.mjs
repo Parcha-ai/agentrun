@@ -598,3 +598,38 @@ test("a Lambda interval cannot be closed by a different account's 404 or without
 	assert.deepEqual(await (await create(f.options)).confirmGone(id), { ok: true, value: true });
 	assert.equal(f.reads.length, 1);
 });
+
+for (const stop of ["timeout", "aborted", "failed"]) test("Lambda terminates the new instance when the fingerprint write cannot finish (" + stop + ")", async (t) => {
+	if (stop === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = fakeLambda();
+	const began = Promise.withResolvers();
+	const blocked = Promise.withResolvers();
+	const save = f.options.secrets.putIfAbsent;
+	f.options.secrets.putIfAbsent = (key, value) => {
+		if (!f.launches.length) return save(key, value);
+		began.resolve();
+		return blocked.promise;
+	};
+	const controller = new AbortController();
+	const provider = await create({ ...f.options, timeouts: { createMs: 30_000 } });
+	const startedAt = f.now;
+	const result = stop === "failed"
+		? provider.host.create(req, ctx).catch(error => ({ error }))
+		: provider.create({ gpu, image: "lambda-stack", lifetimeMs: 600_000, network: "none" }, {
+			requestId: "launch-record", signal: controller.signal,
+		});
+	await Promise.race([began.promise, result]);
+	assert.equal(f.instances.length, 1);
+	if (stop === "aborted") controller.abort();
+	else if (stop === "failed") blocked.reject(new Error("store unavailable"));
+	else t.mock.timers.tick(30_000 - (f.now - startedAt));
+	await new Promise(setImmediate);
+	assert.deepEqual(f.killed, ["1"], "cleanup must not wait for the store");
+	assert.equal(f.instances.length, 0);
+	const { error } = await result;
+	if (stop === "failed") assert.match(error.message, /store unavailable/);
+	else assert.equal(error.code, stop);
+	blocked.resolve();
+	await new Promise(setImmediate);
+	assert.deepEqual(f.killed, ["1"]);
+});

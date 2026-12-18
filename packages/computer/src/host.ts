@@ -283,6 +283,9 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only create may use this, once it has the vendor id and can delete on failure.
+	 * Never cancel the request that obtains the id. */
+	afterLaunchSignal?: AbortSignal;
 	/** Only used by create(): report a change in boot phase. */
 	onProgress?: (words: string) => void;
 	/** Only used by list(): the create knows which version of the name it wrote. */

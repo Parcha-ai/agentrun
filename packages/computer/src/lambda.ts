@@ -8,7 +8,7 @@ import type { ProviderSecrets } from "./descriptor.js";
 import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL } from "./drift.js";
 import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { bounded, codeOfError, orThrow, readAvailability, runToExit, words } from "./hosted/process.js";
+import { bounded, codeOfError, orThrow, race, readAvailability, runToExit, words } from "./hosted/process.js";
 import { HostedProvider, NAME_LABEL, type HostedOptions } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
@@ -340,7 +340,10 @@ class LambdaHost implements MachineHost {
 		try {
 			// An absent id is meaningful only with the launch credential. Keep its
 			// fingerprint in the sealed store before a claim can start billing.
-			if (await secrets.putIfAbsent(accountKey(id), this.#account) !== this.#account)
+			const { timeoutMs, signal, afterLaunchSignal } = left();
+			const saved = orThrow(await race(this, secrets.putIfAbsent(accountKey(id), this.#account),
+				"Saving the Lambda launch fingerprint", timeoutMs, afterLaunchSignal ?? signal));
+			if (saved !== this.#account)
 				throw new HostError("refused", "Lambda returned an instance id recorded under a different account");
 			for (;;) {
 				const read = await this.#read(id, left());
