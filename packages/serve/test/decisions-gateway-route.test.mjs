@@ -658,7 +658,9 @@ for (const placement of ["documents", "login", "child"]) test(`operator decision
   assert.equal(gw.requests.length, 1, rows["run-1"].summary);
   assert.equal(rows["run-1"].state, "failed");
   assert.match(JSON.stringify(journal), /operator.*ceiling/i);
-  assert.equal((await store.settings.get("runner-jev.run-1")).spent, 10000);
+  const allowance = await store.settings.get("runner-jev.run-1");
+  assert.equal(allowance.spent, 10000);
+  if (placement !== "child") assert.equal(allowance.decisions, undefined, "only the journal records local usage");
   const { runUsageOverStore } = await import("../dist/run-usage.js");
   const usage = await runUsageOverStore(store, "run-1");
   assert.equal(usage.total.usd, 0.01);
