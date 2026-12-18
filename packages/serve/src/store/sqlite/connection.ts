@@ -112,8 +112,8 @@ export interface TransactionOptions {
   readonly lazy?: boolean;
 }
 
-/** The store's connection as its shared domain code (store.ts here, run-patch.ts, journal/storage.ts) uses it, whichever
- *  database is under it: this file's Connection on SQLite, postgres/connection.ts on Postgres. Statements take `?`
+/** The store's connection as its shared domain code (store.ts here, run-patch.ts, packages/serve/src/store/journal/storage.ts) uses it, whichever
+ *  database is under it: this file's Connection on SQLite, packages/serve/src/store/postgres/connection.ts on Postgres. Statements take `?`
  *  parameters; a statement's `expect` (a fence, a final run) rolls its transaction back when it changes no row. */
 export interface StoreConnection {
   readonly dialect: Dialect;
@@ -129,6 +129,10 @@ export interface StoreConnection {
   /** A transaction the callback steps through its handle; it commits when the callback resolves, rolls back when it
    *  rejects. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options?: TransactionOptions): Promise<T>;
+  /** Postgres alone: statements each on its own (autocommit) on the lease connection, bounded together by the wall clock
+   *  from the call (PgConnection.leaseAll), so a claim renew is one round trip that a hold of this process's event loop
+   *  after it was sent can't roll back. SQLite has none: its renew is a transaction on its own lease connection. */
+  leaseAll?<T extends object>(statements: readonly { readonly sql: string; readonly params: readonly SqliteValue[] }[], deadlineMs?: number): Promise<T[][]>;
   close(): Promise<void>;
   /** A database other processes share (Postgres): tells them run `runId` was just committed queued. A hint, after the
    *  commit, never the write's failure. SQLite has none: a runner in another process finds the run at its poll. */

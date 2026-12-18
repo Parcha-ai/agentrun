@@ -10,14 +10,16 @@ import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
 import type { PlaneBrowsers } from "./plane-browser.js";
-import type { LiveHandover } from "../browser-live.js";
+import type { ViewerPublication, ViewerReceipt } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
+import type { EmailMode, HostVerdict } from "../learning-judge.js";
 import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
+import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
 import type { HarnessLook } from "./harness-look.js";
 import type { AlsoRow } from "../store/store.js";
@@ -26,6 +28,8 @@ import type { EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 import type { LearnedFirst } from "./learned-first.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { PaidBooking } from "../paid-calls.js";
+import type { BrowserHoldWriter } from "../browser-hold.js";
+import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
@@ -37,6 +41,8 @@ export interface HeldMcpTool {
   readonly arguments?: readonly string[];
   readonly price?: ApprovalPrice;
   readonly effect?: ToolEffect;
+  /** ClaimMcp.annotationsOf: the tool's annotations as the run's pin holds them. */
+  readonly annotations?: Readonly<Record<string, unknown>>;
   call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
 }
 
@@ -49,6 +55,8 @@ export type HeldMonidAnswer = { readonly json: string } | { readonly parts: numb
 
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
+  recoverCuts?(steps: readonly string[]): Promise<void>;
+  readonly admissionVersion?: 1;
   readonly tools: readonly HeldMcpTool[];
   /** The servers left out of `tools` for want of the run's credential (mcp-run.ts ClaimMcp.unconnected). */
   readonly unconnected?: readonly string[];
@@ -132,6 +140,10 @@ export interface Held {
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */
   githubAppAccess(): Promise<GithubAppAccessAt | undefined>;
+  /** The claim's GitHub token from its operator's launch hook (operator-github.ts), for a run started with
+   *  `github: "operator"`: the runner's own claim's tokens, asked, held in its redactor and revoked at its release by the
+   *  runner. None for any other run, or when the operator gave none. */
+  githubToken(): Promise<OperatorToken | undefined>;
   /** The saved model keys of the models of the claim's subagent tiers (claim-secrets.ts subagentTierKeys asks): an agentic
    *  run granted the subagent tool gets its routed tiers' keys; a replay's or an audit's grader, its fast tier's key alone
    *  (none when its revision names agree_on or routes no fast tier: its grader is then the run's own model, on the key
@@ -150,6 +162,7 @@ export interface Held {
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
    *  claim's own launch, else the server's. A zone's name, never the trigger's row. */
   runZone(): Promise<string>;
+  turnBudget(): ReturnType<import("../store/store.js").Runs["turnBudget"]>;
   /** The keys saved for the claim's own harness alone (harness-keys.ts openHarnessKeys), by name, opened by the runner:
    *  none unless that harness is a plan-billed recipe, and none unless they are bound to `digest`, the sha256 of the
    *  recipe file the process loaded itself (a file swapped since the runner read its table never takes the first's).
@@ -159,8 +172,8 @@ export interface Held {
    *  claim's learned workflows' questions name, as the runner chose them (learnedFirst), alone. */
   decisionKeys(providers: readonly string[]): Promise<Record<string, string>>;
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
-  liveViewerPut(handover: LiveHandover): Promise<boolean>;
-  liveViewerDrop(tag?: string): Promise<void>;
+  liveViewerPut(handover: ViewerPublication): Promise<boolean>;
+  liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;
@@ -176,6 +189,13 @@ export interface Held {
   signInForgotten(resolution: string): Promise<unknown>;
   /** The server's email account, opened, for a run whose revision grants an email tool; else none. */
   emailAccount(): Promise<OpenedAccount | undefined>;
+  /** One email_send call of the claim's own run put to the server's email hook (learning-judge.ts emailSendOf), by the
+   *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
+   *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */
+  emailSend(send: HeldEmailSend): Promise<HostVerdict>;
+  /** Where the server sends its runs' mail (learning-judge.ts emailModeOf), by its row as the runner reads it: the run's
+   *  process reads no server row itself. */
+  emailMode(): Promise<EmailMode>;
   /** The server's calendar, opened, for a run whose revision grants calendar_events; else none. */
   calendar(): Promise<SavedCalendar | undefined>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
@@ -188,9 +208,14 @@ export interface Held {
   codexStateSeed(): Promise<HeldStateSeed | undefined>;
   /** The claim's computer (workspace/computer-for-claim.ts), made and held by the runner. */
   computer(ask: HeldComputerAsk): Promise<unknown>;
+  /** The writer for one binding of the claim's browser take. Its receipts stay in the parent. */
+  browserHold(): Promise<BrowserHoldWriter>;
+  /** The bound writer for this browser binding's ended waits. */
+  browserWait(): Promise<BrowserWaitWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
-   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through. */
-  archil(): Promise<{ readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
+   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through.
+   *  Only a runner with regional accounts supplies the disk's region. */
+  archil(): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
   /** The claim's end-of-run step (learning-end.ts learningEndOfRun), run by the runner over its own reads of the claim:
    *  what the run's learning must never keep is every secret the runner holds, which no run's process is given. Its
    *  turns are asked through `input.ask`, the run's own session; `input.keptOf` is read once, for the round the runner
@@ -205,6 +230,9 @@ export interface Held {
    *  them, and then no HMAC key. None on a runner on its server's machine. */
   liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKeys: readonly string[] })) | undefined>;
 }
+
+/** One email_send call as a run's process hands it to its runner: the call's id, and what the model asked to send. */
+export type HeldEmailSend = { readonly call_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
  *  channel (so answered later). */

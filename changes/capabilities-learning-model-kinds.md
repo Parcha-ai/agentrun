@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+`GET /v2/capabilities` no longer tells an API-only server's callers (`AGENTRUN_API_ONLY=1`) that learning has no model when each run brings its own `model_key` and the server holds no gateway key: its managed agents compile, check and audit on each run's key, so `learning_model.ready` is now true there, with a reason that says so. `learning_model.kinds` (marked `learningmodel/2`) gives each kind of agent's answer: `managed` and `connected` (an SDK agent or a connected CLI, whose background compile is tied to no run), each with `served`, `ready`, `model`, `needs`, `reason` and `model_key` (`run` or `server`, whose key its learning spends). An API-only server serves no connected route, so `kinds.connected.served` is false there. A server that is not API-only answers the top-level fields as before: with no gateway key of its own they still say connected learning needs one, and `kinds.managed` says its managed agents learn on their runs' keys. A server that holds a key answers as before, with `kinds` added.

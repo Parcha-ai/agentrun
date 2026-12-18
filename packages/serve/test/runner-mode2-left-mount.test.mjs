@@ -12,7 +12,8 @@ import { test } from "node:test";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { LEFT_MS, leftOf } = await import("../dist/workspace/computer-left.js");
+const { LEFT_MS, takeLeft } = await import("../dist/workspace/computer-left.js");
+const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { firstToolCall, RUN, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
 const { until } = await import("./runner-support.mjs");
@@ -21,6 +22,14 @@ const BUILDERS = [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI 
 const INCARNATION = "inc-a";
 /** The claim's lease in the fixture (claimNext's default), which the store's clock is moved past for the next claim. */
 const LEASE_MS = 60_000;
+
+async function takeLeftFor(run, claim, epoch) {
+  const { store } = run.deps;
+  const { runId, runner } = claim;
+  const server = await serverIdOf(store);
+  const { startedAt } = await store.runs.get(runId);
+  return takeLeft({ runId, server, startedAt, epoch }, { runner, incarnation: INCARNATION }, { provider: "e2b", kind: "sandbox", folder: "archil" });
+}
 
 /** The run's mount credentials still at Archil, by their token users' nicknames (agentrun:<run>:<epoch>). */
 const credentials = (run) => [...run.control.users.values()].map((user) => user.nickname).filter((name) => name?.startsWith("agentrun:")).sort();
@@ -59,7 +68,6 @@ for (const [name, harness, build] of BUILDERS) {
     assert.deepEqual(removes(run), [], "nothing removed at the loss: the left sandbox's mount still carries the credential");
     assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "the credential stands at Archil");
     assert.equal(run.mounts[0].releasedAt, undefined, "the sandbox is left running");
-    assert.ok(leftOf(RUN), "left for the runner's next claim");
 
     // The runner's next poll claims the run again once its lease ran out on the store's clock.
     run.time.skewMs += LEASE_MS;
@@ -68,7 +76,7 @@ for (const [name, harness, build] of BUILDERS) {
     assert.equal(run.mounts.length, 1, "taken back: no new sandbox, no new mount");
     assert.equal(run.mounts[0].releasedAt, undefined, "the same sandbox, still running");
     assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "its mount's credential is still there: the reattached sandbox's mount is live");
-    assert.equal(leftOf(RUN), undefined, "nothing left any more");
+    assert.equal(await takeLeftFor(run, second.claim, second.claim.epoch), undefined, "the next claim consumed the left sandbox");
 
     await second.spec.release();
     await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the run's end lands", 10_000).catch(() => undefined);
@@ -87,8 +95,9 @@ test("pi's spec in Mode 2, a claim this runner lost while it goes on, never clai
     if (ms === LEFT_MS) leftTimer = callback;
     return timer;
   };
+  let first;
   try {
-    await lostClaim(t, run, adapterRunSpecFromLaunch);
+    first = await lostClaim(t, run, adapterRunSpecFromLaunch);
   } finally {
     globalThis.setTimeout = realSetTimeout;
   }
@@ -98,7 +107,7 @@ test("pi's spec in Mode 2, a claim this runner lost while it goes on, never clai
 
   leftTimer();
   await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the left sandbox's drop lands", 10_000).catch(() => undefined);
-  assert.equal(leftOf(RUN), undefined, "dropped at LEFT_MS");
+  assert.equal(await takeLeftFor(run, first.claim, first.claim.epoch + 1), undefined, "expiry leaves no sandbox for the next claim");
   assert.notEqual(run.mounts[0].releasedAt, undefined, "the left sandbox deleted");
   assert.deepEqual(credentials(run), [], "its mount's credential removed with it, by the lost claim's revoke");
 });

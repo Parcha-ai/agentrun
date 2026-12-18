@@ -137,6 +137,25 @@ test("Mode 1: a Modal or E2B sandbox held with no agent is ready, comes up and m
   await heldWithNoAgent(api, data, desk.body.id);
 });
 
+// A port opens through the provider's tunnel from its own exec (HostedProvider port), which a computer that dials this
+// server has none of: such a computer opens no port, so its pick says ports null. Modal's and Daytona's desktops dial
+// whatever the server's settings say (their configurations select dial); their sandboxes and E2B's desktop don't.
+test("the providers view says ports only where a computer of the pick opens one: null for a desktop whose configuration dials this server", { timeout: 240_000 }, async (t) => {
+  const at = new Date(Date.now() - 86_400_000).toISOString();
+  const row = (provider, kind) => ({ provider, kind, measuredFrom: "us", measuredAt: at, bootMs: 300, rttMs: 20, conformancePassedAt: at });
+  const table = ["modal", "daytona", "e2b"].flatMap((provider) => [row(provider, "sandbox"), row(provider, "desktop")]);
+  const { api } = await server(t, { keys: { modal: { MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-key" }, e2b: { E2B_API_KEY: "fake-test-key" }, daytona: { DAYTONA_API_KEY: "fake-test-key" } }, table });
+  const portsOf = async (kind) => {
+    const routed = (await api("GET", `/computers/providers?kind=${kind}`)).body;
+    return Object.fromEntries(routed.picks.filter((one) => ["modal", "daytona", "e2b"].includes(one.provider)).map((one) => [one.provider, one.ports]));
+  };
+  assert.deepEqual(await portsOf("sandbox"), { modal: "provider_token", daytona: "provider_token", e2b: "provider_token" });
+  const desktops = await portsOf("desktop");
+  assert.equal(desktops.e2b, "provider_token", JSON.stringify(desktops));
+  for (const provider of ["modal", "daytona"]) if (provider in desktops) assert.equal(desktops[provider], null, `${provider}'s desktop dials this server: ${JSON.stringify(desktops)}`);
+  assert.ok("modal" in desktops || "daytona" in desktops, `a dialing desktop is a pick: ${JSON.stringify(desktops)}`);
+});
+
 test("Mode 2: Docker's sandbox held with no agent comes up with no Archil claim and no folder; an agent's held run of it is still refused in today's words", { timeout: 240_000 }, async (t) => {
   const { api, data, seam } = await server(t, { archil: true, docker: true });
   const refused = await heldRun(api, "docker");

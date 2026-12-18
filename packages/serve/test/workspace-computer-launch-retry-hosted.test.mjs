@@ -29,7 +29,7 @@ const scratch = () => {
   return dir;
 };
 const TIMEOUTS = { requestMs: 2_000, createMs: 400, uploadMs: 2_000, execMs: 2_000, helloMs: 300, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 200, listedStableMs: 0, mountMs: 2_000 };
-const FAST = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
+const FAST = { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 };
 
 /** A hosted provider over the fake host whose first machine fails as `first` says; `live` holds, at each create, how
  *  many of the run's machines were up. */
@@ -98,7 +98,7 @@ async function claimOn(provider) {
   await putSealedKey(store, sealKey, "E2B_API_KEY", "fake-test-key");
   const lines = [];
   const answer = await computerForClaim(
-    { runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: "e2b" } },
+    { runId: "run-1", epoch: 3, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "desktop", provider: "e2b" } },
     store,
     { mode: 1, kinds: KINDS, sealKey, providers: { e2b: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: FAST },
   );

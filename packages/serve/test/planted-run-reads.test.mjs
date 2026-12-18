@@ -40,7 +40,10 @@ const RUN_READS = {
   readRunFile: (run) => [`/runs/${run.id}/files/${run.file}`, `/runs/${run.id}/files/${run.file}?cut=run`],
   getRunGraph: (run) => [`/runs/${run.id}/graph`],
   getRunTrace: (run) => [`/runs/${run.id}/trace`],
+  // A pane run's session-file pieces (rollouts.ts), cut by the run's one cut; a run that is no pane answers 404.
+  listRunRollouts: (run) => [`/runs/${run.id}/rollouts`],
   getRunUsage: (run) => [`/runs/${run.id}/usage`],
+  getLiveRunUsage: (run) => [`/runs/${run.id}/usage/live`],
   // The share bundle (run-export.ts): every string cut by the scrubber, a file's content among them. A run not ended is 409.
   getRunExport: (run) => [`/runs/${run.id}/export`],
   getRunBrowser: (run) => [`/runs/${run.id}/browser`],
@@ -156,6 +159,26 @@ async function handed(data, runId, agentId, pointer, sealKey) {
     await db.close();
   }
 }
+
+test("a negotiated live usage read cuts planted values from the measured lines it serves", async t => {
+  const plant = plantedValue("live");
+  withEnv(t, { OPENAI_API_KEY: plant }, ["OPENAI_API_KEY"]);
+  const { store, port, token } = await serve(t, { runner: false });
+  const id = "measured";
+  await store.agents.create({ id: "a", name: "Example" }, { id: "v", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id, agentId: "a", revisionId: "v" }, { body: { input: {}, title: "Example", place: { mode: "runner" },
+    host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features: { live_usage_v1: true } } });
+  const { turnId } = await store.usageSnapshots.head(id);
+  await store.usageSnapshots.recordSource({ runId: id, turnId, claimEpoch: 0, revision: 1, source: "journal",
+    observedThrough: new Date().toISOString(), complete: true, unmatched: [], lines: [{ turnId, sourceLineId: "example",
+      meter: "tools", model: plant, charged_by: plant, provider: plant, quantity: "1", unit: "call", attempt: 1,
+      basis: "reported", providerMicros: 20, billable: true }] });
+  const [path] = RUN_READS.getLiveRunUsage({ id });
+  const shown = await get(port, token, path);
+  assert.equal(shown.status, 200);
+  assert.deepEqual(JSON.parse(shown.body).lines.map(line => line.provider_micros), [20]);
+  assert.deepEqual(findPlanted([{ where: path, text: shown.text }], [plant]), []);
+});
 
 test("a scoped CLI run read serves learning with planted secrets cut, and refuses an unreadable sign-in", { timeout: 120_000 }, async (t) => {
   const fixture = await nativeFixture(t), seal = randomBytes(32);

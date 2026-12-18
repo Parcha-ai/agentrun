@@ -6,6 +6,6 @@ import { registerHarnessConformance } from "../dist/runner/conformance/harness.j
 import { acpSubject, closeOpenSessions } from "./conformance-acp.mjs";
 import { PG_URL } from "./store-target.mjs";
 
-registerHarnessConformance(acpSubject, { test, storeUrl: PG_URL });
+registerHarnessConformance(acpSubject, { test, storeUrl: PG_URL, freshLeaseClaim: true });
 // The crash cases' frozen loops never close their sessions: their agents close here.
 after(closeOpenSessions);

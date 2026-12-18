@@ -41,6 +41,9 @@ export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: n
  *  beside the cap's words (cutByCap) and the code run_failed. */
 export const CAP_CUT = "cap_cut";
 
+/** Answer stops in the order served by RunError.details.reason. */
+export const ANSWER_CUT_REASONS = [OUTPUT_LIMIT, CAP_CUT] as const;
+
 /** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
  *  says it). */
 export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
@@ -55,6 +58,13 @@ export const cutAnswerEnd = (summary: string | null | undefined): boolean => typ
 export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the run gave no answer (${status})`;
 const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
 export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
+
+/** The server's one message to a model whose turn ended of its own accord with no answer (no text after its last call):
+ *  sent once a run, in the same session, as a turn of its own. Only once the turn is over, every call's result in the
+ *  session's history, so "finish it with your tools first" asks for work not yet done, never again for a call it made. */
+export const CONTINUE_WORDS = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** A run's failed end (cause `no_answer`) when the turn after CONTINUE_WORDS gave no answer either. */
+export const NO_ANSWER_WORDS = "The model ended its turn without an answer, and again when asked to go on.";
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -106,19 +116,33 @@ export type EndOfRunTurn = (input: {
   readonly signal: AbortSignal;
 }) => Promise<{ readonly also: readonly AlsoRow[]; readonly compared?: Compared } | undefined>;
 
-/** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. */
+/** What an end wrote unknown because its read ran past its bound (loop.ts END_PATCH_MS) or failed every time, never
+ *  because the booking's rule says unknown: its cost (`cost`), its metrics (`metrics`). Its runner reads them again after
+ *  the end, from the same journal and store, and writes them in place (end-repair.ts). `metricsRead`: the end's own read
+ *  of its metrics (the run's spec, as the end read them), given only where the loop runs in its runner's process: a run
+ *  in a process of its own hands none over its channel (run-child.ts), and its runner says its metrics stay unknown. */
+export interface EndRepair {
+  readonly cost: boolean;
+  readonly metrics: boolean;
+  readonly metricsRead?: () => Promise<unknown>;
+}
+
+/** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. `endRepair`:
+ *  an end written with its cost or metrics unknown because their read was late or failed (EndRepair). */
 export type LoopEnd =
-  | { readonly state: "ended" | "stopped" }
+  | { readonly state: "ended" | "stopped"; readonly endRepair?: EndRepair }
   /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
    *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
    *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
    *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
    *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
-   *  selfClosed). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
+   *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
+   *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
-  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause } }
+  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
@@ -144,6 +168,28 @@ export class ClaimRefused extends Error {
   constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.failure = options.failure ?? "refused";
+  }
+}
+
+/** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
+ *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
+ *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
+ *  the step's own; `cause` is what the step threw. */
+export class PaneUnprepared extends Error {
+  override name = "PaneUnprepared";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
+/** A pane's CLI whose start failed before it returned its session (PaneDriver.start: its jail's probe, its spawn, its
+ *  initialize): the run never reached its model, so it ends failed as what the run needs before its harness starts
+ *  (failure-of.ts: setup), never as an error of the CLI's or its model's. Its message is the start's own; `cause` is what
+ *  the start threw. */
+export class PaneUnstarted extends Error {
+  override name = "PaneUnstarted";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
   }
 }
 
@@ -176,6 +222,28 @@ export class RunProcessGone extends Error {
   constructor(message: string, readonly died: boolean = false) {
     super(message);
   }
+}
+
+/** Whether the runner may still hand `error`'s run back for its own close (runner.ts closesUnder) rather than end it
+ *  failed: a run's process gone with no end, or dead past its turn's budget by a signal a machine's stop sends. */
+export const closeMayHandBack = (error: unknown): boolean => error instanceof RunProcessGone || (error instanceof RunProcessDied && error.byStop);
+
+/** The end of a claim's trace its loop left to its runner, by the error it threw (traceEndsAfter): a throw the runner
+ *  may yet hand back for its close (closeMayHandBack) is a failed run only once the runner has decided. */
+const traceEnds = new WeakMap<object, (failed?: string) => Promise<void>>();
+
+/** Leaves the end of the trace of the claim that threw `error` to its runner's decision (endTraceAfter). */
+export function traceEndsAfter(error: object, end: (failed?: string) => Promise<void>): void {
+  traceEnds.set(error, end);
+}
+
+/** Ends the trace the claim that threw `error` left to its runner (traceEndsAfter), with `failed` (none: the run was
+ *  handed back); a no-op for any other error. */
+export async function endTraceAfter(error: unknown, failed: string | undefined): Promise<void> {
+  if (typeof error !== "object" || error === null) return;
+  const end = traceEnds.get(error);
+  traceEnds.delete(error);
+  await end?.(failed);
 }
 
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
@@ -317,6 +385,12 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
+   *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
+   *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended
+   *  with nobody stopping it (a pane's): a machine's stop may signal that CLI and its runner at once, and the CLI's end be
+   *  heard first. Absent: no. */
+  closesUnder?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */
@@ -331,8 +405,8 @@ export interface LoopDeps {
   releaseBy?: () => number | undefined;
 }
 
-/** A run's held state: what pi shows before it stores it. The live view (live/stream.ts) streams it beside the stored
- *  commits' events, in the door's vocabulary (a running tool's tool_execution_start, a partial's message_update). */
+/** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake
+ *  (live/timeline-wake.ts) can detect changes. */
 export interface HeldState {
   readonly tools: readonly { readonly callId: string; readonly name: string; readonly args?: unknown; readonly output?: string }[];
   readonly partial?: { readonly text: string };

@@ -50,7 +50,7 @@ export const LAUNCH_HOOK_LATE_START_MS = 10 * 60_000;
 
 /** A host this machine alone answers: localhost, 127.0.0.0/8 or ::1, as URL writes them (lower case, IPv4 in four parts,
  *  IPv6 in brackets and shortest form). */
-const loopback = (hostname: string): boolean => hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname);
+export const loopback = (hostname: string): boolean => hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname);
 
 /** The hook a server hands its firings to: where, and the secret it signs with. `bound`: a test's seam, a signal that can
  *  cut a POST before LAUNCH_HOOK_TIMEOUT_MS, never after: the 10 s bound is always set as well. */

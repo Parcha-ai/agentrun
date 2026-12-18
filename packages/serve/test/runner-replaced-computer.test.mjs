@@ -25,7 +25,7 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
-const { computerDepsFrom, computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer, computerDepsFrom } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -66,9 +66,10 @@ const FAUX_DEPS = {
   check: { readBackOf },
 };
 
-/** The shared computerForClaim, its computer marked as one that replaced an earlier claim's; each input batch that reaches
- *  the computer (the faux desktop has no ui group: an act is raw input there) is counted in `acts`. */
-const replacedClaim = (acts, inner = computerForClaim) => async (claim, store, deps) => {
+/** The runner's computer for a claim (claimComputer), its computer marked as one that replaced an earlier claim's; each
+ *  input batch that reaches the computer (the faux desktop has no ui group: an act is raw input there) is counted in
+ *  `acts`. */
+const replacedClaim = (acts, inner = claimComputer) => async (claim, store, deps) => {
   const made = await inner(claim, store, deps);
   const client = made.computer.computer.client;
   const call = client.call.bind(client);

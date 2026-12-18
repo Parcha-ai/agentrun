@@ -1,4 +1,4 @@
-// How far past where a held value starts it may run in text, in any spelling the redactor finds it in (learn/secrets.ts
+// How far past where a held value starts it may run in text, in any spelling the redactor finds it in (redact/secrets.ts
 // redactSecrets: as written, JSON-escaped, base64 at each offset, hex and percent-encoded). Every reader that redacts a
 // head of a long text (key-refusal.ts redacted, redactedLive, the pieces of redactedAnswer, a stored cut's held-back
 // tail) reads this much past what it shows, so a value that starts where it shows ends inside what it read and is found

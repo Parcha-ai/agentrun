@@ -35,7 +35,7 @@ export const DIFFS_DIR = `${HOST_DIR}/diffs`;
 export const AUDITS_FILE = "audits.jsonl";
 /** The most changes the snapshot's log keeps, newest first; `log_more` says older exist. */
 export const LOG_KEEP = 200;
-/** A file main holds over this is no learned file: a workflow's file is at most 16 KB (check.ts CAPS.file). */
+/** A file main holds over this is no learned file: a workflow's file is at most 48 KB (check.ts CAPS.file). */
 export const FILE_CAP = 1 << 20;
 /** A diff's file whose patch is larger than this is withheld as too large (learning.sh PATCH_CAP). */
 export const PATCH_CAP = 64 * 1024;
@@ -426,15 +426,13 @@ export function nextSnapshot(before: Snapshot | undefined, change: Omit<FolderCh
 const withMain = (snapshot: Snapshot, main: string): Snapshot => JSON.parse(JSON.stringify(snapshot).replaceAll(ESCAPED_PLACEHOLDER, main)) as Snapshot;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The folder's Workspace is the one learningWorkspace (workspace/learning-workspace.ts): the local folder under the
-// data directory, made by the first write (a read makes nothing: a folder not made reads as no main yet, NOT_FOUND),
-// each level on the way checked, a link there refused as ESCAPE naming it (folderFailure reads it as a link); or the
-// claim's Archil disk at learningKey, whose end() sweeps the exec spill. folderTestHooks.workspace stands in for it in
-// tests.
+// The Workspace in packages/serve/src/learn/legacy/place.ts opens the local learning folder under the data directory.
+// The first write makes the folder. A read before then returns NOT_FOUND, and a symlink along the path returns ESCAPE.
+// Tests can supply the workspace through folderTestHooks.workspace.
 
-/** Where an agent's learning folder is: the local folder under the data directory, or the claim's Archil disk. */
+/** An agent's local learning folder under the data directory. */
 export type LearningPlace = OneLearningPlace;
-/** The folder's Workspace, and its end: called in a finally after every use (on Archil it sweeps the exec spill). */
+/** The local workspace and its cleanup callback, called in `finally` after each use. */
 export type LearningFolder = OneLearningWorkspace;
 
 /** Agent `place.agentId`'s learning folder as a Workspace: the one learningWorkspace, or the test's stand-in. */

@@ -25,7 +25,7 @@ Repository = "https://github.com/Parcha-ai/agentrun"
 Issues = "https://github.com/Parcha-ai/agentrun/issues"
 
 [tool.setuptools]
-packages = ["agentrun"]
+packages = ["agentrun", "agentrun.computers"]
 
 [tool.setuptools.package-data]
 agentrun = ["py.typed"]
@@ -34,7 +34,8 @@ agentrun = ["py.typed"]
 # consumer are strict; the tests are standard. tests/typecheck/bad.py must fail, line by line, so it is left out here
 # and checked on its own (scripts/python-client.test.mjs).
 [tool.pyright]
-include = ["agentrun", "tests/*.py", "tests/typecheck/ok.py"]
+include = ["agentrun", "tests/*.py", "tests/typecheck/ok.py", "../examples/computers"]
+extraPaths = ["../examples/computers"]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"
 strict = ["agentrun", "tests/typecheck/ok.py"]

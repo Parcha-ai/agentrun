@@ -3,9 +3,14 @@
 // gateway's call id for the request when its answer names one. Before, a priced model the gateway does not route came
 // back as a bare "the gateway answered 404: Not Found".
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { FAL_PRICING, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -34,9 +39,9 @@ test("a priced model the gateway does not serve: not served, nothing charged, th
   assert.match(out.error, /^the gateway answered 404: Not Found\./);
   assert.match(out.error, /The model gateway does not serve tripo3d\/h3\.5\/multiview-to-3d to this run's key, though this server's operator prices it \(AGENT_FAL_PRICES\)/);
   assert.match(out.error, /No job was made and nothing was charged\./);
-  // FLUX is listed but unpriced: it would be refused too, so it is not offered.
+  // FLUX is listed with no operator price: it is priced at fal's price for its input, so it is offered too.
   // The call id before the list, so a long list clipped never cuts it.
-  assert.match(out.error, new RegExp(`The gateway's call id: ${CALL_ID}\\. This agent's other fal models this server sends: fal-ai/kling-video/v2\\.1/standard/text-to-video\\.$`));
+  assert.match(out.error, new RegExp(`The gateway's call id: ${CALL_ID}\\. This agent's other fal models this server sends: fal-ai/kling-video/v2\\.1/standard/text-to-video, fal-ai/flux/schnell\\.$`));
   assert.deepEqual(book.settles, [0]);
 });
 
@@ -65,16 +70,29 @@ test("a 5xx: the job may have been made, so it is booked at its hold, and the wo
   assert.deepEqual(book.settles, [null]);
 });
 
+test("a gateway that refuses the job before fal sees it (its pricer is down, fal_pricer_unavailable) made none: nothing charged, and the words say so", async () => {
+  const refusal = { error: { message: "The job could not be priced right now. Try again.", type: "fal_pricer_unavailable", param: null, code: "503" } };
+  const { out, book } = await gatewayJob(() => answer(503, refusal, { "x-litellm-call-id": CALL_ID }));
+  assert.match(out.error, /^the gateway answered 503: The job could not be priced right now\. Try again\. No job was made and nothing was charged\./);
+  assert.doesNotMatch(out.error, /may have been made/);
+  assert.deepEqual(book.settles, [0]);
+});
+
 test("a call id that is not a plain token is never echoed", async () => {
   const { out } = await gatewayJob(() => answer(404, { detail: "Not Found" }, { "x-litellm-call-id": "a b<script>" }));
   assert.doesNotMatch(out.error, /call id/);
 });
 
-test("the gateway's refusal for a model the operator does not price names this agent's models it does", async () => {
+test("another model's operator price does not apply when a job runs unpriced", async () => {
   const book = ledger();
-  const deps = { base: BASE, key: () => KEY, wait: async () => {}, fetch: async () => answer(200, {}), models: [FLUX, KLING], prices: { prices: new Map([[KLING, 0.28]]) } };
+  const sent = [];
+  // fal's OpenAPI read offline (no default size), so the unsized job is not quoted again over the network.
+  const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
+  const deps = { base: BASE, key: () => KEY, wait: async () => {}, fetch: async (_url, init = {}) => (sent.push(init.method ?? "GET"), answer(200, {})), models: [FLUX, KLING], prices: { prices: new Map([[KLING, 0.28]]) }, lengths };
   const out = await bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: FLUX, input: { prompt: "x" } }, deps));
-  assert.match(out.refused, /^refused: this server's operator lists no price for fal-ai\/flux\/schnell \(AGENT_FAL_PRICES\), so it sends no job on it\. Nothing was sent\. This agent's other fal models this server sends: fal-ai\/kling-video\/v2\.1\/standard\/text-to-video\.$/);
+  assert.equal(out.ok, false, "the submitted job returned no request id");
+  assert.equal(sent.filter((method) => method === "POST").length, 1);
+  assert.deepEqual(book.settles, [null]);
 });
 
 test("direct: fal answers 404 for a model it does not serve: named, nothing charged, the other models listed", async () => {

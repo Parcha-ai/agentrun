@@ -2,7 +2,7 @@
 // hosted machine that dials (Fly Machines, Cloudflare, or E2B, Daytona or Modal set to dial) reaches the server's one
 // public address, and the server relays its socket to the runner that made it.
 //
-// The runner builds its own HostedDial (the computer package's hosted/provider.ts): `url` is the server's public address
+// The runner builds its own HostedDial (the computer package's packages/computer/src/hosted/provider.ts): `url` is the server's public address
 // (AGENTRUN_PUBLIC_URL, as the server reads it), `tokens` are minted into the shared store with the runner's name and
 // this incarnation on each row (computer-attach.ts `owner`), and `hub` is the runner's own AttachHub. It serves that hub
 // on a private attach listener: on loopback beside its server, or on its live host (AGENTRUN_RUNNER_LIVE_HOST,
@@ -18,7 +18,7 @@
 // RELAY_TOKEN_HEADER), never as itself; a minted machine's, of one run, as its bearer. The daemon fetch stays the
 // server's; nothing changes on the machine.
 //
-// A runner with no public address keeps no relay: its dial providers still refuse (hosted/provider.ts), and the server's
+// A runner with no public address keeps no relay: its dial providers still refuse (packages/computer/src/hosted/provider.ts), and the server's
 // Settings → Computers still says so (computers.ts runs_refused).
 //
 // A paired computer reaches a run on this runner the same way (`paired`): the run's claim routes the box here
@@ -37,7 +37,7 @@ import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ATTACH_PATH, AttachHub, type HostedDial } from "@parcha/agentrun-computer";
-import { type AttachTiming, bearerOf, createAttachRoutes, sha256Hex } from "./computer-attach.js";
+import { type AttachTiming, bearerOf, createAttachRoutes, denyAttach as deny, sha256Hex } from "./computer-attach.js";
 import { isTokenSha256, LOOPBACK, relayCheckOf, RELAY_TOKEN_HEADER, relayProofs, runnerLiveOf } from "./live-reach.js";
 import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
@@ -208,10 +208,6 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
   // The server's public keys where this runner has them (AGENTRUN_RELAY_PUBLIC_KEY), and then no HMAC proof: else the HMAC
   // under the seal key, as a runner older than the signed proofs checks it.
   const proven = relayProofs(relayCheckOf(options.env, options.sealKey), now);
-  const deny = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {
-    const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
-  };
   // Nothing but the attach upgrade, and that only with the server's proof for its token, this runner and incarnation.
   const server = createServer((_req, res) => void res.writeHead(404, { "content-length": "0" }).end());
   server.on("upgrade", (req, socket: Duplex, head: Buffer) => {

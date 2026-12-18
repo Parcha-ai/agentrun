@@ -9,15 +9,22 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // The input's origin keeps its fail-safe on read (#1856): a run started by a trigger keeps an origin only when it names
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
+import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
 import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
+import type { LeftOut } from "./default-tools.js";
+import type { McpPin } from "./mcp-gateway.js";
+import { MCP_SERVER_NAME, MCP_TOOL_NAME } from "./tool-names.js";
 import type { ToolQuota } from "./tool-quotas.js";
+import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { hostScopeOf, type HostScope } from "./host-scope.js";
 import { ID, isObject, type Json } from "./validate.js";
+import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 
@@ -30,12 +37,39 @@ import { relativeSegments } from "./workspace/paths.js";
 /** The most characters a run's title keeps: one past it is cut, an ellipsis in its last place. */
 export const RUN_TITLE_CHARS = 80;
 
+export type MediaLaunch = { version: 1; language: "javascript" | "python"; code: string };
+
+/** A separate launch field keeps ordinary messages and trigger content out of the interpreter. */
+export function mediaLaunch(value: unknown): MediaLaunch | undefined {
+  if (!isObject(value) || Object.keys(value).length !== 3 || value.version !== 1 ||
+      (value.language !== "javascript" && value.language !== "python") ||
+      typeof value.code !== "string" || !value.code.trim() || Buffer.byteLength(value.code) > 65536) return undefined;
+  return { version: 1, language: value.language, code: value.code };
+}
+
+export { hostScopeOf, type HostScope } from "./host-scope.js";
+
+export type RunFeatures = Readonly<Partial<Record<"tool_admission_v1" | "live_usage_v1" | "turn_budget_v1", true>>>;
+
+function storedFeatures(value: unknown): value is RunFeatures {
+  return isObject(value) && Object.keys(value).length > 0 && Object.entries(value).every(([name, bit]) =>
+    (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
+}
+
 export interface RunLaunch {
+  /** Pinned for this run. A later startup may have different capabilities. */
+  readonly features?: RunFeatures;
+  readonly heldUsageDigest?: string;
+  readonly hostScope?: HostScope;
+  readonly initialTurnId?: string;
+  readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
   readonly native?: NativeBinding;
   /** The start request's body, as the person or trigger gave it, or an object a built-in run names. */
   readonly input: unknown;
+  /** First system section for this run, supplied by the server operator. */
+  readonly operatorSystem?: string;
   /** Its title: the starter's, else made of its input, on one line, cut at RUN_TITLE_CHARS (runs-over-store.ts). */
   readonly title: string;
   /** The GitHub repository (owner/name) a person's run reaches, from the start body's `repo` or its agent's one bound
@@ -58,12 +92,22 @@ export interface RunLaunch {
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
+  /** "operator": the start said each shell command of the run is handed a GitHub installation token its operator's launch
+   *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
+   *  Absent: no command is handed one. */
+  readonly github?: "operator";
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
-   *  Absent: the cap alone, as ever. */
+   *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
+  /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
+   *  tools takes both (runTools). */
+  readonly defaultTools?: readonly string[];
+  /** The default tools its start could not give it, each with why in words (default-tools.ts): the run starts without
+   *  them, and its record says so. */
+  readonly toolsLeftOut?: readonly LeftOut[];
   /** Whether a person can answer a tool call's approval for this run. */
   readonly approvers?: boolean;
   /** The documents directory a workflow's reads are rooted at, when the server gives one. */
@@ -73,6 +117,8 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** The effective network of this held attempt at launch. Older launches have no snapshot. */
+  readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
    *  runner copies them into the run's work/inputs/ at its claim, as the old start copied them before the process ran. */
   readonly files?: readonly string[];
@@ -120,8 +166,8 @@ export interface RunLaunch {
   readonly inputOrigin?: MessageOrigin;
   /** A run that re-asks its agent after it ends (a trigger's follow-up). */
   readonly followUp?: boolean;
-  /** The Archil disk the run keeps its folder on (Archil mode), chosen at its start: the one its launch named (`launch`, a
-   *  customer's disk agentrun never makes or removes), or its agent's when the agent had one then (`agent`). Absent, the
+  /** The Archil disk chosen at the start. A pane on its workspace's disk (`workspace`) keeps its agent's learning
+   *  like a run on the agent's own disk (`agent`). A caller's separate disk (`launch`) has its own history. Absent, the
    *  run uses its agent's disk, made at its claim when the agent has none (workspace/run-disk.ts). Kept here so every
    *  claim, revoke and reclaim of the run, after a restart too, acts on that one disk. */
   readonly archilDisk?: LaunchDisk;
@@ -130,21 +176,42 @@ export interface RunLaunch {
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
    *  the owner's to call, and its agent never starts, every start and message refused in these words. `agent: false`: a
    *  computer held with no agent, which only POST /v2/computers/held makes (runs-over-store.ts StartOptions.agentless),
-   *  never a create body: refused in NO_AGENT's words, its computer holding no run's folder (computer-held.ts). */
-  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly agent?: false };
+   *  never a create body: refused in NO_AGENT's words, its computer holding no run's folder (computer-held.ts). `cap`:
+   *  such a computer's lifetime cap (`limits.max_seconds`), let go by its runner at `at` (ms; runner/held-run.ts). */
+  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly agent?: false; readonly cap?: { readonly at: number; readonly seconds: number } };
   /** The run's tool quotas as its start gave them (RunCreate `tool_quotas`, tool-quotas.ts), which its gate keeps at
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** The run's own tool settings as its start gave them (RunCreate `tool_settings`, run-tool-settings.ts): a deny per
+   *  settings key, which every reader of the run takes as its definition's (default-tools.ts runRevision). Absent: none.
+   *  Kept as `tool_settings`; ones kept that can't be read make the whole launch unreadable, so its claim fails rather
+   *  than run a tool its start denied. */
+  readonly toolSettings?: RunToolSettings;
+  /** The operator's limits on the run's browser sends, as its start's AgentRun-Browser-Sends header named them
+   *  (browser-sends.ts). Absent: its sends are counted, never refused. Kept as `browser_sends`; one kept that can't be read
+   *  makes the whole launch unreadable, so its claim fails rather than send unheld. */
+  readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
   readonly pane?: AttachCli;
+  /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
+   *  store names it, Runs.create `pane`). Kept as `pane_name`. */
+  readonly paneName?: string;
+  /** The pane's extra MCP servers as pinned at start. Credentials stay in the launch seal. */
+  readonly paneMcpPin?: McpPin;
+  /** The region the pane's computer check used when the launch disk does not record it. */
+  readonly paneDiskRegion?: string;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
+/** What a run's start check answers when it does not refuse the run (server.ts runnable): the tools its definition names
+ *  that it starts without, with why (its launch's tools_left_out), a held run's refusal for its model alone,
+ *  and the disk region checked for a pane on a server with regional accounts. */
+export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[]; readonly paneDiskRegion?: string };
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {
@@ -190,12 +257,18 @@ export interface Replay {
 /** The disk a launch record names, and whose it is. */
 export interface LaunchDisk {
   readonly diskId: string;
-  readonly kind: "launch" | "agent";
+  readonly kind: "launch" | "agent" | "workspace";
+  /** Kept by the server for a managed disk. A caller supplies only a disk id. */
+  readonly region?: string;
 }
 
 /** The disk a launch body names, as read back, or undefined. */
-const readDisk = (value: unknown): LaunchDisk | undefined =>
-  isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind } : undefined;
+function readDisk(value: unknown): LaunchDisk | undefined {
+  if (!isObject(value) || typeof value.disk_id !== "string") return undefined;
+  const { kind, region } = value;
+  if (kind !== "launch" && kind !== "agent" && kind !== "workspace") return undefined;
+  return { diskId: value.disk_id, kind, ...(typeof region === "string" ? { region } : {}) };
+}
 
 /** Loop numbers a launch body keeps (a learning start's, an audit's), as read back: `{ settings }` kept only as a
  *  definition's `learning` object would be, else `{}`. */
@@ -253,12 +326,19 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
+    ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
+    ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
+    ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
     ...(launch.cli_learning ? {cli_learning:launch.cli_learning as unknown as Json}:{}),
     ...(launch.native ? {native:launch.native}:{}),
     title: launch.title,
     ...(launch.repo !== undefined ? { repo: launch.repo } : {}),
-    place: launch.place,
+    // An older runner ignores unknown fields but refuses a launch without a readable place.
+    // Keep the media placement separate so even a late joiner cannot run the input as a message.
+    ...(launch.mediaProgram ? { media_place: launch.place } : { place: launch.place }),
     ...(launch.harness !== undefined ? { harness: launch.harness } : {}),
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
@@ -266,11 +346,15 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
+    ...(launch.github ? { github: launch.github } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
+    ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
+    ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
+    ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
@@ -283,10 +367,16 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.caller !== undefined ? { caller: launch.caller } : {}),
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
-    ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
-    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}) } } : {}),
+    ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind, ...(launch.archilDisk.region ? { region: launch.archilDisk.region } : {}) } } : {}),
+    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
+    ...(launch.operatorSystem ? { operator_system: launch.operatorSystem } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
+    ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
+    ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
+    ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
 }
 
@@ -321,26 +411,54 @@ export function launchOnItsDisk(launch: RunLaunch): RunLaunch {
 export const personStarted = (launch: Pick<RunLaunch, "trigger" | "audit" | "replay">): boolean =>
   launch.trigger === undefined && launch.audit === undefined && launch.replay === undefined;
 
+/** A malformed pin cannot become a wider grant or a request to list a server again. */
+function panePin(value: unknown): value is McpPin {
+  return isObject(value) && Object.entries(value).every(([name, pin]) =>
+    MCP_SERVER_NAME.test(name) && isObject(pin) && typeof pin.url === "string" && pin.url.length > 0 &&
+    (pin.prices === undefined || (isObject(pin.prices) && Object.values(pin.prices).every((price) => typeof price === "number" && Number.isFinite(price) && price >= 0))) &&
+    Array.isArray(pin.tools) && pin.tools.length > 0 && pin.tools.every((tool) =>
+      isObject(tool) && typeof tool.name === "string" && MCP_TOOL_NAME.test(tool.name) && isObject(tool.inputSchema)));
+}
+
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
+  const hostScope = hostScopeOf(stored.host_scope);
+  if (stored.host_scope !== undefined && !hostScope) return undefined;
+  const features = stored.features;
+  if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
+  const mediaProgram = mediaLaunch(stored.media_program);
+  if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
   if (stored.source_project !== undefined && !sourceProject) return undefined;
-  const place = readPlace(stored.place);
+  if (mediaProgram ? stored.place !== undefined : stored.media_place !== undefined) return undefined;
+  const place = readPlace(mediaProgram ? stored.media_place : stored.place);
   if (!place) return undefined;
   const trigger = readTrigger(stored.trigger);
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
   const model = readModel(stored.model);
   const boxAllow = readBoxAllow(stored.box_allow);
+  const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const toolSettings = readRunToolSettings(stored.tool_settings);
+  if (toolSettings === null) return undefined;
+  const browserSends = readBrowserSends(stored.browser_sends);
+  if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  const paneMcpPin = stored.pane_mcp_pin;
+  if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
     input: stored.input,
+    ...(hostScope ? { hostScope } : {}),
+    ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
+    ...(features ? { features } : {}),
+    ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
+    ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
     ...(nativeOf(stored) ? {native:nativeOf(stored)}:{}),
     ...(isObject(stored.cli_learning) && ["codex-cli", "claude-code-cli"].includes(String(stored.cli_learning.runtime)) && typeof stored.cli_learning.instructions === "string" ? {cli_learning:stored.cli_learning as unknown as NonNullable<RunLaunch["cli_learning"]>} : {}),
@@ -354,11 +472,15 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(limits ? { limits } : {}),
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
+    ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
+    ...(readLeftOut(stored.tools_left_out) ? { toolsLeftOut: readLeftOut(stored.tools_left_out)! } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
+    ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
@@ -373,8 +495,14 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
+    ...(typeof stored.operator_system === "string" ? { operatorSystem: stored.operator_system } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(toolSettings ? { toolSettings } : {}),
+    ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
+    ...(paneMcpPin ? { paneMcpPin } : {}),
+    ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
 
@@ -405,7 +533,12 @@ function readHold(value: unknown): RunLaunch["hold"] {
   if (value === undefined) return undefined;
   if (!isObject(value)) return { minutes: HOLD_MINUTES, refused: unreadable("hold") };
   const minutes = typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES;
-  if (value.agent !== undefined) return { minutes, refused: NO_AGENT, agent: false };
+  if (value.agent !== undefined) {
+    // Its cap, kept only where both its time and its seconds read as numbers: any other is another version's or a
+    // corrupt row's, and the hold's idle minutes still bound the computer.
+    const cap = isObject(value.cap) && Number.isFinite(value.cap.at) && Number.isFinite(value.cap.seconds) ? { at: value.cap.at as number, seconds: value.cap.seconds as number } : undefined;
+    return { minutes, refused: NO_AGENT, agent: false, ...(cap ? { cap } : {}) };
+  }
   const refused = readRefusal(value.refused);
   return { minutes, ...(refused ? { refused } : {}) };
 }
@@ -441,3 +574,10 @@ const SEED_FAILURES: readonly string[] = ["unreadable", "not_copied", "other_dis
 /** A learning start with no seed (no commit of main, runs-over-store.ts learningStartFor): the run learns nothing, is
  *  never asked what to keep, and so is never told it learns. Why is its `seedFailed`, when its start records one. */
 export const seedFailed = (start: NonNullable<RunLaunch["learning"]>): boolean => start.seed === null;
+
+/** A launch's stored `tools_left_out`: each entry a tool and why, both text; undefined for none, or one not in that shape. */
+function readLeftOut(stored: unknown): LeftOut[] | undefined {
+  if (!Array.isArray(stored) || stored.length === 0) return undefined;
+  const read = stored.filter((one): one is LeftOut => isObject(one) && typeof one.tool === "string" && typeof one.why === "string");
+  return read.length === stored.length ? read.map((one) => ({ tool: one.tool, why: one.why })) : undefined;
+}

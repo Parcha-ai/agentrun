@@ -34,6 +34,9 @@ export const PLAN_ORIGIN = "https://api.openai.com";
 /** The models listed when OpenAI's list can't be read at sign-in: the OpenAI models a person may pick (model-form.ts
  *  FEATURED), newest first. OpenAI's Responses API takes each on a plan token. */
 export const PLAN_FALLBACK_MODELS: readonly string[] = Object.freeze(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+/** How long a model list OpenAI gave stays the plan's: past it, the server's next start or read lists them again
+ *  (relistDue), so models OpenAI added since reach a server that stays signed in. */
+export const PLAN_LIST_MS = 24 * 60 * 60 * 1000;
 /** The model a run on the plan gets when it names none. */
 export const PLAN_DEFAULT_MODEL = "gpt-6.1-terra";
 
@@ -81,11 +84,15 @@ type Credential = { type: "oauth"; access: string; refresh: string; expires: num
 /** The sealed row. `lease`: a renewal in flight, its holder and its end (ms, on the store's clock). A sign-in is saved
  *  before anything slow (keep), and what it leaves is in the row until done (settle): `unlisted`, its models are the
  *  fallback list until OpenAI's list is read; `retired`, the pairs of the sign-ins it replaced, until OpenAI confirms
- *  their revocation. */
-type Row = { v: 1; state: "signed_in" | "expired"; credential: Credential; email?: string; plan?: string; models: string[]; unlisted?: true; retired?: Credential[]; lease?: { holder: string; until: number } };
+ *  their revocation. `listedAt`: when OpenAI's list was last written (ms, the server's clock); a row with none (one an
+ *  earlier version listed) or one older than PLAN_LIST_MS is listed again (relistDue). */
+type Row = { v: 1; state: "signed_in" | "expired"; credential: Credential; email?: string; plan?: string; models: string[]; unlisted?: true; listedAt?: number; retired?: Credential[]; lease?: { holder: string; until: number } };
 /** What a settle did (settle): `revoked`, whether OpenAI confirmed every carried pair (none when the row carried none);
  *  `listed`, whether it wrote the models OpenAI listed. */
 type Settled = { revoked?: boolean; listed?: boolean };
+
+/** Whether two model lists name the same models in the same order. */
+const sameModels = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((id, i) => id === b[i]);
 
 /** The words a run or a request gets when there is no plan token to send. */
 export const SIGNED_OUT = "This server is not signed in to ChatGPT: sign in under Settings → Model keys, or name a model on a key.";
@@ -681,12 +688,12 @@ export class ChatGPTPlan implements PlanReader {
 
   private async settleOnce(): Promise<Settled> {
     const read = await this.readSealed();
-    if (!read || (!read.row.unlisted && !read.row.retired?.length)) return {};
+    if (!read || (!this.listDue(read.row) && !read.row.retired?.length)) return {};
     const signedIn = read.row.credential.refresh;
     // The list is asked only with a token OpenAI takes (fresh). One that has ended is never renewed here: a renewal can
     // outlast the server's stop, which would spend the refresh token and lose the new pair with the store closed. The row
     // stays unlisted, and the first settle after a reader renewed it (a run's token()) lists.
-    const models = read.row.unlisted && read.row.state === "signed_in" && this.fresh(read.row) ? await this.listModels(read.row.credential.access) : undefined;
+    const models = this.listDue(read.row) && this.fresh(read.row) ? await this.listModels(read.row.credential.access) : undefined;
     const confirmed = new Set<string>();
     for (const old of read.row.retired ?? []) if (await this.revoke(old)) confirmed.add(old.refresh);
     const revoked = read.row.retired?.length ? confirmed.size === read.row.retired.length : undefined;
@@ -698,14 +705,18 @@ export class ChatGPTPlan implements PlanReader {
       if (now.row.lease && now.row.lease.until > (await this.storeNow())) return done;
       const { unlisted, retired: carried, ...rest } = now.row;
       const retired = (carried ?? []).filter((old) => !confirmed.has(old.refresh));
-      // The models listed are this sign-in's: a newer sign-in's row lists its own.
-      const listed = Boolean(unlisted && models && now.row.credential.refresh === signedIn);
-      const next: Row = { ...rest, ...(listed && models ? { models } : unlisted ? { unlisted } : {}), ...(retired.length ? { retired } : {}) };
+      // The models listed are this sign-in's: a newer sign-in's row lists its own. A row listed meanwhile (another
+      // server's settle) is not written over.
+      const listed = Boolean(models && this.listDue(now.row) && now.row.credential.refresh === signedIn);
+      const next: Row = { ...rest, ...(listed && models ? { models, listedAt: this.now() } : unlisted ? { unlisted } : {}), ...(retired.length ? { retired } : {}) };
       if (!listed && retired.length === (carried ?? []).length) return done;
       const bytes = await this.swap(now.bytes, next);
       if (bytes) {
         this.wrote(next);
-        return { ...done, listed };
+        // Told to the server only where the models it offers change: a list read again that names the same models is
+        // its time alone.
+        const changed = listed && (Boolean(unlisted) || !sameModels(now.row.models, next.models));
+        return { ...done, listed: changed };
       }
     }
   }
@@ -738,27 +749,41 @@ export class ChatGPTPlan implements PlanReader {
       const was = this.state;
       if ((await this.load()).state !== was) await this.tellChanged();
       else if (this.#changeOwed) await this.tellChanged(true);
-      // A row still on the fallback list whose token a reader renewed lists now, not at the next start: a settle queued
-      // as the start's is (settleLeft), with the token as read and no renewal, one at a time, at most once a minute, none
-      // after close().
+      // A row still on the fallback list whose token a reader renewed, or one whose list is older than PLAN_LIST_MS,
+      // lists now, not at the next start: a settle queued as the start's is (settleLeft), with the token as read and no
+      // renewal, one at a time, at most once a minute, none after close().
       const row = this.#snapshot;
-      if (row?.unlisted && row.state === "signed_in" && this.fresh(row) && !this.#settling && !this.#closed && this.now() - this.#readSettledAt >= 60_000) {
+      if (row && this.listDue(row) && this.fresh(row) && !this.#settling && !this.#closed && this.now() - this.#readSettledAt >= 60_000) {
         this.#readSettledAt = this.now();
         this.settleLeft();
       }
     })().finally(() => (this.#refreshing = undefined)));
   }
 
+  /** Whether `row`'s models are to be listed: signed in, and still the fallback list (`unlisted`), listed by a version
+   *  that kept no time (no `listedAt`), or listed PLAN_LIST_MS ago or more. */
+  private listDue(row: Row): boolean {
+    if (row.state !== "signed_in") return false;
+    return Boolean(row.unlisted) || row.listedAt === undefined || !(this.now() - row.listedAt < PLAN_LIST_MS);
+  }
+
   /** The plan's models from OpenAI's list (GET /v1/models with the token), those of the current families (the fallback
-   *  list when it names none); none when the list can't be read, so the row stays `unlisted`. */
+   *  list when it names none); none when the list can't be read, so the row keeps the models it has. Why it couldn't be
+   *  read is said in the log: OpenAI's status, or the failure's name (a timeout, a refused connection), never the token
+   *  or OpenAI's words. */
   private async listModels(token: string): Promise<string[] | undefined> {
     try {
       const response = await fetch(`${PLAN_ORIGIN}/v1/models`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) });
-      if (!response.ok) return undefined;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        this.#deps.log?.({ chatgpt: "models_unread", status: String(response.status), level: "warn" });
+        return undefined;
+      }
       const body = (await response.json()) as { data?: { id?: unknown }[] };
       const ids = (body.data ?? []).map((model) => model.id).filter((id): id is string => typeof id === "string" && /^gpt-6(?:[.-]|$)/.test(id));
       return ids.length ? [...new Set(ids)] : [...PLAN_FALLBACK_MODELS];
-    } catch {
+    } catch (error) {
+      this.#deps.log?.({ chatgpt: "models_unread", reason: tag((error as Error)?.name) || "error", level: "warn" });
       return undefined;
     }
   }

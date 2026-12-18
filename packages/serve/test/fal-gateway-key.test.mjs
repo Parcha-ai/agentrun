@@ -88,21 +88,35 @@ test("the operator's fal prices (AGENT_FAL_PRICES): a JSON object of fal model i
   }
 });
 
-test("a save warns of prices written beside an agent's fal models, which are not used, and of a model the operator prices no job of; it never refuses", () => {
+test("a save warns of prices written beside an agent's fal models, which are not used, and of an operator price list that does not read; it never refuses", () => {
   const gateway = { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' };
   const before = falSaveWarnings({ fal: { models: { "fal-ai/flux/schnell": 0, "fal-ai/flux/dev": 0.025 } } }, gateway);
-  assert.deepEqual(before.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.models", "not_an_option"], ["definition.tool_settings.fal.models", "not_set_up"]]);
-  assert.match(before[0].message, /the prices written beside them are not used, and each job is held and booked at the operator's price for its model \(AGENT_FAL_PRICES/);
-  assert.match(before[1].message, /^fal-ai\/flux\/dev: this server's operator lists no price for it \(AGENT_FAL_PRICES\), so the fal tool refuses its jobs unsent\.$/);
+  assert.deepEqual(before.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.models", "not_an_option"]], "a model the operator does not price is priced at fal's price: nothing to warn of");
+  assert.match(before[0].message, /the prices written beside them are not used, and each job is held and booked at the operator's price for its model where it names one \(AGENT_FAL_PRICES, this server's config\), else fal's list price for its input/);
   assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, gateway), [], "ids alone, each priced: nothing to say");
-  assert.match(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, { AGENT_MODEL_BASE_URL: "https://gw.example" })[0].message, /operator sets no fal prices/);
+  assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "no operator list: each job at fal's price");
+  const broken = falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: "[]" });
+  assert.deepEqual(broken.map((w) => w.reason), ["not_set_up"]);
+  assert.match(broken[0].message, /^fal-ai\/flux\/schnell: this server's fal price list does not read \(AGENT_FAL_PRICES is an object.*\), so the fal tool refuses its jobs unsent\.$/);
   const direct = falSaveWarnings({ fal: { models: { "fal-ai/flux/schnell": 0 } } }, { FAL_KEY: "fal-server-key-1" });
   assert.equal(direct.length, 1);
   assert.match(direct[0].message, /fal's list price for its input/);
   assert.deepEqual(falSaveWarnings({}, gateway), []);
 });
 
-test("bound on every harness from the claim's tool environment: its description names the agent's models at the operator's prices, never the agent's", async () => {
+test("a save warns of a fal tool held to its listed models (only_listed) that lists none: it makes no job, and the export is blocked; never a refusal", () => {
+  for (const env of [{ AGENT_MODEL_BASE_URL: "https://gw.example" }, { FAL_KEY: "fal-server-key-1" }, {}]) {
+    const none = falSaveWarnings({ fal: { only_listed: true } }, env);
+    assert.deepEqual(none.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.only_listed", "not_an_option"]]);
+    assert.match(none[0].message, /lists none \(definition\.tool_settings\.fal\.models\): every fal job is refused unsent, and the agent's package can't be exported while it grants fal\./);
+  }
+  assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "models listed: nothing to say");
+  assert.deepEqual(falSaveWarnings({ fal: { permission: "ask" } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "neither: nothing to say");
+  assert.deepEqual(falSaveWarnings({ fal: { only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }, ["bash"]), [], "fal not granted: its settings make no job anyway, and the export is not blocked");
+  assert.equal(falSaveWarnings({ fal: { only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }, ["bash", "fal"]).length, 1, "fal granted: warned");
+});
+
+test("bound on every harness from the claim's tool environment: its description names the agent's models at the operator's prices where set, else fal's, never the agent's", async () => {
   const work = mkdtempSync(join(tmpdir(), "fal-bind-"));
   const env = { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: JSON.stringify({ "fal-ai/flux/schnell": 0.003 }) };
   layGatewayRunKey(env, held("https://gw.example"));
@@ -112,7 +126,7 @@ test("bound on every harness from the claim's tool environment: its description 
   assert.equal(tool.name, FAL_TOOL);
   const { tools: [registration] } = await TOOLS.fal.bind(host);
   assert.match(registration.description, /fal-ai\/flux\/schnell \(\$0\.003\)/);
-  assert.match(registration.description, /fal-ai\/flux\/dev \(no price on this server: refused\)/);
+  assert.match(registration.description, /fal-ai\/flux\/dev \(fal's price for its input\)/);
   assert.doesNotMatch(registration.description, /\$0\.025|\$0[^.]/);
   assert.ok(!registration.description.includes(KEY));
 });
@@ -130,17 +144,25 @@ test("POST /agents with the shape before and a $0 price: saved as written, never
   assert.deepEqual((listed.body.warnings ?? []).filter((w) => w.field === "definition.tool_settings.fal.models"), [], "ids alone, priced by the operator: no warning");
 });
 
-test("a gateway server with no operator prices says at its start that every fal job is refused; one that holds them, or runs fal on its own key, says nothing", () => {
-  const unset = falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example" });
-  assert.deepEqual(unset, { level: "warn", line: "fal: no operator prices (AGENT_FAL_PRICES is not set); every fal job on the model gateway is refused unsent until AGENT_FAL_PRICES names each model's price" });
+test("a gateway server whose operator prices do not read says at its start that every fal job is refused; one with none (fal's prices), one that holds them, or one on its own key, says nothing", () => {
+  assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example" }), undefined, "no list: each job at fal's price");
   assert.match(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: "[]" }).line, /^fal: the operator's prices do not read \(AGENT_FAL_PRICES is an object/);
   assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }), undefined);
   assert.equal(falStartWords({ FAL_KEY: "fal-server-key-1" }), undefined, "direct: fal's own prices");
   assert.equal(falStartWords({}), undefined);
 });
 
-test("a run's process is started with the operator's fal prices: without them its fal tool refuses every job", () => {
+test("a run's process is started with the operator's fal prices, where the operator sets them", () => {
   const prices = '{"fal-ai/flux/schnell": 0.003}';
   assert.equal(forRun("AGENT_FAL_PRICES", prices), true);
   assert.equal(runEnv({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: prices, PATH: "/usr/bin" }).AGENT_FAL_PRICES, prices);
+});
+
+test("tool_settings.fal.only_listed: true on fal in an agent's own settings, nothing else, never the server's", () => {
+  const issue = (value, layer = "agent") => settingsIssues(value, "t", layer).map((i) => [i.field, i.reason]);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }), []);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: false } }), [["t.fal.only_listed", "not_an_option"]]);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: "yes" } }), [["t.fal.only_listed", "not_an_option"]]);
+  assert.deepEqual(issue({ web_fetch: { only_listed: true } }), [["t.web_fetch.only_listed", "not_allowed"]]);
+  assert.deepEqual(issue({ fal: { only_listed: true } }, "server"), [["t.fal.only_listed", "not_allowed"]]);
 });

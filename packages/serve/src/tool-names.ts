@@ -145,6 +145,19 @@ export function builtInWebWords(grant: string, tools: readonly string[]): string
   return `${grant} grants ${listed(held.map(([key]) => key))}, which ${which}; ${builtIn(held.map(([, row]) => row.tool))}, so the agent doesn't need ${held.length === 1 ? "it" : "them"}.`;
 }
 
+/** The built-in web tools whose work the monid grant `grant` does (MONID_WEB): an endpoint's row, or for a provider's
+ *  wildcard its provider's row and every endpoint row under it. None for any other grant. */
+export function monidWebToolsOf(grant: string): ("web_search" | "web_fetch")[] {
+  const parsed = parseToolName(grant);
+  if (parsed?.kind === "monid") {
+    const row = monidWebOf(parsed.provider, parsed.endpoint);
+    return row ? [row.tool] : [];
+  }
+  if (parsed?.kind !== "monid-provider") return [];
+  const rows = [webRowOf(parsed.provider), ...Object.entries(MONID_WEB).filter(([key]) => key.startsWith(`${parsed.provider}/`)).map(([, row]) => row)];
+  return BUILT_IN_WEB.filter((tool) => rows.some((row) => row?.tool === tool));
+}
+
 /** One MCP tool's catalog name, `mcp:<server>/<tool>`: what the gate, the pin and the timeline key its calls by. */
 export const mcpToolName = (server: string, tool: string): string => formatToolName({ kind: "mcp", server, tool });
 

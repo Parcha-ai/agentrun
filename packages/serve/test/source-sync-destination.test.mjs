@@ -80,6 +80,18 @@ test('a trusted explicitly portable source grants only its required host file to
   assert.deepEqual(resolved.tools, ['read', 'write']);
   assert.equal(resolved.toolSettings.bash, undefined);
 });
+test('a moved agent denies each tool on by default that its source did not allow, so the move never widens it', () => {
+  const plain = sourcePolicy(snapshot(), boxes, []);
+  assert.deepEqual(plain.tools, ['read', 'write']);
+  for (const name of ['web_search', 'web_fetch', 'browser']) assert.equal(plain.toolSettings[name]?.permission, 'deny', name);
+  const live = snapshot('codex', ['file_read', 'web_search']);
+  live.configuration.permissions.web_search = 'live';
+  const searching = sourcePolicy(live, boxes, []);
+  assert.equal(searching.blockers, undefined, JSON.stringify(searching));
+  assert.ok(searching.tools.includes('web_search'));
+  assert.equal(searching.toolSettings.web_search?.permission === 'deny', false);
+  assert.equal(searching.toolSettings.web_fetch?.permission, 'deny');
+});
 test('an unsupported required builtin is a named prerequisite, never omitted', () => {
   const source = snapshot('codex', ['file_read', 'image_generate']);
   const resolved = sourcePolicy(source, boxes, []);

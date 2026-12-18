@@ -39,6 +39,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   nativeTools: Object.freeze({ WebSearch: "web_search", WebFetch: "web_fetch", Bash: "bash", Read: "read", Write: "write", Edit: "edit" }),
   // The SDK's in-process server serves every host tool as `mcp__hands__<host tool>`.
   hostName: (given: string) => given.replace(/^mcp__hands__/, ""),
+  // The CLI's own words, all of its result's text, for an input over the window it allows the model, ending the turn
+  // before any request is sent (measured on the pinned CLI): a limit of the run's, not a failure of the harness.
+  refusedForItsWindow: (error: string) => error.trim().endsWith("Prompt is too long"),
   // Its first request's own input before the agent's prompt, measured on the pinned CLI (versions.ts).
   baseInputTokens: CLAUDE_AGENT_BASE_INPUT_TOKENS,
   schemaProblems: (tool: string, schema: Record<string, unknown>) => [...toolSchemaProblems(tool, schema), ...["anyOf", "allOf", "oneOf"].filter((key) => key in schema).map((key) => `/${key}: the Claude Agent CLI drops a tool whose root has ${key}`)],

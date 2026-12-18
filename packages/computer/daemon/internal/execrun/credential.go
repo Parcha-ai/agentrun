@@ -147,15 +147,39 @@ func SetProxyEnv(vars map[string]string) {
 	proxyEnv = vars
 }
 
-// environment is PATH (the daemon's, or a standard one), HOME, USER and LOGNAME for the account, the egress relay's proxy
-// variables when init has one, then the request's variables over them. Nothing else of the daemon's environment is
-// passed on.
+// imageEnvPath is where an image built from a caller's spec declares its env (the computer package's image-spec.ts
+// writes it at build: one NAME=value a line, each value as the image's ENV resolved it). A var, so a test can name its own.
+var imageEnvPath = "/etc/agentrun/image.env"
+
+// imageEnv is the image's declared env (imageEnvPath), none where the image has no such file. A line that is no
+// NAME=value is skipped.
+func imageEnv() map[string]string {
+	data, err := os.ReadFile(imageEnvPath)
+	if err != nil {
+		return nil
+	}
+	vars := map[string]string{}
+	for line := range strings.Lines(string(data)) {
+		name, value, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		if ok && name != "" && !strings.ContainsAny(name, " \t\x00") {
+			vars[name] = value
+		}
+	}
+	return vars
+}
+
+// environment is PATH (the daemon's, or a standard one), the image's declared env over it (imageEnv: a PATH there wins,
+// as the image set it), HOME, USER and LOGNAME for the account, the egress relay's proxy variables when init has one,
+// then the request's variables over them. Nothing else of the daemon's environment is passed on.
 func environment(acct account, extra map[string]string) []string {
 	path := os.Getenv("PATH")
 	if path == "" {
 		path = defaultPath
 	}
 	vars := map[string]string{"PATH": path}
+	for key, value := range imageEnv() {
+		vars[key] = value
+	}
 	if acct.home != "" {
 		vars["HOME"] = acct.home
 	}

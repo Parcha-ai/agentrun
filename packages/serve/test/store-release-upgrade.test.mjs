@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openSqliteStore } from "../dist/store/index.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { viewOverStore } from "../dist/store-view.js";
-import { catalogAt, loadSnapshot } from "./store-schema-snapshot-support.mjs";
+import { catalogAt, loadSnapshot, withFreshSqlite } from "./store-schema-snapshot-support.mjs";
 import { raw, sqliteOnly } from "./store-target.mjs";
 
 const clock = Date.UTC(2026, 0, 5, 12);
@@ -87,5 +88,60 @@ for (const version of ["0.1.0-beta.230", "0.1.0-beta.363"]) {
       await store.close();
     }
     assert.deepEqual(await catalogAt(file), await loadSnapshot());
+    await checkRuns(file, true);
   });
+}
+
+test("a fresh SQLite store publishes run changes and advances both listing marks", sqliteOnly("run triggers"), () =>
+  withFreshSqlite((file) => checkRuns(file, false)));
+
+function probe(db) {
+  db.exec("SAVEPOINT probe");
+  try {
+    db.exec(`INSERT INTO runs (id, agent_id, revision_id, state, started_at)
+      VALUES ('probe', 'a', 'r', 'queued', 1), ('audit.probe', 'a', 'r', 'running', 1)`);
+    const mark = (id) => db.prepare("SELECT list_mark FROM runs WHERE id = ?").get(id).list_mark;
+    const parent = mark("probe");
+    const child = mark("audit.probe");
+    db.exec("UPDATE runs SET summary = 'visible' WHERE id = 'audit.probe'");
+    assert.equal(mark("audit.probe"), child + 1, "runs_list_moved");
+    assert.equal(mark("probe"), parent + 1, "runs_list_parent");
+    db.exec("UPDATE runs SET state = 'parked' WHERE id = 'probe'");
+    assert.deepEqual(db.prepare("SELECT * FROM run_changes WHERE run_id IN ('probe','audit.probe')").all().map(({ seq, ...row }) => row),
+      [{ run_id: "probe", state: "parked", ended_at: null, epoch: 0, runner: null }], "runs_changed");
+  } finally {
+    db.exec("ROLLBACK TO probe; RELEASE probe");
+  }
+}
+
+async function checkRuns(file, rebuild) {
+  const expected = (await loadSnapshot()).runs;
+  assert.equal(Object.keys(expected.indexes).length, 10);
+  assert.deepEqual(expected.triggers, ["runs_changed", "runs_list_moved", "runs_list_parent"]);
+  const db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+  try {
+    probe(db);
+    if (!rebuild) return;
+    // Rehearse a table copy on the disposable upgrade. Leave references from other tables pointing at runs.
+    const objects = db.prepare("SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'runs' AND sql IS NOT NULL").all();
+    const ddl = (name) => objects.find((object) => object.name === name).sql;
+    db.exec(`PRAGMA legacy_alter_table = ON;
+      ALTER TABLE runs RENAME TO old_runs;
+      ${ddl("runs")};
+      INSERT INTO runs SELECT * FROM old_runs;
+      DROP TABLE old_runs;`);
+    for (const { name, sql } of objects) if (name !== "runs") db.exec(sql);
+    const compare = async () => assert.deepEqual((await catalogAt(file)).runs, expected);
+    await compare();
+    probe(db);
+    db.exec("DROP INDEX runs_listing_live; CREATE INDEX runs_listing_live ON runs (started_at)");
+    await assert.rejects(compare, assert.AssertionError);
+    db.exec(`DROP INDEX runs_listing_live; ${ddl("runs_listing_live")}; DROP TRIGGER runs_changed`);
+    await assert.rejects(compare, assert.AssertionError);
+    db.exec("CREATE TRIGGER runs_changed AFTER UPDATE ON runs BEGIN SELECT 1; END");
+    await compare();
+    assert.throws(() => probe(db), /runs_changed/);
+  } finally {
+    db.close();
+  }
 }

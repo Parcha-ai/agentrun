@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -766,6 +766,7 @@ live under:
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
+  | `TENSORLAKE_API_KEY` | Tensorlake's `apiKey`: the name Tensorlake's own CLI and SDK read |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -787,8 +788,8 @@ setting:
 
 A proxy isn't read from the environment either. E2B's SDK and Morph's SSH gateway, the two clients Node's own proxy
 doesn't reach, follow the one the process installed into Node (`--use-env-proxy`, `NODE_USE_ENV_PROXY` or
-`http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
-`https.globalAgent`. A process that installed none has them go direct.
+`http.setGlobalProxyFromEnv`, which serve calls at start), routed as serve routes `fetch`: `src/env-proxy.ts` reads it
+from Node's `https.globalAgent`. A process that installed none has them go direct.
 
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,
@@ -1312,19 +1313,38 @@ the runner that made it, in decimal. A new claim is epoch + 1, and its first ste
 a lower epoch. The labels sit outside each provider's own `agentrun.computer` namespace, so every provider takes them
 as a caller's labels, with no code of its own: Docker writes them with `--label` and lists them with `--filter`.
 
-- `runLabels(run, epoch)` gives the two labels for `ComputerSpec.labels`. A run id is a non-empty string with no NUL
-  byte, the strictest rule the providers share for a label's value (`runProblem`); an epoch is a whole number from 0
-  to 2^53 - 1 (`epochProblem`). Anything else throws, in words.
+- `runLabels(run, epoch, server?, start?)` gives the two labels for `ComputerSpec.labels`, a third, `agentrun.run.server`
+  (`RUN_SERVER_LABEL`), with a server: the id of the server whose run it is, and a fourth, `agentrun.run.start`
+  (`RUN_START_LABEL`), with a start too: when the server made the run, in whole milliseconds. A run id is a caller's,
+  one run's within one server's store, and a store may remove a run and make another under its id, so serve gives
+  every computer of its runs its server's id and the run's start, lists and releases them by the run, the server and
+  the start together, and folds the server's id and the run's start into the create's request id: two servers on one
+  vendor account never take, attach or delete each other's computer for a run of the same id, and a run made again
+  under a removed run's id never adopts that run's computer, nor is fenced by its epoch. A run id (and a server id) is
+  a non-empty string with no NUL byte, the strictest rule the providers share for a label's value (`runProblem`); an
+  epoch is a whole number from 0 to 2^53 - 1 (`epochProblem`); a start is a whole number of milliseconds, 0 or more,
+  given only beside a server. Anything else throws, in words.
+- A provider that keeps only a hash of the run (Orgo's names) keeps `runHashOf(run, server?, start?)`: of the run, with
+  its server's id and its start where the computer carries them, so a listing by the run, the server and the start is
+  read from the name, and a listing with no run to match gives the hash as `agentrun.run.hash` (`RUN_HASH_LABEL`).
+  Render's sandbox names carry the same hash beside the run's labels file: a listing by the run and a server leaves
+  another server's sandbox of the run id out by its name, never reading its file (the guest's root may rewrite it),
+  and a file whose run, server or start is not its name's is not read.
+- An agent's persistent computer attached or released under a claim (`ComputerClaim`, `{ run, epoch, start? }`) is
+  fenced only by a claim of the same run and start at a higher epoch: a hold of an earlier run of the id never fences.
 - `epochOf(labels)` reads a computer's epoch: decimal digits with no sign, leading zero or space, up to 2^53 - 1. A
   missing label is `not_found`; anything else is `invalid`, in words naming what the label reads.
-- `releaseOlder(provider, run, epoch, { signal? })` (in `src/janitor.ts`) lists the run's computers by
-  `agentrun.run` and deletes each with a lower epoch, and each whose epoch label is missing or unreadable, since it
-  cannot prove it is current (named in `unproven`, with why). It keeps the run's computers of this epoch. It holds
-  each listed computer to the run's label again, so a computer of another run is never touched, whatever `list` gives.
-  It returns `{ released, kept, unproven }`.
-- `releaseUnheld(provider, run, epoch, held, { signal? })` is the claim's own sweep, for when it lets the run go: it
-  lists the run's computers by `agentrun.run` and deletes each of this epoch that `held(info)` refuses, keeping every
-  one of another epoch, another run, or the agent's tenure. A browser one create of a request made and then lost, kept
+- `releaseOlder(provider, run, epoch, { signal?, labels? })` (in `src/janitor.ts`) lists the run's computers by
+  `agentrun.run` (and by each of `labels`, such as `{ "agentrun.run.server": id, "agentrun.run.start": start }`) and
+  deletes each with a lower epoch, and each whose epoch label is missing or unreadable, since it cannot prove it is
+  current (named in `unproven`, with why). It keeps the run's computers of this epoch. It holds each listed computer to
+  the run's label and to every one of `labels` again, so a computer of another run, of another server's run of the
+  same id, or of an earlier run of the id, is never touched (nor counted as a later claim's), whatever `list` gives. It
+  returns `{ released, kept, unproven }`.
+- `releaseUnheld(provider, run, epoch, held, { signal?, labels? })` is the claim's own sweep, for when it lets the run
+  go: it lists the run's computers by `agentrun.run` (and by each of `labels`, held to every one again as
+  `releaseOlder` does) and deletes each of this epoch that `held(info)` refuses, keeping every one of another epoch,
+  another run, another server's run of the id or an earlier run of it, or the agent's tenure. A browser one create of a request made and then lost, kept
   by its recovery, is one: nothing holds it, and the vendor alone would end it. It returns
   `{ released, held, failed }`, each released computer with its labels and, when the listing gives it, `createdAt`,
   from which its time is charged; a release that fails is named in `failed` and the rest go on. Its options may carry
@@ -1342,14 +1362,14 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
   the computer through the provider's own exec, and a deleted computer holds no mount.
 
 ```ts
-import { releaseOlder, runLabels } from "@parcha/agentrun-computer";
+import { releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 
 const docker = new DockerProvider({ daemonPath: "dist/computerd-linux-amd64", env: process.env });
 // A claim at epoch 3 takes the run over: the computers of epochs 1 and 2 go first.
-const older = await releaseOlder(docker, "r1", 3);
+const older = await releaseOlder(docker, "r1", 3, { labels: { [RUN_SERVER_LABEL]: "0123456789ab", [RUN_START_LABEL]: "1764547200000" } });
 if (!older.ok) throw new Error(older.error.message); // fenced, or a computer that could not be released
-await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none", labels: runLabels("r1", 3) }, { requestId: "r1#3" });
+await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none", labels: runLabels("r1", 3, "0123456789ab", 1764547200000) }, { requestId: "0123456789ab:1764547200000:r1#3" });
 ```
 
 ### Waiting for a vendor: `waitUntil`
@@ -2485,6 +2505,66 @@ A live run must show:
 `packages/envd/internal/services/process/start.go`, `.../process/handler/handler.go:395-420`), and E2B's docs
 (network/restrict-public-access and network/internet-access, read 2026-11-07). Each is cited where it is used above and in `src/e2b.ts`.
 
+## Capacity checks
+
+A provider can implement `available({signal, deadline, cpus, memoryGb, size})`. The deadline
+is an absolute Unix time in milliseconds. A successful check returns rows for the shapes checked.
+An empty `regions_with_capacity` means no supply was observed. A null list means unknown.
+A check neither starts nor reserves a machine.
+
+* [Lambda](https://docs.lambda.com/api/cloud) lists every GPU instance type, its whole-instance
+  price and available regions in one `GET /instance-types`. A row with `startable: false` is
+  visible for discovery only. An omitted flag means the adapter supports the shape. A fresh
+  selection can carry over to that start once.
+* [Daytona](https://www.daytona.io/docs/en/gpu-sandboxes/#gpu-capacity) exposes on-demand GPU
+  availability for `earth` at `GET /organizations/{organizationId}/gpu-capacity`. The provider
+  uses `DAYTONA_ORGANIZATION_ID` if configured. Otherwise it reads `organizationId` once per
+  provider from `GET /api-keys/current` with the same key. Each check lists every GPU type and
+  count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
+  and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
+  totals do not determine sandbox availability. This check does not measure remaining quota.
+* [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
+  regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
+  is two shared CPUs. A sized request checks the smallest supported shape that fits.
+
+## Lambda Cloud
+
+Use a sandbox with provider `lambda` and an explicit GPU request, for example
+`{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 30 minutes
+for startup, within the run's own limit. Read the returned computer id while it is starting.
+The provider uses the default Lambda Stack image. Files use the normal computer file operations.
+
+[Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
+the instance type catalog, launch limits and the instance lifecycle. The adapter reads
+`GET /instance-types` once and picks a region with capacity. Only an explicit insufficient-capacity
+answer permits a second catalog read and one launch in a different region. Requests sharing a key
+in this process are spaced a second apart, launches at least twelve seconds apart. The catalog's
+`price_cents_per_hour` is for the whole instance. Discovery shows the [published list price](https://lambda.ai/pricing)
+and `billing: "per hour, from launch"`. That label gives the rate unit and warns that startup counts
+toward the reservation. [Lambda's billing guide](https://docs.lambda.com/on-demand-cloud/billing/)
+describes one-minute increments after the instance launches and passes health checks.
+The static price and a capacity read are estimates. Neither reserves a machine.
+
+The [launch API](https://docs.lambda.com/api/cloud) accepts one registered SSH key, cloud-init user data
+and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint
+in the provider store. Use the server's sealed store for SSH across restarts. Direct library
+users must supply a persistent `secrets` store for that guarantee. A fresh host key is installed
+through [cloud-init ssh_keys](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh).
+SSH verifies that key before sending the login. It connects directly to the
+[instance IP as ubuntu](https://docs.lambda.com/public-cloud/on-demand/creating-managing-instances/)
+on port 22. The server uploads the arm64 daemon for [GH200](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)
+and amd64 for the other supported types. A port URL works on the server's loopback only.
+Send the returned header to that address. The server forwards the request over SSH to the guest's
+loopback. The guest relay binds only there, even when the account firewall permits inbound traffic.
+
+Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
+and checks the scoped run hash in the instance name and the run, epoch, deadline, agent and lease tags.
+It can list and terminate an instance even after losing the entire local store. Losing the SSH pin
+prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
+requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
+and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
+
 ## Agent37
 
 ```ts
@@ -2503,6 +2583,11 @@ computer is an instance made from a workspace template, by default `agent37-base
 kind `linux`, on type `vm` (a VM with its own kernel, the default) or `default` (Agent37's gVisor sandbox). With
 `kind: "desktop"` it is a Linux desktop on `agentrun-box-<recipe hash>`, our public box image registered as a template
 of the key's workspace on its first run ([below](#the-desktop-agentrun-box)).
+
+Each named size carries its list price while it runs, which the router reports as `usd_per_hour`. The price comes from
+Agent37's published monthly rates: $0.80 per vCPU, $0.70 per GB of memory and $0.08 per GB of disk, divided by 730
+hours. The default `cpu-2x4` (2 CPUs, 4 GB, 4 GB disk) is $0.006466 per hour and `cpu-4x32` is $0.037699 per hour. A
+sleeping or stopped instance is billed for its disk alone.
 
 ### The API key, and the SSH key
 
@@ -2791,6 +2876,9 @@ computer.
     scroll, and `hold`;
   - on macOS, a right-button double click or drag;
   - `+` as a key, since it joins Orgo's combinations.
+- **Scrolling.** Each Windows or macOS connection accepts up to 100 scroll calls across running and queued
+  batches. Each call covers up to 50 wheel clicks. A 120-click scroll uses three calls. If a batch would exceed
+  the limit, it returns `limit` with `done: 0`. Wait for earlier input to finish or split the batch.
 - **down and up.** Orgo has no separate press and release. A `down` is held in the client, across batches as the
   protocol says. Its `up` becomes one click (the pointer did not move) or one drag (from where it went down). A batch
   that fails releases a press it holds.
@@ -3786,6 +3874,53 @@ reaching its process through `sudo`'s kept names; the data plane running command
 size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
 VM ended making a new VM.
 
+## Tensorlake
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's TENSORLAKE_API_KEY).
+const tensorlake = await providerFor("tensorlake", { apiKey });
+const made = await tensorlake.create({ image: "tensorlake/ubuntu-minimal", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Tensorlake computer is a [Tensorlake](https://docs.tensorlake.ai/llms.txt) sandbox: a microVM from one of Tensorlake's
+images (`"tensorlake/ubuntu-minimal"` by default) or a sandbox image registered in the key's project, by name. It is a
+sandbox alone: Tensorlake boots only images registered in the project, never the box image by its OCI name, so there is
+no desktop and no Archil mount, and a sandbox can't dial the server. Tensorlake runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)): `src/tensorlake.ts` is its `MachineHost`, over the Tensorlake API
+(`https://api.tensorlake.ai`, `Authorization: Bearer <key>`, [OpenAPI](https://docs.tensorlake.ai/api-reference/openapi.yaml))
+with `fetch` and the shared REST client, and over SSH with the host's `ssh2` package, as Agent37 (no SDK).
+
+| MachineHost | Tensorlake |
+| --- | --- |
+| `create` | `POST /sandboxes` with the name, the image, the size, `timeout_secs` (an idle threshold) at the backstop's span within 60 s and a day, `network.allow_internet_access` as the request reaches out, `auto_resume: false`, `wait: false` and `max_pending_secs` at create's own bound; a 409 is a sandbox of that name, `exists`. Then the sandbox is read until it runs (`terminated` first is the reason in Tensorlake's words, `no_capacity` a `limit`), and the labels are written to a file only root reads, through the sandbox proxy's `POST /api/v1/processes/run` under `sudo` |
+| `get` | `GET /sandboxes/{id}`: pending is starting, running and snapshotting are running, suspending, suspended and resume_failed are stopped (resume_failed in its `error_details` words); a 404 or `terminated` is none |
+| `list` | `GET /sandboxes`, every page by `next_cursor` within the call's one bound (each page asked for what is left of it, none after it); only sandboxes named as computers whose name may carry the labels asked, a label beyond the name's read from the labels file, which fails the listing closed, naming the sandbox, where it can't be read within the call's bound, or at all as the sandbox stands (not running, or no file yet) |
+| `delete` | `DELETE /sandboxes/{id}`, a 404 done; then the sandbox's SSH connections end |
+| `exec` | The [certificate flow](https://docs.tensorlake.ai/sandboxes/pty-sessions) uses the system OpenSSH client and logs in as `tl-user`. After `POST /api/v1/ssh/setup`, the host reads `ssh_host_public_key` from the control plane, then obtains a sandbox-specific certificate from `POST /_tensorlake/ssh/certificate`. The transport pins the reported key before opening a channel through the authenticated WebSocket. An absent or mismatched pin refuses the connection. |
+
+A sandbox has no labels, only a name unique in the project, so the name carries the adapter's name, the run's hash, the
+epoch and the deadline (`computer-<12 hex>-r<run hash>-e<epoch>-d<deadline>`, base 36, a DNS label): the janitor reads
+the deadline from the name, so a sandbox still pending, or one Tensorlake suspended, is never ended for a label it
+can't read. Every other label is in `/var/lib/agentrun-computer/labels.json`, read once and kept for the process. The
+name holds only the run's hash, so the run itself is read from that file. A sandbox whose labels file can't be read
+(suspended, or the read fails) carries the hash as `agentrun.run.hash`, and serve's janitor sweeps it by that: at once
+when its run is over, at the deadline in its name when no claim holds the run, never while one does, and never a
+sandbox whose name has no run hash. Run cleanup scopes the hash to the original server, run and start time.
+The processes API answers output as lines with their line ends dropped, so it can't carry the exec contract's bytes: it
+reads and writes the labels file alone. No `upload` (the daemon goes through exec's stdin) and no `extend` (the janitor
+moves the deadline label). `check()` takes a Tensorlake or project image by name, at most 16 vCPUs, and 1024 to 8192 MB
+a vCPU. The daemon user can't be uid 1000, `tl-user`'s.
+
+The client needs `ssh` with OpenSSH certificate and control socket support, plus a writable private temporary
+directory. It ignores local SSH configuration and agents. Each connection uses its own short-lived identity.
+The provider strips the API key from the child environment. The control socket and files are removed on close.
+
+Run the [conformance suite](src/conformance/tensorlake.ts) with `AGENTRUN_COMPUTER_LIVE_TENSORLAKE=1` and
+`COMPUTER_TENSORLAKE_API_KEY` for a dedicated test project. Use `--kind sandbox --concurrency 4` between
+the shared sweep's before and after checks. A project key used for normal operations never enables the suite.
+
 ## Northflank
 
 ```ts
@@ -3854,13 +3989,23 @@ over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
 
 | MachineHost | Archil |
 | --- | --- |
-| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete for a run's computer or pause for an agent's own, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
 | `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` (paused ones marked `parked`) or `gone`, with the vCPUs and memory it runs at; a 404 or a deleted sandbox is none |
 | `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
 | `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
 | `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill. Archil ends what an exec started when the exec exits attached, so the command marks its exit and the host detaches first: a daemon it started outlives it |
 | `upload` | gzip, then base64 through exec's stdin, decoded and unpacked by root: about a third of the daemon's bytes |
 | `pause`, `resume` | the sandbox's own: `facts.parks` is `"pause"`, so release `stop` (a run's park) pauses it and attach resumes it |
+
+For an agent's own sandbox, give `spec.owner` and leave out `lifetimeMs` and `mount`. A run's folder belongs to
+that run alone. `release(ref, "detach")` pauses the sandbox. A later `attach({ id }, { claim })` resumes it with
+its files and processes and resets Archil's pause timer with `setTimeout`. A failed attach that woke it tries
+to pause it again. The janitor applies `owner.idleTtlMs` from detach.
+
+Archil's packed labels hold the owner and the first claim. The current claim and detach time are in the
+`ledger` option, the same ledger Orgo takes. Share one across provider instances as serve does. The default
+lives in one instance's memory. Without its entry the sandbox still lists by owner, but attach, detach and
+delete under a claim are refused. An unconditional delete remains available.
 
 The run's folder is the shared `archil` mount kind: the box image's root helper mounts the run's folder with the run's
 own minted token, given on its stdin. Archil's native mount is never used: its client's token, readable by root in the

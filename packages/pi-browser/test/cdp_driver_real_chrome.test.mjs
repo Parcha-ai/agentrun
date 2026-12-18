@@ -10,6 +10,7 @@ import test from "node:test";
 import { cdpDriver, CDP_CODE_REFUSED } from "../dist/driver/cdp.js";
 import { CHROME, NO_CHROME } from "./fixtures/local-chrome.mjs";
 import { scratch } from "./fixtures/scratch.mjs";
+import { startSite } from "./fixtures/site.mjs";
 
 const HTML = `<title>Greeter</title><h1>Greeter</h1>
 <label>Your name <input id="name"></label>
@@ -154,4 +155,23 @@ test("a real Chrome: a disabled select and a covered date field are refused, and
   assert.equal((await evaluate(`document.getElementById("size").value`)).result.value, "s");
   await assert.rejects(driver.run({ actions: [{ op: "fill", id: when, value: "2026-11-11" }] }), /Target covered by .*nothing was clicked/);
   assert.equal((await evaluate(`document.getElementById("when").value`)).result.value, "");
+});
+
+test("a real Chrome: page() reports the document's content type, application/pdf for a PDF in the viewer, whose page holds no text", { skip: NO_CHROME, timeout: 90_000 }, async (t) => {
+  const site = await startSite();
+  t.after(() => site.close(), { timeout: 30_000 });
+  const { url, evaluate } = await chromeWith(t, HTML);
+  const driver = await cdpDriver()({ sdkCdpUrl: url });
+  t.after(() => driver.close(), { timeout: 30_000 });
+  assert.equal((await driver.page()).contentType, "text/html", "an HTML page is text/html");
+  const doc = `${site.base}/table.pdf`;
+  await evaluate(`location.href = ${JSON.stringify(doc)}`);
+  let page;
+  for (const end = Date.now() + 20_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    page = await driver.page().catch(() => null);
+    if (page?.url === doc) break;
+  }
+  assert.equal(page?.url, doc, "the browser opened the PDF");
+  assert.equal(page.contentType, "application/pdf");
+  assert.equal(page.text.trim(), "", "the viewer's page holds none of the document's text");
 });

@@ -7,6 +7,7 @@
 // its call open for a run.
 // The endpoint takes the Bearer token only, never the page's cookie, and refuses a browser Origin other than this
 // server's own (the transport's rule against DNS rebinding; on loopback the Host check comes first, in server.ts).
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, invalid } from "./errors.js";
@@ -16,8 +17,9 @@ import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
 import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
-import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
-import { ArgumentError, type Context, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
+import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS, START_TASKS } from "./mcp-computers.js";
+import { DISK_INSTRUCTIONS, diskTools } from "./mcp-disks.js";
+import { ArgumentError, type Context, fileResult, fileSchema, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, output, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -50,8 +52,8 @@ export type Extension = {
   methods: Record<string, { named?: string }>;
   answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
 };
-/** The Tasks extension over the runs and the computer tools' commands in the background. */
-const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["exec", EXEC_TASKS]]))];
+/** The Tasks extension over runs, computer starts and background commands. */
+const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["start", START_TASKS], ["exec", EXEC_TASKS]]))];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
@@ -67,11 +69,6 @@ const DEFINITION = {
   definition: { type: "object", description: "Optional: any other definition field, as POST /v2/agents takes it (place, say), which the route checks as it checks every field. A field named outright here wins over the same one inside definition." },
 };
 
-/** An output schema for a tool whose structured content is this server's own shape, never a route's body passed
- *  through: one of `shapes`, or a refusal (the routes' error envelope, which an error result holds too, and some
- *  clients check an error result's content against the schema as well). */
-const REFUSAL = { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } };
-const output = (...shapes: Json[]): Json => ({ type: "object", anyOf: [...shapes, REFUSAL] });
 const STRINGS = { type: "array", items: { type: "string" } };
 
 /** A tool's definition: `definition`'s fields, passed through as they are for the route's own checks (so a field the
@@ -91,15 +88,17 @@ const RESPOND_AGAIN = "answers the message the first call sent and sends no seco
 export const TOOLS: Tool[] = [
   {
     name: "whoami", title: "Check the connection", annotations: READ,
-    description: "Checks the connection and the token, and says what this server runs: its version, its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
+    description: "Checks the connection and the token, and says what this server runs: its version and deployed commit, the hash of its tool list (schema: a client whose list hashes otherwise is out of date, and reconnects), its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
     // Capabilities waits for a change to Claude Code's login on this machine, and the model offers read after it.
     late: () => "The server is reading its model offers, or a change to Claude Code's login on this machine: call whoami again in a few seconds.",
     inputSchema: { type: "object", properties: {} },
     outputSchema: output({
       type: "object",
-      required: ["authenticated", "credential", "server", "version", "base_url", "console_url", "harnesses", "tools", "efforts", "thinking", "models"],
+      required: ["authenticated", "credential", "server", "version", "commit", "schema", "base_url", "console_url", "harnesses", "tools", "efforts", "thinking", "models"],
       properties: {
         authenticated: { const: true }, credential: { const: "token" }, server: { const: "agentrun-serve" }, version: { type: "string" },
+        commit: { type: ["string", "null"], description: "The commit this server was built from (AGENTRUN_COMMIT, or the host's RENDER_GIT_COMMIT); null where neither is set." },
+        schema: { type: "string", description: "A short hash of this endpoint's tools/list." },
         base_url: { type: "string", description: "The /v2 API's address." }, console_url: { type: "string" },
         harnesses: { ...STRINGS, description: "The harnesses that run here." }, tools: { ...STRINGS, description: "The tools an agent may be given here." },
         efforts: STRINGS, thinking: STRINGS, models: { type: "object", description: "Where this server's models come from (GET /v2/capabilities' models)." },
@@ -110,7 +109,7 @@ export const TOOLS: Tool[] = [
       if (answer.status >= 400) return resultOf(answer);
       const caps = json(answer) as { harnesses?: { id: string; available: boolean }[]; tools?: { name: string; available: boolean; meta?: true }[]; models?: Json; features?: { efforts?: string[]; thinking?: string[] } };
       const me = {
-        authenticated: true, credential: "token", server: "agentrun-serve", version: context.version,
+        authenticated: true, credential: "token", server: "agentrun-serve", version: context.version, commit: deployedCommit(), schema: context.schema ?? "",
         base_url: `${context.origin}/v2`, console_url: `${context.origin}/`,
         harnesses: (caps.harnesses ?? []).filter((h) => h.available).map((h) => h.id),
         tools: (caps.tools ?? []).filter((t) => t.available && !t.meta).map((t) => t.name),
@@ -217,29 +216,14 @@ export const TOOLS: Tool[] = [
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID, path: { type: "string", description: "Optional: a path from the list." } } },
     outputSchema: output(
       { type: "object", required: ["run_id", "files"], properties: { run_id: { type: "string" }, files: { type: "array", items: { type: "object", required: ["path"], properties: { path: { type: "string" } } } } } },
-      {
-        type: "object",
-        required: ["run_id", "path", "content_type", "size_bytes", "url", "truncated", "text"],
-        properties: {
-          run_id: { type: "string" }, path: { type: "string" }, content_type: { type: "string" }, size_bytes: { type: "integer", minimum: 0 }, url: { type: "string" },
-          truncated: { type: "boolean", description: "The text was cut; read the rest at url." }, text: { type: ["string", "null"], description: "The file's text; null for a binary file." },
-        },
-      },
+      fileSchema({ run_id: { type: "string" } }),
     ),
     run: async (args, context) => {
       const run = text(args, "run_id");
       const path = optionalText(args, "path");
       if (path === undefined) return resultOf(await context.call({ method: "GET", path: `/runs/${id(run)}/files` }));
       const route = `/runs/${id(run)}/files/${path.split("/").map(id).join("/")}`;
-      const answer = await context.call({ method: "GET", path: route }, MAX_TEXT);
-      if (answer.status >= 400) return resultOf(answer);
-      const type = (answer.headers["content-type"] ?? "application/octet-stream").split(";")[0]!.trim();
-      const size = Number(answer.headers["content-length"] ?? answer.bytes.length);
-      const url = `${context.origin}/v2${route}`;
-      const textual = type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
-      const file = { run_id: run, path, content_type: type, size_bytes: size, url, truncated: textual && answer.tooBig, text: textual ? answer.bytes.toString("utf8") : null };
-      const shown = textual ? `${file.text}${file.truncated ? `\n\n[cut at ${MAX_TEXT >> 10} KiB of ${size} bytes: read the rest at ${url}]` : ""}` : `A ${type} file of ${size} bytes: download it from ${url} with the token.`;
-      return { content: [{ type: "text", text: shown }], structuredContent: file };
+      return fileResult(context, route, path, { run_id: run });
     },
   },
   {
@@ -261,6 +245,41 @@ export const TOOLS: Tool[] = [
 
 const INSTRUCTIONS =
   "Tools over this AgentRun server's agents and runs. Call whoami first. To run an agent: agents_list (or agents_create, after asking the person), then runs_start, then runs_get every few seconds until its status is completed, failed or cancelled. input_required means it asked a question (runs_get's pending, kind question): answer it with runs_respond, or leave it for the person in the console (console_url). With pending kind budget the run is paused at its spend cap and waits for its cap to be raised: do not answer it (runs_respond is refused 409 budget_reached); tell the person, with its console_url. Read its steps with runs_events and what it wrote with runs_files.";
+
+/** The commit this server was built from, as its host says it: AGENTRUN_COMMIT (an image's build sets it), else Render's
+ *  RENDER_GIT_COMMIT; null where neither is set. */
+const deployedCommit = (): string | null => process.env.AGENTRUN_COMMIT || process.env.RENDER_GIT_COMMIT || null;
+
+/** tools/list's tools, as sent: what a tool is made of beyond its listing (run, keyed, late, docs) is the endpoint's. */
+const listed = (tools: readonly Tool[]): Json[] => tools.map(({ run: _run, keyed: _keyed, late: _late, docs: _docs, ...tool }) => tool);
+/** A short hash of a tools/list: whoami says it, and a refusal of an argument an older list did not type names it. */
+const schemaOf = (tools: readonly Tool[]): string => createHash("sha256").update(JSON.stringify(listed(tools))).digest("hex").slice(0, 12);
+
+/** The first argument under `schema` (a tool's input schema, its properties' too) that it types a number and that came
+ *  as a string holding one: a client whose tool list predates that argument's type sends what it knows no type of as a
+ *  string (Claude Code does). Its path and value, or undefined. */
+function numberAsString(schema: unknown, value: unknown, path = ""): { path: string; value: string } | undefined {
+  if (!isObject(schema)) return undefined;
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (typeof value === "string" && !types.includes("string") && types.some((type) => type === "number" || type === "integer") && value.trim() !== "" && Number.isFinite(Number(value))) return { path, value };
+  for (const branch of [...(Array.isArray(schema.oneOf) ? schema.oneOf : []), ...(Array.isArray(schema.anyOf) ? schema.anyOf : [])]) {
+    const found = numberAsString(branch, value, path);
+    if (found) return found;
+  }
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const found = numberAsString(schema.items, item, `${path}[${index}]`);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (!isObject(value) || !isObject(schema.properties)) return undefined;
+  for (const [name, inner] of Object.entries(schema.properties)) {
+    const found = numberAsString(inner, value[name], path ? `${path}.${name}` : name);
+    if (found) return found;
+  }
+  return undefined;
+}
 
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } });
 /** A request refused before it is handled: the HTTP status, and the JSON-RPC error it carries. */
@@ -329,9 +348,10 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
  *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
  *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
 export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
-  const tools = [...TOOLS, ...computerTools()];
+  const tools = [...TOOLS, ...computerTools(), ...diskTools()];
+  const schema = schemaOf(tools);
   const timing: McpTiming = { ...MCP_TIMING, ...shortened };
-  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
+  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS} ${DISK_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
     res.end(body === undefined ? undefined : JSON.stringify(body));
@@ -346,7 +366,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
     const context: Context = {
       call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
-      client, origin: ownOrigin(req), version, requestId, timing, ...(signal ? { signal } : {}),
+      client, origin: ownOrigin(req), version, requestId, timing, schema, ...(signal ? { signal } : {}),
     };
     return context;
   }
@@ -378,8 +398,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         if (!modern) break;
         return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions, ...CACHED } };
       case "tools/list":
-        // What a tool is made of beyond its description (run, keyed, late) is the endpoint's, never sent.
-        return { result: { tools: tools.map(({ run: _run, keyed: _keyed, late: _late, ...tool }) => tool), ...(modern ? CACHED : {}) } };
+        return { result: { tools: listed(tools), ...(modern ? CACHED : {}) } };
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
         const tool = tools.find((t) => t.name === params.name);
@@ -387,6 +406,8 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
           const given = (params.arguments as Json | undefined) ?? {};
+          const stale = numberAsString(tool.inputSchema, given);
+          if (stale) throw new ArgumentError(stale.path, "wrong_type", `${stale.path} arrived as a string (${JSON.stringify(stale.value)}), not the number it is: this client's tool list is older than the server's (schema ${schema}); reconnect to this server to read it again`);
           const args = tool.keyed === undefined ? given : withKey(given);
           // Answered within the answer time, whatever the tool waits on: past it, in words saying how to read what it did.
           const late = new AbortController();

@@ -8,17 +8,17 @@ import type { WorkspaceFiles } from "./host.js";
 import { workspacePathRefusal } from "./files.js";
 import { createRepeatGuard, type RepeatGuard } from "./guard.js";
 import { regionOf, type Locate } from "./clip.js";
-import { captureWithinBudget, type ScreenshotOptions } from "./images.js";
+import { captureWithinBudget, SCREENSHOT_MAX_BASE64_BYTES, SCREENSHOT_MAX_EDGE_PX, tilesOf, type BudgetedScreenshot, type Capture, type ScreenshotOptions } from "./images.js";
 import { decodeEntities } from "./entities.js";
 import { FrameScan } from "./page-scan.js";
-import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, thousands } from "./read-page.js";
+import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, shownOnLoop, thousands } from "./read-page.js";
 import { orderFacts, receiptFacts, sha256Hex } from "./receipts.js";
 import { scrubPageUrl, type Redact } from "./redact.js";
 import { UNANSWERED_CALL } from "./unanswered.js";
 import { pageNotice, wallFailure, wallOf } from "./web.js";
 import type { Geo, PendingEffectFacts, ReleaseReason } from "./host.js";
+import { ACTION, RUN_NEEDS_ACTIONS, type MoveAction } from "./moves.js";
 
-/** One action of a run's batch, as the contract's schema admits it. */
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...body: string[]) => unknown;
 
 /** How a function expression begins: `function`, `async function`, an arrow's parameter list or single parameter. */
@@ -42,6 +42,7 @@ export function runnableCode(code: string): string {
   ].join("\n");
 }
 
+/** One action of a run's batch that every driver takes, as the contract's schema admits it. */
 export type RunAction =
   | { op: "goto"; url: string }
   | { op: "click"; id: string }
@@ -50,13 +51,17 @@ export type RunAction =
   | { op: "type"; id: string; text: string; delay?: number }
   | { op: "press"; id: string; key: string }
   | { op: "select"; id: string; values: string | string[] };
+/** One action of a run's batch on an actions-only driver (`DriverFactory.actionsOnly`), as its schema admits it. */
+export type PageAction = RunAction | MoveAction;
 
 export type PageDriver = BrowserDriver & {
   snapshot(options?: { includeIframes?: boolean }): Promise<string>;
   /** `checked`: an action after the first of a run of several, sent alone (driving-guard sends a batch one action at a time)
    *  after the whole batch was checked against the page's snapshot: the page's address, which the batch's own earlier
-   *  actions may have moved (a same-page link), is not checked against the snapshot again. Its ids still are. */
-  run(input: { code?: string; actions?: RunAction[]; checked?: true; rest?: number }): Promise<unknown>;
+   *  actions may have moved (a same-page link), is not checked against the snapshot again. Its ids still are.
+   *  `signal`, given to an actions-only driver alone: the run was stopped or a person took the browser over, so a wait ends
+   *  (with an AbortError) and no further action starts. */
+  run(input: { code?: string; actions?: RunAction[]; checked?: true; rest?: number; signal?: AbortSignal }): Promise<unknown>;
   /** Whether the last `run` moved the driver to another tab (it followed a tab the page opened, or left one that
    *  closed): the batch's actions after it name the old tab's ids, so driving-guard sends none of them. `rest`, given to
    *  `run`, is how many of the batch's actions follow the ones it was sent, for its answer to say they were not run.
@@ -73,16 +78,19 @@ export type PageDriver = BrowserDriver & {
   screenshot(options: ScreenshotOptions): Promise<{ data: string; mimeType: string }>;
   /** Where an element or the viewport is now (see clip.ts); an element is scrolled into view first. Absent: no region can be placed. */
   locate?: Locate;
-  page(): Promise<{ url: string; title: string; text: string; html: string }>;
+  /** The page as it stands; `contentType` is the document's MIME type (`application/pdf` for Chrome's PDF viewer), when the driver reads it. */
+  page(): Promise<{ url: string; title: string; text: string; html: string; contentType?: string }>;
   setInputFiles?(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
 };
 
-export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles };
+export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; guardRead?: Decisions["guardRead"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
+  /** The browser's driver takes actions only (its factory's own mark): no text the call answers names code, and the driver is given the signal. */
+  actionsOnly?: true };
 export type ToolImpl<D extends BrowserDriver = BrowserDriver, A = unknown> = (args: A, port: CustodyPort<D>, call: ToolCall) => Promise<ToolOutput>;
 /** Each browser tool's arguments, as its contract's schema admits them. */
 export type BrowserToolArgs = {
   snapshot: { includeIframes?: boolean };
-  run: { code?: string; actions?: RunAction[] };
+  run: { code?: string; actions?: PageAction[] };
   screenshot: { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; ask?: string; clip?: { x: number; y: number; width: number; height: number }; id?: string; selector?: string; save_as?: string };
   browser_read: { what?: (typeof WHATS)[number] };
   browser_release: Record<string, never>;
@@ -94,6 +102,8 @@ export type BrowserToolArgs = {
 export type BrowserToolImpls<D extends BrowserDriver = BrowserDriver> = { [K in keyof BrowserToolArgs]: ToolImpl<D, BrowserToolArgs[K]> };
 
 type Session = AttachedSession<PageDriver>;
+/** Where a page tool's evidence was filed. */
+type Receipt = { path: string | null; bodyLine: number | null; bodyPath: string | null; sha256: string };
 type Read = { body: string; extractor?: EvidenceRecord["facts"]["extractor"]; ext: string };
 
 const WHATS = ["markdown", "text", "html", "url", "title"] as const;
@@ -118,6 +128,14 @@ const pause = (ms: number, signal: AbortSignal | undefined) => new Promise<void>
 const text = (value: unknown, isError = false): ToolOutput =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const withNews = (news: string, body: string) => (news ? `${news}\n\n${body}` : body);
+const cutNotice = "\n\n(The page reached the browser read limit. The rest was not read.)";
+const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }, ran = false) => {
+  const message = withNews(news, delivery.withheld) + (ran ? "\nThe code already ran. Check its effects before repeating it." : "");
+  const out = delivery.retryable ? text(browserFailure("blocked", message, { retryable: true, effect: ran ? "possibly_effected" : "none" }), true) : text(message);
+  return ran ? out : { ...out, details: { withheld: true } };
+};
+const showRead = (body: string, delivery: { limit?: number; show(text: string): string }) =>
+  delivery.show(delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice);
 type Lost = { method: string; url: string };
 const LOST = Symbol("lost requests");
 /** An action's error carries the requests its call lost (`lost` is filled by the flush in the `finally` that follows the
@@ -127,6 +145,16 @@ const withLost = (error: unknown, lost: Lost[]): unknown => {
   Object.defineProperty(carrier, LOST, { value: lost, configurable: true });
   return carrier;
 };
+const REFUSED_SENDS = Symbol("refused sends");
+/** A failed run's error carries the words of the sends its actions had refused (sends.ts) before it failed, so its
+ *  failure answer tells them. */
+const withRefusedSends = (error: unknown, words: string[]): unknown => {
+  if (!words.length) return error;
+  const carrier = error !== null && typeof error === "object" ? error : Object.assign(new Error(String(error)), { cause: error });
+  Object.defineProperty(carrier, REFUSED_SENDS, { value: words, configurable: true });
+  return carrier;
+};
+const refusedSendsOf = (error: unknown): string[] => (error !== null && typeof error === "object" ? ((error as { [REFUSED_SENDS]?: string[] })[REFUSED_SENDS] ?? []) : []);
 const lostOf = (error: unknown): Lost[] => (error !== null && typeof error === "object" ? ((error as { [LOST]?: Lost[] })[LOST] ?? []) : []);
 /** Told to a call whose page sent requests the browser lost before they left it (Chrome's network service restarted under
  *  them): they were not sent, so the model may send them again. */
@@ -149,15 +177,26 @@ export function savePlanOf(given: unknown, type: "png" | "jpeg" | undefined): { 
   return { path, format };
 }
 
+/** The answer to a save_as on a host that gives the browser nowhere to write. */
+const NO_WORKSPACE_TO_SAVE = "This host gives the browser no workspace to save a screenshot into, so save_as cannot be used here: the screenshot is not saved to your files. Take it without save_as; it is still filed as evidence.";
+/** The last line of a screenshot taken without save_as, where the host could have saved it. */
+export const NOT_SAVED_PASS_SAVE_AS = "Not saved to your files: pass save_as to save it.";
+/** The same, on a host that gives the browser no workspace to save into. */
+export const NOT_SAVED_NO_WORKSPACE = "Not saved to your files: this host gives the browser no workspace to save a screenshot into.";
+
+/** Where tile `n` of a full page saved as `path` goes: its number before the extension (shots/home.png, tile 2:
+ *  shots/home-2.png), in the same folder. */
+export const numbered = (path: string, n: number): string => path.replace(/(\.[^./]+)$/, `-${n}$1`);
+
 /** What became of a screenshot's save_as: saved at `path`, or not, with the reason in a word and in a sentence. */
 export type SaveOutcome = { path: string; saved: true } | { path: string; saved: false; reason: "format_changed" | "refused"; message: string };
 
 /** The capture's own bytes (the ones filed as evidence) written at the plan's path through the host's write, unless the
- *  capture came back in another format than the name says (a PNG over the size budget is retaken as a JPEG): a file
- *  whose bytes are not what its name says is never written. */
+ *  capture came back in another format than the name says (a PNG whose size could not be read is retaken as a JPEG): a
+ *  file whose bytes are not what its name says is never written. */
 async function saveCapture(plan: { path: string; format: "png" | "jpeg" }, taken: "png" | "jpeg", bytes: Uint8Array, write: NonNullable<WorkspaceFiles["write"]>): Promise<SaveOutcome> {
   if (taken !== plan.format) {
-    return { path: plan.path, saved: false, reason: "format_changed", message: `the ${plan.format === "png" ? "PNG" : "JPEG"} was over the size budget and was taken as a ${taken === "png" ? "PNG" : "JPEG"}, so it was not saved as ${plan.path}; save a .${taken === "png" ? "png" : "jpg"} name, or capture a smaller region (clip, id or selector)` };
+    return { path: plan.path, saved: false, reason: "format_changed", message: `the browser's ${plan.format === "png" ? "PNG" : "JPEG"} could not be used and the capture was taken as a ${taken === "png" ? "PNG" : "JPEG"}, so it was not saved as ${plan.path}; save a .${taken === "png" ? "png" : "jpg"} name, or capture a smaller region (clip, id or selector)` };
   }
   const out = await write(plan.path, bytes).catch((error: unknown): { refused: string } => ({ refused: `${plan.path} could not be written: ${(error as Error)?.message ?? String(error)}` }));
   return "refused" in out ? { path: plan.path, saved: false, reason: "refused", message: out.refused } : { path: out.path, saved: true };
@@ -209,6 +248,35 @@ async function framesOf(html: string, pageUrl: string, redact: Redact): Promise<
     return { frames: [...origins], frameText: [...texts] };
   } catch { return { frames: [], frameText: [] }; }
 }
+/** The PDF a page shows in place of its text, or null. A document typed application/pdf is the PDF itself. A page with no text whose live
+ *  markup (FrameScan over shownOnLoop: no comment, script or template, and no element the page hides) holds an `<embed>` or `<object>` typed application/pdf shows
+ *  that element's http(s) source, resolved against the page's base. An element with no fetchable source (Chrome's own viewer,
+ *  `src="about:blank"`) names the page itself, but only for a driver that reports no content type: an HTML page with such an element has
+ *  no PDF to send anywhere, and is read as it is. */
+async function pdfShown(page: { url: string; text: string; html: string; contentType?: string }): Promise<string | null> {
+  const type = page.contentType?.split(";")[0].trim().toLowerCase();
+  if (type === "application/pdf") return page.url;
+  if (page.text.trim()) return null;
+  try {
+    const scan = new FrameScan(await shownOnLoop(page.html.slice(0, FRAME_SCAN_CHARS)), decodeEntities, 0);
+    while (!scan.step(FRAME_STEP_CHARS)) await yieldToLoop();
+    const { pdfs, base: baseHref } = scan.result();
+    let base = page.url;
+    if (baseHref) { try { base = new URL(baseHref, page.url).href; } catch { /* a base that does not parse: the page's own URL stands */ } }
+    for (const source of pdfs) {
+      try {
+        const url = source?.trim() ? new URL(source.trim(), base) : null;
+        if (url && (url.protocol === "http:" || url.protocol === "https:")) return url.href;
+      } catch { /* a source that does not parse is not fetchable */ }
+      if (type === undefined) return page.url;
+    }
+  } catch { /* a page that cannot be read shows no PDF */ }
+  return null;
+}
+function pdfInViewer(url: string): BrowserFailure {
+  const note = `Fetch ${url} with web_fetch, which reads a PDF's text and files it as evidence.`;
+  return { ok: false, code: "not_content", retryable: false, effect: "none", message: `The browser is showing a PDF, ${url}, which browser_read cannot read: the page holds none of the document's text. ${note}`, detail: "", next: { action: "other_source", note } };
+}
 type Cut = NonNullable<Session["interrupted"]>;
 /** How a page tool meets custody's journal: a replay-unsafe action carries its key; a look clears a refused cut. */
 type Kind = { effect: string } | "look" | "read";
@@ -222,6 +290,10 @@ const SAME: Record<string, string> = {
   run: "This is the same code, and it may already have taken effect, so it is not run again now: look at the page with snapshot or browser_read before you run this again.",
   browser_upload: "This is the same upload, and it may already have taken effect, so it is not repeated now: look at the page with snapshot or browser_read before you upload it again.",
 };
+
+/** The same, for a browser that takes actions only. */
+const SAME_ACTIONS = "These are the same actions, and they may already have taken effect, so they are not run again now: look at the page with snapshot or browser_read before you run them again.";
+const sameOf = (tool: string, call: ToolCall) => (tool === "run" && call.actionsOnly ? SAME_ACTIONS : SAME[tool] ?? SAME.run);
 
 /** A cut `run` that was observed and sent nothing that left the browser is safe to run again. */
 const harmlessRun = (p: Cut) => p.observed === true && !(p.sent ?? []).some((r) => r.held !== "denied");
@@ -267,7 +339,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   /** How long browser_read's markdown has before the browser's own text stands in (default READ_DEADLINE_MS), for tests. */
   readDeadlineMs?: number;
 } = {}): Pick<BrowserToolImpls<PageDriver>, "snapshot" | "run" | "screenshot" | "browser_read" | "browser_upload" | "browser_downloads"> {
-  const guardOf = (conversationId: number, redact: Redact) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact)).get(conversationId)!;
+  const guardOf = ({ conversationId, redact, actionsOnly }: ToolCall) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact, actionsOnly)).get(conversationId)!;
 
   async function failureOf(error: unknown, effectful: boolean, port: CustodyPort<PageDriver>, call: ToolCall, action?: string): Promise<BrowserFailure> {
     if (error instanceof BrowserFailureError) return error.failure;
@@ -327,8 +399,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   async function perform(tool: string, args: unknown, port: CustodyPort<PageDriver>, call: ToolCall, kind: Kind, body: (s: Session, news: string) => Promise<ToolOutput>): Promise<ToolOutput> {
     const effect = typeof kind === "object" ? kind.effect : null;
     const effectful = effect !== null;
-    const action = effectful && tool !== "run" ? `Your ${tool} call` : undefined;
-    const guard = guardOf(call.conversationId, call.redact);
+    const action = !effectful ? undefined : tool !== "run" ? `Your ${tool} call` : call.actionsOnly ? ACTION : undefined;
+    const guard = guardOf(call);
     const refused = guard.check(tool, args);
     if (refused) return text(refused, true);
     // A cut is told once, on the call after it, whatever that call ends in. An identical action is refused until a look
@@ -345,10 +417,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     let partial: PartialRun | undefined;
     // Requests the failed action's call lost: told in the failure's message and listed in details, as on success.
     let lostOnError: Lost[] = [];
+    // The words of sends refused before the failed action's call failed: told in the failure's message too.
+    let refusedOnError: string[] = [];
     const fail = (given: BrowserFailure) => {
       const failure = partial ? asPartial(given, partial) : given;
       guard.note(tool, args, failure);
-      const told = lostOnError.length ? { ...failure, message: `${failure.message} ${lostRequests(lostOnError)}` } : failure;
+      const extra = [...(lostOnError.length ? [lostRequests(lostOnError)] : []), ...refusedOnError];
+      const told = extra.length ? { ...failure, message: [failure.message, ...extra].join(" ") } : failure;
       const out = tell(text(news ? { notice: news, ...(previous ? { previous_session: previous } : {}), ...told } : told, true));
       return lostOnError.length ? { ...out, details: { ...(out.details as object | undefined), lost: lostOnError } } : out;
     };
@@ -356,12 +431,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     // A look after a refusal settles every refused cut in the chain whose warning a saved answer had already told; one this call is
     // telling stays until a later look, so a process that dies before this answer is saved tells it again.
     const looked = async (out: ToolOutput) => {
-      if (kind === "look") { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
+      if (kind === "look" && !out.details?.withheld) { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
       return done(out);
     };
     try {
       const s = await port.session();
-      news = s.notice ?? "";
+      // A send the page made after an earlier call had answered, refused since (sends.ts), is told first.
+      news = [s.notice ?? "", ...(s.sends?.told() ?? [])].filter(Boolean).join(" ");
       if (s.notice && s.replaced) previous = { released: true, reason: s.replaced.reason, at: s.replaced.at };
       cut = s.interrupted;
       cuts = s.cuts ?? (cut ? [cut] : []);
@@ -377,7 +453,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           await port.mark("told", repeated.callId, call.callId);
         }
         await port.mark("refused", repeated.callId);
-        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${SAME[tool] ?? SAME.run}`, { retryable: true, effect: "possibly_effected" }), true));
+        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${sameOf(tool, call)}`, { retryable: true, effect: "possibly_effected" }), true));
       }
       const same = repeated !== null;
       // The same action as one the page never answered in this process: refused like a cut, until a look.
@@ -391,12 +467,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       if ((cut && same) || held) {
         if (cut && same) await port.mark("refused", cut.callId);
-        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${SAME[tool] ?? SAME.run}`, { retryable: true, effect: "possibly_effected" }), true));
+        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${sameOf(tool, call)}`, { retryable: true, effect: "possibly_effected" }), true));
       }
       return await looked(effect === null ? await body(s, news) : await dispatched(tool, port, call, s, effect, () => body(s, news)));
     } catch (error) {
       partial = partialOf(error);
       lostOnError = lostOf(error);
+      refusedOnError = refusedSendsOf(error);
       const failure = await failureOf(error, effectful, port, call, action);
       if (failure.code !== "browser_unavailable" || error instanceof BrowserFailureError) return fail(failure);
       // A dropped CDP connection to a session the provider still runs: a read reconnects and runs once more; a run, which
@@ -425,18 +502,25 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     }
   }
 
-  async function file(s: Session, call: ToolCall, record: Omit<EvidenceRecord, "facts"> & { facts: Omit<EvidenceRecord["facts"], "sha256"> }) {
+  async function file(s: Session, call: ToolCall, record: Omit<EvidenceRecord, "facts"> & { facts: Omit<EvidenceRecord["facts"], "sha256"> }): Promise<Receipt> {
     const facts = orderFacts({ ...record.facts, ...receiptFacts({ body: record.body, session: s.record, recorded: s.recorded }) });
     const filed = await call.evidence.file(call.label, { ...record, facts });
     return { path: filed?.path ?? null, bodyLine: filed?.bodyLine ?? null, bodyPath: filed?.bodyPath ?? null, sha256: facts.sha256 };
   }
 
   return {
-    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => text(withNews(news, await s.driver.snapshot(args ?? {})))),
+    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => {
+      const snapshot = await s.driver.snapshot(args ?? {});
+      if (!call.guardRead) return text(withNews(news, snapshot));
+      const body = call.redact(snapshot);
+      const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), form: "snapshot", text: body }, call.signal);
+      if ("withheld" in delivery) return withheldRead(news, delivery);
+      return text(withNews(news, showRead(body, delivery)));
+    }),
 
     run: async (args, port, call) => {
       if ((args?.code === undefined) === (args?.actions === undefined)) {
-        return text(browserFailure("refused", "run requires exactly one of code or actions"), true);
+        return text(browserFailure("refused", call.actionsOnly ? RUN_NEEDS_ACTIONS : "run requires exactly one of code or actions"), true);
       }
       const codeSha = sha256Hex(JSON.stringify(args.code ?? args.actions));
       return perform("run", args, port, call, { effect: codeSha }, async (s, news) => {
@@ -446,20 +530,43 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
         let value: unknown;
         try {
-          value = await s.driver.run(args.code !== undefined ? { code: runnableCode(args.code) } : { actions: args.actions });
+          // The schema offers scroll, wait and back for an actions-only driver alone.
+          const input = args.code !== undefined ? { code: runnableCode(args.code) } : { actions: args.actions as RunAction[] | undefined };
+          value = await s.driver.run(call.actionsOnly && call.signal ? { ...input, signal: call.signal } : input);
         } catch (error) {
-          throw withLost(error, lost);
+          // A send refused before a later action failed is told in the failure, not left for a call that may not come.
+          await s.sends?.settled();
+          throw withRefusedSends(withLost(error, lost), s.sends?.told() ?? []);
         } finally {
           await s.effects?.flush(call.signal).catch(() => undefined);
           stop?.();
         }
+        // What the actions sent and the host refused (sends.ts): weighed before the answer, and told in it.
+        await s.sends?.settled();
+        const refusedSends = s.sends?.told() ?? [];
         const url = await s.driver.url().catch(() => null);
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
-        if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call.conversationId, call.redact).moved(); await port.navigated(url); }
+        if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
-        const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
-        const told = lost.length ? `${shown}\n\n${lostRequests(lost)}` : shown;
-        return { ...text(withNews(news, told)), ...(sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {}) };
+        let shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
+        const notices = [...(lost.length ? [lostRequests(lost)] : []), ...refusedSends];
+        const details = sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {};
+        if (args.code !== undefined && call.guardRead && shown && (typeof reported === "string" || (reported !== null && typeof reported === "object"))) {
+          const body = call.redact(shown);
+          const page = { callId: call.callId, url: url ? pageUrl(call, url) : "", form: "run", text: body };
+          let delivery;
+          try {
+            delivery = await call.guardRead(page, call.signal);
+          } catch {
+            delivery = { withheld: "this page was withheld: the page guard is unavailable. Retry the read.", retryable: true } as const;
+          }
+          if ("withheld" in delivery) {
+            const notice = [news, ...notices].filter(Boolean).join("\n\n");
+            return { ...withheldRead(notice, delivery, true), ...details };
+          }
+          shown = showRead(body, delivery);
+        }
+        return { ...text(withNews(news, [shown, ...notices].join("\n\n"))), ...details };
       });
     },
 
@@ -470,23 +577,86 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       const plan = saveAs === undefined ? undefined : savePlanOf(saveAs, asks.type);
       if (plan && "refused" in plan) return Promise.resolve(text(browserFailure("refused", plan.refused), true));
       const write = call.files?.write?.bind(call.files);
-      if (plan && !write) return Promise.resolve(text(browserFailure("refused", "This host gives the browser no workspace to save a screenshot into."), true));
+      if (plan && !write) return Promise.resolve(text(browserFailure("refused", NO_WORKSPACE_TO_SAVE), true));
       const requested = plan?.format === "png" ? { ...asks, type: "png" as const } : asks;
       return perform("screenshot", args ?? {}, port, call, "read", async (s, news) => {
+        const capture: Capture = (options) => s.driver.screenshot(options);
         // A region goes through the same capture as the whole page, so whatever guards a capture guards a clipped one.
         const region = await regionOf({ clip: wantedClip, id: wantedId, selector: wantedSelector, fullPage: requested.fullPage }, s.driver.locate?.bind(s.driver));
-        const shot = await captureWithinBudget((options) => s.driver.screenshot(options), region ? { ...requested, fullPage: false, clip: region.clip } : requested);
-        const url = pageUrl(call, await s.driver.url());
-        const receipt = await file(s, call, { tool: "screenshot", args: region ? { ...requested, clip: region.clip, ...region.of } : requested, status: "ok", facts: { final_url: url }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
-        const first = shot.adjusted?.first;
-        const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
-        const taken = shot.options.clip ? "the clip" : shot.options.fullPage ? "the full page" : "the viewport";
-        const scaled = shot.options.scale !== undefined && shot.options.scale < 1 ? ", scaled down" : "";
-        const adjusted = shot.adjusted && `adjusted: the first capture${first ? ` (${first.width}x${first.height})` : ""} ${over}; this is ${taken} at ${shot.size.width}x${shot.size.height}${scaled}`;
-        const saved = plan && write ? await saveCapture(plan, shot.size.type, Buffer.from(shot.data, "base64"), write) : undefined;
-        const lines = [news, `url: ${url}`, `evidence: ${receipt.path ?? "(not filed)"}`, adjusted, saved && (saved.saved ? `saved: ${saved.path}` : `not saved: ${saved.message}`)].filter(Boolean).join("\n");
-        const media = { kind: "screenshot", path: receipt.bodyPath, mime: shot.mimeType, bytes: Buffer.from(shot.data, "base64").byteLength, width: shot.size.width, height: shot.size.height, ...(region ? { clip: region.clip, ...region.of } : {}), ...(ask ? { ask } : {}) };
-        return { content: [{ type: "text", text: lines }, { type: "image", data: shot.data, mimeType: shot.mimeType }], details: { evidence: receipt.path, sha256: receipt.sha256, media, ...(saved ? { save_as: saved } : {}) } };
+        // A full page over the long edge is captured as tiles, on a driver that says how big the page is (and so takes a
+        // pageClip); on any other, it is shrunk as captureWithinBudget shrinks it.
+        const size = !region && requested.fullPage && s.driver.locate ? (await s.driver.locate()).page : undefined;
+        const tiles = size ? tilesOf(size) : null;
+        const { fullPage: _whole, ...look } = requested;
+        const parts: Array<{ options: ScreenshotOptions; args: Record<string, unknown> }> = tiles
+          ? tiles.tiles.map((tile, i) => ({ options: { ...look, pageClip: tile, ...(tiles.scale === undefined ? {} : { scale: tiles.scale }) }, args: { ...requested, tile: { n: i + 1, of: tiles.tiles.length, y: tile.y, height: tile.height } } }))
+          : [{ options: region ? { ...requested, fullPage: false, clip: region.clip } : requested, args: region ? { ...requested, clip: region.clip, ...region.of } : requested }];
+        // A file saved into the workspace is never sent to a model, so it is held to the long edge alone: a .png name keeps
+        // its PNG. What the model sees is held to the size budget too (below).
+        const budget = plan ? { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Number.POSITIVE_INFINITY } : undefined;
+        let url: string | undefined;
+        const taken: Array<{ shot: BudgetedScreenshot; receipt: Receipt; saved?: SaveOutcome }> = [];
+        // A tile after the first that cannot be taken (the call was cancelled, or its capture, filing or save failed on the
+        // page) ends the tiles there: the answer reports the tiles already taken and saved, and says where it stopped. The first
+        // capture's failure is the call's failure, since nothing was taken.
+        let stopped: { n: number; why: string } | undefined;
+        for (const [i, part] of parts.entries()) {
+          if (i > 0 && call.signal?.aborted) { stopped = { n: i + 1, why: "the call was cancelled" }; break; }
+          try {
+            const shot = await captureWithinBudget(capture, part.options, budget);
+            url ??= pageUrl(call, await s.driver.url());
+            const bytes = Buffer.from(shot.data, "base64");
+            const receipt = await file(s, call, { tool: "screenshot", args: part.args, status: "ok", facts: { final_url: url }, body: bytes, ext: shot.size.type === "png" ? "png" : "jpg" });
+            const saved = plan && write ? await saveCapture({ path: parts.length === 1 ? plan.path : numbered(plan.path, i + 1), format: plan.format }, shot.size.type, bytes, write) : undefined;
+            taken.push({ shot, receipt, ...(saved ? { saved } : {}) });
+          } catch (error) {
+            // A dropped connection, an ended session, a cancel or a refused credential is the call's failure, so perform
+            // detaches the dead driver and reconnects (a screenshot is a read: it is taken again) as for any other call.
+            const kept = ["command_failed", "timeout"].includes(classifyBrowserError(error, false, { aborted: call.signal?.aborted === true, action: "screenshot", redact: call.redact }).code);
+            if (i === 0 || !kept) throw error;
+            stopped = { n: i + 1, why: call.redact(error instanceof Error ? error.message : String(error)) };
+            break;
+          }
+        }
+        // The image the model sees: the first capture, or, when it is a saved file over the size budget, the same region
+        // taken again within it (and filed, so the image seen has its receipt too). Its failure names the files already
+        // saved, so a failed answer never hides a saved one.
+        let shown = taken[0]!;
+        if (Buffer.byteLength(shown.shot.data, "utf8") > SCREENSHOT_MAX_BASE64_BYTES) {
+          try {
+            const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 });
+            const receipt = await file(s, call, { tool: "screenshot", args: { ...parts[0]!.args, shown: true }, status: "ok", facts: { final_url: url! }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
+            shown = { shot, receipt };
+          } catch (error) {
+            const savedPaths = taken.flatMap((t) => (t.saved?.saved ? [t.saved.path] : []));
+            if (!savedPaths.length || !(error instanceof Error)) throw error;
+            error.message = `${error.message} The capture was saved before this failure: ${savedPaths.join(", ")}.`;
+            throw error;
+          }
+        }
+        const shot = shown.shot;
+        const lines: Array<string | undefined | null | false> = [news, `url: ${url}`, `evidence: ${[...taken, ...(shown === taken[0] ? [] : [shown])].map((t) => t.receipt.path ?? "(not filed)").join(", ")}`];
+        if (tiles) {
+          const n = taken.length;
+          const device = (edge: number) => Math.round(edge * tiles.page.scale);
+          const first = taken[0]!.shot.size;
+          lines.push(`tiles: the full page (${device(tiles.page.width)}x${device(tiles.page.height)}) is over the 2,000 px long edge budget, so it was captured from the top as ${n} tile${n === 1 ? "" : "s"}, each the page's full width and up to ${tiles.step} CSS px of its height (tile 1 is ${first.width}x${first.height}); the image here is tile 1 (y 0 to ${tiles.tiles[0]!.height})`);
+          if (stopped) lines.push(`stopped: tile ${stopped.n} of ${tiles.tiles.length} was not taken (${stopped.why}), so only the ${n} tile${n === 1 ? "" : "s"} above ${n === 1 ? "was" : "were"} captured, down to y ${tiles.tiles[n - 1]!.y + tiles.tiles[n - 1]!.height}.`);
+          else if (tiles.cutAt !== null) lines.push(`cut off: the page is ${tiles.page.height} CSS px high, and only its first ${n} tiles were captured, down to y ${tiles.cutAt}. For the rest, scroll down past y ${tiles.cutAt} with run and take another screenshot.`);
+        } else {
+          const first = shot.adjusted?.first;
+          const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
+          const what = shot.options.clip ? "the clip" : shot.options.fullPage ? "the full page" : "the viewport";
+          const scaled = shot.options.scale !== undefined && shot.options.scale < 1 ? ", scaled down" : "";
+          lines.push(shot.adjusted && `adjusted: the first capture${first ? ` (${first.width}x${first.height})` : ""} ${over}; this is ${what} at ${shot.size.width}x${shot.size.height}${scaled}`);
+        }
+        if (shown !== taken[0]) lines.push(`shown: the saved file is over the size budget of an image you are shown, so the image here is the same capture taken again as a ${shot.size.width}x${shot.size.height} JPEG`);
+        if (plan) for (const { saved } of taken) lines.push(saved && (saved.saved ? `saved: ${saved.path}` : `not saved: ${saved.message}`));
+        else lines.push(write ? NOT_SAVED_PASS_SAVE_AS : NOT_SAVED_NO_WORKSPACE);
+        const media = { kind: "screenshot", path: shown.receipt.bodyPath, mime: shot.mimeType, bytes: Buffer.from(shot.data, "base64").byteLength, width: shot.size.width, height: shot.size.height, ...(region ? { clip: region.clip, ...region.of } : {}), ...(tiles ? { tile: 1, tiles: tiles.tiles.length } : {}), ...(ask ? { ask } : {}) };
+        const tileRows = tiles && taken.map((t, i) => ({ y: tiles.tiles[i]!.y, height: tiles.tiles[i]!.height, width: t.shot.size.width, image_height: t.shot.size.height, mime: t.shot.mimeType, evidence: t.receipt.path, path: t.receipt.bodyPath, sha256: t.receipt.sha256, ...(t.saved ? { save_as: t.saved } : {}) }));
+        const details = { evidence: shown.receipt.path, sha256: shown.receipt.sha256, media, ...(tiles && tileRows ? { tiles: tileRows, ...(stopped ? { stopped: { tile: stopped.n, why: stopped.why } } : tiles.cutAt !== null ? { cut_at: tiles.cutAt } : {}) } : taken[0]!.saved ? { save_as: taken[0]!.saved } : {}) };
+        return { content: [{ type: "text", text: lines.filter(Boolean).join("\n") }, { type: "image", data: shot.data, mimeType: shot.mimeType }], details };
       });
     },
 
@@ -497,21 +667,32 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         // A browser that has loaded no page yet, on an about:blank nothing has written into, is fresh, not walled: it says
         // so, and where to go. A script that wrote a title or text into about:blank made a page, which is read.
         if (page.url === "about:blank" && loadedNoPage(s.record) && !page.title.trim() && !page.text.trim()) throw new BrowserFailureError(freshBrowser(s.replaced ?? null));
+        const pdf = what === "markdown" || what === "html" || what === "text" ? await pdfShown(page) : null;
+        if (pdf) throw new BrowserFailureError(pdfInViewer(pageUrl(call, pdf)));
         const read: Read = what === "markdown" ? await markdown(page.html, page.text, call.signal, readDeadlineMs)
           : what === "html" ? { body: page.html, extractor: "raw", ext: "html" }
           : what === "text" ? { body: page.text, extractor: "inner-text", ext: "txt" }
           : { body: what === "url" ? pageUrl(call, page.url) : page.title, ext: "txt" };
-        const body = call.redact(read.body);
-        const [url, title] = [pageUrl(call, page.url), call.redact(page.title)];
+        const url = pageUrl(call, page.url);
+        let title = call.redact(page.title);
+        let body = call.redact(read.body);
+        const heading = `title: ${title}\n---\n`;
+        const delivery = await call.guardRead?.({ callId: call.callId, url, form: what, text: heading + body }, call.signal);
+        if (delivery && "withheld" in delivery) return withheldRead(news, delivery);
+        if (delivery?.limit !== undefined) {
+          title = title.slice(0, Math.max(0, delivery.limit - "title: ".length));
+          body = body.slice(0, Math.max(0, delivery.limit - heading.length)) + cutNotice;
+        }
         const { frames, frameText } = await framesOf(page.html, page.url, call.redact);
         const verdict = call.classifyPage ? await call.classifyPage({ url, status: null, contentType: "text/html", text: call.redact(page.text), ...(frames.length ? { frames } : {}), ...(frameText.length ? { frameText } : {}) }).catch((): PageVerdict => ({ wall: "unjudged", injection: null, confidence: null })) : null;
         const wall = wallOf(verdict);
         const facts = { final_url: url, title, ...(read.extractor ? { extractor: read.extractor } : {}), via: "browser", ...(verdict?.guard ? { page_guard: call.redact(verdict.guard) } : {}) };
         const receipt = await file(s, call, { tool: "browser_read", args: { what }, status: wall ? "failed" : "ok", facts, body, ext: read.ext });
-        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, call.redact(page.text)), evidence: receipt.path });
+        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, delivery ? body : call.redact(page.text)), evidence: receipt.path });
         const prefix = `${news ? `${news}\n\n` : ""}url: ${url}\ntitle: ${title}\n${pageNotice(verdict)}evidence: ${receipt.path ?? "(not filed)"}\n---\n`;
-        const shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
-        return { content: [{ type: "text", text: shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
+        let shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
+        if (delivery?.limit !== undefined && !shown.includes(cutNotice)) shown += cutNotice;
+        return { content: [{ type: "text", text: delivery ? delivery.show(shown) : shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
       });
     },
 

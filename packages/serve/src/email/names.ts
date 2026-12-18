@@ -79,3 +79,12 @@ export function sendSummary(args: unknown): string | undefined {
   const text = typeof args.text === "string" ? args.text : "";
   return `Send email to ${to.join(", ")}${cc.length ? `, cc ${cc.join(", ")}` : ""}: ${subject}\n\n${text.slice(0, SUMMARY_TEXT)}`;
 }
+
+/** email_send's description on a server that sends through its host (email-hook.ts): the host decides whom it goes to
+ *  and sends it from its own sender. */
+export const RELAYED_SEND_DESCRIPTION = "Send an email, as plain text, through this server's host, which sends it from its own sender to the recipients it allows (on a hosted service, often the address of the person the run is for alone); in_reply_to (a message_id) threads it as a reply. Answers JSON {sent: true, message_id?}. A send the host refuses or can't deliver ends the run failed in the host's words, with how to fix it: nothing is sent, and it is not tried again.";
+
+/** Why a tool that reads or changes a mailbox does nothing on a server that sends through its host (email-hook.ts): it
+ *  has no mailbox of its own. */
+export const RELAYED_NO_MAILBOX = "this server sends mail through its host and has no mailbox to read, draft in or file in: connect a mail app (such as Gmail) to read and file mail";
+

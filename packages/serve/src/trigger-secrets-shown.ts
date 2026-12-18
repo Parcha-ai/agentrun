@@ -65,8 +65,8 @@ export const templateTriggerSecret = (i: number) => ({ field: `triggers.${i}.sec
 export const templateTriggerGivenSecret = (i: number, given: { sender: string; prefix: string }) => ({ field: `triggers.${i}.secret`, reason: "not_set_up_here" as const, message: `${given.sender} makes this trigger's secret: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/{id}/secret and the body {"secret": "${given.prefix}..."} from the owner's signed-in session: the API token can't write a secret. Until then every request to its hook is refused (401).` });
 
 /** The outbound webhook's secret's metadata, named webhook:outbound: set or not, made by this server at a save (source
- *  console), and when. */
-export const webhookSecretMeta = (set: boolean, changedAt: string | null): SecretMeta => secretMeta(secretName("webhook", "outbound"), { set, source: "console", changedAt });
+ *  console) and when, or the one the server was started with (source env, no time). */
+export const webhookSecretMeta = (set: boolean, changedAt: string | null, source: "console" | "env" = "console"): SecretMeta => secretMeta(secretName("webhook", "outbound"), { set, source, changedAt });
 
 /** PUT /settings/webhook's answer: the minted value (the first save's) as `signing_secret` to a caller that may hold it,
  *  else the words. `view` carries the `secret` metadata already. */

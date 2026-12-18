@@ -22,6 +22,10 @@ import { claudeAgentAdapter } from "@parcha/agentrun-harness-claude";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 /** Dummy keys: none is a real one. */
 const KEY = (name) => `not-a-secret-${name}`;
@@ -231,4 +235,8 @@ test("pi on OPENROUTER_API_KEY alone: its default model, on pi-ai's own openrout
   assert.match(full.baseUrl, /^https:\/\/openrouter\.ai\/api(\/v1)?$/);
   assert.equal((await models.getAuth(full))?.source, "OPENROUTER_API_KEY");
   assert.ok(full.cost.input > 0 && full.cost.output > 0, `priced from the catalog: ${JSON.stringify(full.cost)}`);
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

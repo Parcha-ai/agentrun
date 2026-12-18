@@ -14,7 +14,7 @@ import { appendCorrection } from "../dist/learn/commit.js";
 import { secretsShown } from "../dist/learning.js";
 import { wordsOf } from "../dist/learning-words.js";
 import { runLearningBody } from "../dist/learning-routes.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { learningOf } from "../dist/learn/rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { forgotten, holdsNone, pointerOf, saved, server } from "./custody-support.mjs";

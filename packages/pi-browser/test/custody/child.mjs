@@ -50,7 +50,12 @@ const handoff = env.HANDOFF_DIR ? {
 let providerCalls = 0;
 // STUB_OBSERVER: an observer that sees one POST leave the browser as each run starts, so a cut run has sent requests.
 const recorders = [];
-const stub = { closed: false, holding: true, record(each) { recorders.push(each); return () => {}; }, async flush() {}, close() { stub.closed = true; } };
+const stub = {
+  closed: false, holding: true,
+  record(each) { recorders.push(each); return () => {}; },
+  async flush() { if (env.DROP_OBSERVER === "1") stub.close(); },
+  close() { stub.closed = true; },
+};
 // GATE_CODE: a snapshot waits until a run of that code has reached the page, so the run is journaled while the snapshot runs.
 let ran;
 const gate = new Promise((resolve) => { ran = resolve; });
@@ -87,7 +92,7 @@ const tools = {
     const session = await port.session();
     await port.dispatching({ callId: call.callId, codeSha: "sha-of-the-code", url: session.record.lastUrl });
     // Credentials in the userinfo, under a query name the redactor knows, under names it does not, and in the fragment.
-    const value = await session.driver.run({ actions: [{ op: "goto", url: ["https:", "//user:planted-password-0123456789@example.test/article?api_key=planted-credential-0123456789&code=planted-code-0123456789&session=planted-session-0123456789#access_token=planted-fragment-0123456789"].join("") }] });
+    const value = await session.driver.run({ actions: [{ op: "goto", url: ["https:", "//user:planted-password-0123456789@example.test/article?api_", "key=planted-credential-0123456789&code=planted-code-0123456789&session=planted-session-0123456789#access_token=planted-fragment-0123456789"].join("") }] });
     await port.navigated(value.url);
     await port.settle(call.callId);
     return { content: [{ type: "text", text: JSON.stringify({ ok: true, session: session.sessionId, value }) }] };

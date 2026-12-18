@@ -10,6 +10,7 @@
 // and the run read's field as GET /runs/{id} adds it (heldField). The runner's hold is unit-tested on its own for its lapse
 // and for a claim that lost the computer it held.
 import assert from "node:assert/strict";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,13 +25,13 @@ import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { heldField, heldRoute, runComputerRead } = await import("../dist/computer-held-routes.js");
-const { clearBrowserHeld, markBrowserHeld } = await import("../dist/browser-hold.js");
+const { browserHoldKey, clearBrowserHeld } = await import("../dist/browser-hold.js");
 const { HOLD_MAX_MINUTES, HOLD_MINUTES, heldIn, holdIssues, holdOf } = await import("../dist/computer-held.js");
 const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.js");
 const { keptChord } = await import("../dist/timeline/computer.js");
 const { callRecordOf, MAX_KEPT_NAME, MAX_RECORDED_CALLS, MAX_TARGET_NAME, recordedClient, recordingCalls, shownName, unrecorded } = await import("../dist/computer-calls.js");
 const { entriesOf } = await import("../dist/computer-commands.js");
-const { journalHeld } = await import("../dist/runner/held-run.js");
+const { CapSpent, journalHeld, startWithinCap } = await import("../dist/runner/held-run.js");
 const { runChannelCall } = await import("../dist/runner/computer-channel.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -178,6 +179,8 @@ test("a held run released before its start ends cancelled, its agent never run",
   const ended = await world.row();
   assert.deepEqual([ended.state, ended.outcome], ["stopped", "cancelled"]);
   assert.deepEqual(run.looks, [], "the agent never ran");
+  const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, world.server, "run-1", ctx);
+  assert.equal(rows.filter((r) => r.kind === "phase" && r.summary === "Run cancelled").length, 1);
 });
 
 // The release's row can reach the runner before the pass's wait for the start begins (it is applied once the pass opens,
@@ -567,6 +570,141 @@ test("a process the owner started in the background keeps the computer while it 
   assert.equal(await idle, "moved");
 });
 
+test("a hold that lapses keeps the end of each process its owner started, taken before it lets the computer go, in its released entry; one with none takes none", async () => {
+  const written = [];
+  let clock = 1_000;
+  const minutes = 0.01; // 600 ms
+  const taken = [];
+  const ends = async (ids, by, into) => (taken.push([[...ids], by]), Object.assign(into, Object.fromEntries(ids.map((id) => [id, { exit_code: 0, signal: null, ended_by: "itself" }]))));
+  const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, async () => [], ends);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  held.ownerStarted("p2");
+  const waiting = held.untilStarted(new Promise(() => {}));
+  // Seen ended at the first lapse: kept for the hold's minutes more to read what they left, then let go.
+  clock = 1_700;
+  await until(() => written.some((one) => one.data?.kept === 0), "kept after the end");
+  clock = 2_400;
+  assert.equal(await waiting, "moved");
+  assert.deepEqual(taken, [[["p1", "p2"], "idle"]], "every process the owner started, the ended ones too");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual([released.state, released.why, Object.keys(released.ends)], ["released", "timeout", ["p1", "p2"]]);
+  assert.deepEqual(heldIn(written).ends, released.ends, "the run's read finds them");
+
+  const quiet = [];
+  const none = journalHeld({ minutes }, async (entries) => void quiet.push(...entries), () => clock, async () => [], async () => assert.fail("no process to take"));
+  assert.equal(await none.up([]), "held");
+  const lapsed = none.untilStarted(new Promise(() => {}));
+  clock += 700;
+  assert.equal(await lapsed, "moved");
+  assert.equal(quiet.at(-2).data.ends, undefined, "no ends taken, none written");
+});
+
+test("a capped hold lets its computer go at its cap whatever runs on it: calls are refused from then, a call in flight is waited for and the process it started taken too, each still running killed as the cap's; the release entry says cap", async () => {
+  const written = [];
+  let clock = 1_000;
+  const taken = [];
+  const ends = async (ids, by, into) => (taken.push([[...ids], by]), Object.assign(into, Object.fromEntries(ids.map((id) => [id, { exit_code: null, signal: "KILL", ended_by: by }]))));
+  // Its idle minutes far off, and its processes still running: only the cap lets it go.
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  const waiting = held.untilStarted(new Promise(() => {}));
+  let over = false;
+  waiting.then(() => (over = true));
+  // A call in flight when the cap comes (a process.start): waited for, its process taken with the rest.
+  held.callStarted();
+  clock = 3_000;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(over, false, "the call in flight is waited for");
+  assert.match(held.refusesCall(), /reached its limit of 2 seconds/, "every call is refused once the cap came");
+  assert.match(held.decide({ id: 9, kind: "computer_release", body: {} }).refused, /reached its limit/);
+  held.ownerStarted("p2");
+  held.callEnded(clock);
+  assert.equal(await waiting, "moved");
+  assert.deepEqual(taken, [[["p1", "p2"], "cap"]]);
+  assert.deepEqual([held.state(), held.lapse()], ["released", "cap"]);
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual([released.why, released.ends.p2.ended_by], ["cap", "cap"]);
+  assert.match(written.at(-1).data.summary, /^The computer was let go: it reached its limit of 2 seconds/);
+  assert.deepEqual(heldIn(written).why, "cap");
+
+  // A cap already past when the hold comes up: let go at once.
+  const late = journalHeld({ minutes: 30, cap: { at: 500, seconds: 1 } }, async () => {}, () => clock, async () => [], async () => ({}));
+  assert.equal(await late.up([]), "held");
+  assert.equal(await late.untilStarted(new Promise(() => {})), "moved");
+  assert.equal(late.lapse(), "cap");
+});
+
+test("ends the hold takes past its bound are kept as they came: each read in time as it was, each still unread said unread as the hold's (killed with the computer), never all dropped for the slow one", async () => {
+  const written = [];
+  let clock = 1_000;
+  // p1 reads at once; p2's read never comes back.
+  const ends = (ids, by, into) => {
+    into.p1 = { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself" };
+    return new Promise(() => {});
+  };
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends, 200);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1", ["true"]);
+  held.ownerStarted("p2", ["sleep", "600"]);
+  const waiting = held.untilStarted(new Promise(() => {}));
+  clock = 3_000;
+  assert.equal(await waiting, "moved");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual(Object.keys(released.ends).sort(), ["p1", "p2"], JSON.stringify(released.ends));
+  assert.deepEqual([released.ends.p1.exit_code, released.ends.p1.ended_by], [0, "itself"], "the end read in time is kept as read");
+  assert.deepEqual([released.ends.p2.unread, released.ends.p2.ended_by, released.ends.p2.argv, released.ends.p2.exit_code], [true, "cap", ["sleep", "600"], null], "the unread one is said unread, ended by the cap");
+});
+
+test("a process whose end the hold's probe could not read, though the probe finished (its read timed out or failed: endsBefore skips it), is kept unread too, never left with no end", async () => {
+  const written = [];
+  let clock = 1_000;
+  // p1 reads; p2's read timed out, so the probe finishes with no end for it.
+  const ends = async (ids, by, into) => {
+    into.p1 = { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself" };
+  };
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends, 5_000);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1", ["true"]);
+  held.ownerStarted("p2", ["sleep", "600"]);
+  const waiting = held.untilStarted(new Promise(() => {}));
+  clock = 3_000;
+  assert.equal(await waiting, "moved");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual(Object.keys(released.ends).sort(), ["p1", "p2"], JSON.stringify(released.ends));
+  assert.equal(released.ends.p1.exit_code, 0);
+  assert.deepEqual([released.ends.p2.unread, released.ends.p2.ended_by, released.ends.p2.argv], [true, "cap", ["sleep", "600"]]);
+});
+
+test("a held computer's start under its cap: none begun once the cap passed (CapSpent, nothing started), one still coming up at the cap cut and refused as the cap's, one up in time never cut after", async () => {
+  let began = 0;
+  assert.throws(() => startWithinCap({ at: 1_000, seconds: 1 }, undefined, async () => ++began, () => 1_000), (error) => error instanceof CapSpent && /limit of 1 seconds/.test(error.message));
+  assert.equal(began, 0, "no start once the cap passed");
+  // Coming up at the cap: its signal aborts there, its start's own cleanup goes, and the start is refused as the cap's.
+  let seen;
+  const slow = startWithinCap({ at: Date.now() + 100, seconds: 5 }, undefined, (signal) => new Promise((resolve, reject) => {
+    seen = signal;
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  }));
+  await assert.rejects(slow, (error) => error instanceof CapSpent);
+  assert.equal(seen.aborted, true);
+  // Up in time: its signal is the claim's and never aborts at the cap after.
+  const claim = new AbortController();
+  let kept;
+  assert.equal(await startWithinCap({ at: Date.now() + 100, seconds: 5 }, claim.signal, async (signal) => ((kept = signal), "up")), "up");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(kept.aborted, false, "never cut once up");
+  claim.abort();
+  assert.equal(kept.aborted, true, "the claim's own abort still reaches it");
+  // No cap: the start as it is.
+  assert.equal(await startWithinCap(undefined, undefined, async (signal) => signal), undefined);
+});
+
+test("the hold's read says a release by its owner's row as `release`", () => {
+  assert.equal(heldIn([{ kind: "computer.held", data: { state: "waiting", at: 1, minutes: 1 } }, { kind: "computer.held", data: { state: "released", at: 2, minutes: 1, by: 4 } }]).why, "release");
+});
+
 test("a process.list that never answers holds up no owner's start or release and no cut: the wait ends at once, the probe aborted, nothing kept", async () => {
   const minutes = 0.01; // 600 ms
   for (const end of ["start", "release", "cut"]) {
@@ -708,13 +846,13 @@ test("the run read's computer field reads the run's journal at most once, and ne
   assert.deepEqual(await reads("desk"), ["ready", 1], "a desktop reads who drives");
   assert.deepEqual(await reads("held-desk"), ["ready", 1], "who drives and the hold, from one read");
   assert.deepEqual(await reads("web"), ["ready", 0], "a browser no one took");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-1", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-1", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual(await reads("web"), ["taken_over", 0], "the owner drives the browser: Running now's You drive");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-other");
   assert.deepEqual(await reads("web"), ["taken_over", 0], "another session's end leaves this take");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-1");
   assert.deepEqual(await reads("web"), ["ready", 0], "handed back");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-2", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-2", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual((await runComputerRead(store, "web", { status: "completed" }, { context: ctx })).computer?.state, "ended", "an ended run's browser is no one's, whatever row is left");
 });
 
@@ -760,4 +898,36 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
   assert.deepEqual([notHeld.status, notHeld.body.error.code], [404, "not_found"]);
   const call = await api("POST", `/runs/${plain.body.run_id}/computer/call`, { method: "hello" });
   assert.deepEqual([call.status, call.body.error.code], [409, "computer_not_live"], "a run that holds nothing takes calls too, once it is up");
+});
+
+test("a capped exec survives a missed process listing and repeated idle periods, but release, the cap and a cut still win", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  for (const end of ["release", "cap", "cut"]) {
+    const written = [];
+    let probes = 0;
+    const held = journalHeld({ minutes: 1, cap: { at: Date.now() + 180_000, seconds: 180 } }, async (rows) => void written.push(...rows), Date.now, async (ids) => {
+      assert.deepEqual(ids, ["training"]);
+      if (++probes === 1) throw new Error("listing temporarily unavailable");
+      return ids;
+    });
+    await held.up([]);
+    held.ownerStarted("training");
+    const cut = Promise.withResolvers();
+    const wait = held.untilStarted(cut.promise);
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise((done) => setImmediate(done));
+    };
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    assert.ok(probes >= 2);
+    if (end === "cap") await advance(60_000);
+    else if (end === "release") await held.decide({ id: 7, kind: "computer_release", body: {} }).write();
+    else cut.resolve();
+    assert.equal(await wait, end === "cut" ? "cut" : "moved");
+    if (end !== "cut") assert.equal(held.state(), "released");
+    if (end === "cap") assert.equal(held.lapse(), "cap");
+  }
 });

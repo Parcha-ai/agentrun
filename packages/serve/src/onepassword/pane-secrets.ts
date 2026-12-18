@@ -19,7 +19,7 @@ export interface PaneSecrets {
   shown(): readonly string[];
   /** Reads the value of every name granted to the pane's agent, before the claim serves anything, to cut it from the
    *  start: a command of an earlier claim or run may have saved one in the agent's workspace, which outlives both, where
-   *  a plain read would show it. Each is carried into the run's redactor and cut from the pane's views; none is given to
+   *  a plain read would show it. With `seesOtherAgents`, every grant's value, whichever agent's. Each is carried into the run's redactor and cut from the pane's views; none is given to
    *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
    *  rejects: what it could not read is named in `unread`. */
   prime(): Promise<{ held: string[]; unread: string[] }>;
@@ -31,6 +31,11 @@ export type PaneSecretsDeps = {
   readonly lease: () => VaultLease;
   readonly carry: (values: readonly string[]) => void;
   readonly audit: (lines: readonly SecretAudit[]) => void;
+  /** The pane reads other agents' workspaces (a workspace disk's /ws, mount-archil.ts WORKSPACE_VIEW), where a command of
+   *  another agent may have saved a value granted to that agent alone. prime() then reads every grant's value, whichever
+   *  agent it is granted to, to cut it from this pane's views. It is never given to a command here: grant() still asks
+   *  this agent's grants alone. */
+  readonly seesOtherAgents?: boolean;
 };
 
 /** Where a pane's owner fixes a refusal: the grants and the connection's page. */
@@ -55,11 +60,24 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     shown: () => [...new Set([...given, ...held])],
     async prime() {
       try {
-        const granted = grantedTo(await readGrants(deps.settings), deps.agentId);
-        if (!granted.size) return { held: [], unread: [] };
-        const got = await resolveSlots(Object.fromEntries(granted), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
-        for (const value of Object.values(got.values)) held.add(value);
-        return { held: Object.keys(got.values).sort(), unread: Object.keys(got.refused).sort() };
+        const grants = await readGrants(deps.settings);
+        const own = grantedTo(grants, deps.agentId);
+        // Seeing other agents' workspaces, every other grant too (another agent's, or one this agent's own grant of the
+        // name shadows), under `NAME (agent <id>)`: two grants of one name are both read, and this agent's keep their names.
+        const others = new Map<string, string>();
+        if (deps.seesOtherAgents) for (const grant of grants) if (own.get(grant.name) !== grant.reference) others.set(`${grant.name} (agent ${grant.agent})`, grant.reference);
+        const heldNames: string[] = [];
+        const unread: string[] = [];
+        // This agent's own first, carried as soon as they are read: another agent's slow read never holds them back past
+        // the pane's start (pane-loop.ts PRIME_MS).
+        for (const slots of [own, others]) {
+          if (!slots.size) continue;
+          const got = await resolveSlots(Object.fromEntries(slots), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
+          for (const value of Object.values(got.values)) held.add(value);
+          heldNames.push(...Object.keys(got.values));
+          unread.push(...Object.keys(got.refused));
+        }
+        return { held: heldNames.sort(), unread: unread.sort() };
       } catch {
         return { held: [], unread: ["(the grants could not be read)"] };
       }

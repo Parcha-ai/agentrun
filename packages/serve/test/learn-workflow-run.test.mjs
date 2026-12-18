@@ -154,7 +154,7 @@ for (const harness of ["claude-agent", "codex"]) {
 
 test("a learned workflow whose node names a tool the agent was not granted is refused at the call, never run", { timeout: 120_000 }, async (t) => {
   const { api, data, store } = await serve(t, { learning: "on" });
-  const { runId, rows } = await ran(api, data, store, "offlist", "pi", flowFiles("answer", withTools(["web_fetch"])));
+  const { runId, rows } = await ran(api, data, store, "offlist", "pi", flowFiles("answer", withTools(["web_fetch"])), [], { extra: { tool_settings: { web_fetch: { permission: "deny" } } } });
   const result = rows.find((row) => row.kind === "tool_result" && row.tool_name === LEARNED_WORKFLOW_TOOL);
   assert.equal(result?.tool_status, "failed", JSON.stringify(result));
   assert.match(JSON.stringify(result), /The learned workflow answer was not run: the workflow DSL refuses it/, JSON.stringify(result));

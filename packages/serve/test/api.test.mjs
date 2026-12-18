@@ -27,13 +27,13 @@ test("capabilities answer without a credential and say what this server offers: 
   assert.equal(body.features.timeline.live_workflow_rows, false);
   assert.equal(body.features.tool_permissions, true, "a tool setting carries a permission, which the tool gate holds every call to");
   const keyed = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"].filter((name) => !process.env[name]).length === 0 || !!process.env.KERNEL_API_KEY;
-  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, false, false], ["write", true, false, false], ["edit", true, false, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["web_save", true, false, false], ["fal", false, false, false], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
+  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, true, false], ["write", true, false, false], ["edit", true, false, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["web_save", true, false, false], ["fal", false, false, false], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
   assert.ok(body.tools.every((t) => typeof t.summary === "string" && t.summary));
   // The browser runs on either vendor's keys, which no one list of variables says: its reason names both (tool-plane.ts).
   assert.match(body.tools.find((t) => t.name === "browser").reason ?? "", keyed ? /^$/ : /BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID.*KERNEL_API_KEY/, "what browser lacks here, by name");
-  assert.deepEqual(body.workflows.node_tools, ["web_fetch", "web_search"]);
+  assert.deepEqual(body.workflows.node_tools, ["read", "web_fetch", "web_search"]);
   // This server's environment sets no Jev key (the test clears both): typed questions do not run, and say why.
-  assert.deepEqual({ ...body.workflows, decisions: undefined }, { nodes: ["agent", "decide", "extract", "report"], node_tools: ["web_fetch", "web_search"], adapters: ["runNode", "runEffect"], decisions: undefined });
+  assert.deepEqual({ ...body.workflows, decisions: undefined }, { nodes: ["agent", "decide", "extract", "report"], node_tools: ["read", "web_fetch", "web_search"], adapters: ["runNode", "runEffect"], decisions: undefined });
   assert.deepEqual(body.workflows.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", false], ["openrouter", false]]);
   // And with TYPESAFE_API_KEY set, they do: runJudge is an adapter, and jev is available.
   process.env.TYPESAFE_API_KEY = "fake-test-key";
@@ -42,6 +42,15 @@ test("capabilities answer without a credential and say what this server offers: 
   assert.deepEqual(body.features.thinking, ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(body.features.files, { upload: true, read: true, range: true, during_run: true, content: true });
   assert.deepEqual(body.regions, [{ id: "local", jurisdiction: null, state: "live" }]);
+});
+
+test("capabilities say of each tool whether it reads or writes: web_fetch, web_search, pdf_pages and llm read, every other built-in writes", async (t) => {
+  const { baseUrl } = await serve(t);
+  const { tools } = (await client(baseUrl)("GET", "/capabilities")).body;
+  assert.deepEqual(tools.filter((tool) => !("effect" in tool)).map((tool) => tool.name), [], "every row says its effect");
+  assert.deepEqual(tools.filter((tool) => tool.effect === "read").map((tool) => tool.name).sort(), ["llm", "pdf_pages", "web_fetch", "web_search"]);
+  for (const name of ["read", "write", "bash", "web_save", "email_send", "browser", "subagent", "codemode"]) assert.equal(tools.find((tool) => tool.name === name)?.effect, "write", name);
+  assert.deepEqual([...new Set(tools.map((tool) => tool.effect))].sort(), ["read", "write"]);
 });
 
 test("without a default model a revision that names none is refused before it starts, and so is one whose model has no key here (409)", async (t) => {

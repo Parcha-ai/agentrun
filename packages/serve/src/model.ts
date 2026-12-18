@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -14,7 +14,7 @@ import type { InputIssue } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESS_CATALOG_VENDOR, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
-import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
+import { gatewayBase, modelGatewayBase, openRouterOnly, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
@@ -583,6 +583,9 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     unpriced.add(id);
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   };
+  // Whether the host's gateway bills an answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV): its Responses
+  // models then say so, and each answer on them is priced as it bills it (gatewayBilledCost).
+  const writesUncached = env[GATEWAY_CACHE_WRITES_ENV]?.trim() === "uncached";
   // `models` is priced first, which fills `unpriced`, and `api` is chosen by it. Each model on its wire (gatewayWire), and
   // the provider's client per wire, which pi-ai picks by the model's `api`.
   const gatewayModels = ids.map((id) => {
@@ -591,10 +594,12 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // and so does a model the catalog does not list.
     const thinking = catalogThinking(catalog, id, namedOf.get(id));
     // Its window (catalogWindow): pi sizes each request's output from it, so a stand-in smaller than the model's own leaves
-    // a long input almost nothing to answer in. gpt-6.1's and gpt-6.2's from the catalog, under their price tier; 128k else.
+    // a long input almost nothing to answer in. Particle and GPT-6.1 through GPT-6.3 take their catalog windows under their price
+    // tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
-    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
-    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false } };
+    // Its output ceiling (gatewayOutputCeiling): what pi asks each request for and what the cap holds it at, at most.
+    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: gatewayOutputCeiling(catalog, id, namedOf.get(id)), ...(thinking ? { thinkingLevelMap: thinking } : {}), ...(gatewayToolsAs(id) === "text" ? { toolsAs: "text" as const } : {}) };
+    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
   models.setProvider(createProvider({
@@ -602,7 +607,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     baseUrl,
     auth: { apiKey: { name: GATEWAY_KEY_ENV, resolve: async () => ({ auth: { apiKey: env[GATEWAY_KEY_ENV] || "none" }, source: GATEWAY_KEY_ENV }) } },
     models: gatewayModels,
-    api: { "openai-responses": each(openAIResponsesApi()), "anthropic-messages": each(anthropicMessagesApi()) },
+    api: { "openai-responses": each(gatewayBilledApi(openAIResponsesApi(), ai)), "anthropic-messages": each(anthropicMessagesApi()) },
   } as never));
   return { models, model, byTier, unpriced };
 }
@@ -675,10 +680,8 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
   return out;
 }
 
-/** The run's model and pi-ai's catalog that prices it, where its harness's model is chosen on its wire's own settings (its
- *  entry's onWire: claude-agent's, the gateway's only as its Claude default (gatewayClaudeModel); an OpenAI model reached through OpenRouter alone, which needs no
- *  OpenAI key: provider.ts modelOn). Anywhere else, the run's usual models (runModels). Shared by the per-run process
- *  (app.ts) and the store's launch resolution (runModelRef), so there is one copy. */
+/** Resolve the harness's wire model and pricing catalog. Gateway models use runModels with the chosen model pinned.
+ *  For OpenAI routed only through OpenRouter, use its OpenRouter entry when the catalog lists it. */
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
@@ -686,7 +689,21 @@ export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, re
   // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
   // prices the gateway's models, pinned to the id chosen here.
   if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);
-  return { models: await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) }), model: choice.model as ModelRef | undefined, byTier: new Map([["default", choice.model]]), unpriced: routersOf([choice.model as ModelRef]) };
+  const models = await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) });
+  const model = paidModelOf(entry, env, choice.model as ModelRef, models);
+  return { models, model: model as ModelRef | undefined, byTier: new Map([["default", model]]), unpriced: routersOf([model]) };
+}
+
+/** The model a run of `model` on `entry`'s wire is pinned as: on a server that reaches OpenAI's Responses API only
+ *  through OpenRouter (provider.ts openRouterOnly), OpenAI's bare id is OpenRouter's own (`openrouter/openai/<id>`),
+ *  which providerFor sends as the same request, so the run's usage names OpenRouter, which is paid for it (run-usage.ts
+ *  upstreamOf), and its cap keys its rate and allowance on it. Only where the catalog lists OpenRouter's entry for it
+ *  (it prices the run then); any other model is pinned as chosen. */
+function paidModelOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, model: ModelRef, models: { getModel(provider: string, id: string): unknown }): ModelRef {
+  const wire = entry.facts?.wire;
+  if (wire !== "openai-responses" || model.provider !== WIRES[wire].vendor || !openRouterOnly(wire, env)) return model;
+  const viaOpenRouter = { provider: "openrouter", modelId: `${model.provider}/${model.modelId}` };
+  return models.getModel(viaOpenRouter.provider, viaOpenRouter.modelId) ? viaOpenRouter : model;
 }
 
 /** The ids of `models` that are OpenRouter's routers (local-models.ts isRouter): pi-ai's catalog lists each at $0, the
@@ -695,10 +712,8 @@ function routersOf(models: Iterable<ModelRef | undefined>): Set<string> {
   return new Set([...models].flatMap((model) => (model && isRouter(model.provider, model.modelId) ? [model.modelId] : [])));
 }
 
-/** The run's model ref (provider + model id), resolved exactly as the per-run process resolved it (app.ts): a workflow's
- *  from its nodes' tiers; an agentic harness that chooses on its own wire by wireModels, else the run's usual models. The
- *  runner reads launch.model alone, so the server resolves it once, at the run's start (runs-over-store StartDeps.modelOf).
- *  Undefined when it names none. */
+/** Resolve launch.model once at startup. Workflows use their nodes' tiers. Agentic runs use wireModels when the
+ *  harness selects its own route and runModels otherwise. The result is undefined if no model was selected. */
 export async function runModelRef(env: NodeJS.ProcessEnv, revision: Revision): Promise<ModelRef | undefined> {
   if (revision.kind !== "agentic") {
     const nodes = workflowNodes(revision.body.workflow, (await import("@parcha/agentrun-dsl")).inspectWorkflow(revision.body.workflow));
@@ -848,22 +863,80 @@ function withRequestKeys<M extends object>(models: M, env: NodeJS.ProcessEnv): M
  *  passes through it, a compaction's summary (`completeSimple`) included. */
 function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<string>, ai: typeof import("@earendil-works/pi-ai")): A {
   const strip = (message: { usage?: { cost?: { total?: number } } } | undefined) => void (message?.usage?.cost && delete message.usage.cost.total);
-  const unpricedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
+  return answersOf(api, ai, (model) => (unpriced.has(model.id) ? strip : undefined));
+}
+
+/** A model as pi-ai prices it (calculateCost's). */
+type PricedModel = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[0];
+/** An answer's usage as pi-ai writes it, with its cost. */
+type PricedUsage = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[1] & { cost: { totalFromProvider?: boolean } };
+
+/** The host's word that its model gateway bills an answer's uncached input as cache writes: `uncached`. Any other value,
+ *  or none, and an answer is priced as its usage reports it. A LiteLLM proxy whose deployments set
+ *  `cache_creation_input_token_cost` bills so on OpenAI's Responses API while the usage it streams back says no token was
+ *  written; another gateway (OpenRouter, a plain pass-through) may not, so it is the host's to say. */
+export const GATEWAY_CACHE_WRITES_ENV = "AGENT_MODEL_GATEWAY_CACHE_WRITES";
+/** The mark a gateway Responses model carries when GATEWAY_CACHE_WRITES_ENV is `uncached` (runModels). */
+const WRITES_UNCACHED = "gatewayWritesUncached";
+
+/** The rates the model gateway bills an answer at. On a gateway Responses model whose host says the gateway bills an
+ *  answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV), an answer whose usage reports no cache writes has
+ *  its uncached input at the cache-write rate where that rate is dearer than input (each tier alike). Everywhere else, and
+ *  wherever no cache-write rate is dearer, `cost` itself. Why: such a gateway (LiteLLM) bills those tokens at its
+ *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
+ *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
+ *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+  if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
+  const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
+  const own = written(cost);
+  const tiers = cost.tiers?.map(written);
+  if (own === cost && (tiers ?? []).every((tier, i) => tier === cost.tiers![i])) return cost;
+  return { ...own, ...(tiers ? { tiers } : {}) };
+}
+type Rates = { readonly input: number; readonly cacheWrite?: number };
+
+/** `api` (the gateway's Responses client), with each answer's cost as the gateway bills it (gatewayBilledCost). pi-ai
+ *  prices the uncached input at the input rate; where the gateway bills it as written, that part of the cost is scaled to
+ *  the cache-write rate of the same tier. The cost's other parts, any service-tier multiplier pi-ai applied to it, and a
+ *  cost the provider stated itself stay as they are. */
+function gatewayBilledApi<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai")): A {
+  const bill = (model: PricedModel) => (message: { usage?: PricedUsage } | undefined) => {
+    const usage = message?.usage;
+    if (!usage?.cost || usage.cost.totalFromProvider === true || !(usage.cost.input > 0)) return;
+    const billed = gatewayBilledCost(model, model.cost, usage);
+    if (billed === model.cost) return;
+    const blank = () => ({ ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+    const listed = ai.calculateCost(model, blank()).input;
+    if (!(listed > 0)) return;
+    usage.cost.input *= ai.calculateCost({ ...model, cost: billed }, blank()).input / listed;
+    usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+  };
+  return answersOf(api, ai, (model) => (gatewayBilledCost(model, model.cost, { input: 1 }) === model.cost ? undefined : bill(model)));
+}
+
+/** `api`, with `touch(model)` (none: the answer as it streams) given each final answer of a request on `model`: its
+ *  `done` message, its `error` one, or the stream's result. A stream that fails ends in an error answer of no usage. */
+function answersOf<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai"), touch: (model: PricedModel) => ((message: never) => void) | undefined): A {
+  const touchedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
     const inner = stream(model, context, options as never);
-    if (!unpriced.has(model.id)) return inner;
+    const touched = touch(model as PricedModel) as ((message: unknown) => void) | undefined;
+    if (!touched) return inner;
     const outer = ai.createAssistantMessageEventStream();
     void (async () => {
       let last: Parameters<typeof outer.end>[0] | undefined;
       for await (const event of inner) {
         const message = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
         if (message) {
-          strip(message);
+          touched(message);
           last = message;
         }
         outer.push(event);
       }
       const result = last ?? (await inner.result());
-      strip(result);
+      if (result !== last) touched(result);
       outer.end(result);
     })().catch((error: unknown) => {
       const message = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, errorMessage: `the model request failed: ${String((error as Error)?.message ?? error).slice(0, 200)}` } as unknown as Parameters<typeof outer.end>[0];
@@ -872,23 +945,40 @@ function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<st
     });
     return outer;
   }) as F;
-  return { ...api, stream: unpricedOf(api.stream.bind(api)), streamSimple: unpricedOf(api.streamSimple.bind(api)) };
+  return { ...api, stream: touchedOf(api.stream.bind(api)), streamSimple: touchedOf(api.streamSimple.bind(api)) };
 }
 
-export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number };
+export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number; maxTokens?: number };
 
 /** pi-ai's catalog list prices by model id: every provider's entry for it, in the catalog's order, with the effort each
  *  thinking level asks for where the entry says. */
 export async function catalogPrices(): Promise<Map<string, Listed[]>> {
   const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
   const out = new Map<string, Listed[]>();
-  for (const model of withLocalModels(builtinModels()).getModels()) {
+  const models = builtinModels();
+  // A gateway can fail over to OpenRouter. Its published ceiling applies there,
+  // while the direct OpenRouter client keeps its own lower local override.
+  const backup = models.getModel("openrouter", "particle-ai/particle-1");
+  for (const model of withLocalModels(models).getModels()) {
     const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, tiers } = (model as { cost?: Partial<ModelCost> }).cost ?? {};
     const listed = out.get(model.id) ?? out.set(model.id, []).get(model.id)!;
     const window = (model as { contextWindow?: unknown }).contextWindow;
-    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? { contextWindow: window } : {}) });
+    const most = backup && model.provider === backup.provider && model.id === backup.id ? backup.maxTokens : (model as { maxTokens?: unknown }).maxTokens;
+    const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(whole(window) ? { contextWindow: window } : {}), ...(whole(most) ? { maxTokens: most } : {}) });
   }
-  return out;
+  return withGatewayPriceIds(out);
+}
+
+/** `catalog` with each GATEWAY_PRICE_IDS entry's provider entry (its `of`, PRICE_OVERRIDES applied) listed under its
+ *  `id` too, unless that provider already lists one there. */
+export function withGatewayPriceIds<C extends Map<string, Listed[]>>(catalog: C): C {
+  for (const { provider, id, of } of GATEWAY_PRICE_IDS) {
+    const entry = catalog.get(of)?.find((listed) => listed.provider === provider);
+    const under = catalog.get(id) ?? [];
+    if (entry && !under.some((listed) => listed.provider === provider)) catalog.set(id, [...under, entry]);
+  }
+  return catalog;
 }
 
 /** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (each tail of it, the whole id to its last segment,
@@ -935,17 +1025,35 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 /** The context window of a gateway model whose window is not raised (catalogWindow). */
 const GATEWAY_WINDOW = 128_000;
 
-/** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1 and gpt-6.2 models,
- *  whose gateway routes go to OpenAI and take more input than the catalog's window. Every other model keeps
+/** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
+ *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
+ *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
  *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
  *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
-const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][12]-/]]);
+const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/], ["fireworks", /^qwen4-max$/]]);
 
 /** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
  *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */
 export function windowRaised(vendor: string | undefined, own: string): boolean {
   return vendor !== undefined && RAISED_WINDOWS.get(vendor)?.test(own) === true;
+}
+
+/** The provider and model whose own window the route uses, including gateway aliases. */
+export function raisedWindowModel(id: string, named?: string): { vendor: string; own: string } | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  const prefix = segments.at(-2) ?? named;
+  const said = prefix === MODEL_PROVIDER && (segments.length === 1 || own === "particle-1") ? undefined : prefix;
+  const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
+  return vendor && windowRaised(vendor, own) ? { vendor, own } : undefined;
+}
+
+function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): Listed | undefined {
+  const raised = raisedWindowModel(id, named);
+  if (!raised) return undefined;
+  const { vendor, own } = raised;
+  return [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
 }
 
 /** A gateway model's context window in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
@@ -954,15 +1062,53 @@ export function windowRaised(vendor: string | undefined, own: string): boolean {
  *  threshold (OpenAI bills 2x input and 1.5x output above it, and serves more), not the model's whole window. Undefined
  *  for any other model: GATEWAY_WINDOW. */
 export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
-  const segments = id.split("/");
-  const own = segments.at(-1)!;
-  const said = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
-  const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
-  if (!windowRaised(vendor, own)) return undefined;
-  const entry = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
+  const entry = raisedEntry(catalog, id, named);
   if (!entry?.contextWindow) return undefined;
   const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
   return Math.min(entry.contextWindow, ...tiers);
+}
+
+/** The output ceiling of a gateway model the catalog lists no output max for (gatewayOutputCeiling), and the least any
+ *  gateway model is registered with: the figure every gateway model had before the catalog's was read. */
+export const GATEWAY_OUTPUT = 32_000;
+
+/** Default upper bound for gateway output (gatewayOutputCeiling). A
+ *  gateway model's ceiling is what pi asks each request for and the worst case the cap holds each request at (kernel cap
+ *  rule.ts, price.ts outputAsked), so a model whose catalog lists 128k is held at no more than this. */
+export const GATEWAY_OUTPUT_MOST = 64_000;
+
+/** A gateway model's most output tokens in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
+ *  version form: its vendor's entry (the id's segment before it, else `named`, never the gateway's own route prefix),
+ *  else the least every entry that lists one says, so no provider listing the model sends less than it. Undefined when
+ *  no entry lists one: a model the catalog does not know (a local model, a gateway's own alias). */
+export function catalogOutput(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  const vendor = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
+  const listed = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).filter((entry) => entry.maxTokens !== undefined);
+  const vendors = listed.filter((entry) => entry.provider === vendor);
+  const said = (vendors.length ? vendors : listed).map((entry) => entry.maxTokens!);
+  return said.length ? Math.min(...said) : undefined;
+}
+
+/** Particle serves its own route with a shared input/output window. Keep the existing
+ *  hold bounds on every other route, including other providers of the same model. */
+export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number {
+  const entry = raisedEntry(catalog, id, named);
+  if (entry?.provider === "particle" && entry.maxTokens && entry.contextWindow) {
+    const backup = catalog.get("particle-ai/particle-1")?.find((item) => item.provider === "openrouter");
+    return Math.min(entry.maxTokens, entry.contextWindow, backup?.maxTokens ?? GATEWAY_OUTPUT_MOST);
+  }
+  const listed = catalogOutput(catalog, id, named);
+  return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
+}
+
+/** The base ceiling (the kernel's CapModel.baseCeiling) of a model on `provider` whose cap ceiling is `ceiling`: for a
+ *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT, the ceiling every gateway model had. A
+ *  request on it that reports no usage is booked at its input and at most that many output tokens, as before the raise.
+ *  Undefined for any other. */
+export function gatewayBaseCeiling(provider: string, ceiling: number | null | undefined): number | undefined {
+  return provider === MODEL_PROVIDER && typeof ceiling === "number" && ceiling > GATEWAY_OUTPUT ? GATEWAY_OUTPUT : undefined;
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either

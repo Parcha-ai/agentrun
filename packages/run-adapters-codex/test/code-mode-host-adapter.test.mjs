@@ -84,7 +84,9 @@ async function turn(codex) {
   };
   let adapter;
   try {
-    adapter = codexAdapter({ model: MODEL, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex } });
+    // Hosts and stand-ins laid out by hand, never the jail's wrapper: the jail off whatever this process's setting (its
+    // own cases are code-mode-host-jail.test.mjs's and code-mode-host-jailed.test.mjs's).
+    adapter = codexAdapter({ model: MODEL, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex }, codeModeHostJail: { mode: 'off' } });
   } catch (error) {
     return { refused: String(error?.message ?? error), called };
   }

@@ -13,6 +13,7 @@ const { falLengthRules } = await import("../dist/fal-length-rule.js");
 
 const FLASH = "kling/v4/flash/text-to-video";
 const V4 = "kling/v4/text-to-video";
+const NO_DURATION = "fal-ai/ltx-2.3-22b/image-to-video";
 const KEY = { FAL_KEY: "fal-server-key-1" };
 const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 const entry = (endpoint_id, category) => ({ endpoint_id, metadata: { display_name: `${endpoint_id} name`, category, kind: "inference" } });
@@ -45,9 +46,21 @@ test("offerOf lists a video model with no hand rule only with a length rule from
 test("the listing offers a per-second video model whose OpenAPI gives a length rule, leaves out one that gives none", async () => {
   forgetFalCatalog();
   const { reads, rules } = recorded();
-  const answer = await falModelOptions(new URLSearchParams("q=kling"), KEY, { fetch: catalog([entry(FLASH, "text-to-video"), entry(V4, "text-to-video"), entry("fal-ai/new-image", "text-to-image")]), lengths: rules });
-  assert.deepEqual(ids(answer), [`${FLASH}:length`, "fal-ai/new-image:count"]);
-  assert.deepEqual(reads.sort(), [V4, FLASH].sort());
+  const page = catalog([entry(FLASH, "text-to-video"), entry(V4, "text-to-video"), entry(NO_DURATION, "image-to-video"), entry("fal-ai/new-image", "text-to-image")]);
+  const answer = await falModelOptions(new URLSearchParams("q=video"), KEY, { fetch: page, lengths: rules });
+  assert.deepEqual(ids(answer), [`${FLASH}:length`, `${V4}:length`, "fal-ai/new-image:count"]);
+  assert.deepEqual(reads.sort(), [NO_DURATION, FLASH].sort(), "Kling v4 already has a rate table");
+});
+
+test("the gateway listing keeps its own choices even when a direct listing cached a rule", async () => {
+  forgetFalCatalog();
+  const { reads, rules } = recorded();
+  const page = catalog([entry(FLASH, "text-to-video"), entry(NO_DURATION, "image-to-video"), entry(V4, "text-to-video")]);
+  await rules.ruleFor(FLASH, new AbortController().signal);
+  const answer = await falModelOptions(new URLSearchParams("q=video"), { AGENT_MODEL_BASE_URL: "https://gw.example" }, { fetch: page, lengths: rules });
+  assert.equal(answer.route, "gateway");
+  assert.deepEqual(ids(answer), [`${V4}:length`]);
+  assert.deepEqual(reads, [FLASH]);
 });
 
 test("a reading kept from before is used without a read; a model with a hand rule or a family's undecided rate is never read", async () => {

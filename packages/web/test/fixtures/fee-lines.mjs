@@ -149,16 +149,16 @@ export const CASES = {
   "fetch step, looking for": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, send: { parallel: pagesOf(LONG) } }), { find: "the registry entry" })),
 };
 
-/** A request to an endpoint with no price here, straight to Exa's client: sent at $0 under its provider where the host
- *  pays that provider itself, refused unsent where it does not, and refused by a Web with no cap. */
+/** A request to an endpoint with no price here, straight to Exa's client: never refused for that, under a cap or with
+ *  none. Held at $0 under its provider and sent; settled at twice what Exa's answer says it billed, else at $0. */
 export const UNPRICED = {
-  absorbed: async (cap = capOf({ absorbs: (fee) => fee.by === "exa" })) => {
+  capped: async (cap = capOf()) => {
     const answer = await exaClient("exa-key-canary-0f3a", async () => json({ ok: true }), cap.pay, "https://api.example").post("/research/v1", { q: 1 });
     return { status: answer.status, booked: cap.booked };
   },
-  "not absorbed": async (cap = capOf()) => {
-    const said = await exaClient("exa-key-canary-0f3a", async () => json({ ok: true }), cap.pay, "https://api.example").post("/research/v1", { q: 1 }).then((answer) => `answered ${answer.status}`, (error) => `${error.name}: ${error.message}`);
-    return { said, booked: cap.booked };
+  "capped, billed": async (cap = capOf()) => {
+    const answer = await exaClient("exa-key-canary-0f3a", async () => json({ ok: true, costDollars: { total: 0.01 } }), cap.pay, "https://api.example").post("/research/v1", { q: 1 });
+    return { status: answer.status, booked: cap.booked };
   },
   unmetered: async () => ({ said: await exaClient("exa-key-canary-0f3a", async () => json({ ok: true }), undefined, "https://api.example").post("/research/v1", { q: 1 }).then((answer) => `answered ${answer.status}`, (error) => `${error.name}: ${error.message}`) }),
 };

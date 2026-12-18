@@ -1,3 +1,4 @@
+import { embedKind } from "./artifact";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type { MouseEvent } from "react";
@@ -182,13 +183,20 @@ export function capDollars(usd: number): string {
 /** The run files a run's Markdown may link to: their paths as GET /v2/runs/{id}/files lists them, and `from`, the folder
  *  of the file the Markdown is in ("" for the run's answer), which its relative links are read from. `images: false`: a
  *  share's Markdown, whose bundle carries no image: each image reads as its alt text, so no source is ever loaded. */
-export type LinkedFiles = { paths: readonly string[]; from?: string; images?: false };
+export type LinkedFiles = { paths: readonly string[]; from?: string; images?: false;
+  /** A run file's URL on its file route (client.ts fileUrl), for the files the Markdown embeds (`![title](path)`): an
+   *  image draws from it, a video or a sound plays from it. Absent: an embedded run file opens in the viewer instead. */
+  url?: (path: string) => string | undefined;
+  /** The run's main artifact's file, drawn above the report (ArtifactView): the report's own embed of it is left out,
+   *  so it is never shown twice. */
+  shown?: string };
 
 /** The run file a relative link names, resolved from `from` as a browser would (./, ../, %20; no query or fragment), or
  *  null when it names none (a link no URL parser takes included). A path from the root (/x) is the server's, never a run
  *  file. The folder is a path, not a URL: each of its names is encoded, so a #, ? or % in one is a character of it. */
 function runFile(href: string, files: LinkedFiles): string | null {
-  if (href.startsWith("/") || href.startsWith("#")) return null;
+  // A URL with a scheme (https://cdn/images/x.png) is elsewhere, never the run file its path happens to share.
+  if (href.startsWith("/") || href.startsWith("#") || /^[a-z][a-z\d+.-]*:/i.test(href)) return null;
   const from = files.from ? `${files.from.replace(/\/*$/, "").split("/").map(encodeURIComponent).join("/")}/` : "";
   try {
     const path = decodeURIComponent(new URL(href, `file:///${from}`).pathname.slice(1));
@@ -213,6 +221,37 @@ const NO_IMAGES = {
 export function markdown(text: string, files?: LinkedFiles): string {
   const body = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { RETURN_DOM: true, ...(files?.images === false ? NO_IMAGES : {}) }) as HTMLElement;
   if (files?.images === false) for (const img of [...body.querySelectorAll("img")]) img.replaceWith(img.getAttribute("alt") ?? "");
+  // An image that names a run file is one of the run's deliverables, embedded: an image draws from the file's route, a
+  // video or a sound plays from it, and anything else (a page, a PDF, a deck) is a button that opens it in the viewer,
+  // as a link to it is. Built here, after the sanitizer, from the path alone: nothing the Markdown said is kept but its
+  // alt text. One that names no run file is as the sanitizer left it.
+  if (files && files.images !== false) for (const img of [...body.querySelectorAll("img[src]")]) {
+    const path = runFile(img.getAttribute("src")!.trim(), files);
+    if (!path) continue;
+    if (path === files.shown) { img.remove(); continue; }
+    const alt = img.getAttribute("alt") ?? "";
+    const kind = embedKind(path);
+    const url = files.url?.(path);
+    const doc = img.ownerDocument;
+    if (url !== undefined && kind === "image") { img.setAttribute("src", url); img.setAttribute("data-run-embed", path); continue; }
+    if (url !== undefined && (kind === "video" || kind === "audio")) {
+      const media = doc.createElement(kind);
+      media.setAttribute("src", url);
+      media.setAttribute("controls", "");
+      media.setAttribute("preload", "metadata");
+      media.setAttribute("aria-label", alt || path);
+      media.setAttribute("data-run-embed", path);
+      if (kind === "video") media.setAttribute("playsinline", "");
+      img.replaceWith(media);
+      continue;
+    }
+    const open = doc.createElement("button");
+    open.type = "button";
+    open.title = `Open ${path}`;
+    open.dataset.runFile = path;
+    open.textContent = alt || path;
+    img.replaceWith(open);
+  }
   // A code block wraps inside its box (a long line breaks, never runs past the page's edge).
   for (const pre of [...body.querySelectorAll("pre")]) pre.classList.add("whitespace-pre-wrap", "break-words", "[overflow-wrap:anywhere]");
   // A cut value's marker (the scrubber's `[redacted:<rule>]`) reads as a chip, its words kept.

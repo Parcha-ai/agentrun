@@ -1,3 +1,6 @@
+import type { DriverMark } from "./custody.js";
+import { MAX_WAIT_S, SCROLL_TO } from "./moves.js";
+
 export type JsonSchema = { readonly [key: string]: unknown };
 
 /** `read` changes nothing a rerun could double; `effect` may act on a site; `custody` opens or closes a paid session. */
@@ -58,6 +61,63 @@ const runDescription = (signIns: boolean): string =>
   `Browse and automate websites in the persistent browser. ${signIns ? BROWSER_KEEPS.signIns : BROWSER_KEEPS.cookies} ` +
   'Navigate with JavaScript such as await page.goto("https://example.com"), or with a goto action; there is no separate navigate or start tool. Execute either a JavaScript workflow against the Stagehand Playwright facade or a batch of actions using IDs from the latest snapshot. Code is the body of an async function with page, context and browser in scope: `return` the value you want back. Provide exactly one of code or actions. An agent\'s browser computer (Browserbase, Kernel or Local Chrome) takes actions only: code is refused there. Each action must use "op" (never "kind") and "id" (never "ref"), but goto, which takes a "url". Copy the bracketed snapshot ID as a string. Examples: {"actions":[{"op":"goto","url":"https://example.com"}]}, {"actions":[{"op":"click","id":"1-42"}]}, {"actions":[{"op":"fill","id":"2-14","value":"Miami"}]}, {"actions":[{"op":"select","id":"3-9","values":"Lowest price"}]}.';
 
+/** `run` for a driver that takes actions only. It stands on its own: a harness that is given the browser as host tools
+ *  never reads the prompt section. */
+const actionsRunDescription = (signIns: boolean): string =>
+  `Browse and automate websites in the persistent browser. ${signIns ? BROWSER_KEEPS.signIns : BROWSER_KEEPS.cookies} ` +
+  'Open a page with a goto action: {"actions":[{"op":"goto","url":"https://example.com"}]}; there is no separate navigate or start tool. ' +
+  "A call is a list of actions, run in order. " +
+  `click, hover, fill, type, press and select act on an element: each takes "id", the latest snapshot's bracketed ID, copied as a string. ` +
+  "goto, wait, back and a scroll with no \"id\" need no snapshot. " +
+  'scroll moves "to" down or up (about one screen), top, or bottom (the bottom as it is now), and says where it ended and whether the page grew; add an "id" to scroll the panel that holds that element. ' +
+  "browser_read already reads the whole loaded page, so scroll only for content that loads late or for a screenshot. " +
+  `wait pauses for "seconds", at most ${MAX_WAIT_S} in all in one call. ` +
+  "back returns to the previous page in this tab. After goto or back, take a new snapshot before you act by ID. " +
+  'Each action uses "op" (never "kind") and "id" (never "ref"). ' +
+  'Examples: {"actions":[{"op":"click","id":"1-42"}]}, {"actions":[{"op":"fill","id":"2-14","value":"Miami"}]}, {"actions":[{"op":"select","id":"3-9","values":"Lowest price"}]}, {"actions":[{"op":"scroll","to":"down"}]}, {"actions":[{"op":"wait","seconds":5}]}, {"actions":[{"op":"back"}]}.';
+
+const opOf = (op: string) => ({ const: op, description: `Action operation. Use "op": "${op}"; never use a "kind" field.` });
+
+/** The actions every driver takes. */
+const RUN_ACTIONS = [
+  {
+    type: "object",
+    properties: {
+      op: opOf("goto"),
+      url: { type: "string", description: "The http or https URL to open in the active page (or about:blank)." },
+    },
+    required: ["op", "url"],
+    additionalProperties: false,
+  },
+  actionSchema("click"),
+  actionSchema("hover"),
+  actionSchema("fill", { value: { type: "string" } }),
+  actionSchema("type", { text: { type: "string" }, delay: { type: "number", minimum: 0 } }),
+  actionSchema("press", { key: { type: "string" } }),
+  actionSchema("select", { values: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" }, minItems: 1 }] } }),
+];
+
+/** The ones a driver that takes actions only takes beside them. */
+const MOVE_ACTIONS = [
+  {
+    type: "object",
+    properties: {
+      op: opOf("scroll"),
+      to: { type: "string", enum: [...SCROLL_TO], description: "down or up: about one screen. top or bottom: the end as it is now." },
+      id: { type: "string", description: "Optional bracketed ID from the latest snapshot: scrolls the panel that holds that element. Leave it out to scroll the page." },
+    },
+    required: ["op", "to"],
+    additionalProperties: false,
+  },
+  {
+    type: "object",
+    properties: { op: opOf("wait"), seconds: { type: "number", minimum: 0, maximum: MAX_WAIT_S, description: `How long to wait. One call waits at most ${MAX_WAIT_S} seconds in all.` } },
+    required: ["op", "seconds"],
+    additionalProperties: false,
+  },
+  { type: "object", properties: { op: opOf("back") }, required: ["op"], additionalProperties: false },
+];
+
 const run: ToolContract = {
   name: "run",
   label: "Browser: run",
@@ -69,23 +129,7 @@ const run: ToolContract = {
       type: "array",
       description: 'Snapshot actions with the exact fields "op" and "id" (goto: "op" and "url"). Do not use "kind" or "ref".',
       items: {
-        oneOf: [
-          {
-            type: "object",
-            properties: {
-              op: { const: "goto", description: 'Action operation. Use "op": "goto"; never use a "kind" field.' },
-              url: { type: "string", description: "The http or https URL to open in the active page (or about:blank)." },
-            },
-            required: ["op", "url"],
-            additionalProperties: false,
-          },
-          actionSchema("click"),
-          actionSchema("hover"),
-          actionSchema("fill", { value: { type: "string" } }),
-          actionSchema("type", { text: { type: "string" }, delay: { type: "number", minimum: 0 } }),
-          actionSchema("press", { key: { type: "string" } }),
-          actionSchema("select", { values: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" }, minItems: 1 }] } }),
-        ],
+        oneOf: RUN_ACTIONS,
       },
       minItems: 1,
     },
@@ -93,15 +137,29 @@ const run: ToolContract = {
   effect: "effect", replay: "unsafe", executionMode: "sequential", evidence: "none", listedWhen: "always",
 };
 
+/** `run` for a driver that takes actions only: no code in its schema or its words, and scroll, wait and back beside the rest. */
+const actionsRun = (signIns: boolean): ToolContract => ({
+  ...run,
+  description: actionsRunDescription(signIns),
+  parameters: object({
+    actions: {
+      type: "array",
+      description: 'The actions, run in order. One on an element takes the exact fields "op" and "id". Do not use "kind" or "ref".',
+      items: { oneOf: [...RUN_ACTIONS, ...MOVE_ACTIONS] },
+      minItems: 1,
+    },
+  }, ["actions"]),
+});
+
 /** save_as's words, as the screenshot tool keeps them (tools.ts savePlanOf). */
-const SAVE_AS = "Also save the capture as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. Missing folders are made and a file already there is replaced. The answer says where it was saved, or why it was not (a PNG over the size budget comes back as a JPEG, which is not saved under a .png name).";
+const SAVE_AS = "Save the capture into your files as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). Without save_as nothing is saved to your files. A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. A full page captured as several tiles is saved as one numbered file per tile, from the top, in the same folder (shots/home-1.png, shots/home-2.png, ...); a single capture is saved under the name itself. A saved file is held to the 2,000 px long edge but not to the size limit of the image you are shown, so a .png name keeps its PNG. Missing folders are made and a file already there is replaced. The answer lists every file saved (saved: <path>), or says why one was not.";
 
 const screenshot: ToolContract = {
   name: "screenshot",
   label: "Browser: screenshot",
-  description: 'Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. With save_as, the capture is also saved as a file in the workspace.',
+  description: 'Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. A full page over 2,000 px on its long edge is captured as tiles from the top, each the page\'s full width and within 2,000 px, at most 16 (the answer says where a longer page was cut off); you are shown the first tile, and every tile is filed as evidence. Only with save_as is the capture (every tile) saved as a file in your files.',
   parameters: object({
-    fullPage: { type: "boolean" },
+    fullPage: { type: "boolean", description: "Capture the whole page, not only the viewport. A page over 2,000 px on its long edge is captured as tiles from the top (save_as saves one numbered file per tile)." },
     type: { type: "string", enum: ["png", "jpeg"] },
     quality: { type: "number", minimum: 0, maximum: 100 },
     ask: { type: "string", description: "What you want to know from this capture. It travels with the image, so a host can answer it from the pixels when your model cannot see them." },
@@ -206,15 +264,21 @@ export const listedFor = (contract: ToolContract, offers: { readonly downloads: 
 export const BROWSER_TOOLS: readonly ToolContract[] = Object.freeze([snapshot, run, screenshot, browserRead, browserRelease, browserRelaunch, browserRequestHandoff, browserDownloads, browserUpload]);
 
 /** The browser's contracts as a plane's model reads them: `run` says the plane keeps its agent's saved sign-ins where it
- *  has them (a host's kept profile, or a session vault), and only cookies where it has none. */
-export const browserToolsFor = (signIns: boolean): readonly ToolContract[] =>
-  signIns ? Object.freeze(BROWSER_TOOLS.map((contract) => (contract === run ? { ...contract, description: runDescription(true) } : contract))) : BROWSER_TOOLS;
+ *  has them (a host's kept profile, or a session vault), and only cookies where it has none. `driver` is the plane's driver
+ *  factory: where it takes actions only (`actionsOnly`), `run` offers no code, and scroll, wait and back beside the rest. */
+export const browserToolsFor = (signIns: boolean, driver: DriverMark = {}): readonly ToolContract[] => {
+  if (!signIns && !driver.actionsOnly) return BROWSER_TOOLS;
+  const own = driver.actionsOnly ? actionsRun(signIns) : { ...run, description: runDescription(signIns) };
+  return Object.freeze(BROWSER_TOOLS.map((contract) => (contract === run ? own : contract)));
+};
 
 export const BROWSER_TOOL_NAMES = Object.freeze(BROWSER_TOOLS.map((tool) => tool.name));
 
-/** Depends only on configuration, never live state, so every request renders the same text and keeps the prompt cache. */
-export function browserSection(policy: { readonly idleReleaseS: number }, offered: { readonly downloads?: boolean; readonly upload?: boolean; readonly signedIn?: boolean } = {}): string {
+/** Depends only on configuration, never live state, so every request renders the same text and keeps the prompt cache.
+ *  `driver` is the plane's driver factory, as browserToolsFor takes it. */
+export function browserSection(policy: { readonly idleReleaseS: number }, offered: { readonly downloads?: boolean; readonly upload?: boolean; readonly signedIn?: boolean; readonly driver?: DriverMark } = {}): string {
   const idle = Math.round(policy.idleReleaseS);
+  const actionsOnly = offered.driver?.actionsOnly === true;
   const download = offered.downloads
     ? " A file the page offers as a download: click its link, then call browser_downloads, which copies it into the workspace under downloads/ (listed in downloads/manifest.json); open it with read."
     : " A file the page offers as a download cannot be collected from the browser: take the link's URL from the page and fetch it with `web_fetch` when that tool is offered, or cite the page that links it.";
@@ -222,28 +286,48 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     "You control one remote browser:",
     ...(offered.signedIn ? [SIGNED_IN_LINE] : []),
     "- snapshot: the active page's accessibility tree, with bracketed element IDs for run actions.",
-    "- run: snapshot actions by ID, or JavaScript against the Playwright-shaped page API. Pass exactly one of code or actions; every action uses \"op\" and \"id\" (a goto action \"op\" and \"url\"), never \"kind\" or \"ref\". An agent's browser computer takes actions only.",
-    "- screenshot: the rendered page as an image.",
+    actionsOnly
+      ? `- run: a list of actions, run in order. goto opens a "url"; click, hover, fill, type, press and select take an element's "id"; scroll, wait (at most ${MAX_WAIT_S} seconds in all in one call) and back move this tab. Every action uses "op", never "kind" or "ref".`
+      : "- run: snapshot actions by ID, or JavaScript against the Playwright-shaped page API. Pass exactly one of code or actions; every action uses \"op\" and \"id\" (a goto action \"op\" and \"url\"), never \"kind\" or \"ref\". An agent's browser computer takes actions only.",
+    "- screenshot: the rendered page as an image, filed as evidence with its URL; with save_as, also saved in the workspace under the name you give.",
     "- browser_read: the current page's content, filed as evidence with its URL.",
     "- browser_relaunch: a fresh session, Verified or egressing from a given place.",
-    "- browser_release: drop the session mid-task; it is released for you when your work ends.",
+    "- browser_release: drop the session once you are done with it; it is released for you when your work ends.",
     ...(offered.downloads ? ["- browser_downloads: copy the files this session downloaded into the workspace, each with its SHA-256."] : []),
     ...(offered.upload ? ["- browser_upload: choose a workspace file in a file input on the page."] : []),
+    "These are the tools' own names: where your harness lists them under a prefix (an MCP server's, say), each is the tool of that name after the prefix.",
     "",
-    "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after navigation or a stale ID. Use snapshot actions for single clicks and fills, and one run code call for a multi-step workflow that returns only the values you need. Do not launch another browser; open more tabs with context.newPage() inside run code.",
+    // What a model without this section did: read a page's text with web_fetch, called its design unverified and asked the
+    // person for a screenshot. Said for every harness, since the choice and the steps are the same on each.
+    "Which to use: web_fetch, where you have it, reads a page's text. Use the browser when the page's look, layout, images or behavior matter, or when it needs a sign-in or an earlier page. Never ask the user for a screenshot or a description of a page you can open yourself: open it here and look.",
     "",
-    "The `run` page is Playwright-shaped, not Playwright. On this browser these throw: `page.waitForEvent(\"download\")`, `page.route`, `page.waitForResponse`, `context.newCDPSession`, and `page.on` for `pageerror`, `framenavigated` or `response`. Wait for what the page shows instead (`page.waitForSelector`, `page.waitForLoadState`, or poll `page.url()` or a locator's text in a short loop), read results from the page itself (a locator's text, then `browser_read` to cite it), and never intercept or rewrite requests." + download,
+    "To look at a page: open it with a run goto action ({\"actions\":[{\"op\":\"goto\",\"url\":\"https://example.com\"}]}), snapshot it before acting on it, read and extract its content with browser_read, and screenshot it to see how it looks. There is no navigate or extract tool: opening a page is a run action, and extracting is browser_read. Call browser_release when you are done.",
     "",
-    // A page call made while a submit's navigation commits throws -32000 or hangs; a bounded wait and one retry avoid
-    // it.
-    "After a click that loads a new page, wait for the next page with a bounded wait before reading it (for example `await page.waitForSelector(\"#result\", { timeout: 1000 })`), and if a read made while the page was changing throws \"Inspected target navigated or closed\" or \"Cannot find context with specified id\", run that read once more: it is a read, so repeating it is safe.",
+    // A run asked for a full-page screenshot as a named file ended with the evidence image alone: save_as is what makes one.
+    "To deliver an image as a file, call screenshot with save_as (\"save_as\":\"<name>.png\"); without save_as the image is kept only as evidence. A capture over the size limit (a tall full page, say) comes back smaller or in parts, so read the answer's saved: line and report what it actually saved.",
+    "",
+    ...(actionsOnly
+      ? [
+          "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after a goto, a back or a stale ID. Put steps that need no new look in one run call. A click that opens a new tab moves you to it. Do not launch another browser.",
+          "",
+          "browser_read already reads the whole loaded page, so scroll only for content that loads late or for a screenshot. When the page is still working, wait a few seconds, then look again." + download,
+        ]
+      : [
+          "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after navigation or a stale ID. Use snapshot actions for single clicks and fills, and one run code call for a multi-step workflow that returns only the values you need. Do not launch another browser; open more tabs with context.newPage() inside run code.",
+          "",
+          "The `run` page is Playwright-shaped, not Playwright. On this browser these throw: `page.waitForEvent(\"download\")`, `page.route`, `page.waitForResponse`, `context.newCDPSession`, and `page.on` for `pageerror`, `framenavigated` or `response`. Wait for what the page shows instead (`page.waitForSelector`, `page.waitForLoadState`, or poll `page.url()` or a locator's text in a short loop), read results from the page itself (a locator's text, then `browser_read` to cite it), and never intercept or rewrite requests." + download,
+          "",
+          // A page call made while a submit's navigation commits throws -32000 or hangs; a bounded wait and one retry avoid
+          // it.
+          "After a click that loads a new page, wait for the next page with a bounded wait before reading it (for example `await page.waitForSelector(\"#result\", { timeout: 1000 })`), and if a read made while the page was changing throws \"Inspected target navigated or closed\" or \"Cannot find context with specified id\", run that read once more: it is a read, so repeating it is safe.",
+        ]),
     "",
     "Readers and actors: snapshot, screenshot and browser_read only read the page, and a read cut by an interruption runs again by itself. run acts on the site, so a run cut by an interruption is never repeated for you: you are told it was interrupted and on which page, and you check the page before acting again.",
     "",
     `The browser is remote. It is launched on your first browser call and released when you call browser_release, after ${idle} seconds without a browser call, or when your work ends; the call after a release opens a fresh session with no cookies or page state.`,
     "",
-    "Evidence: browser_read and screenshot are citable, filed with the page URL. snapshot and run return values are working views, not evidence.",
+    "Evidence: browser_read and screenshot are citable, filed with the page URL. Each answer's evidence: line names the file it was filed as (a screenshot's image is filed beside it, under the same name with the image's extension), and a screenshot's saved: line names the image save_as saved. Cite that file for what the page showed or how it looks. snapshot and run return values are working views, not evidence.",
     "",
-    "Never repeat a failing call unchanged: the third identical call that failed the same way is refused. Change the code, the IDs (snapshot again), the URL or the approach.",
+    `Never repeat a failing call unchanged: the third identical call that failed the same way is refused. Change the ${actionsOnly ? "actions" : "code"}, the IDs (snapshot again), the URL or the approach.`,
   ].join("\n");
 }

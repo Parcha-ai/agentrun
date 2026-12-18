@@ -119,6 +119,10 @@ export function isRefusal(error: unknown): boolean {
   return status === 401 || status === 403;
 }
 
+/** The name of the vendored page's error for a goto Chrome answered as a download (vendor/browser-use-pi/page.ts
+ *  NavigationDownloadError), copied so this entry does not load the vendored page; a test pins them together. */
+export const NAVIGATION_DOWNLOAD_ERROR = "NavigationDownloadError";
+
 export function classifyBrowserError(error: unknown, effectful: boolean, facts: FailureFacts = {}): BrowserFailure {
   // Stagehand wraps SDK failures with { cause }: the HTTP status and the real message live on the cause.
   const cause = field(error, "cause");
@@ -135,6 +139,16 @@ export function classifyBrowserError(error: unknown, effectful: boolean, facts: 
   if (facts.sessionEnded) return browserFailure("session_ended", "The browser session ended (the provider closed it at its timeout, or the browser died). Your next browser call opens a fresh session automatically; the old tabs, page state and cookies are gone — navigate to the page again with run, then continue from there.", { retryable: true, effect, detail });
   if (facts.timedOut || fact.errorName === "TimeoutError") return browserFailure("timeout", "The browser call timed out. Take a fresh snapshot before acting again; split a long `run` into smaller batches; if the page never loads, use web_fetch or another source.", { retryable: true, effect, detail });
   if (isStaleSnapshot(own)) return browserFailure("stale_snapshot", message, { retryable: true, detail });
+  if (fact.errorName === NAVIGATION_DOWNLOAD_ERROR) {
+    // The same goto downloads again: not retryable. The document is read the way a PDF in the viewer is (core/tools.ts).
+    // The URL is read from the same error that carries the name: a batch's driver wraps it in an Error whose cause it is.
+    let download: unknown = error;
+    for (let depth = 0; depth < 6 && download && field(download, "name") !== NAVIGATION_DOWNLOAD_ERROR; depth += 1) download = field(download, "cause");
+    const url = field(download, "url");
+    const target = typeof url === "string" ? (facts.redact ?? ((text: string) => text))(url).slice(0, 500) : "this URL";
+    const note = `Fetch ${target} with web_fetch, which reads a PDF's text and files it as evidence.`;
+    return { ok: false, code: "not_content", retryable: false, effect, message: `${target} is a file the site serves for download (a PDF or another document), not a page: the browser did not open it, and it is still on the page it was on, so browser_read and a screenshot would show that page. ${note}`, detail, next: { action: "other_source", note } };
+  }
   if ((fact.causeCode && UNREACHABLE_CAUSES.has(fact.causeCode)) || (fact.errorName && UNREACHABLE_NAMES.has(fact.errorName)) || lostLoopback(error)) return browserFailure("browser_unavailable", "The browser could not be reached on this lane. The browser plane is unavailable for this run; use web_fetch or executor tools.", { effect, detail });
   return browserFailure(effectful ? "code_error" : "command_failed", effectful ? `${facts.action ?? "Your browser code"} threw: ${message.slice(0, 600)}` : `The browser call failed: ${message.slice(0, 600)}`, { retryable: true, effect, detail });
 }

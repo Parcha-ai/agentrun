@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-harness-claude, @parcha/agentrun-harness-codex, @parcha/agentrun-harness-acp, @parcha/agentrun-serve
+kind: fix
+---
+On a Linux host whose `setpriv` has no `--pdeathsig` (util-linux before 2.33, or no util-linux at all), the model proxy's peer check now admits the harness's own requests. There a harness starts under the parent-watch shim, which forks it, but the session pinned the shim, a process that never sends a request. So the harness that does send them was an unpinned child of the pin: `log` (the default) wrote a `would_refuse` line (`pid-chain`) for every request, and `enforce` refused them all. Claude Code, Codex, an ACP agent and OpenCode now pin the process the harness runs in: the shim's child, once it shows (new in the kernel: `watchedProcessOf`). Under `setpriv`, which execs the harness in place, the pid pinned is the one spawned, handed over at once as before, so hosts that have it (the published image among them) behave exactly as they did. A child of the harness is still refused under the shim, as under `setpriv`.

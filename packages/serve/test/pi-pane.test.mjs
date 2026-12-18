@@ -100,7 +100,7 @@ test("pi's models.json: the run's model as its one model at the proxy, pi holdin
 
 /** A loopback Responses gateway: the next of `plan`'s tool calls ({ name, arguments }) while it has one, else a bash
  *  call for the last user text's `RUN:<command>`, else a short answer. Each request's body is kept. */
-async function responsesGateway(t) {
+async function responsesGateway(t, { usage = true } = {}) {
   const requests = [];
   const plan = [];
   const gw = createServer(async (req, res) => {
@@ -111,6 +111,12 @@ async function responsesGateway(t) {
     const body = JSON.parse(text || "{}");
     requests.push(body);
     const n = requests.length;
+    // `usage` "lost": the first request's answer starts and its connection drops, nothing said of what it used.
+    if (usage === "lost" && n === 1) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress", output: [] } })}\n\n`);
+      return void setTimeout(() => res.socket?.destroy(), 50);
+    }
     const input = Array.isArray(body.input) ? body.input : [];
     const last = input.at(-1);
     const run = last?.type !== "function_call_output" ? /RUN:([^"\\]*)/.exec(JSON.stringify(last ?? "")) : null;
@@ -132,7 +138,8 @@ async function responsesGateway(t) {
       events.push({ type: "response.content_part.done", output_index: 0, item_id: item.id, content_index: 0, part: { type: "output_text", text: said, annotations: [] } });
     }
     events.push({ type: "response.output_item.done", output_index: 0, item });
-    events.push({ type: "response.completed", response: { id: `r${n}`, object: "response", status: "completed", output: [item], usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } });
+    // `usage` false or "lost": the gateway says nothing of what a request used.
+    events.push({ type: "response.completed", response: { id: `r${n}`, object: "response", status: "completed", output: [item], ...(usage === true ? { usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } : {}) } });
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
   });
@@ -178,7 +185,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {} } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {}, launched = {}, routed = {}, usage = true } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -191,11 +198,13 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp,
   await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane };
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane, ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 
-  const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
-  const route = { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4 + usage.cacheRead * 0.1 + (usage.cacheWrite ?? 0) * 1.25) / 1e6, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1.25 } };
+  const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t, { usage });
+  // `routed`: more of the route, its `provider` merged with the one here (a gateway model's `maxOutputTokens`).
+  const { provider: routedProvider = {}, ...routedRest } = routed;
+  const route = { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret", ...routedProvider }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4 + usage.cacheRead * 0.1 + (usage.cacheWrite ?? 0) * 1.25) / 1e6, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1.25 }, ...routedRest };
   const sandbox = sandboxForClaim({ tmp: boxTmp });
   const logged = [];
   const fetched = [];
@@ -591,6 +600,83 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
 });
+
+test("a capped pi pane on a gateway model raised past 32,000 output tokens: a request that ends with no usage reported is booked at most at its input and 32,000 output, below its 64,000-token hold, as a headless run books one", { timeout: 120_000 }, async (t) => {
+  // The warn lines on stderr (line-out.ts errLine): the booking's cap_no_usage among them.
+  const errors = [];
+  t.mock.method(console, "error", (line) => errors.push(String(line)));
+  const { server, logged, requests, entries } = await piPaneRun(t, { launched: { max_cost_usd: 5 }, routed: { named: "agent-model/gpt-5.4-mini", outputCeiling: 64_000, provider: { maxOutputTokens: 64_000 } }, usage: "lost" });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+  await client.send({ type: "prompt", message: "hello" });
+  await until(() => requests.length > 0, `the request reached the model: ${said()}`);
+  assert.equal(requests[0].max_output_tokens, 64_000, "pi asks the raised ceiling");
+  const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === 1), `the request booked: ${said()}`);
+  const asked = (await entries()).find((e) => e.kind === "runner.request" && e.data.turn === 1);
+  assert.ok(typeof asked?.data.heldUsd === "number" && typeof asked.data.noUsageUsd === "number", `its record carries its hold and its no-usage figure: ${JSON.stringify(asked?.data)}`);
+  // Held at 64,000 output tokens at $4 per million; its no-usage figure at 32,000: $0.128 below.
+  assert.ok(Math.abs(asked.data.heldUsd - asked.data.noUsageUsd - (32_000 * 4) / 1e6) < 1e-9, `32,000 output tokens below its hold: ${JSON.stringify(asked.data)}`);
+  // Lost part way: booked at its no-usage figure, never its hold.
+  assert.match(booked.data.rule, /^lost/, `a lost request: ${JSON.stringify(booked.data)}`);
+  assert.equal(booked.data.bookedUsd, asked.data.noUsageUsd, `booked at its no-usage figure, not its hold: ${JSON.stringify(booked.data)}`);
+  // Counted as a headless run's is, by model and harness.
+  const line = errors.find((one) => one.includes("event=cap_no_usage"));
+  assert.match(line ?? "", new RegExp(`run=${RUN} session=pane turn=1 harness=pi model=gpt-5\\.4-mini rule=lost`), errors.join("\n"));
+});
+
+/** OpenRouter, as a pane's translated route reaches it for particle-ai/particle-1 (Chat Completions): every request
+ *  answered with a few words and its usage, 4000 tokens in and 300 out, and `stated` beside them (OpenRouter's usage
+ *  accounting: `cost`, `is_byok`), or nothing more. Each request's model is kept in `asked`. */
+function openRouterAnswering(stated) {
+  const asked = [];
+  const fetch = async (_url, init) => {
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }] },
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [], usage: { prompt_tokens: 4000, completion_tokens: 300, total_tokens: 4300, ...stated } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  return { asked, fetch };
+}
+
+for (const [stated, usd, basis, why] of [
+  [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
+  // With the person's own provider key, `cost` is OpenRouter's fee alone; the provider's charge is beside it.
+  [{ cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.006 } }, 0.007, "reported", "with its own provider key, OpenRouter's fee and the provider's charge, reported"],
+  // serve's price for it, Particle's list price (local-models.ts PRICE_OVERRIDES), never OpenRouter's promotional one.
+  [{}, (4000 * 0.25 + 300 * 1) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
+]) {
+  test(`a pi pane on OpenRouter's particle-1, through the translated route, books each request at what OpenRouter says it charged, and pi's footer shows that figure: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { routeOf } = await import("../dist/runner/model-route.js");
+    const { viewOverStore } = await import("../dist/store-view.js");
+    const openRouter = openRouterAnswering(stated);
+    const route = await routeOf("openrouter/particle-ai/particle-1", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter.fetch);
+    const { server, logged, entries } = await piPaneRun(t, { launched: { maxCostUsd: 2 }, hosted: { routeOf: async () => route } });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+    const client = await rpcClient(t, handover);
+    await client.send({ type: "prompt", message: "Say done." });
+    await until(() => client.seen.find((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+    assert.deepEqual(openRouter.asked, ["particle-ai/particle-1"], said());
+    const turns = await until(async () => {
+      const now = (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+      return now.length >= 1 ? now : undefined;
+    }, `the request booked: ${said()}`);
+    assert.equal(turns.length, 1, JSON.stringify(turns));
+    assert.equal(turns[0].bookedUsd ?? turns[0].usd, usd, `booked at ${usd}: ${JSON.stringify(turns[0])}`);
+    const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(cost.usd, usd, JSON.stringify(cost));
+    assert.equal(cost.basis, basis, JSON.stringify(cost));
+    // pi's own count of the session's cost, the one its footer shows, is the figure the run booked: OpenRouter's stated
+    // charge where it states one, never pi's list-price count of the same tokens beside it.
+    const stats = await client.send({ type: "get_session_stats" });
+    assert.ok(Math.abs(stats.data.cost - usd) < 1e-12, `pi's footer ${stats.data.cost} against the booked ${usd}`);
+  });
+}
 
 test("an output file is read once the process writing it has closed it: held open, nothing resolves; closed, it does; still open past the bound, the wait says so", { skip: process.platform !== "linux" && "reads /proc", timeout: 30_000 }, async (t) => {
   const dir = scratch(t, "held");

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, distinctOptions, imageMimeType, keptIn, NOT_KEPT, ownSessionFile, sandboxOperations, spillPaths } = await import("../dist/runner/pi-pane-extension.js");
+const { default: piPane, bookedAnswer, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, distinctOptions, imageMimeType, keptIn, NOT_KEPT, ownSessionFile, sandboxOperations, spillPaths, statedCostOf, usageOfEvent } = await import("../dist/runner/pi-pane-extension.js");
 // pi's own check (its utils/mime.js, which its package does not export), read beside its entry.
 const { detectSupportedImageMimeType } = await import(new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
 
@@ -192,4 +192,50 @@ test("a pick's options are told apart: /tree's same prompt twice goes to the one
   assert.deepEqual(went, ["m3", "m2"], "and the first, as picked");
   await commands.tree.handler("", ctx(() => undefined));
   assert.deepEqual(went, ["m3", "m2"], "a pick called off goes nowhere");
+});
+
+// An answer's stated cost, read as the run's model proxy books it: the same usage gives the same figure, or none, to both,
+// so pi's footer says what the run booked.
+test("an answer's stated cost is the figure the run's model proxy books from the same usage, or none where it books none", async () => {
+  const { usageCostOf } = await import("@parcha/agentrun-kernel/testing");
+  const usages = [
+    { input_tokens: 10, output_tokens: 2, cost: 0.007 },
+    { prompt_tokens: 10, completion_tokens: 2, cost: 0.007, is_byok: false },
+    { cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.006 } },
+    { cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: null, upstream_inference_prompt_cost: 0.002, upstream_inference_completions_cost: 0.004 } },
+    { cost: 0.001, is_byok: true, cost_details: { upstream_inference_prompt_cost: 0.002 } },
+    { cost: 0.001, is_byok: true },
+    { cost: 0 },
+    { cost: -1 },
+    { cost: "0.007" },
+    { cost: 5000 },
+    { input_tokens: 10, output_tokens: 2 },
+  ];
+  for (const usage of usages) {
+    const stream = `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage })}\n\n`;
+    assert.equal(statedCostOf(usage), usageCostOf(stream), JSON.stringify(usage));
+  }
+  assert.equal(statedCostOf({ cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.006 } }), 0.007);
+  assert.equal(statedCostOf(undefined), undefined);
+});
+
+test("a provider stream event's usage: a Messages event's, a Chat Completions chunk's, a Responses event's response's; none elsewhere", () => {
+  assert.deepEqual(usageOfEvent({ type: "message_delta", usage: { output_tokens: 2, cost: 0.1 } }), { output_tokens: 2, cost: 0.1 });
+  assert.deepEqual(usageOfEvent({ type: "message_start", message: { usage: { input_tokens: 3 } } }), { input_tokens: 3 });
+  assert.deepEqual(usageOfEvent({ choices: [], usage: { prompt_tokens: 3, cost: 0.2 } }), { prompt_tokens: 3, cost: 0.2 });
+  assert.deepEqual(usageOfEvent({ type: "response.completed", response: { usage: { input_tokens: 4 } } }), { input_tokens: 4 });
+  for (const data of [undefined, null, "data", { choices: [{ delta: {} }] }, { usage: null }]) assert.equal(usageOfEvent(data), undefined, JSON.stringify(data));
+});
+
+test("an answer takes the booked figure as its cost where its provider stated one; a stopped one, another role, or none stated stays as pi priced it", () => {
+  const priced = { role: "assistant", stopReason: "stop", usage: { input: 4000, output: 300, cost: { input: 0.001, output: 0.0003, cacheRead: 0, cacheWrite: 0, total: 0.0013 } } };
+  const booked = bookedAnswer(priced, 0.007);
+  assert.equal(booked.usage.cost.total, 0.007);
+  assert.equal(booked.usage.cost.totalFromProvider, true);
+  assert.equal(booked.usage.input, 4000, "its tokens as they were");
+  assert.equal(priced.usage.cost.total, 0.0013, "the answer given is not changed");
+  assert.equal(bookedAnswer(priced, undefined), undefined, "none stated: as pi priced it");
+  assert.equal(bookedAnswer({ ...priced, stopReason: "aborted" }, 0.007), undefined, "stopped: the run books it by what it can have streamed");
+  assert.equal(bookedAnswer({ ...priced, role: "user" }, 0.007), undefined);
+  assert.equal(bookedAnswer({ ...priced, usage: { ...priced.usage, cost: { ...priced.usage.cost, total: 0.007 } } }, 0.007), undefined, "already the figure");
 });

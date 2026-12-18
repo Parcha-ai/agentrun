@@ -112,7 +112,7 @@
           "agents"
         ],
         "summary": "Create an agent home",
-        "description": "Creates a home from a definition and its skill files, in one write. The definition holds exactly the fields\nof #571's `agent.definition`; any other field (a model, for one) is refused with `422 input_invalid` naming\nit, and nothing is created. A definition `id` that already names an agent here is `409 agent_exists`\n(replace a home with `PUT /agents/{agent_id}/home`). Tool names are not checked here: a run checks that\neach is bound (`409 agent_not_runnable`).\n",
+        "description": "Creates a home from a definition and its skill files, in one write. The definition takes the fields\n`DefinitionInput` lists, a server's own among them (`model`, for one); any other field is refused with\n`422 input_invalid` naming it, and nothing is created. A definition `id` that already names an agent here is\n`409 agent_exists` (replace a home with `PUT /agents/{agent_id}/home`). Its tools are checked here: one the\nserver cannot grant (a name that is no tool here, or an MCP tool its server does not list) is `422 input_invalid`\nnaming it (`definition.tools[i]`), and nothing is created. A run still checks that each is bound\n(`409 agent_not_runnable`).\n",
         "x-agentrun-backends": [
           "hosted",
           "local"

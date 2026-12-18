@@ -4,8 +4,6 @@ React components that draw, edit and follow an [AgentRun](https://agentrun.ai) w
 editor's text, canvas, palette and node forms, and a run's graph with each node's state. The AgentRun console renders
 them, and a host app installs them to show the same views in its own pages.
 
-This package is held: it is built and verified with the workspace but not published yet.
-
 ## Install
 
 ```sh
@@ -37,6 +35,27 @@ reaches its own server its own way:
 - `LoadRunGraph`: one read of a run's graph (GET /v2/runs/{id}/graph). `useRunGraph` repeats it while the run goes.
 - `ReadRunFile`: a run file's bytes as a Blob, for an image the views draw from an object URL.
 - `GraphActions`: pause and resume.
+
+## Labels and legends
+
+`WorkflowEditor`, `NodeForm`, `WorkflowGraph`, `GraphLegend`, `RunGraphView`, `GraphUnavailable` and `NodeDrawer` accept
+an optional `labels` prop. The exported `workflowLabels` contains the English defaults. Supply any subset, or use
+`Required<WorkflowLabels>` to check a complete translation. Keep named slots such as `{count}` in translated templates.
+Document values, identifiers, model responses and diagnostics from the DSL and host are displayed as supplied.
+
+```tsx
+import { WorkflowEditor, type WorkflowLabels } from "@parcha/agentrun-workflow-ui";
+
+const labels: WorkflowLabels = { label: "Step name", advanced: "Advanced settings", done: "Complete" };
+
+export function Editor({ text, onText }) {
+  return <div className="agentrun-wf"><WorkflowEditor labels={labels} text={text} onText={onText} /></div>;
+}
+```
+
+When rendering a separate `GraphLegend`, pass it the same `graph` and `marks` as `WorkflowGraph`. Without a graph it
+renders nothing. The key lists colours only when more than one appears. Set `run` to show the statuses of visible
+steps independently of the colour key. The editor and run view do this automatically.
 
 ## Styles
 

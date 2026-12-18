@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { API_KEY_PREFIX, ApiKeys } from "../dist/api-keys.js";
 import { redacted, redactedAnswer } from "../dist/key-refusal.js";
-import { redactLearned, redactSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { redactLearned, redactSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { openSqliteStore } from "../dist/store/index.js";
 
 // Made at run time from parts: no key-shaped literal for a scanner, and none a server ever made.

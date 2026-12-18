@@ -39,7 +39,9 @@ export function entries(builtins) {
         const { codexAdapter } = await import("@parcha/agentrun-harness-codex");
         const { fetch, sessionsDir } = state().codex;
         const { webSearch } = await native("codex", env);
-        return codexAdapter({ model: "gpt-6.1-terra", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, sessionsDir, fetch, price: () => 0, ...(webSearch ? { webSearch } : {}) });
+        // An id the pinned Codex's catalog does not list, so Codex offers the provider its live search in `tools`; a
+        // code-mode-only model (gpt-6.1-terra since Codex 0.174.0) is offered none.
+        return codexAdapter({ model: "gpt-6-classic-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, sessionsDir, fetch, price: () => 0, ...(webSearch ? { webSearch } : {}) });
       },
     },
   };

@@ -1,11 +1,13 @@
 import { Copy, Download, FileText, Folder, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { ArtifactFrame, type FrameReads, PdfView } from "@/components/ArtifactView";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { embedKind } from "@/lib/artifact";
 import { bytes, markdown, openLinkedFile, when } from "@/lib/format";
 import { problemOf } from "@/lib/client";
 import { ClientError } from "@/lib/clientError";
 import { cn } from "@/lib/utils";
-import type { RunFile } from "@/lib/v2";
+import type { RunFile, WorkspaceDisk, WorkspaceDiskFiles } from "@/lib/v2";
 import { hiddenFile, isMedia, viewKind } from "@/lib/viewing";
 
 type View = "rendered" | "raw";
@@ -30,7 +32,38 @@ export const listedFiles = (files: RunFile[], showHidden: boolean): RunFile[] =>
 
 /** The run's FILES tab: what it wrote, in the server's path order, each opened in the viewer. Files in hidden folders wait
  *  behind "Show hidden"; whether they show is the page's (`showHidden`), so the tab's count and this list agree. */
-export function RunFiles({ files, onOpen, showHidden, onShowHidden }: { files: RunFile[]; onOpen: (file: RunFile) => void; showHidden: boolean; onShowHidden: (show: boolean) => void }) {
+/** Where a pane run's files are (RunDetail): its CLI's name, its agent's, and the agent's folder on the workspace disk when
+ *  there is one (GET /v2/workspace/disk: the agent's `folder` + `workspace`). */
+export type PaneFiles = { name: string; agent: string; folder?: string };
+
+/** The folder a pane run's files are in, to name on its empty Files tab: its agent's folder on the workspace disk
+ *  (GET /v2/workspace/disk: the agent's `folder` + `workspace`), and only while that folder holds files. A run does not say
+ *  which disk its pane wrote to, so a pane that ran before the workspace had its disk wrote to its agent's own disk, and
+ *  the workspace disk's folder holds none of it: no folder is named then. Null with no disk, no folder or no files. */
+export async function paneFolderOf(v2: { workspaceDisk: () => Promise<WorkspaceDisk>; workspaceDiskFiles: (under: string) => Promise<WorkspaceDiskFiles> }, agentId: string): Promise<string | null> {
+  const at = (await v2.workspaceDisk()).workspace_disk?.agents.find((a) => a.agent_id === agentId)?.folder;
+  if (!at) return null;
+  const folder = `${at.replace(/\/+$/, "")}/workspace`;
+  return (await v2.workspaceDiskFiles(folder)).files.length > 0 ? folder : null;
+}
+
+/** A pane run's empty Files tab: a pane works in its agent's folder, shared by every session of the agent and kept after the
+ *  run, never in a folder of the run's own, so its files are there and the run lists none. With the folder known, the
+ *  commands that list and read it, and the Workspace page's disk. */
+function PaneFilesNote({ pane }: { pane: PaneFiles }) {
+  return (
+    <div className="border px-4 py-6 text-body text-muted-foreground">
+      <p>This run is a session in {pane.name}. It works in {pane.agent}'s folder, which every session of the agent shares and which stays after the run, so its files are there, not listed here.</p>
+      {pane.folder && (
+        <p className="mt-3">
+          List them with <code className="font-mono text-foreground">agentrun fs ls --under {pane.folder}</code> and read one with <code className="font-mono text-foreground">agentrun fs cat {pane.folder}/FILE</code>, or open the disk on the <a href="#/settings/workspace" className="underline underline-offset-2 hover:text-foreground">Workspace</a> page.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function RunFiles({ files, onOpen, showHidden, onShowHidden, pane }: { files: RunFile[]; onOpen: (file: RunFile) => void; showHidden: boolean; onShowHidden: (show: boolean) => void; pane?: PaneFiles }) {
   const hidden = files.filter((f) => hiddenFile(f.path)).length;
   const listed = listedFiles(files, showHidden);
   const total = listed.reduce((n, f) => n + f.size_bytes, 0);
@@ -44,7 +77,9 @@ export function RunFiles({ files, onOpen, showHidden, onShowHidden }: { files: R
           </button>
         )}
       </div>
-      {listed.length === 0 ? (
+      {listed.length === 0 && pane && !hidden ? (
+        <PaneFilesNote pane={pane} />
+      ) : listed.length === 0 ? (
         <p className="border px-4 py-8 text-center font-mono text-body text-muted-foreground">{hidden ? `Only files in hidden folders (${hidden}).` : "This run wrote no files."}</p>
       ) : (
         <ul className="border">
@@ -82,7 +117,13 @@ export function unshownFile(error: unknown): string {
   return `This file could not be read: ${problemOf(error)}`;
 }
 
-export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen, src }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string }) {
+/** No files: one array, so a page's frame reads the same list from one render to the next. */
+const NO_FILES: RunFile[] = [];
+
+export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, onOpen, src, reads }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string;
+  /** What a page's frame reads of the run's files (its stylesheets and images): with it, an HTML file opens
+   *  Rendered, run in its sandboxed frame (ArtifactFrame); without, as its text. */
+  reads?: FrameReads }) {
   const [copied, setCopied] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   // A native modal dialog: focus moves in and stays in, the page behind is inert, Escape closes it, and focus goes back
@@ -103,9 +144,13 @@ export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen
   const kind = viewKind(file);
   const media = isMedia(kind) && src !== undefined ? kind : undefined;
   const textual = kind === "markdown" || kind === "text";
-  const [view, setView] = useState<View>(kind === "markdown" ? "rendered" : "raw");
+  // A page renders in its frame (with what it reads of the run's files), a PDF in the browser's viewer from its route.
+  const page = embedKind(file.path) === "html" && reads !== undefined;
+  const pdf = embedKind(file.path) === "pdf" && src !== undefined;
+  const renders = kind === "markdown" || page;
+  const [view, setView] = useState<View>(renders ? "rendered" : "raw");
   // A link can move this viewer to another file: that file starts as its own kind does, not as the last one was left.
-  useEffect(() => setView(kind === "markdown" ? "rendered" : "raw"), [file.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setView(renders ? "rendered" : "raw"), [file.path]); // eslint-disable-line react-hooks/exhaustive-deps
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const download = () => {
     if (text === null) return;
@@ -135,9 +180,11 @@ export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen
           {media === "image" ? <img src={src} alt={file.path} className="mx-auto max-h-full max-w-full object-contain" />
             : media === "video" ? <video src={src} controls playsInline preload="metadata" aria-label={file.path} className="mx-auto max-h-full max-w-full" />
             : media === "audio" ? <audio src={src} controls preload="metadata" aria-label={file.path} className="mx-auto w-full max-w-xl" />
+            : pdf ? <PdfView src={src!} title={file.path} />
             : notice !== undefined ? <p className="font-mono text-body text-muted-foreground">{notice}</p>
             : text === null ? <p className="font-mono text-body text-muted-foreground">Loading the file...</p>
             : !textual ? <p className="font-mono text-body text-muted-foreground">This file type is not shown here. Download it to open it.</p>
+            : view === "rendered" && page ? <ArtifactFrame html={text} path={file.path} title={file.path} reads={reads!} className="h-full" />
             : view === "rendered" ? <article className="report mx-auto max-w-3xl" onClick={open}
                 dangerouslySetInnerHTML={{ __html: markdown(text, onOpen && { paths: files.map((f) => f.path), from: file.path.split("/").slice(0, -1).join("/") }) }} />
             : <pre className="whitespace-pre-wrap break-words font-mono text-small leading-[1.8]">{text}</pre>}

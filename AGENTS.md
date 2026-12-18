@@ -113,8 +113,8 @@ CI runs Lean separately from `pnpm run check`. Documentation-only changes don't 
 
 `spec/receipts/Receipts.tla` (TLA+, checked by TLC with guard mutants) and
 `spec/lean/AgentRunRecovery/Frozen.lean` (Lean) state what a recovery driver does with effects
-across crashes, failed commits and the host's cancel (admit before dispatch, one dispatch per
-effect, never resume a cancelled run).
+across crashes, failed commits, the host's cancel and reads whose admission it takes back (admit
+before dispatch, one dispatch per admission and per write, never resume a cancelled run).
 
 **A change to modeled behavior changes the model in the same pull request.** When a change touches
 what a model states (the recovery hooks in `workflow.ts`, the `RecoveryStore` contract, a driver
@@ -147,11 +147,9 @@ counterexample, never deleted.
   [changes/README.md](changes/README.md)); the release folds fragments into the changelogs. Never
   edit an `Unreleased` section of a `CHANGELOG.md`.
 - Before a pull request goes to the maintainer, its author runs the ship-pr skill
-  (`.agents/skills/ship-pr/SKILL.md`): one gate for every package, from a fresh base to CI and
-  review threads.
-- The ship skill (`.agents/skills/ship/SKILL.md`) orchestrates that gate, native stacks and
-  explicitly authorized delegated maintainer approval. Stack workers prepare only; the
-  coordinator owns approval and queue submission.
+  (`.agents/skills/ship-pr/SKILL.md`): one gate for every package. Locally, run the affected tests and
+  the proofs CI does not run; CI and the merge queue run the rest. Stack workers prepare only; the
+  coordinator owns authorized maintainer approval and queue submission.
 - This repository is public. Everything pushed is published: code, tests, fixtures, `changes/`
   fragments, commit messages, branch names, issues, pull request titles and bodies, and review replies.
   Keep out of all of them: machine paths, internal hostnames and credentials; anything from a hosted

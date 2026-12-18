@@ -20,7 +20,7 @@
 // secrets (Runs.recensus), so a stale count never replaces a newer census or marker.
 import { createHash, createHmac } from "node:crypto";
 import { launchValuesIn, launchValuesOf } from "./handed-values.js";
-import { heldSpans } from "./learn/secrets.js";
+import { heldSpans } from "./redact/secrets.js";
 import type { Span } from "./redact/match.js";
 import { cutsAsText, listFiles, RUN_FILE_CUT_MAX } from "./run-files.js";
 import { typeOf } from "./file-types.js";

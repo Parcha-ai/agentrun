@@ -186,12 +186,16 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
     provider?: string;
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -201,6 +205,7 @@ export type DefinitionInput = {
     persistent?: boolean;
     surface?: "code" | "tools";
     exec?: boolean;
+    volumes?: Record<string, string>;
     record?: boolean;
     needs?: Array<string>;
   };
@@ -237,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -401,19 +407,24 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
     };
     cpus?: number;
     memory_mb?: number;
+    volumes?: Record<string, string>;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -564,6 +575,7 @@ export type RunSummary = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -643,7 +655,8 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
-  unknown?: "booking_unread";
+  unknown?: "booking_unread" | "job_unsplit";
+  repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
     input: number;
@@ -689,12 +702,15 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    model?: string;
+    provider?: string;
+    status?: number;
   };
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -758,7 +774,9 @@ export type Run = {
   error: RunError | null;
   cost: Cost;
   poll_after_ms: number;
+  completed_turn?: string;
   existing?: true;
+  pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -879,8 +897,22 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
+  github?: "operator";
   cap_pricing?: "expected";
   raises?: "never";
+  paid_calls_refused?: Array<{
+    provider: string;
+    allowance: "none" | "short" | null;
+    calls: number;
+  }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
+  }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -902,25 +934,30 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
     };
     cpus?: number;
     memory_mb?: number;
+    volumes?: Record<string, string>;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -959,6 +996,7 @@ export type Run = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -1009,6 +1047,12 @@ export type Run = {
       at: string;
       detail: string;
     }>;
+    shadow?: {
+      run_id: string;
+      state: "running" | "completed" | "failed" | "cancelled" | "lost";
+      agreed: boolean | null;
+      cost_usd: number | null;
+    };
   };
   learning_receipt?: {
     text: string;
@@ -1026,6 +1070,7 @@ export type Run = {
       workflow: string | null;
       kept: boolean;
       draft?: true;
+      check?: "started";
     } | {
       kind: "workflow_served";
       workflow: string;
@@ -1034,6 +1079,11 @@ export type Run = {
     } | {
       kind: "workflow_handed_back";
       workflow: string;
+    } | {
+      kind: "workflow_audited";
+      workflow: string;
+      ended: boolean;
+      agreed: boolean | null;
     } | {
       kind: "workflow_called";
       workflow: string;
@@ -1101,6 +1151,12 @@ export type Run = {
     draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
 };
 
 export type RunResult = {
@@ -1111,6 +1167,22 @@ export type RunResult = {
     reason: "output_limit";
     output_tokens: number | null;
     message: string;
+  };
+  artifact?: {
+    main: {
+      kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+      path?: string;
+      content_type?: string;
+      size_bytes?: number;
+      field: string;
+      title?: string;
+    } | null;
+    embeds: Array<string>;
+    problem: {
+      code: "unset" | "outside_workspace" | "input_file" | "missing";
+      field: string;
+      path: string | null;
+    } | null;
   };
 };
 
@@ -1131,6 +1203,18 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1140,6 +1224,7 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1166,7 +1251,11 @@ export type RunCreateInline = {
     check?: boolean;
     reason?: string;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
 };
 
 export type ExternalRef = {
@@ -1200,6 +1289,9 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1228,6 +1320,18 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   revision?: string;
   limits?: {
     time_usd: number;
@@ -1238,6 +1342,7 @@ export type RunCreate = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1282,7 +1387,15 @@ export type RunCreate = {
     check?: boolean;
     reason?: string;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
+  mcp_grants?: Array<{
+    server: string;
+    tools?: Array<string>;
+  }>;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1379,6 +1492,15 @@ export type TimelineRow = {
     }>;
     expect?: "met" | "unmet";
   }>;
+  media_job?: {
+    index: number;
+    model: string;
+    status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+    reason?: string;
+    outputs?: number;
+    meter: "metered" | "pending" | "unknown" | "none";
+    runner_metered_usd?: number | null;
+  };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
   tool_result_text?: string | null;
@@ -1423,6 +1545,14 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  result_guard: {
+    mode: "off" | "shadow" | "gate";
+    injection: "off" | "direct" | "unavailable";
+  };
+  page_guard: {
+    mode: "off" | "warn" | "shadow" | "gate";
+    route: "direct" | "unavailable";
+  };
   hosted?: boolean;
   deployments?: boolean;
   sign_in?: {
@@ -1434,6 +1564,7 @@ export type Capabilities = {
   budgets: {
     limits: boolean;
     ceiling?: boolean;
+    pane_ceiling?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
@@ -1446,6 +1577,24 @@ export type Capabilities = {
     model: string | null;
     needs: "key" | "model" | null;
     reason: string | null;
+    kinds?: {
+      managed: {
+        served: boolean;
+        ready: boolean;
+        model: string | null;
+        needs: "key" | "model" | null;
+        reason: string | null;
+        model_key: "run" | "server" | null;
+      };
+      connected: {
+        served: boolean;
+        ready: boolean;
+        model: string | null;
+        needs: "key" | "model" | null;
+        reason: string | null;
+        model_key: "run" | "server" | null;
+      };
+    };
   };
   store_schema?: {
     version: number | null;
@@ -1463,7 +1612,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1475,7 +1624,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1510,12 +1659,14 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    effect: "read" | "write";
     output_schema?: Record<string, unknown>;
     input_schema?: Record<string, unknown>;
     call_only?: boolean;
     meta?: boolean;
     sandbox_only?: boolean;
     runner_only?: boolean;
+    by_default?: boolean;
     available: boolean;
     reason?: string;
     missing?: Array<string>;
@@ -1560,6 +1711,7 @@ export type Capabilities = {
         note?: string;
         route?: "parallel" | "openrouter";
         models?: Array<string>;
+        closed?: boolean;
       }>;
     };
   };
@@ -1573,10 +1725,10 @@ export type Capabilities = {
     writes: boolean;
   };
   secrets?: {
-    names: Array<string>;
+    names?: Array<string>;
     handoff: "pipe";
-    condition: string;
-    limit: string;
+    condition?: string;
+    limit?: string;
   };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
@@ -1613,8 +1765,12 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_answer?: boolean;
+    durable_follow_up?: boolean;
+    durable_steer?: boolean;
     said?: boolean;
     learn?: boolean;
+    expect_mode?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1639,6 +1795,9 @@ export type Features = {
   sign_ins: boolean;
   vault: boolean;
   query: boolean;
+  tool_admission_v1?: true;
+  live_usage_v1?: true;
+  turn_budget_v1?: true;
   archive?: {
     agents: boolean;
     runs: boolean;
@@ -1651,7 +1810,13 @@ export type Features = {
   caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
+  run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  github_operator?: boolean;
+  operator_system?: boolean;
+  run_mcp_grants?: boolean;
+  media_program?: boolean;
+  inline_media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1674,19 +1839,22 @@ export type Features = {
   };
   mcp_client?: {
     transports: Array<"streamable-http">;
-    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
+    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway">;
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
     composio_max_tools?: number;
     composio_per_run: boolean;
+    server_grant?: boolean;
+    server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
   webhooks?: {
     routes: boolean;
-    events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
+    events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
+    env?: boolean;
   };
   workspaces?: {
     header: "AgentRun-Workspace";
@@ -1698,6 +1866,10 @@ export type Features = {
   fetch_budget?: {
     header: "AgentRun-Fetch-Group";
     groups: true;
+  };
+  browser_sends?: {
+    header: "AgentRun-Browser-Sends";
+    note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {
     routes: boolean;
@@ -1728,6 +1900,9 @@ export type Features = {
     public_url?: boolean;
   };
   launch_hook?: boolean;
+  email?: {
+    mode: "account" | "host";
+  };
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -1736,7 +1911,7 @@ export type Features = {
   };
 };
 
-export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
 
 export type Region = {
   id: string;
@@ -1758,6 +1933,7 @@ export type Limits = {
     min: Usd;
     max: Usd;
   } | null;
+  fal_quote_max_body_bytes?: number;
   free_model_requests?: number;
 };
 
@@ -2517,6 +2693,19 @@ export type GetAgentPackageResponse = {
   };
 };
 
+/** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+export type ListAgentPanesResponse = {
+  panes: Array<{
+    name: string;
+    run_id: string;
+    cli: string | null;
+    state: string;
+    stopping: boolean;
+    folder: string;
+  }>;
+  max_panes: number | null;
+};
+
 /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
 export type ResolveSourceSyncBody = {
   revision: string;
@@ -2966,6 +3155,13 @@ export type CallHeldComputerResponse = {
   };
 };
 
+/** Delete a named volume and its files (DELETE /computers/volumes/{name}). */
+export type DeleteComputerVolumeResponse = {
+  name: string;
+  provider: string;
+  deleted: boolean;
+};
+
 /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
 export type ExecHeldComputerBody = {
   argv: Array<string>;
@@ -2983,9 +3179,26 @@ export type GetHeldComputerResponse = {
   id: Id;
   provider: string | null;
   kind: string | null;
-  state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+  state: "starting" | "waiting" | "ended" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -2997,7 +3210,15 @@ export type GetHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  expires_at: string | null;
+  age_s: number | null;
+  gpu_seconds: number;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -3007,11 +3228,55 @@ export type GetHeldComputerResponse = {
     reason?: string;
     left?: string;
   }>;
+  processes?: Array<{
+    process_id: string;
+    argv: Array<string>;
+    started_at: number;
+    exit_code: number | null;
+    signal: string | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
+  }>;
 } | {
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  expires_at: string | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3032,27 +3297,56 @@ export type GetHeldComputerExecResponse = {
   ended_at: number | null;
   exit_code: number | null;
   signal: string | null;
-  ended_by: "itself" | "release" | null;
+  ended_by: "itself" | "release" | "cap" | "idle" | null;
+  kept_until: number | null;
   stdout: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
   stderr: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
+  unread?: true;
 };
 
-/** The computers held for you now (GET /computers/held). */
+/** The computers held for you now, and those let go in the last day (GET /computers/held). */
+export interface ListHeldComputersParams {
+  name?: string;
+}
 export type ListHeldComputersResponse = {
   computers: Array<{
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     id: Id;
     provider: string | null;
     kind: string | null;
-    state: string;
+    state: "starting" | "waiting" | "ended";
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
     until: string | null;
+    image: {
+      ref: string;
+      id: string | null;
+    } | null;
+    gpu: {
+      type: string;
+      count: number;
+    } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
       name?: string;
@@ -3060,7 +3354,30 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    size_text: string | null;
+    name: string | null;
+    limits: {
+      max_seconds: number;
+    } | null;
+    expires_at: string | null;
+    age_s: number | null;
+    gpu_seconds: number;
   }>;
+};
+
+/** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
+export type OpenHeldComputerPortBody = {
+  port: number;
+};
+export type OpenHeldComputerPortResponse = {
+  id: Id;
+  port: number;
+  url: string;
+  auth: {
+    type: "provider_token";
+    header: string;
+    value: string;
+  };
 };
 
 /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
@@ -3070,15 +3387,30 @@ export interface ListComputerProvidersParams {
   region?: string;
   image?: string;
   isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+  live?: boolean;
   gpu_type?: string;
   gpu_count?: number;
   size?: string;
   cpus?: number;
   memory_gb?: number;
+  volumes?: unknown;
 }
 export type ListComputerProvidersResponse = {
   kind: "sandbox" | "desktop" | "phone";
   picks: Array<{
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     provider: string;
     unmeasured: boolean;
     in_region: boolean;
@@ -3098,6 +3430,10 @@ export type ListComputerProvidersResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3137,15 +3473,75 @@ export type ListComputerProvidersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    volumes: string | null;
+    ports: "provider_token" | null;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
+    billing?: string;
   }>;
   skipped: Array<{
     provider: string;
     reason: string;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
   }>;
 } | {
   kinds: Array<{
     kind: "sandbox" | "desktop" | "phone";
     picks: Array<{
+      network: {
+        mode: "allow";
+        managed_by: "server";
+        hosts: Array<string>;
+      } | {
+        mode: "none";
+        managed_by: "server";
+      } | {
+        mode: "open";
+        managed_by: "server" | "vendor";
+      } | {
+        mode: "unknown";
+      };
       provider: string;
       unmeasured: boolean;
       in_region: boolean;
@@ -3165,6 +3561,10 @@ export type ListComputerProvidersResponse = {
         images?: Array<string>;
       } | null;
       images: Array<string>;
+      own_images: {
+        names: string;
+        builds: boolean;
+      } | null;
       sizes: {
         range: {
           cpus: {
@@ -3204,12 +3604,75 @@ export type ListComputerProvidersResponse = {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      volumes: string | null;
+      ports: "provider_token" | null;
+      availability?: {
+        source: "vendor" | "declared";
+        evidence: "capacity" | "catalog" | "quota" | "unknown";
+        read_at: string;
+        rows: Array<{
+          type: string;
+          regions_with_capacity: Array<string> | null;
+          startable?: boolean;
+          gpu?: {
+            type: string;
+            count: number;
+          };
+          aliases?: Array<string>;
+          cpus?: number;
+          memory_gb?: number;
+          arch?: "amd64" | "arm64";
+          usd_per_hour?: number;
+          billing?: string;
+          observed_at?: string;
+        }>;
+        error?: string;
+      };
+      billing?: string;
     }>;
     skipped: Array<{
       provider: string;
       reason: string;
+      availability?: {
+        source: "vendor" | "declared";
+        evidence: "capacity" | "catalog" | "quota" | "unknown";
+        read_at: string;
+        rows: Array<{
+          type: string;
+          regions_with_capacity: Array<string> | null;
+          startable?: boolean;
+          gpu?: {
+            type: string;
+            count: number;
+          };
+          aliases?: Array<string>;
+          cpus?: number;
+          memory_gb?: number;
+          arch?: "amd64" | "arm64";
+          usd_per_hour?: number;
+          billing?: string;
+          observed_at?: string;
+        }>;
+        error?: string;
+      };
     }>;
   }>;
+};
+
+/** Push a folder of files onto a held computer (POST /computers/held/{id}/push). */
+export interface PushHeldComputerParams {
+  to: string;
+  ignore?: string;
+  force?: "true" | "false";
+}
+export type PushHeldComputerResponse = {
+  id: Id;
+  to: string;
+  files_hash: string;
+  files: number;
+  bytes: number;
+  unchanged: boolean;
+  entries: number;
 };
 
 /** Let a held computer go (DELETE /computers/held/{id}). */
@@ -3219,9 +3682,11 @@ export type ReleaseHeldComputerResponse = {
   run_status: RunStatus;
   processes: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
-    ended_by: "itself" | "release" | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
   }>;
 };
 
@@ -3233,17 +3698,29 @@ export type StartHeldComputerBody = {
     gpu?: {
       type: string;
       count: number;
+    } | Array<{
+      type: string;
+      count: number;
+    }>;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
     };
-    image?: string;
     isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
     size?: string;
     cpus?: number;
     memory_gb?: number;
+    volumes?: Record<string, string>;
   };
   prefer?: "fast" | "cheap";
   region?: string;
   hold_minutes?: number;
   wait?: boolean;
+  name?: string;
+  limits?: {
+    max_seconds?: number;
+  };
 };
 export interface StartHeldComputerParams {
   "Idempotency-Key"?: string;
@@ -3252,8 +3729,24 @@ export type StartHeldComputerResponse = {
   id: Id;
   provider: string;
   kind: "sandbox" | "desktop" | "phone";
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -3265,8 +3758,29 @@ export type StartHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  expires_at: string | null;
+  age_s: number | null;
+  gpu_seconds: number;
   why: {
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     provider: string;
     unmeasured: boolean;
     in_region: boolean;
@@ -3286,6 +3800,10 @@ export type StartHeldComputerResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3325,7 +3843,32 @@ export type StartHeldComputerResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
-  } | "named" | "replayed";
+    volumes: string | null;
+    ports: "provider_token" | null;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
+    billing?: string;
+  } | "named" | "volumes" | "replayed";
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3335,10 +3878,46 @@ export type StartHeldComputerResponse = {
     left?: string;
   }>;
 } | {
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  expires_at: string | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3346,6 +3925,17 @@ export type StartHeldComputerResponse = {
     code?: string;
     reason?: string;
     left?: string;
+  }>;
+};
+
+/** The named volumes computers here mounted (GET /computers/volumes). */
+export type ListComputerVolumesResponse = {
+  volumes: Array<{
+    name: string;
+    provider: string;
+    size_bytes: number | null;
+    created_at: string;
+    mounted_by: Array<Id>;
   }>;
 };
 
@@ -3631,6 +4221,7 @@ export type GetWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
 };
 
@@ -3650,6 +4241,8 @@ export type ListWorkspaceDiskFilesResponse = {
   truncated: boolean;
 };
 
+/** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+
 /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
 export type EnsureWorkspaceDiskResponse = {
   on: boolean;
@@ -3663,6 +4256,7 @@ export type EnsureWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
   made: boolean;
   created: Array<string>;
@@ -3885,6 +4479,7 @@ export type GetAgentLearningResponse = {
       by: "person" | "run";
       at: string;
     };
+    needs_runs?: number;
   }>;
   log: {
     items: Array<{
@@ -4713,6 +5308,11 @@ export type ListComputersResponse = {
       }>;
       required: Array<string>;
       ready: boolean;
+      last_start: {
+        at: string;
+        ok: boolean;
+        words: string | null;
+      } | null;
       runs_refused: string | null;
       folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";
@@ -5156,8 +5756,10 @@ export type SaveComposioServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5222,6 +5824,11 @@ export type SaveComputerKeysResponse = {
   }>;
   required: Array<string>;
   ready: boolean;
+  last_start: {
+    at: string;
+    ok: boolean;
+    words: string | null;
+  } | null;
   runs_refused: string | null;
   folder: "bind" | "archil" | "sync" | null;
   shell: "computer" | "local" | "none";
@@ -5589,8 +6196,10 @@ export type GetMcpServerResponse = {
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5641,8 +6250,10 @@ export type ListMcpServersResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5694,10 +6305,11 @@ export type McpOAuthClientResponse = Record<string, unknown>;
 export type PreviewMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
+  tool_prefix?: string | null;
   name?: string;
 } | {
   name: string;
@@ -5741,8 +6353,10 @@ export type RefreshMcpServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5791,20 +6405,31 @@ export type RefreshMcpServerResponse = {
 export type SaveMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
   prices?: Record<string, number>;
   toolkit?: string | null;
+  tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5873,7 +6498,7 @@ export type GetObservationsResponse = {
     connector_id: string;
     source_id: string;
     external_session_id: string;
-    harness: "claude" | "codex";
+    harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
     activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     connection_state: "online" | "offline" | "disconnected";
@@ -5894,6 +6519,7 @@ export type GetObservationsResponse = {
       total_tokens: number;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       status: "reported" | "unavailable";
     };
     observation_only: true;
@@ -5913,6 +6539,7 @@ export type GetObservationsResponse = {
     total_tokens: number | null;
     cache_hit_rate: number | null;
     overflow: boolean;
+    cost_usd?: number;
     status: "partial" | "unavailable";
     models: Array<{
       input_tokens: number | null;
@@ -5922,6 +6549,7 @@ export type GetObservationsResponse = {
       total_tokens: number | null;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       model: string;
     }>;
     daily: Array<{
@@ -5981,6 +6609,26 @@ export type GetRevisionSkillsResponse = {
   skills: Record<string, string>;
 };
 
+/** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+export interface ListRolloutsParams {
+  after?: string;
+  limit?: number;
+  agent?: string;
+  since?: string;
+}
+export type ListRolloutsResponse = {
+  runs: Array<{
+    run_id: string;
+    agent_id: string;
+    harness: string;
+    state: string;
+    started_at: string;
+    ended_at: string | null;
+  }>;
+  cursor: string | null;
+  has_more: boolean;
+};
+
 /** Answer a tool call that waits for the owner's approval (POST /runs/{run_id}/approvals/{approval_id}). */
 export type AnswerApprovalBody = {
   decision: "allow" | "deny";
@@ -6025,6 +6673,8 @@ export interface CreateInlineRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateInlineRunResponse = Run;
 
@@ -6286,6 +6936,10 @@ export type GetRunLearningResponse = {
     digest: string | null;
     promoted: boolean | null;
     stopped?: "learning_bound";
+    repick?: {
+      outcome: "rewritten" | "unreached" | "refused";
+      rules?: Array<string>;
+    };
   } | null;
   draft_errors: Array<string>;
   compile: {
@@ -6424,12 +7078,31 @@ export type ResumeRunResponse = {
   status: RunStatus;
 };
 
+/** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+export interface ListRunRolloutsParams {
+  after?: string;
+  limit?: number;
+}
+export type ListRunRolloutsResponse = {
+  run_id: string;
+  harness: string;
+  rollouts: Array<{
+    entry_id: number;
+    path: string;
+    text: string;
+  }>;
+  cursor: string;
+  has_more: boolean;
+};
+
 /** Start a run (POST /agents/{agent_id}/runs). */
 export type CreateRunBody = RunCreate;
 export interface CreateRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateRunResponse = Run;
 
@@ -6471,6 +7144,7 @@ export type GetRunTraceResponse = {
     parent_id: string | null;
     name: string;
     agent_label: string | null;
+    tier?: string;
     started_at: Timestamp;
     ended_at: string | null;
     status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";
@@ -6490,6 +7164,7 @@ export type GetRunTraceResponse = {
     input_preview: string | null;
     result_preview: string | null;
     result_size_bytes: number | null;
+    billable_units?: number | null;
   }>;
   dropped: number;
 };
@@ -6519,7 +7194,8 @@ export type GetRunUsageResponse = {
     basis: "reported" | "estimate" | "unpriced";
     attempt: number | null;
     billable: boolean;
-    absorbed?: "create_race";
+    absorbed?: "create_race" | "cut_unpriced";
+    held_usd?: number | null;
     on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
@@ -6559,6 +7235,10 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
   }> | null;
+  browser_sends: {
+    count: number;
+    refused: number;
+  } | null;
   computer_intervals: Array<{
     provider: string;
     provider_id: string;
@@ -6578,7 +7258,7 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | "credits" | null;
+  reason: "running" | "settling" | "not_booked" | "credits" | null;
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
@@ -7122,6 +7802,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7248,6 +7929,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7367,6 +8049,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -8759,7 +9442,7 @@ export type GetUsageResponse = Usage;
 export type ListWebhookDeliveriesResponse = {
   attempts: Array<{
     webhook_id: string;
-    type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+    type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
     at: string;
     status_code: number | null;
     latency_ms: number;
@@ -8777,7 +9460,7 @@ export type GetWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8788,7 +9471,7 @@ export type GetWebhookResponse = {
 /** Send a message of the log again, once now, under the same webhook-id and body (POST /settings/webhook/deliveries/{webhook_id}/redeliver). */
 export type RedeliverWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -8802,7 +9485,7 @@ export type RotateWebhookSecretResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8819,7 +9502,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8829,7 +9512,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8840,7 +9523,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8852,7 +9535,7 @@ export type SaveWebhookResponse = {
 /** Send a `webhook.test` message now, once, and say how it went (POST /settings/webhook/test). */
 export type TestWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -8979,6 +9662,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAgentPanes: {"method":"GET","path":"/agents/{agent_id}/panes","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/restore","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8999,13 +9683,17 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteComputerVolume: {"method":"DELETE","path":"/computers/volumes/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","live","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  pushHeldComputer: {"method":"POST","path":"/computers/held/{id}/push","pathParams":["id"],"multiSegment":[],"query":["to","ignore","force"],"headers":[],"body":{"required":true,"types":["application/x-tar","application/gzip","application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerVolumes: {"method":"GET","path":"/computers/volumes","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollRemoteConnector: {"method":"POST","path":"/connectors/enrollment","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   grantSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/grant","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9026,6 +9714,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9126,12 +9815,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9151,7 +9841,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9255,6 +9946,8 @@ export function resources(call: Call) {
       moveSourceAgent: (agentId: string, body: MoveSourceAgentBody, options?: RequestOptions): Promise<MoveSourceAgentResponse> => call("moveSourceAgent", [agentId], body, undefined, options),
       /** The agent's current revision as a template package (GET /agents/{agent_id}/package). */
       package: (agentId: string, options?: RequestOptions): Promise<GetAgentPackageResponse> => call("getAgentPackage", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+      panes: (agentId: string, options?: RequestOptions): Promise<ListAgentPanesResponse> => call("listAgentPanes", [agentId], undefined, undefined, options),
       /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
       resolveSourceSync: (agentId: string, body: ResolveSourceSyncBody, options?: RequestOptions): Promise<ResolveSourceSyncResponse> => call("resolveSourceSync", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
@@ -9299,20 +9992,28 @@ export function resources(call: Call) {
     computers: {
       /** Send a held computer one protocol call (POST /computers/held/{id}/call). */
       call: (id: string, body: CallHeldComputerBody, options?: RequestOptions): Promise<CallHeldComputerResponse> => call("callHeldComputer", [id], body, undefined, options),
+      /** Delete a named volume and its files (DELETE /computers/volumes/{name}). */
+      deleteVolume: (name: string, options?: RequestOptions): Promise<DeleteComputerVolumeResponse> => call("deleteComputerVolume", [name], undefined, undefined, options),
       /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
       exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
-      /** The computers held for you now (GET /computers/held). */
-      list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
+      /** The computers held for you now, and those let go in the last day (GET /computers/held). */
+      list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
+      /** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
+      port: (id: string, body: OpenHeldComputerPortBody, options?: RequestOptions): Promise<OpenHeldComputerPortResponse> => call("openHeldComputerPort", [id], body, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
       providers: (params?: ListComputerProvidersParams, options?: RequestOptions): Promise<ListComputerProvidersResponse> => call("listComputerProviders", [], undefined, params, options),
+      /** Push a folder of files onto a held computer (POST /computers/held/{id}/push). */
+      push: (id: string, body: RawBody, params: PushHeldComputerParams, options?: BodyOptions): Promise<PushHeldComputerResponse> => call("pushHeldComputer", [id], body, params, options),
       /** Let a held computer go (DELETE /computers/held/{id}). */
       release: (id: string, options?: RequestOptions): Promise<ReleaseHeldComputerResponse> => call("releaseHeldComputer", [id], undefined, undefined, options),
       /** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
       start: (body: StartHeldComputerBody, params?: StartHeldComputerParams, options?: RequestOptions): Promise<StartHeldComputerResponse> => call("startHeldComputer", [], body, params, options),
+      /** The named volumes computers here mounted (GET /computers/volumes). */
+      volumes: (options?: RequestOptions): Promise<ListComputerVolumesResponse> => call("listComputerVolumes", [], undefined, undefined, options),
     },
     connectors: {
       /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
@@ -9359,6 +10060,8 @@ export function resources(call: Call) {
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
       ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+      rm: (path: string, options?: RequestOptions): Promise<void> => call("deleteWorkspaceDiskFile", [path], undefined, undefined, options),
       /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
       setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
@@ -9560,6 +10263,10 @@ export function resources(call: Call) {
       /** Read all skill files saved with one agent revision (GET /agents/{agent_id}/revisions/{revision}/skills). */
       skills: (agentId: string, revision: string, options?: RequestOptions): Promise<GetRevisionSkillsResponse> => call("getRevisionSkills", [agentId, revision], undefined, undefined, options),
     },
+    rollouts: {
+      /** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+      list: (params?: ListRolloutsParams, options?: RequestOptions): Promise<ListRolloutsResponse> => call("listRollouts", [], undefined, params, options),
+    },
     runs: {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
@@ -9603,6 +10310,8 @@ export function resources(call: Call) {
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+      rollouts: (runId: string, params?: ListRunRolloutsParams, options?: RequestOptions): Promise<ListRunRolloutsResponse> => call("listRunRollouts", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */

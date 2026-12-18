@@ -41,8 +41,14 @@ export const E2B = defineProvider({
 	// No default image: every computer, sandbox or desktop, starts from the template its prepareImage() answers, the box
 	// one or the operator's.
 	prepareImage: true,
+	// A port through the sandbox's E2B host, its public traffic off at create, so E2B's edge takes only requests with the
+	// sandbox's traffic token (e2b.ts port).
+	ports: "provider_token",
 	// The operator's template, as Daytona's AGENTRUN_DAYTONA_SNAPSHOT: serve reads it as the image of every E2B computer,
 	// and takes a computer.image that names it. A Mode 2 folder mounts Archil in it, so it needs box/Dockerfile's client.
 	imageEnv: E2B_TEMPLATE_ENV,
+	// A sandbox starts from a template its caller names, or one E2B builds from a spec (e2b.ts buildImage: a template
+	// named by the spec's digest, FROM the ref with the env and each step), found by that name once built.
+	images: { names: "an E2B template's name (team/name for another team's public one)", builds: true },
 	load: () => import("../e2b.js"),
 });

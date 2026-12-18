@@ -104,6 +104,7 @@ export const USAGE_CLI: RunUsage = {
     { meter: "browser_time", model: null, provider: "browserbase", charged_by: null, quantity: 312, unit: "second", basis: "estimate", attempt: 1, billable: true, usd: null, so_far_usd: 0.0104, unpriced: 1 },
   ],
   browser_sessions: [],
+  browser_sends: { count: 0, refused: 0 },
   computer_intervals: [],
   infra_usd: 0,
   reason: null,

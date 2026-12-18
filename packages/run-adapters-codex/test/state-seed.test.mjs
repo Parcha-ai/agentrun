@@ -685,21 +685,20 @@ test("a session of the host's own uid handed the host's bytes runs on them: its 
   });
   assert.deepEqual(lines.filter((l) => /state seed/.test(l)), []);
   const store = memorySessionStore();
-  let ended;
-  const turnEnd = new Promise((resolve) => (ended = resolve));
-  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [], context: 'fresh' }, { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'turn_end') ended(); } });
+  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [], context: 'fresh' }, { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   try {
     await session.send('go');
-    await turnEnd;
-    const found = spawnSync('find', [sessions, '-name', 'state_5.sqlite'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
-    assert.equal(found.length, 1, found.join(', '));
-    const db = new DatabaseSync(found[0], { readOnly: true });
-    try {
-      assert.equal(db.prepare('SELECT min(installed_on) AS at FROM _sqlx_migrations').get().at, seedInstalled, "the session's databases are the seed's");
-    } finally {
-      db.close();
-    }
+    assert.equal((await session.turnEnd()).status, 'completed');
   } finally {
     await session.close();
+  }
+  const found = spawnSync('find', [sessions, '-name', 'state_5.sqlite'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
+  assert.equal(found.length, 1, found.join(', '));
+  // Let SQLite recover any uncommitted write Codex left in this disposable copy.
+  const db = new DatabaseSync(found[0]);
+  try {
+    assert.equal(db.prepare('SELECT min(installed_on) AS at FROM _sqlx_migrations').get().at, seedInstalled, "the session's databases are the seed's");
+  } finally {
+    db.close();
   }
 });

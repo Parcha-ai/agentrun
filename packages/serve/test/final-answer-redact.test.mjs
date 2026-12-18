@@ -145,6 +145,17 @@ test("two property names that redact to the same name withhold their object whol
 
 // A view reads the answer the server already redacted for this run and these held values: a console polls a run's view,
 // and an answer a run was made to write can be large.
+/** A run's view, as a client reads it: a read the server shed while its loop was behind (503 `loop_behind`, nothing read)
+ *  is sent again after the wait it named. Making a megabyte answer holds the loop, so the first view may come while the
+ *  server is still behind. */
+async function viewOf(api, runId) {
+  for (let tries = 1; ; tries++) {
+    const view = await api("GET", `/runs/${runId}`);
+    if (view.status !== 503 || view.body?.error?.details?.reason !== "loop_behind" || tries === 5) return view;
+    await new Promise((resolve) => setTimeout(resolve, view.body.error.retry_after_ms));
+  }
+}
+
 test("a run's view redacts its answer once per held key set: a second view reads nothing again", { timeout: 90_000 }, async (t) => {
   withEnv(t, { AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: CUT_KEY }, NAMES);
   const { api } = await serve(t);
@@ -152,10 +163,10 @@ test("a run's view redacts its answer once per held key set: a second view reads
   const started = await api("POST", "/agents/long-sk/runs", { input: { content: "Answer with a megabyte of sk- runs." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["completed"], { deadlineMs: 80_000 });
-  const first = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  const first = (await viewOf(api, started.body.run_id)).body;
   const read = refusal.answerPasses?.count;
   assert.equal(typeof read, "number", "key-refusal.ts counts the texts redactedAnswer reads");
-  const second = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  const second = (await viewOf(api, started.body.run_id)).body;
   assert.equal(refusal.answerPasses.count, read, "the second view read the answer from what the first one redacted");
   assert.equal(second.result.final_answer, first.result.final_answer);
   // A run's final answer is kept trimmed, so the last run's space is not in it.

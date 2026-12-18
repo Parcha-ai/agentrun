@@ -9,16 +9,17 @@
 // modal-client@64880502 (js/src) and Modal's docs.
 import type { App, Image, ModalClient, Sandbox, SandboxCreateParams } from "modal";
 import { boxImageRef } from "./box-image.js";
-import { MODAL } from "./descriptors/modal.js";
+import { MODAL, MODAL_MAX_MEMORY_GIB } from "./descriptors/modal.js";
 import { DEFAULT_CPUS, DEFAULT_MEMORY_MB, WORK } from "./drift.js";
 import { createHash } from "node:crypto";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type ImageSpec, imageSpecLayers } from "./image-spec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { AGENTRUN_DIAL, PID_WRAPPER, pidKill, pidStderr } from "./hosted/scripts.js";
 import { connectOf, kindRefusal } from "./descriptor.js";
 import { isWhole } from "./hosted/values.js";
-import type { ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
@@ -53,8 +54,7 @@ export interface ModalProviderOptions extends Omit<HostedOptions, "desktop" | "m
 /** A GPU as the SDK takes it: the type, then :count past one ("T4", "H100:8"). */
 const modalGpu = ({ type, count }: GpuSpec) => (count === 1 ? type : `${type}:${count}`);
 
-/** The SDK's default server (modal-client@64880502:js/src/config.ts:143, which writes https's own port, :443), as
- *  httpsBase hands it to the client. */
+/** The Modal SDK's default API endpoint at revision 64880502. HTTPS uses port 443 when the endpoint omits the port. */
 export const MODAL_DEFAULT_SERVER_URL = "https://api.modal.com";
 
 /** What modalClient gives the SDK's ModalClient: the token, explicitly, so the SDK fills none of it in. */
@@ -174,7 +174,7 @@ const MODAL_TIMEOUTS: Partial<HostedTimeouts> = { requestMs: 60_000, createMs: 6
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
-/** The SDK names its errors (js/src/errors.ts); a call that failed on the wire carries a gRPC status code. */
+/** Classify Modal SDK errors by name or, for transport errors, by gRPC status code. */
 function codeOf(error: unknown): ComputerErrorCode {
 	const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
 	if (name === "NotFoundError" || code === 5) return "not_found";
@@ -245,6 +245,40 @@ class ModalHost implements MachineHost {
 	readonly bake?: MachineBake;
 
 	/**
+	 * A spec's image built by Modal's image builder (MachineHost.buildImage): FROM its ref (images.fromRegistry), then
+	 * one layer of its env and its steps (dockerfileCommands, image-spec.ts imageSpecLayers), built in the app
+	 * (Image.build), answering its im- id, which a create opens by fromId. Modal keeps an image by its definition
+	 * (ImageGetOrCreate), so the same spec answers the same id and builds nothing. Modal's builder reads out no progress
+	 * to this SDK: the one word is that it builds.
+	 */
+	async buildImage(spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string> {
+		void ctx;
+		const layers = imageSpecLayers(spec);
+		const base = this.#sdk.images.fromRegistry(spec.from);
+		const image = layers.length === 0 ? base : base.dockerfileCommands(layers);
+		// Its steps: the env and each RUN, never the USER root every spec's layers open with.
+		const steps = layers.filter((line) => !line.startsWith("USER ")).length;
+		say(`Modal builds ${name} FROM ${spec.from}${steps === 0 ? "" : ` with ${steps} step${steps === 1 ? "" : "s"}`}`);
+		const built = await image.build((await this.#theApp(true)) as App);
+		if (typeof built?.imageId !== "string" || !MODAL_IMAGE_ID.test(built.imageId)) throw new HostError("vendor", `Modal's build of ${name} answered no image id`);
+		return built.imageId;
+	}
+
+	/** Whether Modal still holds the image `id` (MachineHost.hasImage): images.fromId, which throws NotFoundError for one it lost. */
+	async hasImage(id: string, ctx: HostCall): Promise<boolean> {
+		void ctx;
+		const fromId = this.#sdk.images.fromId;
+		if (typeof fromId !== "function") throw new HostError("unsupported", "options.sdk has no images.fromId to read an image by: pass the SDK's own ModalClient");
+		try {
+			await fromId.call(this.#sdk.images, id);
+			return true;
+		} catch (error) {
+			if (codeOf(error) === "not_found") return false;
+			throw error;
+		}
+	}
+
+	/**
 	 * The seed's filesystem as an image (Sandbox.snapshotFilesystem), which creates open by its id (images.fromId), kept by
 	 * Modal for BAKE_TTL_MS: one whose process ended without forgetting it is dropped by Modal then.
 	 */
@@ -290,13 +324,15 @@ class ModalHost implements MachineHost {
 		if (cpus !== undefined && !(isNumber(cpus) && cpus >= CPU_REQUEST * CPUS_PER_CORE)) {
 			refuse("cpus", `cpus must be a number of CPUs of at least ${CPU_REQUEST * CPUS_PER_CORE}: Modal counts physical cores, 2 CPUs each, and requests ${CPU_REQUEST} of one by default`);
 		}
-		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0)) refuse("memoryMb", "memoryMb must be a whole number of MiB above 0");
+		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0 && memoryMb <= MODAL_MAX_MEMORY_GIB * 1024)) {
+			refuse("memoryMb", `Modal memoryMb must be a whole number of MiB above 0 and at most ${MODAL_MAX_MEMORY_GIB} GiB`);
+		}
 		return refusals;
 	}
 
 	/**
 	 * sandboxes.create in the app: the request's image (an im- id opened by fromId, else a registry tag) with HOME and the
-	 * workdir the computer's home, the entrypoint as its command, the lifetime as its timeout in the whole seconds the
+	 * workdir the computer's home, the image's own ENTRYPOINT cleared and the adapter's entrypoint as its command, the lifetime as its timeout in the whole seconds the
 	 * SDK takes, the spec's sizes as limits over Modal's small default request, no network unless the adapter asks egress
 	 * (an Archil computer's root, to reach Archil, or the egress proxy of a network open or a list), and the labels as its tags, on gVisor for a GPU computer.
 	 */
@@ -315,8 +351,11 @@ class ModalHost implements MachineHost {
 		const cpus = req.cpus ?? DEFAULT_CPUS;
 		const memoryMb = req.memoryMb ?? DEFAULT_MEMORY_MB;
 		const cpuLimit = cpus / CPUS_PER_CORE;
+		// Each named volume, made where the account has none (v2, Modal's own pick for a new one: guide/volumes), by its path.
+		const volumes = req.volumes === undefined ? undefined : Object.fromEntries(await Promise.all(Object.entries(req.volumes).map(async ([path, name]) => [path, await this.#sdk.volumes.fromName(name, { createIfMissing: true, version: 2 })] as const)));
 		const params: SandboxCreateParams = {
 			...(req.gpu === undefined ? { runtime: "vm" } : { runtime: "gvisor", gpu: modalGpu(req.gpu) }),
+			...(volumes === undefined ? {} : { volumes }),
 			command: [...command],
 			...(req.boot === undefined ? {} : { env: { ...req.boot.env } }),
 			timeoutMs: Math.ceil(req.lifetimeMs / 1000) * 1000,
@@ -328,7 +367,9 @@ class ModalHost implements MachineHost {
 			...(req.egress ? {} : { blockNetwork: true as const }),
 			tags: req.labels,
 		};
-		const image = base.dockerfileCommands([`ENV HOME=${WORK}`, `WORKDIR ${WORK}`]);
+		// The image's own ENTRYPOINT cleared: the command is the whole of what runs. One that names a program (a caller's
+		// python image, a vLLM server's) would take the command as its arguments and end the sandbox (live 12-08).
+		const image = base.dockerfileCommands([`ENV HOME=${WORK}`, `WORKDIR ${WORK}`, "ENTRYPOINT []"]);
 		const sandbox = await this.#sdk.sandboxes.create((await this.#theApp(true)) as App, image, params);
 		this.#sandboxes.set(sandbox.sandboxId, sandbox);
 		this.#sizes.set(sandbox.sandboxId, sizeOf(params));
@@ -403,6 +444,29 @@ class ModalHost implements MachineHost {
 			);
 			if (!finished) throw error;
 		}
+	}
+
+	/** volumes.delete of the account's volume: true once deleted, false for a name Modal has no volume of. */
+	async deleteVolume(name: string, ctx: HostCall): Promise<boolean> {
+		void ctx;
+		try {
+			await this.#sdk.volumes.delete(name);
+			return true;
+		} catch (error) {
+			if (codeOf(error) === "not_found") return false;
+			throw error;
+		}
+	}
+
+	/**
+	 * A connect token for the port (Sandbox.createConnectToken): Modal's HTTPS URL to it, which Modal's edge refuses
+	 * (401) without the token as a bearer. A sandbox made with its network blocked takes none (Modal refuses in its words:
+	 * FAILED_PRECONDITION). The token ends with the sandbox (probed live 12-08).
+	 */
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		void ctx;
+		const { url, token } = await (await this.#sandbox(id)).createConnectToken({ port });
+		return { url, auth: { type: "provider_token", header: "Authorization", value: `Bearer ${token}` } };
 	}
 
 	/**

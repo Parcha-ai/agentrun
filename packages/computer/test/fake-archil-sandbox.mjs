@@ -1,5 +1,5 @@
 // A fake of the slice of Archil's `disk` SDK the archil provider calls (src/archil.ts): `new Archil({ apiKey, region })`
-// and its `sandboxes` (create, get, list), each Sandbox's run, stop, pause, resume and delete, and each
+// and its `sandboxes` (create, get, list), each Sandbox's run, stop, pause, resume, setTimeout and delete, and each
 // process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
 // one fake host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts (the Archil
 // helper's verbs among them) and whose computerd answers the bridge, so the provider's create, files and delete go
@@ -356,6 +356,14 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (now.status === "running") return sandboxOf(now);
 				if (now.status !== "paused") throw new ArchilApiError(409, "sandbox_not_paused", `Sandbox ${rec.id} is ${now.status}, not paused`);
 				now.status = "running";
+				return sandboxOf(now);
+			},
+			async setTimeout(options) {
+				calls.push(["setTimeout", rec.id, options]);
+				const now = record(rec.id);
+				if (now.status !== "running") throw new Error("only a running sandbox takes a new timeout");
+				if (now.timeoutError) throw now.timeoutError;
+				now.maxTtlSeconds = options.timeoutSeconds;
 				return sandboxOf(now);
 			},
 			async delete() {

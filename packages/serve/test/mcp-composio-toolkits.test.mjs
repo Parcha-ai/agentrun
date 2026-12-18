@@ -293,6 +293,19 @@ test("an account Composio answers with no user_id never connects the server, and
   assert.deepEqual({ state: named.body.server.composio_account?.state, labels: named.body.server.composio_account?.labels }, { state: "connected", labels: ["person@example.com"] });
 });
 
+test("save and refresh use only accounts for the selected toolkit", async (t) => {
+  const account = (slug, alias) => ({ status: "ACTIVE", auth_config: "ac_managed", shown: { toolkit: { slug }, alias } });
+  const accounts = { gmail: [account("github", "Other")] };
+  const s = await setup(t, { authConfigs: { gmail: [{ id: "ac_managed", is_composio_managed: true }] }, accounts, accountsPage: 1 });
+  const saved = await s.api("PUT", "/settings/mcp-servers/gmail/composio", { api_key: s.composio.apiKey, toolkit: "gmail", tools: ["add"] });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.connect_url, "https://connect.composio.test/link/ac_managed");
+  accounts.gmail.push(account("Gmail", "Inbox"));
+  const refreshed = await s.api("POST", "/settings/mcp-servers/gmail/refresh");
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  assert.deepEqual(refreshed.body.server.composio_account.labels, ["Inbox"]);
+});
+
 test("a save never takes an account Composio answers with no user_id as the server's: it makes the connect link", async (t) => {
   const s = await setup(t, { authConfigs: { gmail: [{ id: "ac_managed", is_composio_managed: true }] }, accounts: { gmail: [{ id: "ca_nouser02", user: null, status: "ACTIVE", auth_config: "ac_managed" }] } });
   const saved = await s.api("PUT", "/settings/mcp-servers/gmail/composio", { api_key: s.composio.apiKey, toolkit: "gmail", tools: ["add"] });

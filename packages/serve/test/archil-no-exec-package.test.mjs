@@ -12,7 +12,9 @@ import { test } from "node:test";
 import { scratch, serve, withEnv } from "./support.mjs";
 
 const UNSET = ["AGENTRUN_SEAL_KEY", "AGENTRUN_BOXES", "DOCKER_HOST", "DOCKER_CONTEXT", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY", "AGENT37_API_KEY"];
-const NO_EXEC = /gcp-us-central1 has no serverless exec/;
+const NO_EXEC = /[Aa]gents without a computer have no shell on this server/;
+/** Infrastructure a person can do nothing about: never in what a person or the run is told. */
+const INFRA = /Archil|serverless|gcp-us-central1|docker box/;
 const PACKAGE_FIX = /Add computer: \[shell\] to agent\.md/;
 const DEFINITION_SHAPE = /set computer to \{kind: sandbox, provider:/;
 
@@ -36,13 +38,14 @@ async function hostedShape(t) {
   return (await serve(t, { faux: undefined, runner: false, accounts: true, openSetup: true, templates })).api;
 }
 
-/** The one issue of a package refused for bash with no computer: at agent.md's `computer`, naming the region, its fix
+/** The one issue of a package refused for bash with no computer: at agent.md's `computer`, saying agents without a computer have no shell here (never the region), its fix
  *  the line to add to agent.md, and no definition's computer shape anywhere in the answer. */
 function packageRefusal(answer, what) {
   assert.equal(answer.status, 422, `${what}: ${JSON.stringify(answer.body)}`);
   const fields = answer.body.error.fields;
   assert.deepEqual(fields.map((one) => one.field), ["computer"], `${what}: ${JSON.stringify(fields)}`);
   assert.match(fields[0].message, NO_EXEC, what);
+  assert.doesNotMatch(fields[0].message, INFRA, what);
   assert.match(fields[0].message, PACKAGE_FIX, what);
   assert.match(fields[0].fix, PACKAGE_FIX, what);
   assert.match(answer.body.error.message, PACKAGE_FIX, what);
@@ -80,6 +83,7 @@ test("controls: POST /agents with bash and no computer keeps a definition's word
   assert.deepEqual(definition.body.error.fields.map((one) => one.field), ["definition.computer"]);
   assert.match(definition.body.error.fields[0].message, DEFINITION_SHAPE);
   assert.match(definition.body.error.fields[0].message, NO_EXEC);
+  assert.doesNotMatch(definition.body.error.fields[0].message, INFRA);
   assert.doesNotMatch(JSON.stringify(definition.body), /agent\.md/, "a definition is not a package");
   const shell = await api("POST", "/templates/bash-shell/apply", {});
   assert.equal(shell.status, 201, JSON.stringify(shell.body));

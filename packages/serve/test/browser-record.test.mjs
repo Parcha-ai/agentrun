@@ -70,7 +70,7 @@ async function browserRun({ record, ffmpeg }) {
   closers.push(() => fake.close());
   const store = { agents: { revision: async () => undefined }, sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] }, computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} } };
   const claim = await computerForClaim(
-    { runId: "run-1", epoch: 1, computer: { kind: "browser", provider: "local-chrome", ...(record ? { record } : {}) } },
+    { runId: "run-1", epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "browser", provider: "local-chrome", ...(record ? { record } : {}) } },
     store,
     { mode: 1, kinds: KINDS, sealKey: Buffer.alloc(32, 7), providers: { "local-chrome": () => chrome(fake.url) }, spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 1 }, recordings: { folder, say: (words) => void lines.push(words), ...(ffmpeg ? { ffmpeg } : {}) } },
   );

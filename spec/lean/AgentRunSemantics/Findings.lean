@@ -185,7 +185,7 @@ theorem F5_undefined_child_output :
 theorem F6_writes_beyond_as_or_label :
     (eval (exampleOracle (fun _ => .obj [("other", .num 1)]) (.obj [])) (.code "c" none) ["root"] [] "" []).1 =
       .ok [("other", .num 1)] ∧
-    (eval (exampleOracle (fun _ => .obj []) (.obj [])) (.judge "j" (.obj [("q", .lit .null)]) "Q" "j" [])
+    (eval (exampleOracle (fun _ => .obj []) (.obj [])) (.judge "j" (.obj [("q", .lit .null)]) "Q" "j" [] none)
       ["root"] [] "" []).1 = .ok [("j", .obj []), ("j$answers", .obj [])] := by
   constructor <;> rfl
 

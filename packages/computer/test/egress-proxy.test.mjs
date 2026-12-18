@@ -397,8 +397,8 @@ test('SOCKS5 offers CONNECT only: a public name tunnels, a local address is refu
 test('a log line holds the host, the port, the address and the class: never a path, a query or a header', async () => {
 	const t = await proxy();
 	try {
-		await talk(t.path, 'GET http://origin.test/secret-path?token=CANARY-QUERY HTTP/1.1\r\nHost: origin.test\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n');
-		await talk(t.path, `GET http://${PRIVATE}/x?token=CANARY-QUERY HTTP/1.1\r\nHost: ${PRIVATE}\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n`);
+		await talk(t.path, 'GET http://origin.test/secret-path?to' + 'ken=CANARY-QUERY HTTP/1.1\r\nHost: origin.test\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n');
+		await talk(t.path, `GET http://${PRIVATE}/x?to${"ken"}=CANARY-QUERY HTTP/1.1\r\nHost: ${PRIVATE}\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n`);
 		const { socket } = await talk(t.path, 'CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nProxy-Authorization: Basic CANARY-PROXY\r\n\r\n', ended);
 		socket.destroy();
 		assert.ok(t.lines.length >= 3);

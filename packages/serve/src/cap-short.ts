@@ -7,7 +7,7 @@
 
 import { o200kModel, o200kTokens, providerInputOverhead, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, centsMoney, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
-import { AGY_CLI } from "./attach-clis.js";
+import { AGY_CLI, CLAUDE_CLI } from "./attach-clis.js";
 import { harnessOf } from "./harness-table.js";
 import { hostModel, type ModelRef, thinkingLevel } from "./model.js";
 import { capBelowWarning, stepAndAnswerFor } from "./wrap-up.js";
@@ -91,7 +91,7 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  * (ProviderPolicy.outputShare: agy's) and that budget cannot pay for one first request at the share's least output: the
  * cap would refuse that request at its first step, so the run is refused at its start, in these words. Else undefined.
  * The first request's input is what is known of it: its harness's own base (AdapterFacts.baseInputTokens, where it has
- * one measured), the agent's prompt and the run's `input`, counted with o200k_base where its model's tokenizer is that
+ * one measured), the agent's prompt and the run's `input` (none in a pane, which never sends it), counted with o200k_base where its model's tokenizer is that
  * and otherwise by their UTF-8 bytes (the cap's own bound for such a model, port.ts inputBound), and the tool prompt its
  * provider adds. It is a floor of what the cap measures, so a run refused here is one the cap would refuse.
  * On a run with rates (`rateOf`, its limits' rateOfLimits), `modelUsd` is the host's dollars, and the request is priced at
@@ -99,6 +99,11 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
 export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number, pane?: string, launched?: ModelRef): Promise<ShareShort | undefined> {
+  // A pane never sends the run's input: the person types its first prompt into it later. None is counted for one.
+  if (pane !== undefined) input = "";
+  // A run in a Claude Code pane sends its requests through Claude Code, whatever its agent's harness: checked as its pane
+  // sends its first prompt (claudePaneShortOf).
+  if (pane === CLAUDE_CLI) return claudePaneShortOf(env, revision, modelUsd, rateOf, launched);
   try {
     // A run in an agy pane sends its requests through agy, whatever its agent's harness (a pi agent can run in one): its
     // first request is agy's, priced as its pane sends it (agyPaneFirst), on the pane's route, its own base measured.
@@ -135,6 +140,60 @@ export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revi
     const message = agyPane
       ? `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for its first prompt on ${capModel.id}: agy sends it with room for at least ${tokens} output tokens, beside its title request, which costs up to ${need} there. Give the run at least ${need} for model requests.`
       : `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
+    return { message, modelUsd, leastUsd };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether two URLs name one origin (a malformed one names none). */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The refusal a Claude Code pane run started with `modelUsd` for its model requests reads when that budget cannot pay
+ * for its first prompt as its pane sends it, else undefined. Its pane sends the first prompt as two requests on the
+ * run's model: the turn's request, with Claude Code's own system prompt and tools, the pane's MCP tools and what the pane
+ * appends to its system prompt (claude-attach.ts claudeTold, the agent's instructions in it), and its title request
+ * beside it. Claude Code's model on the route its pane's driver runs (pane-drivers.ts claudeDriver: its launch's model,
+ * `launched`, else its revision's, on Anthropic's Messages), priced as that driver prices it (capModelOf). Each request
+ * at its least, its input as the cap bounds it, by its bytes (CLAUDE_PANE_BASE_INPUT_BYTES and CLAUDE_PANE_TITLE, measured
+ * on the pinned CLI and kept under it): a floor of what the cap measures, with the person's words (typed into the pane
+ * later, never the run's input) and the pane's working directory left out. On the origin whose own count the proxy asks
+ * (the policy's countInput: Anthropic's), the turn's input is bounded at that count, unknown before it is sent: the turn
+ * is counted at its least output alone there. The title, which offers no tool, is never counted (the policy's `answers`)
+ * and keeps its bytes. The title is counted beside the turn: the
+ * cap gives it what is left first, and the turn's request, which then waits for it to settle, is judged beside what it
+ * spent. A cap below this would start a pane whose first prompt the cap refuses. A Claude Code that sends no title for a
+ * prompt needs less. On a run with rates (`rateOf`), priced at its model's provider's rate, as the cap prices it.
+ * Never throws: a model or route that cannot be priced here (none, or a person's plan) says nothing.
+ */
+async function claudePaneShortOf(env: NodeJS.ProcessEnv, revision: CapShortRevision, modelUsd: number, rateOf: ((provider: string | undefined) => number) | undefined, launched: ModelRef | undefined): Promise<ShareShort | undefined> {
+  try {
+    const [{ routeOf }, { capModelOf, modelAskOf }, { CLAUDE_PANE_BASE_INPUT_BYTES, CLAUDE_PANE_TITLE, claudePanePolicy, claudeTold }] = await Promise.all([import("./runner/model-route.js"), import("./runner/adapter-run-spec.js"), import("./runner/claude-attach.js")]);
+    const route = await routeOf(modelAskOf(launched, revision.model), env, "default", ["anthropic-messages"]);
+    const capModel = capModelOf(route);
+    if (capModel.plan || capModel.price === null) return undefined;
+    const policy = await claudePanePolicy(route, []);
+    // Each request's least output, as the pane's policy reads it: a turn that thinks adaptively takes no thinking budget,
+    // nor does a title, which does not think.
+    const least = policy.outputLeast?.({ model: capModel.id });
+    if (typeof least !== "number" || !Number.isSafeInteger(least)) return undefined;
+    const counted = policy.countInput !== undefined && sameOrigin(policy.countInput.origin, route.provider.origin);
+    const told = Buffer.byteLength(claudeTold("", revision.instructions || undefined), "utf8");
+    const rate = rateOf ? { rate: rateOf(capModel.chargedBy) } : {};
+    const figure = (id: string, inputTokens: number) => requestFigures({ kind: "model", id, model: capModel, inputTokens, outputAsked: least, outputTokensLeast: least, ...rate })?.leastUsd;
+    const turnUsd = figure("start", counted ? 0 : CLAUDE_PANE_BASE_INPUT_BYTES + told);
+    const titleUsd = figure("title", CLAUDE_PANE_TITLE.baseInputBytes);
+    if (turnUsd === undefined || titleUsd === undefined || modelUsd >= turnUsd + titleUsd) return undefined;
+    const leastUsd = Math.ceil((turnUsd + titleUsd) * 100) / 100;
+    const need = centsMoney(leastUsd);
+    const message = `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for its first prompt on ${capModel.id}: Claude Code sends it with its own system prompt and tools and room for at least ${least.toLocaleString("en-US")} output tokens, beside its title request, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
     return { message, modelUsd, leastUsd };
   } catch {
     return undefined;

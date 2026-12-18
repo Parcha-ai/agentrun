@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { foldSqlite, MAX_SQLITE_WAL, MAX_STATE_FILE, readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
+import { foldSqlite, MAX_SQLITE_WAL, MAX_STATE_FILE, readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BASE, STATE_BUDGET, stateBudgetPassed, stateCeilingPassed, stateClaimPassed, stateDropped, stateFiles, restoreState } from '../dist/state.js';
 import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, streamRecords, transcript } from './helpers.mjs';
 
 /** The bytes records hold in the journal, as their JSON. */
@@ -344,6 +344,84 @@ test('a mirror that would pass its budget writes one record saying so, says it t
   assert.equal(j.records.length, before, 'nothing more, in this process or the next');
   assert.equal(said.length, 1, 'said once');
   assert.equal(stateFiles(j.records).size, 0, 'a resume restores nothing: the agent starts fresh');
+});
+
+/** A claim of a host whose agent comes back claim after claim (a pane): its base, then its mirror. */
+const claim = (home, j, said, budget, runBudget) => {
+  j.append('state', STATE_BASE);
+  return new StateMirror(home, ['.agent'], new Set(), [...j.records], () => {}, (words) => said.push(words), budget, runBudget);
+};
+
+test("claims with a base each: the budget counts from the newest base, so a run whose records pass it over two claims goes on; a claim that passes it stops until the next claim, which takes again; the last good set always comes back, never nothing", () => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  const j = journal();
+  const said = [];
+  const budget = 512 * 1024;
+  const file = join(dir, 'conversation.db');
+  const now = () => fs.readFileSync(file);
+  // Claim 1: 300 KiB, about 400 KiB of records.
+  writeFileSync(file, randomBytes(300 * 1024));
+  claim(home, j, said, budget, 64 * 1024 * 1024).take(j);
+  // Claim 2: 300 KiB more. The run's records pass the budget; this claim's alone don't.
+  let mirror = claim(home, j, said, budget, 64 * 1024 * 1024);
+  fs.appendFileSync(file, randomBytes(300 * 1024));
+  mirror.take(j);
+  assert.ok(bytesOf(j.records) > budget, `the run's records passed one budget: ${bytesOf(j.records)}`);
+  assert.deepEqual([said, j.records.some((r) => r.dropped)], [[], false], 'no drop: the budget counts from the base');
+  assert.deepEqual(stateFiles(j.records).get('.agent/conversation.db'), now(), 'the conversation comes back whole');
+  const good = now();
+  // Still claim 2: 300 KiB more passes this claim's budget. The mirror stops and says so once, in a pane's words.
+  fs.appendFileSync(file, randomBytes(300 * 1024));
+  mirror.take(j);
+  assert.deepEqual(said, [stateClaimPassed(budget)]);
+  assert.match(said[0], /passed 0\.5 MiB since this runner took the run up, so it is kept no more until the run parks/);
+  assert.equal(stateFiles(j.records).size, 0, 'a reader that does not ask for the last good set gets nothing, as before');
+  assert.deepEqual(stateFiles(j.records, { lastGood: true }).get('.agent/conversation.db'), good, 'the last good set: the conversation as of the take before the drop');
+  // Claim 3, on the files as of the last good take: its mirror takes again, from its own base.
+  writeFileSync(file, good);
+  mirror = claim(home, j, said, budget, 64 * 1024 * 1024);
+  assert.equal(stateDropped(j.records), false, "a claim's drop is lifted by the next base");
+  fs.appendFileSync(file, randomBytes(10));
+  assert.ok(mirror.take(j) > 0, 'taken again');
+  assert.deepEqual(stateFiles(j.records).get('.agent/conversation.db'), now());
+  assert.equal(said.length, 1);
+});
+
+test("the run's ceiling: past it the mirror stops for the run's life, says so once in words, and every later claim gets the last good set; a base never lifts it", () => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  const j = journal();
+  const said = [];
+  const budget = 512 * 1024;
+  const ceiling = 1024 * 1024;
+  const file = join(dir, 'conversation.db');
+  let good;
+  // Three claims of 300 KiB each, about 400 KiB of records each: the third passes the ceiling.
+  for (let at = 0; at < 3; at += 1) {
+    const mirror = claim(home, j, said, budget, ceiling);
+    if (at === 0) writeFileSync(file, randomBytes(300 * 1024));
+    else fs.appendFileSync(file, randomBytes(300 * 1024));
+    if (at < 2) good = fs.readFileSync(file);
+    mirror.take(j);
+  }
+  assert.deepEqual(said, [stateCeilingPassed(ceiling)]);
+  assert.match(said[0], /passed this run's 1 MiB of records, so it is kept no more: what the conversation does from here won't come back after the run parks or moves to another runner/);
+  const dropped = j.records.filter((r) => r.dropped);
+  assert.equal(dropped.length, 1);
+  assert.ok(dropped[0].run === true && dropped[0].limit === ceiling && dropped[0].bytes > ceiling, JSON.stringify(dropped[0]));
+  assert.ok(bytesOf(j.records) < ceiling + 1024, 'the records never pass the ceiling');
+  // A fourth claim: still stopped, said no more, and the last good set comes back.
+  const before = j.records.length;
+  const fourth = claim(home, j, said, budget, ceiling);
+  fs.appendFileSync(file, randomBytes(10));
+  assert.equal(fourth.take(j), 0);
+  assert.equal(j.records.length, before + 1, 'its base alone');
+  assert.equal(stateDropped(j.records), true);
+  assert.equal(said.length, 1, 'said once');
+  assert.deepEqual(stateFiles(j.records, { lastGood: true }).get('.agent/conversation.db'), good);
 });
 
 test("a fake agent whose store grows each turn past the old bound: every turn completes, the journal holds about one copy, and a resume gets the store back", async (t) => {

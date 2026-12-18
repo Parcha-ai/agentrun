@@ -82,7 +82,7 @@ test("a shutdown while a tool runs: the claim's beforeRelease runs once, with th
 });
 
 test("onConversation is for agent conversations only: the root and a subagent's (task-owned), never the loop's bookkeeping session", async () => {
-  const { agentConversation } = await import("../dist/runner/adapter-loop.js");
+  const { agentConversation } = await import("../dist/runner/loop/claim-open.js");
   const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
   assert.equal(typeof agentConversation, "function", "the loop's one rule for which conversations a host sees");
   // pi's ConversationRecord: a subagent's names its owner (the task that opened it, and the conversation it ran in).

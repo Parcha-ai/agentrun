@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+On an API-only server (`AGENTRUN_API_ONLY=1`), a request in a workspace (`AgentRun-Workspace`) can now change any field of its own trigger with `PATCH /triggers/{id}`. Before, it could only send `enabled`. Renaming a trigger, or changing its schedule, feed, input or caps, meant deleting it and making it again, which gave a webhook trigger a new URL and signing secret. A new `source` or `target` must still be a trigger that `POST /triggers` would make in that workspace: a schedule, a feed or a webhook that starts runs of the workspace's own agent, with the launch hook set. Otherwise the edit is `422` under `source.kind` or `target.kind`, and nothing changes. An agent or run of another workspace gets the same refusal as an unknown one. The server's own token, with no workspace, still takes `enabled` alone. The refusals of a trigger's make, edit and turn-on no longer name `AGENTRUN_API_ONLY=1` or the launch hook's variables, because the backend's users read them; they describe what the server offers instead.

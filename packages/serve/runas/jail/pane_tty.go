@@ -34,7 +34,7 @@ const ttyWait = 5 * time.Second
 func cmdPaneTty(args []string, stdout, stderr io.Writer) int {
 	s, err := rowsStateNow()
 	if err == nil {
-		err = paneRowsRefused(s)
+		err = paneRowsRefused(s, false)
 	}
 	if err != nil {
 		say(stderr, "pane-tty runs only under pane: %v", err)

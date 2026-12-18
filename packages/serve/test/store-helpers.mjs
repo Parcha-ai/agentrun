@@ -109,3 +109,7 @@ export async function seedRuns(data, agents, runs, archived = []) {
   }
   return { revisions };
 }
+
+/** What a completed run with no output schema names as its main artifact: its answer, the report (run-artifact.ts,
+ *  artifact/1). */
+export const ANSWER_IS_REPORT = Object.freeze({ main: { kind: "report", field: "final_answer" }, embeds: [], problem: null });

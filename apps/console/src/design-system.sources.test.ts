@@ -56,6 +56,7 @@ const ALLOWED: { rule: string; file: string; has: string; why: string }[] = [
   { rule: "rounded", file: "components/ui/nav-item.tsx", has: "!rounded-action", why: "The active sidebar item uses the shared action radius around its tint; other surfaces stay square." },
   { rule: "rounded", file: "workflow-ui/ui/button.tsx", has: "!rounded-action", why: "The workflow views' own action button, on the same shared action radius as the console's." },
   { rule: "palette-colour", file: "workflow-ui/components/NodeDrawer.tsx", has: "bg-white", why: "A page of a document is shown on paper white in both themes, as the document is." },
+  { rule: "palette-colour", file: "components/ArtifactView.tsx", has: "w-full border bg-white", why: "A run's own page and its PDF are shown on paper white in both themes, as a page with no background of its own draws in a browser." },
   { rule: "focus-removed", file: "components/ui/field.tsx", has: "bareFieldClass", why: "A bare control sits in a fieldBoxClass box, which draws the ring while the control has the focus." },
   { rule: "focus-removed", file: "workflow-ui/ui/field.tsx", has: "bareFieldClass", why: "The console's bare text class, for the workflow views' own field: a bare control sits in a box its caller draws." },
   { rule: "focus-removed", file: "components/ui/menu.tsx", has: "shadow-float outline-none", why: "An open menu holds the focus itself and shows it on the active item (data-[focus]:bg-accent)." },

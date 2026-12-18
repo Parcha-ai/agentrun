@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { agent, follow, scratch, scratchDir, serve } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
+import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
 
 /** The gateway's key in these tests: no real one. */
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
@@ -129,6 +130,9 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   // scratch folder, the alias of its workspace that its file tools take (cli-run-spec.ts).
   const scratchFolder = scratchDir(data, run.body.run_id);
   assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/[0-9]+/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
+  const started = canonicalCliProcessStart(await cliProcessStart(child.pid), [[realpathSync(data), "<data>"], [data, "<data>"], [process.env.TMPDIR ?? "", "<tmp>"], [gw.origin, "<provider>"], [standIn, "<stand-in>"]]);
+  assertCliProcessStart(started, [GATEWAY_KEY]);
+  await recordCliProcessStart("opencode/default", started);
   assert.ok(JSON.stringify(gw.seen[0].body.input).includes(`Working directory: ${scratchFolder}\\n`), "the model is told the run's scratch folder");
   gw.release();
   const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });

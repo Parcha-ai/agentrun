@@ -3,8 +3,8 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -29,7 +29,7 @@ import {
   type SessionProcess,
   settleAbandonedModelSteps,
   type ToolResult,
-  toolBridge,
+  toolBridges,
   toolKey,
   transcriptOf,
   type TranscriptEntry,
@@ -37,7 +37,8 @@ import {
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { threadInstructions } from './catalog.js';
-import { codeMode } from './code-mode.js';
+import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
+import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type TomlValue, toToml } from './config.js';
@@ -56,67 +57,38 @@ import {
 } from './rollout.js';
 
 /**
- * Codex on harness-world: a kernel `Harness` that drives `codex app-server
- * (docs/workspaces.md §1 decision 2, §5.6). Every drive acquires the
- * session's VM through the sandbox tier (`attachInDrive` with the session
- * factory's acquire, `machine.acquire`), and refuses a machine the factory
- * didn't brand: `Unavailable('sandbox_required')`.
+ * Drive Codex app-server through a branded session machine. The standard
+ * adapter uses a local machine with Codex's command and patch built-ins
+ * disabled. A hosted machine runs app-server in its workspace and carries
+ * its stdio and rollout tail across the relay. Each drive acquires the
+ * machine through the sandbox tier and refuses an unbranded attachment.
  *
- * - **Where it runs.** app-server runs as the VM's unprivileged user, its
- *   stdio over the relay (`RemoteProcess`, a `LineChannel`), its working
- *   directory `/workspace` (the session's Drive, the same on every VM), its
- *   `HOME` and `CODEX_HOME` under `/var/lib/dh/s`, wiped before every spawn.
- *   `CODEX_HOME` is outside every writable root of Codex's own sandbox, so a
- *   command can't rewrite the rollout or `config.toml`.
- * - **Tools.** Tool-less by default: the app's `HostTool`s (`tools`) are
- *   app-server dynamic tools, run in the Function, each call the kernel's
- *   effect sandwich keyed by Codex's own `call_id` (`tool:<call_id>`), and
- *   they are its only tools (shell, `apply_patch` and images off, a
- *   `read-only` sandbox). With `builtins: true`, Codex's own shell and
- *   `apply_patch` are on, on `/workspace`, under Codex's own sandbox
- *   (`sandboxMode`: by default `workspace-write` when bubblewrap's self-test
- *   passes in the VM, else `danger-full-access`, the VM being the boundary;
- *   the first verdict is recorded in the log, `codex.sandbox`, and every
- *   later drive keeps it).
- *   Every command and patch asks the drive first (`approvalPolicy:
- *   'untrusted'`): its intent is committed once the rollout line that made
- *   the call is in the log, and only then approved, once. Anything else is
- *   declined: a second approval for the same call (Codex's "retry without
- *   sandbox?"), input to a running command, a sub-command, more
- *   permissions, network access. Its outcome is committed when Codex
- *   reports the item completed, after the Drive is flushed. Nothing reruns
- *   one after a crash: the Drive is durable, not transactional.
- * - **The rollout is mirrored into the log.** Codex keeps its thread as an
- *   append-only JSONL file; the relay tails it (`TAIL`, inode and size
- *   checked: a replaced or shrunk file stops the drive, and the third time
- *   in a turn ends the turn) and every line
- *   becomes a record of the session's native journal (`rollout:<threadId>`).
- *   Before every `replay: 'never'` call the drive drains the tail (`SYNC`)
- *   and checks the call's own line is there (a bounded number of times):
- *   without it, the call is declined, never run, and the model is told to
- *   try again.
- * - **Every drive restores from the log.** `CODEX_HOME` is wiped and gets a
- *   fresh `config.toml` and the mirrored rollout, byte for byte (`FILES`);
- *   app-server resumes the thread by id.
- * - **Recovery.** A turn a crash cut off is resumed natively: calls the
- *   rollout left without an output get one injected from the log
- *   (`thread/inject_items`), then a recovery note built from the log starts
- *   a turn. A link to the VM lost mid-drive is re-attached in the same
- *   invocation (a bounded number of times, and only while there is work
- *   left), once the app's tools still running have settled, and the drive
- *   resumes from the log.
- * - **The inbox.** Each submission is placed, then sent with its id as
- *   Codex's `clientUserMessageId`: `turn/start`, or `turn/steer` for a
- *   steer that arrives while a turn runs.
+ * App tools are app-server dynamic tools backed by the host. The kernel
+ * keys their effects by Codex's call ID. Hosted built-ins can enable shell
+ * commands and patches on the workspace. The command sandbox verdict is
+ * checked in the machine and recorded once for the session. Built-in tool
+ * approvals require the intent to be durable first; the journal records
+ * outcomes after mutating calls flush the drive. Recovery never replays a
+ * built-in effect whose intent was already recorded.
  *
- * Model traffic goes from the VM's loopback model port through the relay to
- * this drive's `gatewayHandler` (`CODEX_ROUTES`: the fixed path table, the
- * body policy, the model), which adds the credential: the VM
- * never holds it. Codex's provider key is the attach's model key
- * (`SessionMachine.modelKey`, which the relay checks with the caller's pid),
- * hidden from the model's commands
- * (`shell_environment_policy`). app-server runs no git of the Drive's: `GIT_DIR`
- * points nowhere and no git config is read.
+ * Each drive rebuilds the session's Codex home, writes its configuration
+ * and restores the thread rollout from the durable log. The harness mirrors
+ * the append-only JSONL tail to the native journal, checks the file identity
+ * and size, and waits for a non-replayable call's rollout entry before it
+ * permits the effect. The child gets its own home and starts without using
+ * the workspace's Git metadata as its process context.
+ *
+ * New submissions go through turn/start and mid-turn steers through
+ * turn/steer, using each submission's ID. When a turn is interrupted, the
+ * resumed thread receives any recorded tool results missing from the rollout
+ * and a recovery note. A lost hosted link can reattach within the same
+ * invocation while work remains, after the host's in-flight tools settle.
+ *
+ * Model traffic uses the machine's model port and the session key. The host
+ * gateway applies the Responses route table, model and body policy and
+ * provides the upstream credential. Its receipts record the model's spend.
+ * The session key is scoped to the machine's app-server and kept out of
+ * command environments.
  */
 
 /** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
@@ -150,13 +122,9 @@ export interface CodexHarnessOptions {
    */
   builtins?: boolean;
   /**
-   * Codex's sandbox for its commands, in the VM (the Codex SDK's word; this
-   * option was `sandbox`). Needs `builtins: true`. Default: `workspace-write`
-   * (writes to `/workspace` and its home, network on) when bubblewrap's
-   * self-test passes in the VM at attach, else `danger-full-access` (the VM
-   * is the boundary, and holds no credential; the provider key's
-   * placeholder is then readable by the model's commands, docs/workspaces.md
-   * §5.5).
+   * Codex's command sandbox mode, available with `builtins: true`. The
+   * default is `workspace-write` if the machine passes the bubblewrap check,
+   * otherwise `danger-full-access` inside the hosted machine boundary.
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model?: string;
@@ -190,6 +158,13 @@ export interface CodexHarnessOptions {
   inboxPollMs?: number;
   /** Diagnostics (stderr noise, declined approvals, the sandbox's lifecycle). */
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on. Default the real one. */
+  clock?: SilenceClock;
+  /** For tests: the clock Codex's own quiet (`idleMs`) is timed on, apart from `clock`, so a test that moves one clock to
+   *  the host's silence never moves the other. Default the real one. */
+  idleClock?: SilenceClock;
+  /** How long Codex may go quiet in an open turn, with nothing out (CODEX_IDLE_MS), before the turn fails. Default CODEX_IDLE_MS. */
+  idleMs?: number;
   /**
    * The session's VM (internal: durable-harness's `codex()` resolves
    * `workspace: sandbox()` into it). Without it, or with an acquire that
@@ -208,6 +183,8 @@ export interface CodexMachine {
   acquire: AcquireMachine;
   /** `sandbox({ env })`: non-secret variables for app-server and for the model's commands (`shell_environment_policy.set`). */
   env?: Readonly<Record<string, string>>;
+  /** Variables for app-server alone, never its commands: what the code-mode host's wrapper is told (host-jail.ts). */
+  appServerEnv?: Readonly<Record<string, string>>;
   /** `sandbox({ network })`: the gateway handler refuses what would reach past it through the provider. Default `allow-all`. */
   network?: 'allow-all' | 'deny-all' | { readonly allow: readonly string[] };
   /** `sandbox({ commandTimeoutMs })`: a built-in command's longest run, within the time left in the invocation. */
@@ -220,6 +197,27 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
+
+/** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
+const WEB_SEARCH_STREAM = 'codex.web_search';
+
+/** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
+export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
+
+/**
+ * A Codex `webSearch` item's call input, as the timeline labels a web_search call: a search's query (and its queries,
+ * when Codex lists them), a page it opened (`url`), or what it looked for on one (`url`, `pattern`).
+ */
+export function webSearchInput(item: { query?: unknown; action?: unknown }): Record<string, unknown> {
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
+  const action = (typeof item.action === 'object' && item.action !== null ? item.action : {}) as Record<string, unknown>;
+  const queries = Array.isArray(action.queries) ? action.queries.map(text).filter((q): q is string => q !== undefined) : [];
+  const url = text(action.url);
+  if (action.type === 'openPage' && url) return { url };
+  if (action.type === 'findInPage' && url) return { url, ...(text(action.pattern) ? { pattern: action.pattern } : {}) };
+  const query = text(action.query) ?? queries[0] ?? text(item.query);
+  return { ...(query ? { query } : {}), ...(queries.length ? { queries } : {}) };
+}
 
 /** A Codex item's replay policy: a command whose every action reads is `safe`; any other command, and every patch, `never`. */
 export function codexItemReplay(item: { type?: string; commandActions?: { type?: string }[] }): ReplayPolicy {
@@ -239,12 +237,36 @@ export function codexItemReplay(item: { type?: string; commandActions?: { type?:
  */
 export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 
-/** How long the drive waits for a call's `function_call` line before it declines the call: `SYNC` and look again, this many times, with a growing pause. */
-const BARRIER_TRIES = 5;
 /** What the model is told when a call was declined because its line wasn't in the log yet. */
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
 export const LAGGING_RESULT = "Not run: the session's log had not caught up with this call yet. Nothing happened; make the same call again.";
+/** What a script's nested call is answered with when its script ended before the call's turn to run came (code-mode.ts
+ *  endedScript): nothing reads it, as Codex has answered the script already. */
+export const SCRIPT_ENDED_TEXT = "Not run: the script that made this call had ended before the call's turn to run came. Nothing happened.";
+/** How many of a code-mode script's replay-safe calls run at once. One at a time, a script's 300 workspace reads took
+ *  minutes (each about 0.45 s), and the model ended the script before they were done. */
+export const NESTED_SLOTS = 8;
+
+/** At most `size` tasks at once; the rest wait, in the order they came. */
+export class Slots {
+  private running = 0;
+  private readonly waiting: (() => void)[] = [];
+  constructor(private readonly size: number) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.running < this.size) this.running += 1;
+    // A slot handed on by a task that ended (the count stays).
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.running -= 1;
+    }
+  }
+}
+
 /** A command still running this close to the invocation's end is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
 const COMMAND_MARGIN_MS = 25_000;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
@@ -252,6 +274,21 @@ const DEFAULT_INVOCATION_MS = 10 * 60_000;
 /** How long a request app-server failed without an answer waits for its `closed` (which waits up to 1 s for the exit),
  *  to tell its death from another failure, ms. */
 const APP_SERVER_GONE_MS = 2_000;
+/** How long Codex may go quiet in an open turn before the turn fails: no notification, no request of its own to the
+ *  harness, no rollout line, while it has nothing out: no model request at the proxy, no tool call, nested call or command
+ *  running, no script with the code-mode host (whose silence HOST_SILENCE_MS bounds). A Codex that holds every answer and
+ *  asks nothing has stopped: it once held a turn open, an `exec`'s output in hand and no request made, until the caller
+ *  gave up on the run 30 minutes later. Ten minutes is far past any pause of Codex's own between two steps (a retry's
+ *  backoff says so in a notification), and short of a caller's own bound on a run that shows no progress. */
+export const CODEX_IDLE_MS = 10 * 60_000;
+/** How long a turn Codex went quiet in waits for Codex to end it on the interrupt, before the harness ends it itself. */
+export const CODEX_IDLE_GRACE_MS = 30_000;
+/** The item types that are work out of Codex's hands while they are open: its silence is not Codex's then. A dynamic tool
+ *  call is not one: it is out as the harness's request from Codex until the harness answers it, and an answer Codex drops
+ *  (one it cannot read) leaves its item open for good, with Codex quiet. */
+const OUT_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall']);
+/** How many of Codex's last notifications a quiet turn's line names (their methods and times only). */
+const IDLE_RECENT = 8;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
 /** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
@@ -282,11 +319,39 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
-/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
+/** app-server's log filter (RUST_LOG): Codex's own default, errors alone, and the code-mode host's stderr, which Codex logs
+ *  at debug ("code-mode host stderr: ..."), and nowhere else. A host that exits before Codex's handshake (a jail that
+ *  refused to start it, say) says why only there; Codex's own answer is a transport error. Measured on the pinned Codex,
+ *  the filter adds those lines and nothing else. The model's commands never see it: their environment is the policy's
+ *  (`inherit = "core"`). */
+export const CODEX_LOG_FILTER = 'error,codex_core::code_mode_host=debug';
+
+/** What the code-mode host said on its stderr, read off app-server's stderr as Codex logs it (CODEX_LOG_FILTER): its last
+ *  three distinct lines, joined, capped at 240 characters; undefined when it said nothing. */
+export function hostSaid(stderr: string): string | undefined {
+  const lines = [...stderr.matchAll(/code-mode host stderr: (.*)$/gm)].map((m) => m[1]!.trim()).filter((line) => line !== '');
+  const last = [...new Set(lines.reverse())].slice(0, 3).reverse();
+  return last.length ? last.join(' | ').slice(0, 240) : undefined;
+}
+
+/** What app-server wrote to its stderr since `before`, the tail as it was when a turn began, read off `now`, the tail as it
+ *  is (machine.ts keeps a tail): what follows the end of `before` in `now`, or all of `now` once the tail moved past it.
+ *  An earlier turn's host words never explain a later turn's failure. */
+export function stderrSince(before: string, now: string): string {
+  if (before === '') return now;
+  const mark = before.slice(-256);
+  const at = now.lastIndexOf(mark);
+  return at < 0 ? now : now.slice(at + mark.length);
+}
+
+/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn),
+ *  with what the host said on its stderr first, when it said anything: Codex's own words for a host that did not start
+ *  are a transport error, and they come after. */
 /** The outcomes hostFailedEnd made: a session turn keeps one across the Codex turns its carried steers run (`turn`). */
 const hostFailures = new WeakSet<TurnOutcome>();
-const hostFailedEnd = (said: string): TurnOutcome => {
-  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) };
+const hostFailedEnd = (said: string, stderr?: string): TurnOutcome => {
+  const host = stderr === undefined ? undefined : hostSaid(stderr);
+  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${host ? `the host said ${JSON.stringify(host)}; ` : ''}${said}`.slice(0, 500) };
   hostFailures.add(outcome);
   return outcome;
 };
@@ -297,11 +362,20 @@ interface ActiveTurn {
   cut?: { outputTokens?: number; capCut?: CapCut };
   /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
   hostFailed?: string;
+  /** Codex went quiet in the turn with nothing out (CODEX_IDLE_MS): the turn fails with what is said here. */
+  idleFailed?: string;
+  /** app-server's stderr tail as the turn began: what the host says on it after this is the turn's (stderrSince). */
+  stderrAt?: string;
   /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
    *  ("aborted by user ...") is the stop's, not the host's. */
   stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
+  /** The answer of the model's each of `said` came in (the model proxy's count, onAnswer). */
+  saidAt: number[];
+  /** Earlier words of the model's that no call took, each kept apart from the next (a script's call came between them):
+   *  written as the model's own messages before the next entry that takes words (holdSaid, takeSaid). */
+  held: string[];
   /** Agent messages still streaming (item id to text so far). */
   partial: Map<string, string>;
   error?: string;
@@ -351,6 +425,8 @@ function turnIndex(state: SessionState): number {
 interface Invocation {
   /** One app tool at a time, across re-attaches too. */
   fg: Mutex;
+  /** A code-mode script's replay-safe calls: NESTED_SLOTS at a time, beside the one app tool (`fg`), across re-attaches too. */
+  nested: Slots;
   /** The app's tool calls still running (in the Function): a re-attach waits for them. */
   inflight: Set<Promise<unknown>>;
   /** The sandbox's notes went to the model in a turn of this invocation (they are not sent again). */
@@ -435,7 +511,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (!spec) throw sandboxRequired('this harness was given no sandbox machine.');
       const deadline = await invocationDeadline(ctx);
-      const invocation: Invocation = { fg: new Mutex(), inflight: new Set(), notesShown: false, notesAcknowledged: false };
+      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Set(), notesShown: false, notesAcknowledged: false };
       // A link to the VM lost mid-drive: the drive is rebuilt from the log on a re-attached machine, in this invocation.
       for (let relinks = 0; ; relinks++) {
         const held: { lost?: boolean } = {};
@@ -544,6 +620,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       signal: ctx.signal,
       env: {
         ...(spec.env ?? {}),
+        ...(spec.appServerEnv ?? {}),
         HOME: home,
         CODEX_HOME: dirs['codex-home'],
         TMPDIR: dirs.tmp,
@@ -552,6 +629,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         XDG_STATE_HOME: `${home}/.local/state`,
         XDG_CACHE_HOME: dirs.cache,
         NO_COLOR: '1',
+        RUST_LOG: CODEX_LOG_FILTER,
         // app-server runs git itself, outside bwrap, with the key in its env:
         // no repository (the Drive's `.git/config` is the model's to write,
         // `core.fsmonitor` among it) and no global or system config (the
@@ -746,7 +824,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
       // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
       // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
-      const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      // `fanBridge`: the same tools unserialized, for a script's replay-safe calls, which `invocation.nested` bounds (each its
+      // own effect under its own key, which the kernel runs beside others; one cut short by a stop runs again on resume).
+      // A call's images and value are taken from either (code-mode.ts `take`).
+      const { serial: bridge, fan: fanBridge } = toolBridges(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
       /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
       let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
       if (resume) {
@@ -831,6 +912,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (!machine.signal.aborted) broken(err);
           return;
         }
+        if (fresh.some(Boolean)) heard('rollout line');
         for (const line of fresh) {
           if (!line) continue;
           journal.append(stream, line);
@@ -850,12 +932,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
+      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
-        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
+        ...(options.clock ? { clock: options.clock } : {}),
         hostFailed: (text) => {
           const t = active;
           log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
@@ -864,22 +949,81 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
         },
       });
+      // Codex's own silence in an open turn (CODEX_IDLE_MS): when it last said or asked anything, or wrote a line, and what
+      // it has out. Nothing out and nothing heard for the bound: Codex has stopped, and the turn fails naming it.
+      const idleClock = options.idleClock ?? REAL_CLOCK;
+      const idleMs = options.idleMs ?? CODEX_IDLE_MS;
+      let lastHeard = idleClock.now();
+      /** Codex's last few notifications and requests (methods and times only), for the line a quiet turn writes. */
+      const recent: { method: string; at: number }[] = [];
+      let requestsOut = 0;
+      let modelOut = 0;
+      const itemsOut = new Map<string, string>();
+      let idleTimer: unknown;
+      const heard = (method: string) => {
+        lastHeard = idleClock.now();
+        recent.push({ method, at: lastHeard });
+        if (recent.length > IDLE_RECENT) recent.shift();
+      };
+      const workOut = () => requestsOut > 0 || modelOut > 0 || itemsOut.size > 0 || code.withHost();
+      const idleStop = () => {
+        if (idleTimer !== undefined) idleClock.clearTimeout(idleTimer);
+        idleTimer = undefined;
+      };
+      const idleArm = (t: ActiveTurn, ms: number) => {
+        idleStop();
+        idleTimer = idleClock.setTimeout(() => {
+          idleTimer = undefined;
+          idleCheck(t);
+        }, ms);
+      };
+      const idleCheck = (t: ActiveTurn) => {
+        if (active !== t || t.idleFailed !== undefined || t.hostFailed !== undefined || t.cut || t.stopped) return;
+        const quiet = idleClock.now() - lastHeard;
+        // Work out (its own bounds time it), or Codex heard from since: looked at again a whole bound after it last was.
+        if (workOut() || quiet < idleMs) return idleArm(t, workOut() ? idleMs : idleMs - quiet);
+        const last = recent.at(-1);
+        const said = `Codex stopped working: it went ${quiet >= 60_000 ? `${Math.round(quiet / 60_000)} min` : `${Math.round(quiet / 1000)} s`} with no model request, tool call or command out and nothing said, asked or logged${last ? ` (its last: ${last.method} at ${new Date(last.at).toISOString()})` : ''}. The turn was stopped; run it again.`;
+        log('codex: Codex went quiet in an open turn with nothing out: the turn fails', { quietMs: quiet, recent: recent.map((r) => `${r.method}@${new Date(r.at).toISOString()}`) });
+        t.idleFailed = said;
+        if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the quiet turn could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        // A Codex that answers nothing ends no turn on the interrupt either: past the grace, the harness ends it.
+        idleTimer = idleClock.setTimeout(() => {
+          idleTimer = undefined;
+          if (active === t) {
+            log('codex: Codex did not end the quiet turn on its interrupt: the harness ends it');
+            t.done({ status: 'failed', error: { message: said } });
+          }
+        }, CODEX_IDLE_GRACE_MS);
+      };
+      /** What a notification says of Codex's silence: Codex said something, and an item of work out started or ended. */
+      const heardNote = (n: RpcNotification) => {
+        heard(n.method);
+        const item = n.params?.item;
+        if (!item || typeof item.id !== 'string' || !OUT_ITEMS.has(String(item.type))) return;
+        if (n.method === 'item/started') itemsOut.set(item.id, String(item.type));
+        else if (n.method === 'item/completed') itemsOut.delete(item.id);
+      };
+      machine.onModelInflight?.((open) => {
+        heard(open > modelOut ? 'model request' : 'model answer end');
+        modelOut = open;
+      });
+
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
-       * asynchronous, so the line is looked for again after each drain, a
-       * bounded number of times. False: it never came, and the call must be
-       * declined (it never ran; the model is told to make it again).
+       * asynchronous, so the line is looked for again after each drain, until
+       * the barrier's time bound (barrier.ts). False: it never came, and the
+       * call must be declined (it never ran; the model is told to make it again).
        */
       const barrier = async (callId: string): Promise<boolean> => {
-        for (let i = 0; ; i++) {
+        const look = async () => {
           await synced();
-          if (logged.has(callId)) {
-            await journal.flush();
-            return true;
-          }
-          if (i + 1 >= BARRIER_TRIES) break;
-          await sleep(50 * 2 ** i);
+          return logged.has(callId) || undefined;
+        };
+        if (await untilLogged(look, barrierWaitMs(), machine.signal)) {
+          await journal.flush();
+          return true;
         }
         log('codex: declined a call whose function_call line is not in the log', { callId });
         return false;
@@ -895,18 +1039,61 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             () => {}
           );
       };
-      const takeSaid = (t: ActiveTurn | undefined) => {
-        if (!t) return '';
+      /** The model's answers the model proxy has read (onAnswer), the one that carried each code-mode exec, and the one each
+       *  agent message still streaming came in. */
+      let answers = 0;
+      const execAnswer = new Map<string, number>();
+      const itemAnswer = new Map<string, number>();
+      let lastExecAnswer: number | undefined;
+      /** The model's words so far, or with `upTo` only those of that answer and earlier ones (the rest stay said). */
+      const saidNow = (t: ActiveTurn, upTo?: number) => {
+        const of = (at: number | undefined) => upTo === undefined || (at ?? answers) <= upTo;
+        const taken: string[] = [];
+        const kept: string[] = [];
+        const keptAt: number[] = [];
+        t.said.forEach((m, i) => {
+          if (of(t.saidAt[i])) taken.push(m);
+          else {
+            kept.push(m);
+            keptAt.push(t.saidAt[i]!);
+          }
+        });
+        for (const [id, m] of [...t.partial]) {
+          if (!of(itemAnswer.get(id))) continue;
+          taken.push(m);
+          t.partial.delete(id);
+        }
+        t.said = kept;
+        t.saidAt = keptAt;
         // The model sometimes repeats a message verbatim (its commentary, then the same as its answer): say it once.
-        const text = [...t.said, ...t.partial.values()].filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
-        t.said = [];
-        t.partial.clear();
-        return text;
+        return taken.filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
+      };
+      /** The model's words for the entry about to be written (with `upTo`, those of that answer and earlier): the words held
+       *  apart first go in as its own messages. */
+      const takeSaid = (t: ActiveTurn | undefined, upTo?: number) => {
+        if (!t) return '';
+        for (const text of t.held.splice(0)) journal.message({ type: 'message', role: 'assistant', text });
+        return saidNow(t, upTo);
+      };
+      /** The model's words so far, kept apart from what it says next: a script's call that does not take them came between. */
+      const holdSaid = (t: ActiveTurn | undefined) => {
+        if (!t) return;
+        const text = saidNow(t);
+        if (text) t.held.push(text);
       };
 
       // The provider cut the turn's answer at its output limit, read by the model proxy before Codex has the stop. Codex
       // takes an incomplete answer as a stream error and asks for it again (each time paid), so the turn is interrupted
       // here, and its outcome is the cut answer's: completed, stopReason "length", the text it said so far kept.
+      // The model's answers as the model proxy reads them: a count, and the one that carried each code-mode exec. The model's
+      // words are told apart by it: a script's first call takes only its exec's answer's words and earlier ones.
+      machine.onAnswer?.((exec) => {
+        if (exec === undefined) answers += 1;
+        else {
+          execAnswer.set(exec, answers);
+          lastExecAnswer = answers;
+        }
+      });
       machine.onCut?.((stop) => {
         const t = active;
         if (!t?.id || t.cut) return;
@@ -1010,12 +1197,92 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         driveFiles.changed({ tool: item.type === 'commandExecution' ? 'shell' : 'apply_patch', callId: item.id, ...(paths.length ? { paths } : {}) });
       };
 
+      /**
+       * A search the provider ran inside a model request (Codex's `webSearch` item, its web_search on), once Codex
+       * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
+       * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
+       * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
+       * model searched, and a resume repeats nothing.
+       *
+       * The search is kept first (WEB_SEARCH_STREAM, flushed), since Codex reports it once: a drive that stops before its
+       * call or its row is written writes them when the session opens again (below). Each write takes a call id once (the
+       * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
+       * nothing.
+       */
+      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        if (!kept) {
+          journal.append(WEB_SEARCH_STREAM, search);
+          await journal.flush();
+        }
+        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const own = options.ownCalls;
+        if (!own) return;
+        await own.opened(search.id, 'web_search', search.input);
+        await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
+      };
+
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
+      /** Records a search on its way into the log; a turn ends only once it is in. */
+      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        ending.add(done);
+        void done.finally(() => ending.delete(done));
+        return done;
+      };
+      /**
+       * A search still on its way into the log (`record`), and the model's words after it: those words wait for it on
+       * the live events, so they come after the search's call there, as Codex sent them. A host builds its record of
+       * the turn from the live events (a model message at each call), and the words after a search are the turn's
+       * answer. Without the wait, the search's call, written after a flush, landed after words the model said after it.
+       * Undefined when no search is being recorded.
+       */
+      let liveAfter: Promise<void> | undefined;
+      /** `work` once every search before it is recorded and every word held behind one is out; a turn ends after it. */
+      const afterSearches = (work: () => void) => {
+        if (!liveAfter) return work();
+        const next = liveAfter.then(work, work);
+        liveAfter = next;
+        ending.add(next);
+        void next.finally(() => {
+          ending.delete(next);
+          if (liveAfter === next) liveAfter = undefined;
+        });
+      };
+      // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      }
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        else if (n.method === 'item/completed' && p.item) {
+        else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
+          if (typeof p.item.id === 'string' && p.item.id) {
+            // The search is kept at once (WEB_SEARCH_STREAM, flushed), so a drive that stops while it waits still writes
+            // its call and row when the session opens again. Its call and row wait for what is already held behind an
+            // earlier search (that search's call, then the words after it), so they never pass them; the words from here
+            // wait for it in turn. A turn ends only once it is in.
+            const search = { id: p.item.id, input: webSearchInput(p.item) };
+            journal.append(WEB_SEARCH_STREAM, search);
+            // Handled at once, never left to reject while the search waits its turn.
+            const kept = journal.flush().then(
+              () => true,
+              (err) => {
+                log('codex: a web search could not be kept', { error: String((err as Error)?.message ?? err).slice(0, 200) });
+                return false;
+              }
+            );
+            const write = () => kept.then((ok) => (ok ? record(search, true) : undefined));
+            const done = liveAfter ? liveAfter.then(write) : write();
+            ending.add(done);
+            liveAfter = done;
+            void done.finally(() => {
+              ending.delete(done);
+              if (liveAfter === done) liveAfter = undefined;
+            });
+          }
+        } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
           void done.finally(() => ending.delete(done));
@@ -1023,8 +1290,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const t = active;
         if (n.method === 'item/agentMessage/delta') {
           if (t && typeof p.delta === 'string') {
+            if (!itemAnswer.has(p.itemId)) itemAnswer.set(p.itemId, answers);
             t.partial.set(p.itemId, (t.partial.get(p.itemId) ?? '') + p.delta);
-            ctx.live({ type: 'text', delta: p.delta });
+            const delta = p.delta;
+            afterSearches(() => ctx.live({ type: 'text', delta }));
           }
           return;
         }
@@ -1032,7 +1301,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'turn/started' && typeof p.turn?.id === 'string') t.id ??= p.turn.id;
         else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') {
           t.partial.delete(p.item.id);
-          if (p.item.text) t.said.push(String(p.item.text));
+          if (p.item.text) {
+            t.said.push(String(p.item.text));
+            t.saidAt.push(itemAnswer.get(p.item.id) ?? answers);
+          }
+          itemAnswer.delete(p.item.id);
         } else if (n.method === 'error' && !p.willRetry) t.error = p.error?.message ?? 'Codex reported an error';
         else if (n.method === 'turn/completed' && (!t.id || p.turn?.id === t.id)) t.done(p.turn ?? {});
       };
@@ -1056,6 +1329,20 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         return undefined;
       };
 
+      /** A nested call of a script that ended before the call's turn in the tool slot came (code-mode.ts endedScript): its
+       *  outcome recorded as failed, saying it was not run, by a step that runs nothing of the tool's; the timeline shows
+       *  it ended so, never as a call cut short that may have taken effect. */
+      const notRun = async (callId: string, name: string, args: unknown): Promise<ToolResult> => {
+        try {
+          await ctx.effect(toolKey(callId), { name: `tool.${name}`, replay: 'safe', input: args as Record<string, unknown> }, async () => {
+            throw new Error(SCRIPT_ENDED_TEXT);
+          });
+        } catch (err) {
+          if (!(err instanceof EffectFailure)) throw err;
+        }
+        return { text: SCRIPT_ENDED_TEXT, isError: true };
+      };
+
       const onRequest = async (req: RpcServerRequest): Promise<unknown> => {
         const p = req.params ?? {};
         switch (req.method) {
@@ -1072,10 +1359,25 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
             }
             mirror();
-            const text = takeSaid(active);
+            // A script's first call takes the words that led to its script, a later call none (code-mode.ts callWords).
+            const words = code.callWords(callId);
+            if (words === 'none') holdSaid(active);
+            const upTo = words === 'all' || words === 'none' ? undefined : words.exec !== undefined ? (execAnswer.get(words.exec) ?? lastExecAnswer) : lastExecAnswer;
+            const text = words === 'none' ? '' : takeSaid(active, upTo);
             journal.message({ type: 'message', role: 'assistant', text, toolCalls: [{ id: callId, name: String(p.tool) }] });
             // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
-            const run = invocation.fg.run(() => bridge.call(String(p.tool), p.arguments ?? {}, callId));
+            // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
+            const fans = NESTED_CALL.test(callId) && tool?.replay === 'safe';
+            // A nested call of a script that ended while the call waited for its slot is not run (code-mode.ts endedScript).
+            const call = (via: typeof bridge) => (code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : via.call(String(p.tool), p.arguments ?? {}, callId));
+            // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
+            // turn's script made a call from that order. Calls arriving together share the commit.
+            const run = fans
+              ? invocation.nested.run(async () => {
+                  await journal.flush();
+                  return call(fanBridge);
+                })
+              : invocation.fg.run(() => call(bridge));
             invocation.inflight.add(run);
             void run.then(
               () => invocation.inflight.delete(run),
@@ -1146,9 +1448,23 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
       };
 
+      const answer = code.request(onRequest);
       const handlers: AppServerOptions = {
-        onNotification,
-        onRequest: code.request(onRequest),
+        onNotification: (n) => {
+          heardNote(n);
+          onNotification(n);
+        },
+        // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
+        onRequest: async (r) => {
+          requestsOut++;
+          heard(r.method);
+          try {
+            return await answer(r);
+          } finally {
+            requestsOut--;
+            heard(`${r.method} answered`);
+          }
+        },
         onNoise: (line) => log('codex: stdout noise', { line: line.slice(0, 200) }),
       };
       // An early start's app-server is handed this drive's handlers: what it said before them (its start's notes) comes first.
@@ -1231,26 +1547,32 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], partial: new Map(), done, completed };
+        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), done, completed, stderrAt: proc?.stderrTail() ?? '' };
         active = t;
+        itemsOut.clear();
+        heard('turn/start');
+        idleArm(t, idleMs);
         const endsBefore = turnEnds;
-        const started = await guard(
-          rpc.request('turn/start', {
-            threadId,
-            clientUserMessageId: clientId,
-            input: [{ type: 'text', text, text_elements: [] }],
-            // No environment is no shell and no apply_patch: the built-ins off.
-            ...(builtinsOn ? {} : { environments: [] }),
-            approvalPolicy: 'untrusted',
-            ...(options.effort ? { effort: options.effort } : {}),
-          })
-        );
+        const starting = rpc.request('turn/start', {
+          threadId,
+          clientUserMessageId: clientId,
+          input: [{ type: 'text', text, text_elements: [] }],
+          // No environment is no shell and no apply_patch: the built-ins off.
+          ...(builtinsOn ? {} : { environments: [] }),
+          approvalPolicy: 'untrusted',
+          ...(options.effort ? { effort: options.effort } : {}),
+        });
+        // A turn ended before Codex answered its start (the quiet bound, on a Codex that never answers turn/start): its end
+        // stands, and the start's late answer or failure is dropped.
+        starting.catch(() => undefined);
+        const started = await guard(Promise.race([starting, completed.then(() => undefined)]));
         t.id ??= started?.turn?.id;
         const steering = steer(t);
         let result: Awaited<ActiveTurn['completed']>;
         try {
           result = await guard(completed);
         } finally {
+          idleStop();
           await steering.stop();
         }
         // The outcomes of the turn's built-ins first: a turn never ends before them.
@@ -1263,8 +1585,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
+        idleStop();
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
-        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed);
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc ? stderrSince(t.stderrAt ?? '', proc.stderrTail()) : undefined);
+        // Codex went quiet with nothing out: the turn was stopped for it, and fails saying so.
+        if (t.idleFailed !== undefined) return { status: 'failed', error: t.idleFailed.slice(0, 500) };
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1373,6 +1698,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
           // crash took the failed end the live turn was given. It ends failed here as it did there.
           const unrun = await code.unrunInLastTurn(lines);
+          // This app-server is a new one: what the turn's host said went with the one that crashed.
           await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
         } else {
           let text = note.text;
@@ -1418,9 +1744,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // Whether the link was lost before this drive let go of it (a re-attach), and what the mirror read meanwhile, in the log.
       held.lost = machine.signal.aborted;
       // The app's tools still running in the Function (an email confirming) settle first, within the invocation: the next drive reads their real outcome, and no retry runs beside them.
-      if (invocation.inflight.size && !ctx.signal.aborted) {
+      // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
+      // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
+      if (invocation.inflight.size) {
+        const until = ctx.signal.aborted ? Date.now() + HOST_CALL_STOP_MS : deadline;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, deadline - Date.now()))))]);
+        await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - Date.now()))))]);
         clearTimeout(timer);
       }
       if (held.lost && !ctx.signal.aborted) await journal.flush().catch(() => {});

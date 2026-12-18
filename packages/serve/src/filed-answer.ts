@@ -124,7 +124,8 @@ const INDEX_CHARS = 12_000;
 
 /** For a unified diff (`diff --git a/... b/...` lines), where each file not wholly shown starts in the filed text and
  *  how many lines it runs, so a reader takes the files it needs by range (and passes a generated one by) rather than
- *  paging through all of it: "; files past the cut, from the line each starts at (its lines): a.ts 908 (120), ...". */
+ *  paging through all of it. The index says "; files past the cut, from the line each starts at (its lines):" and lists
+ *  each file's path, start line and length, e.g. `a.ts 908 (120)`. */
 export function diffIndex(lines: readonly string[], shown: number): string {
   const starts: { path: string; at: number }[] = [];
   lines.forEach((line, at) => {

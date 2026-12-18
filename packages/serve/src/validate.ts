@@ -8,14 +8,14 @@ import { computerIssues, settingConflict } from "./computer-setting.js";
 import { settingsIssues } from "./tool-plane.js";
 import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
+import { artifactProblem, X_ARTIFACT } from "./run-artifact.js";
 import { learningSettingIssue } from "./learning-setting.js";
 import { UUIDV7, uuidv7Ms } from "./ids.js";
 import { DEFINITION_BODY_FIELDS } from "./body-fields.js";
 import { agentRepoIssue } from "./run-repo.js";
 
 export const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-/** An inline agent's source or kind in its external reference (POST /runs): no colon, which the reference's key splits on. */
-export const EXTERNAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export { EXTERNAL_NAME } from "./host-scope.js";
 const SKILL_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?!.*\/\/)(?!.*\/$)[^/\\\u0000][^\\\u0000]*$/;
 
 export type Json = Record<string, unknown>;
@@ -143,6 +143,9 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
       // The fields a trigger's next run is handed when the whole answer is too large (answer-json.ts X_CARRIED).
       const carried = carriedProblem(d.output_schema);
       if (carried) out.push(issue(`${at}.output_schema.${X_CARRIED}`, "bad_format", `${at}.output_schema.${X_CARRIED} ${carried}`, `Make ${X_CARRIED} a list of unique names from ${at}.output_schema.properties, or remove it.`));
+      // The field holding the run's main artifact, the deliverable a console shows first (run-artifact.ts X_ARTIFACT).
+      const artifact = artifactProblem(d.output_schema);
+      if (artifact) out.push(issue(`${at}.output_schema.${X_ARTIFACT}`, "bad_format", `${at}.output_schema.${X_ARTIFACT} ${artifact}`, `Make ${X_ARTIFACT} the name of one string property of ${at}.output_schema.properties, or remove it.`));
     }
   }
   // An agentic revision's typed input: the JSON Schema each run's input meets (inputSchemaOf, the schema in force). A
@@ -214,6 +217,15 @@ export function definitionBodyIssues(body: Json, { creating = true, harnesses }:
   if (body.skills !== undefined || creating) skillFileIssues(body.skills ?? {}, out);
   if (body.note !== undefined && !(typeof body.note === "string" && body.note.length <= 2_000)) out.push(issue("note", "wrong_type", "note is text of at most 2000 characters"));
   return out;
+}
+
+/** Inline runs get their id and version from the external reference. */
+export function inlineDefinitionIssues(body: Json, harnesses: readonly string[]): InputIssue[] {
+  const { definition } = body;
+  return [
+    ...definitionBodyIssues(body, { harnesses }),
+    ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+  ];
 }
 
 /**
@@ -308,7 +320,13 @@ function unresolvedRefs(node: unknown, doc: Json): string | undefined {
   const at = (pointer: string): { found: boolean; value?: unknown } => {
     let here: unknown = doc;
     for (const raw of pointer.split("/").slice(1)) {
-      const part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      // A segment that does not decode (a stray %, a cut UTF-8 sequence) names nothing, as a missing one does.
+      let part: string;
+      try {
+        part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      } catch {
+        return { found: false };
+      }
       if (Array.isArray(here) && /^(0|[1-9]\d*)$/.test(part) && Number(part) < here.length) here = here[Number(part)];
       else if (isObject(here) && Object.hasOwn(here, part)) here = here[part];
       else return { found: false };

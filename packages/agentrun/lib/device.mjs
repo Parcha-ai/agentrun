@@ -72,15 +72,15 @@ async function capped(response, max) {
   return Buffer.concat(chunks);
 }
 
-/** One request, never redirected: `{ status, redirect }` for a 3xx, else `{ status, body, retryAfter }`, body the answer's
- *  JSON object (undefined when it holds none or is past `max`), retryAfter its Retry-After from `now`. A request that
- *  fails throws as fetch does. */
-async function ask(url, { form, max = ANSWER_BYTES, ms = REQUEST_MS, now = Date.now } = {}) {
+/** One request, never redirected, with `token` as its bearer when given: `{ status, redirect }` for a 3xx, else
+ *  `{ status, body, retryAfter }`, body the answer's JSON object (undefined when it holds none or is past `max`),
+ *  retryAfter its Retry-After from `now`. A request that fails throws as fetch does. */
+async function ask(url, { form, token, max = ANSWER_BYTES, ms = REQUEST_MS, now = Date.now } = {}) {
   const response = await fetch(url, {
     method: form ? "POST" : "GET",
     redirect: "manual",
     signal: AbortSignal.timeout(ms),
-    headers: { accept: "application/json", "user-agent": CLI_USER_AGENT, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+    headers: { accept: "application/json", "user-agent": CLI_USER_AGENT, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
     ...(form ? { body: new URLSearchParams(form).toString() } : {}),
   });
   if (response.status >= 300 && response.status < 400) return await response.body?.cancel(), { status: response.status, redirect: true };
@@ -122,6 +122,17 @@ export async function capabilitiesOf(base) {
   return answer.body;
 }
 
+/** GET <base>/caller with the token a sign-in just got, asked as every request of the flow is (never redirected, its
+ *  answer capped): its JSON object on a 200, else undefined. It never throws: the token is kept whatever it answers. */
+export async function callerAnswer(base, token) {
+  try {
+    const answer = await ask(`${base}/caller`, { token });
+    return answer.status === 200 ? answer.body : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The device sign-in a capabilities answer offers, `{ metadata, scope }`, or undefined when it offers none (no
  *  sign_in.device). An offer this flow cannot take is refused: a target over http off this machine (exit 2), or an offer
  *  that is malformed or whose metadata is off the target's origin (exit 1). */
@@ -154,9 +165,22 @@ export function elsewhereOf(target, addresses) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The device flow for `offer` on the target `base`, its lines to the person on `io.stderr`: the token, once the person
- *  approved. Every wait is `wait(ms)`'s and every reading of the time `now()`'s (a test's fake clock). Every refusal is a
- *  SignInError that says nothing was written. */
-export async function deviceSignIn(base, offer, io, { wait = sleep, now = Date.now } = {}) {
+ *  approved. The approval page is given to `open(url)`, which resolves true once a browser opened it, when the page is on
+ *  the server's own origin (or is cloud's console): a page elsewhere is said, never opened. On a terminal the wait says
+ *  the time left before each poll, on one line cleared when the flow ends. Every wait is `wait(ms)`'s and every reading
+ *  of the time `now()`'s (a test's fake clock). Every refusal is a SignInError that says nothing was written. */
+export async function deviceSignIn(base, offer, io, options = {}) {
+  const live = io.stderr.isTTY === true;
+  try {
+    return await signIn(base, offer, io, live, options);
+  } finally {
+    // The waiting line is the terminal's last: cleared, so what follows starts on a clean line.
+    if (live) io.stderr.write("\r\x1b[K");
+  }
+}
+
+/** deviceSignIn's flow, `live` when its stderr is a terminal. */
+async function signIn(base, offer, io, live, { wait = sleep, now = Date.now, open = async () => false }) {
   const target = new URL(base);
   // The server first, before anything else of the flow: a server named by a stale or wrong AGENTRUN_BASE_URL is seen
   // before any code is approved.
@@ -204,11 +228,12 @@ export async function deviceSignIn(base, offer, io, { wait = sleep, now = Date.n
   }
 
   // The metadata's verification_uri first, when it names one, as the open-source connector's client does.
-  const open = m.verification_uri ?? g.verification_uri;
-  const elsewhere = elsewhereOf(target, [open, g.verification_uri_complete]);
+  const page = m.verification_uri ?? g.verification_uri;
+  const elsewhere = elsewhereOf(target, [page, g.verification_uri_complete]);
   if (elsewhere.length) io.stderr.write(`The code is approved at ${elsewhere.join(" and ")}, not at ${target.origin}. Approve it only if ${target.origin} is the server you meant to sign in to.\n`);
-  io.stderr.write(`Open ${open} and enter the code ${g.user_code}${g.verification_uri_complete ? ` (or open ${g.verification_uri_complete})` : ""}.\n`);
-  io.stderr.write(`Waiting for the sign-in to be approved there; the code expires in ${Math.ceil(g.expires_in / 60)} min.\n`);
+  io.stderr.write(`Open ${page} and enter the code ${g.user_code}${g.verification_uri_complete ? ` (or open ${g.verification_uri_complete})` : ""}.\n`);
+  if (!elsewhere.length && (await open(g.verification_uri_complete ?? page))) io.stderr.write("Opened the approval page in your browser.\n");
+  if (!live) io.stderr.write(`Waiting for the sign-in to be approved there; the code expires in ${Math.ceil(g.expires_in / 60)} min.\n`);
 
   const deadline = started + g.expires_in * 1000;
   const expired = () => refuse(4, `The code expired before the sign-in was approved; ${NOTHING}. Run agentrun login again.`);
@@ -216,6 +241,10 @@ export async function deviceSignIn(base, offer, io, { wait = sleep, now = Date.n
   let delay = every;
   for (;;) {
     if (now() >= deadline) throw expired();
+    if (live) {
+      const left = Math.ceil((deadline - now()) / 1000);
+      io.stderr.write(`\r\x1b[KWaiting for the sign-in to be approved there: ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left.`);
+    }
     await wait(Math.min(delay, deadline - now()));
     if (now() >= deadline) throw expired();
     let answer;

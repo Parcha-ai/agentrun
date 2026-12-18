@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -83,45 +83,27 @@ test('a package on its own version line carries a plain version and every other 
   await refuse({ agentrun: version });
   await refuse({ dsl: '0.3.0' });
 }));
-// A canary from main (npm's `canary` dist-tag): every package carries <core>-canary.<run>.g<sha7>, one suffix for the whole plan.
-test('a canary plan is verified only under canary, every package on one canary suffix; a release plan under canary is refused', () => fixture(async root => {
-  const suffix = '-canary.7.g6b98062';
-  const canary = packages.map(pkg => ({ ...pkg, version: (ownVersionPackages.includes(pkg.directory) ? '0.3.1' : '0.1.0') + suffix }));
-  const plan = { status: 'passed', tag: 'canary', registry: 'https://registry.npmjs.org/' };
-  const write = list => writeFile(join(root, '.release/release-plan.json'), JSON.stringify({ ...plan, packages: list }));
-  const none = async () => { throw new Error('must not fetch'); };
-  await write(canary);
-  const own = canary.find(pkg => pkg.directory === 'dsl');
-  const ownMetadata = { name: own.name, version: own.version, dist: { integrity: own.integrity, tarball: 'https://registry.npmjs.org/example.tgz' } };
-  const result = await verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: async url => String(url).endsWith('.tgz') ? new Response(bytes) : Response.json(ownMetadata) });
-  assert.deepEqual(result.packages.map(pkg => [pkg.name, pkg.version, pkg.status]), [['@parcha/agentrun-dsl', '0.1.0-canary.7.g6b98062', 'matched']]);
-  // Without canary, the same plan is not on the release's version lines.
-  await assert.rejects(verifyPublished(root, 'dsl', { allowAbsent: true, wait, fetchImpl: none }), /is not on its version line/);
-  // Under canary: a release plan, two suffixes in one plan, and a suffix without the commit are refused.
-  await write(packages);
-  await assert.rejects(verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: none }), /is not a canary/);
-  await write(canary.map(pkg => pkg.directory === 'agentrun' ? { ...pkg, version: '0.3.1-canary.8.g6b98062' } : pkg));
-  await assert.rejects(verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: none }), /one canary suffix/);
-  await write(canary.map(pkg => ({ ...pkg, version: pkg.version.replace(/\.g[0-9a-f]+$/, '') })));
-  await assert.rejects(verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: none }), /is not a canary/);
+test('the release verifier rejects a legacy canary plan before reading the registry', () => fixture(async root => {
+  const canary = packages.map(pkg => ({ ...pkg, version: (ownVersionPackages.includes(pkg.directory) ? '0.3.1' : '0.1.0') + '-canary.7.g6b98062' }));
+  const plan = { status: 'passed', tag: 'canary', registry: 'https://registry.npmjs.org/', packages: canary };
+  await writeFile(join(root, '.release/release-plan.json'), JSON.stringify(plan));
+  const fetchImpl = async () => assert.fail('must not read the registry for a rejected release plan');
+  await assert.rejects(verifyPublished(root, 'dsl', { allowAbsent: true, wait, fetchImpl }), /is not on its version line/);
 }));
-test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone or with --self', () => {
+test('the command accepts --allow-absent after --package and --self only with --pins', () => {
   const args = list => commandArgs(['node', 'scripts/verify-published.mjs', ...list]);
-  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false, self: false });
-  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false, self: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false, self: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
-  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
-  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: false });
-  assert.deepEqual(args(['--package', 'agentrun', '--pins', '--self']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: true });
-  for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--package', 'dsl', '--bogus'], ['--canary', '--package', 'dsl'], ['--package', 'dsl', '--canary', '--canary'], ['--package'],
-    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins'], ['--package', 'serve', '--self'], ['--package', 'serve', '--self', '--pins'], ['--package', 'serve', '--pins', '--self', '--self'], ['--package', 'all', '--pins', '--self']]) {
+  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, pins: true, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins', '--self']), { selected: 'agentrun', allowAbsent: false, pins: true, self: true });
+  for (const bad of [['--package', 'dsl', '--canary'], ['--package', 'dsl', '--bogus'], ['--package', 'dsl', '--allow-absent', '--allow-absent'], ['--package'],
+    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--pins', '--pins'], ['--package', 'serve', '--self'], ['--package', 'serve', '--self', '--pins'], ['--package', 'serve', '--pins', '--self', '--self'], ['--package', 'all', '--pins', '--self']]) {
     assert.throws(() => args(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
   }
 });
 test('the command refuses bad arguments at its usage line, before any registry read', async () => {
   const run = args => exec(process.execPath, ['scripts/verify-published.mjs', ...args], { cwd: new URL('..', import.meta.url) }).then(() => '', error => String(error.stderr));
-  for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--canary', '--package', 'dsl']]) {
+  for (const bad of [['--package', 'dsl', '--canary'], ['--canary', '--package', 'dsl']]) {
     assert.match(await run(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
   }
 });
@@ -633,4 +615,16 @@ test('packuments a registry in trouble does not serve (429, 5xx, a body it can\'
     fetchImpl: async (url, init) => { const pkg = pkgFor(url); return pkg.directory === 'serve' && polls < 3 ? (init.headers.accept === PACKUMENT_ACCEPT.full ? new Response(null, { status: 404 }) : packument(pkg, false)) : packument(pkg, true); },
   });
   assert.deepEqual(delays, [5000, 5000, 5000], 'a 404 and a packument without the version are npm processing');
+});
+
+test("the workflow views install in a registry consumer of their own, with the DSL and the lockfile's React, never beside chord's exact React peer", () => {
+  const pkg = (directory, name) => ({ directory, name, version: '0.1.0-beta.9', integrity: `sha512-${directory}` });
+  const packages = [pkg('dsl', '@parcha/agentrun-dsl'), pkg('serve', '@parcha/agentrun-serve'), pkg('workflow-ui', '@parcha/agentrun-workflow-ui')];
+  const lock = { 'node_modules/react': { version: '18.3.1' }, 'node_modules/react-dom': { version: '18.3.1' } };
+  const { together, views } = registryConsumers(packages, lock);
+  assert.deepEqual(together.map(each => each.directory), ['dsl', 'serve']);
+  assert.deepEqual(views, [{ name: '@parcha/agentrun-workflow-ui', installed: [packages[2], packages[0]],
+    requested: ['@parcha/agentrun-workflow-ui@0.1.0-beta.9', '@parcha/agentrun-dsl@0.1.0-beta.9', 'react@18.3.1', 'react-dom@18.3.1'] }]);
+  assert.deepEqual(registryConsumers(packages.slice(0, 2), lock).views, [], 'no views in the plan, no consumer for them');
+  assert.throws(() => registryConsumers(packages, {}), /installs no react and react-dom/);
 });

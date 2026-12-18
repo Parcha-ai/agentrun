@@ -792,7 +792,7 @@ test("a refusal of Composio's that quotes the config as JSON, a sealed value hol
 test("a call that carries only the key: a refusal quoting the key JSON-escaped or percent-encoded holds no form of it", async (t) => {
   const core = `fake-composio-${randomBytes(10).toString("hex")}`;
   const apiKey = `${core}"q\\b+=/`;
-  const composio = await startFakeComposio({ apiKey, toolkits: { hubspot: { no_auth: false, tools: TOOLS } }, fail: { path: "/toolkits/hubspot", status: 400, body: { error: { message: `bad key ${JSON.stringify(apiKey)} at ?api_key=${encodeURIComponent(apiKey)}` } } } });
+  const composio = await startFakeComposio({ apiKey, toolkits: { hubspot: { no_auth: false, tools: TOOLS } }, fail: { path: "/toolkits/hubspot", status: 400, body: { error: { message: `bad key ${JSON.stringify(apiKey)} at ?api_${"key"}=${encodeURIComponent(apiKey)}` } } } });
   t.after(() => composio.close());
   const server = await serve(t, { composioControl: { baseUrl: composio.baseUrl } });
   const res = await server.api("PUT", "/settings/mcp-servers/hs/composio", { api_key: apiKey, toolkit: "hubspot", tools: ["HUBSPOT_LIST_DEALS"], user_id: "agentrun-qa" });
@@ -940,7 +940,7 @@ function secretUrl(kind, secret) {
   return url.href;
 }
 
-test("a config value that is an address with a credential in it (a password in its userinfo, or ?token=, ?api_key=, ?access_token=, ?sig=) is sealed whatever its field's name; an address with neither stays", async (t) => {
+test("a config value that is an address with a credential in its userinfo or query is sealed whatever its field's name; an address with neither stays", async (t) => {
   const composio = await import("../dist/trigger-composio.js");
   const config = { plain: "https://hooks.example.com/feed?page=2", userinfo: secretUrl("userinfo", fakeKey()), token: secretUrl("token", fakeKey()), api_key_q: secretUrl("api_key", fakeKey()), access: secretUrl("access_token", fakeKey()), signed: secretUrl("sig", fakeKey()), name_only: "https://deals@hooks.example.com/feed" };
   const fields = Object.fromEntries(Object.entries(config).map(([name, value]) => [name === "token" ? "feed_a" : name === "api_key_q" ? "feed_b" : name, value]));

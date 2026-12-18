@@ -2,7 +2,7 @@
 // the input and a 4,096-token margin, down to 1 token, which the Responses client sends as 16. A gateway model had a
 // stand-in 128k window, so a long input on gpt-6.1-sol was sent asking for 16 tokens, was charged for its whole input, and
 // the run failed at "its output limit (16 tokens)". Now an OpenAI gateway model has the catalog's window (272k for
-// gpt-6.1-*, under its price tier), every other one keeps 128k, and a request left under the 1,024 tokens an answer needs
+// gpt-6.1-*, under its price tier), Particle has its full shared window, and a request left under the 1,024 tokens an answer needs
 // is never sent: it ends as a context overflow, which pi compacts on, or the run fails in its words at no cost.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
@@ -15,7 +15,8 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { catalogPrice, catalogPrices, catalogWindow } = await import("../dist/model.js");
-const { roomRefusal } = await import("../dist/port-models.js");
+const { CONTEXT_WINDOW_REFUSAL, roomRefusal } = await import("../dist/port-models.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { isContextOverflow } = await import("@earendil-works/pi-ai/utils/overflow");
 after(closeOpenSessions);
 
@@ -46,7 +47,7 @@ test("c0f2's shape: about 124k tokens of input on a gpt-6.1 gateway model is sen
   const { row, requests } = await piRun(t, "gpt-6.1-sol", tokens(124_000));
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].body.max_output_tokens, 32_000, `max_output_tokens: ${requests[0].body.max_output_tokens}`);
+  assert.equal(requests[0].body.max_output_tokens, 64_000, `its catalog ceiling (128k), at most 64,000: max_output_tokens ${requests[0].body.max_output_tokens}`);
 });
 
 test("a request left 1, 15, 16 or 1,023 tokens is not sent; one left 1,024 is; one asking for fewer is sent while it has all it asks", () => {
@@ -72,6 +73,13 @@ test("a run whose input leaves its model under 1,024 tokens fails in those words
   assert.deepEqual(judged, [], "the cap held no request");
   assert.ok(row.costUsd === null || row.costUsd === 0, `cost: ${row.costUsd}`);
   assert.match(JSON.stringify(entries), /Not sent: the input fills unlisted-model's context window of 128,000 tokens: it leaves 1 token for the answer, under the least of 1,024/);
+  // The run passed a limit of its own, its model's window, so its end's class is `limit`, never its model provider's
+  // error: the request was never sent. It is read from the answer's mark (CONTEXT_WINDOW_REFUSAL), not its words.
+  const refusal = entries.filter((entry) => entry.kind === "pi.assistant").map((entry) => entry.data?.model?.[0] ?? entry.model?.[0]).findLast((answer) => answer?.stopReason === "error");
+  assert.equal(refusal?.refusal, CONTEXT_WINDOW_REFUSAL, JSON.stringify(refusal));
+  const end = entries.findLast((entry) => entry.kind === KINDS.end);
+  assert.equal(end?.data?.state, "failed", JSON.stringify(end));
+  assert.equal(end?.data?.cause, "limit", JSON.stringify(end));
 });
 
 test("a conversation grown past what its window leaves an answer is compacted, and the run goes on with its whole output", async (t) => {
@@ -112,4 +120,14 @@ test("a Claude gateway model keeps the 128k window", async (t) => {
   t.after(() => gateway.close());
   const route = await routeOf(undefined, env(gateway.url, "claude-opus-5"), "default", PI_WIRES);
   assert.equal(route.like?.contextWindow, 128_000);
+});
+
+test("Particle shares its window between the prompt and the explicit output limit", async (t) => {
+  const { row, requests } = await piRun(t, "particle-1", tokens(124_000));
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(requests.length, 1);
+  const sent = requests[0].body.max_output_tokens;
+  // Pi reserves the larger of 4,096 tokens and 15% of estimated input.
+  const room = 1_048_576 - 124_000 - 18_600;
+  assert.ok(sent <= room && sent > room - 1_024, `prompt, system and safety margin leave ${sent} tokens`);
 });

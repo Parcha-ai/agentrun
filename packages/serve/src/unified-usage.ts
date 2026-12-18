@@ -14,8 +14,8 @@ import { usageIdentityOf } from './observation/usage-identity.js';
 const DAY = 86_400_000, RETENTION = 90 * DAY;
 const fields = ['input', 'output', 'cache_read', 'cache_write'] as const;
 type Counts = Record<typeof fields[number], number | null> & { tokens: number | null };
-type Fact = Counts & { day: string; harness: string; runId?: string };
-type Observed = { id: string; key: string; collector: string; verified: boolean; received: number; harness: string; facts: Fact[]; partial: Set<string> };
+type Fact = Counts & { day: string; harness: string; runId?: string; measured?: boolean };
+type Observed = { id: string; key: string; collector: string; verified: boolean; received: number; harness: string; facts: Fact[]; partial: Set<string>; accountedElsewhere: boolean };
 type Recorded = { id: string; fact: Fact; key?: string; imported: boolean; opaqueImport: boolean; sdk: boolean; window?: string;
   purged: boolean; runtimeErased: boolean; nativeReflection: boolean; usage?: unknown };
 export type UnifiedUsage = Counts & {
@@ -114,20 +114,26 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
       sourceSelected = true;
       const received = Date.parse(session.received_at), facts: Fact[] = [], partial = new Set<string>();
       let overlaps = false;
-      for (const [day, models] of Object.entries(object(session.usage_by_day))) {
-        if (!/^\d{4}-\d\d-\d\d$/.test(day)) continue;
-        const start = Date.parse(day), end = start + DAY;
-        if (end < now - RETENTION) continue;
-        const values = Object.values(object(models)).map(value => sourceCounts(object(value)));
-        if (end <= from || start >= to) continue;
-        overlaps = true;
-        if (start < from || end > to) { partial.add(day); continue; }
-        for (const value of values) {
-          facts.push({ ...value, day, harness });
+      for (const [kind, buckets] of [['legacy', session.usage_by_day], ['measured', session.measured_usage_by_day]] as const) {
+        for (const [day, models] of Object.entries(object(buckets))) {
+          if (!/^\d{4}-\d\d-\d\d$/.test(day)) continue;
+          const start = Date.parse(day), end = start + DAY;
+          if (end < now - RETENTION || end <= from || start >= to) continue;
+          overlaps = true;
+          if (start < from || end > to) { partial.add(day); continue; }
+          for (const value of Object.values(object(models))) {
+            facts.push({ ...sourceCounts(object(value)), day, harness, measured: kind === 'measured' });
+          }
         }
       }
-      if (!overlaps && !(received >= from && received < to) && filter.agent !== session.id) continue;
-      observed.push({ id: session.id, key, collector: row.key, verified: !!identity, received, harness, facts, partial });
+      // A second observer can report only requests already counted under another session.
+      // In a workspace total that is known coverage. A filtered view may exclude their owner.
+      const accountedElsewhere = !filter.agent && Object.keys(object(session.shared_measurement_days)).some(day => {
+        const start = Date.parse(day);
+        return start >= from && start + DAY <= to && start + DAY >= now - RETENTION;
+      });
+      if (!overlaps && !accountedElsewhere && !(received >= from && received < to) && filter.agent !== session.id) continue;
+      observed.push({ id: session.id, key, collector: row.key, verified: !!identity, received, harness, facts, partial, accountedElsewhere });
     }
   }
   // Copies of a verified session may cover disjoint days. Choose the most reported copy for each UTC day,
@@ -143,8 +149,12 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
     || (next.score === old.score && (next.session.received > old.session.received
       || (next.session.received === old.session.received && next.session.id < old.session.id)));
   const collectorViews = new Map<string, Map<string, Fact[]>>();
+  // Each identified request is stored against just one reporting session across all collectors.
+  // Their union is also a coherent alternative when the same runtime has an unbound native run.
+  const measuredByHarness = new Map<string, Fact[]>();
   for (const [key, group] of copies) {
     const days = new Map<string, SourceDay>();
+    const measuredByDay = new Map<string, Fact[]>();
     const perCollector = new Map<string, Map<string, SourceDay>>();
     const partial = new Set<string>();
     for (const session of group) {
@@ -153,14 +163,26 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
       for (const fact of session.facts) { const items = own.get(fact.day) ?? []; items.push(fact); own.set(fact.day, items); }
       for (const [day, facts] of own) {
         const next = { session, facts, score: facts.reduce((sum, fact) => sum + (fact.tokens ?? 0), 0) }, old = days.get(day);
-        if (old) uncertainSources.add(key);
+        if (old && (facts.some(fact => !fact.measured) || old.facts.some(fact => !fact.measured))) uncertainSources.add(key);
         if (better(next, old)) days.set(day, next);
+        for (const fact of facts) if (fact.measured) {
+          const dayFacts = measuredByDay.get(day) ?? [];
+          dayFacts.push(fact); measuredByDay.set(day, dayFacts);
+          const harnessFacts = measuredByHarness.get(fact.harness) ?? [];
+          harnessFacts.push(fact); measuredByHarness.set(fact.harness, harnessFacts);
+        }
         const ownDays = perCollector.get(session.collector) ?? new Map<string, SourceDay>();
         if (better(next, ownDays.get(day))) ownDays.set(day, next);
         perCollector.set(session.collector, ownDays);
       }
     }
-    authorities.set(key, { ...group[0]!, facts: [...days.values()].flatMap(day => day.facts), partial });
+    for (const [day, facts] of measuredByDay) {
+      const best = days.get(day)!;
+      const score = facts.reduce((sum, fact) => sum + (fact.tokens ?? 0), 0);
+      if (score >= best.score) days.set(day, { session: best.session, facts, score });
+    }
+    authorities.set(key, { ...group[0]!, facts: [...days.values()].flatMap(day => day.facts), partial,
+      accountedElsewhere: group.some(session => session.accountedElsewhere) });
     for (const [collector, ownDays] of perCollector) {
       const views = collectorViews.get(group[0]!.harness) ?? new Map<string, Fact[]>();
       views.set(collector, [...(views.get(collector) ?? []), ...[...ownDays.values()].flatMap(day => day.facts)]);
@@ -217,7 +239,8 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
   for (const [key, session] of authorities) {
     if (!groups.has(key)) groups.set(key, []);
     for (const day of session.partial) partial.add(day);
-    if (session.facts.some(fact => fact.tokens !== null)) observed_sessions++; else uncertainSources.add(key);
+    if (session.facts.some(fact => fact.tokens !== null)) observed_sessions++;
+    else if (!session.accountedElsewhere) uncertainSources.add(key);
   }
   for (const [key, group] of groups) {
     const session = authorities.get(key), sourceFacts = session?.facts ?? [];
@@ -290,7 +313,8 @@ export async function unifiedUsage(store: Store, filter: AnalyticsFilter = {}, n
   }
   for (const harness of unidentifiedOverlap) {
     let selected = nativeFacts.get(harness) ?? [];
-    for (const [, view] of [...(collectorViews.get(harness) ?? new Map<string, Fact[]>())].sort(([a], [b]) => a.localeCompare(b))) {
+    const views = [...(collectorViews.get(harness) ?? new Map<string, Fact[]>())].sort(([a], [b]) => a.localeCompare(b)).map(([, view]) => view);
+    for (const view of [...views, measuredByHarness.get(harness) ?? []]) {
       const known = view.filter(fact => fact.tokens !== null);
       if (known.length && (!selected.length || (plus(known.map(fact => fact.tokens!)) ?? Infinity) > (plus(selected.map(fact => fact.tokens!)) ?? Infinity))) selected = known;
     }

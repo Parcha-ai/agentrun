@@ -225,7 +225,8 @@ test("Mode 2: starts at once share the server's copy slots: at most PLACE_CONCUR
   let most = 0;
   const originalPut = FakeArchilDisk.prototype.putObject;
   FakeArchilDisk.prototype.putObject = async function (key, bytes) {
-    if (!/\/runs\/[^/]+\/work\/inputs\/(one|two)\//.test(key)) return originalPut.call(this, key, bytes);
+    // A file's copy: its folder's own put (a key ending in "/") holds no bytes and takes no slot.
+    if (!/\/runs\/[^/]+\/work\/inputs\/(one|two)\/[^/]+$/.test(key)) return originalPut.call(this, key, bytes);
     most = Math.max(most, ++inFlight);
     try {
       await new Promise((resolve) => setTimeout(resolve, 40));

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/mounttable"
 )
 
 // SocketRoots are where a unix socket with a path that a program could reach is looked for. A network namespace does not
@@ -59,35 +61,6 @@ type SocketSearch struct {
 var socketless = map[string]bool{
 	"proc": true, "sysfs": true, "cgroup": true, "cgroup2": true, "debugfs": true, "tracefs": true, "securityfs": true,
 	"bpf": true, "configfs": true, "pstore": true, "binfmt_misc": true, "fusectl": true, "autofs": true,
-}
-
-// readMounts is the mount table at path (/proc/self/mountinfo's form): each mount point, by its path, with the type of
-// the mount on top there. nil when it cannot be read: then no folder is skipped.
-func readMounts(path string) map[string]string {
-	text, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	mounts := map[string]string{}
-	for _, line := range strings.Split(string(text), "\n") {
-		fields := strings.Fields(line)
-		for i := 6; i+1 < len(fields); i++ {
-			if fields[i] == "-" && len(fields) > 4 {
-				mounts[unescapeMount(fields[4])] = fields[i+1] // a later line is mounted over an earlier one
-				break
-			}
-		}
-	}
-	return mounts
-}
-
-// unescapeMount undoes the kernel's octal escapes of a mount point (\040 a space, \011 a tab, \012 a newline, \134 a
-// backslash).
-func unescapeMount(path string) string {
-	for _, pair := range [][2]string{{`\040`, " "}, {`\011`, "\t"}, {`\012`, "\n"}, {`\134`, `\`}} {
-		path = strings.ReplaceAll(path, pair[0], pair[1])
-	}
-	return path
 }
 
 // mountsBelow are the mounts strictly below the folder at path that a socket can be a file of, and that no other such
@@ -146,7 +119,7 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 			mu.Unlock()
 		}
 	}
-	mounts := readMounts(mountinfo)
+	mounts := mounttable.Read(mountinfo)
 	seen := map[string]bool{}
 	walks := []*rootWalk{} // in the roots' order, each written by its own walk alone
 	var walking sync.WaitGroup

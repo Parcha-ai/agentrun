@@ -306,6 +306,21 @@ describe("WrappedPage", () => {
     }
   });
 
+  it("asks again after a retryable 429 (its caller has as many reads under way as it takes), and shows the year", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const shed = () => Object.assign(new ClientError(429, "rate_limited", "this caller has as many reads under way as it takes", true), { retryAfterMs: 1_000 });
+      await mount(async () => { calls += 1; if (calls < 2) throw shed(); return YEAR; }, vi.fn(), 2025);
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(calls).toBe(2);
+      expect(document.body.textContent).toContain("6.3M tokens");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops asking again once the page is gone", async () => {
     vi.useFakeTimers();
     try {

@@ -1,3 +1,4 @@
+import { format, kindLabel, LabelContext, useLabels, type WorkflowLabels } from "../labels";
 import { EditError, type EditResult, type RenameResult, renameBranch, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
@@ -6,7 +7,7 @@ import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA
 import { addQuestion } from "../lib/questions";
 import { ArgsField, argsFit, argsSchemaOf } from "./ArgsField";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
-import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
+import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
 import { Checkbox, Field, Input, Textarea } from "../ui/field";
@@ -14,7 +15,7 @@ import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
 import { DraftText } from "./DraftText";
 import { SchemaEditor } from "./SchemaEditor";
-import { type MapWords, StateMapField, useRowFocus } from "./StateMapField";
+import { StateMapField, useRowFocus } from "./StateMapField";
 import { usePlaceholders } from "./usePlaceholders";
 
 // A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
@@ -43,18 +44,22 @@ export type NodeFormProps = {
   readOnly?: boolean;
   issues?: readonly NodeFormIssue[];
   options?: NodeFormOptions;
+  labels?: WorkflowLabels;
   className?: string;
 };
 
 export function NodeForm(props: NodeFormProps) {
   // What was typed, refused or renamed belongs to one node: another node's form starts clean.
-  return <NodeFormAt key={props.path} {...props} />;
+  const words = useLabels(props.labels);
+  return <LabelContext.Provider value={words}><NodeFormAt key={props.path} {...props} /></LabelContext.Provider>;
 }
 
 // A node of these kinds given no state is given the workflow's whole state (a prose artifact runs as a report).
 const WHOLE_STATE: readonly string[] = [...GENERATIVE_NODE_KINDS, "pick", "artifact"];
-/** A decision node's images: a token its state or a question writes where the image belongs, and the image's path. */
-const IMAGE_WORDS: MapWords = { key: "image token", value: "image", add: "Add an image", hint: "The token, as the state or a question writes it" };
+// Schema selection and editing stay together. Changing the result name uses the DSL's rename operation.
+const basicNames = ["label", "instructions", "state", "as", "requires"];
+const advancedNames = new Set(["out", "sopSection", "metadata", "thinking", "context", "tools", "effort", "verify", "tier",
+  "budget_usd", "max_turns", "provider", "model", "evidence", "timeoutMs", "retry", "poll", "where", "env", "maxConcurrency"]);
 const isTextMap = (value: unknown): value is Record<string, string> =>
   typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((one) => typeof one === "string");
 
@@ -68,6 +73,7 @@ const without = (name: string) => (all: Record<string, string>) => {
 };
 
 function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, className }: NodeFormProps) {
+  const words = useLabels();
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [renamed, setRenamed] = React.useState<Renamed | null>(null);
@@ -92,9 +98,20 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
       asked: node ? asksOutQuestions(doc, path) : false,
     };
   }, [doc, path]);
-  if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>No node at {path}.</p>;
+  if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>{words.noNode}</p>;
 
-  const fields = nodeFields(node);
+  const fields = nodeFields(node).map((field) => {
+    const help = `${field.name}Help`;
+    return {
+      ...field,
+      label: Object.hasOwn(words, field.name) ? words[field.name as keyof typeof words] : field.label,
+      description: Object.hasOwn(words, help) ? words[help as keyof typeof words] : undefined,
+    };
+  });
+  const main = fields.filter(({ name }) => !advancedNames.has(name));
+  const rank = (field: NodeField) => basicNames.includes(field.name) ? basicNames.indexOf(field.name) : basicNames.length;
+  main.sort((a, b) => rank(a) - rank(b));
+  const advanced = fields.filter(({ name, required }) => advancedNames.has(name) && (!readOnly || required || node[name] !== undefined));
   const names = fields.map((field) => field.name);
   const placed = new Map<string, string[]>();
   for (const issue of issues) {
@@ -102,13 +119,13 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
     if (place !== null) placed.set(place, [...(placed.get(place) ?? []), issue.message]);
   }
   const nodeIssues = placed.get("") ?? [];
-  const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
+  const kind = node.node === "route" && node.valuePath !== undefined ? words.routeByValue : kindLabel(words, String(node.node));
   const branches = reads.branches;
   // A route's branches are edited under the field that decides among them: a judged route's question, a route by value's
   // valuePath, whose text names the branch taken.
   const byValue = node.node === "route" && node.valuePath !== undefined;
   const branchesUnder = byValue ? "valuePath" : "instructions";
-  const valuePath = typeof node.valuePath === "string" && node.valuePath.trim() ? node.valuePath : "the valuePath";
+  const valuePath = typeof node.valuePath === "string" && node.valuePath.trim() ? node.valuePath : words.valuePath;
   // The schema the node's out names, when its workflow has it: edited under the out field where the node owns it. Where
   // it names none, the field offers to make one (not for a shell call, whose result has a fixed shape).
   const scope = schemaScope(doc, path);
@@ -187,48 +204,46 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const commit = (field: NodeField, input: FieldInput) => {
     const text = drafts[field.name];
     if (text === undefined) return;
-    const read = readDraft(field.label, input, text);
+    if (field.name === "requires" && input.kind === "text") {
+      const paths = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      write(field, paths.length ? paths : undefined);
+      return;
+    }
+    const read = readDraft(field.label, input, text, words);
     if (!read.ok) setErrors((all) => ({ ...all, [field.name]: read.message }));
     else write(field, read.value);
   };
   const revert = (name: string) => { setDrafts(without(name)); setErrors(without(name)); };
 
-  return (
-    <div data-node-form={path} className={cn("space-y-5", className)}>
-      <div className="flex min-w-0 items-center gap-2">
-        <Chip>{kind}</Chip>
-        <span className="min-w-0 truncate font-mono text-small text-muted-foreground" title={path}>{path}</span>
-      </div>
-      {nodeIssues.length > 0 && (
-        <ul data-node-issues="" className="space-y-1 border border-destructive/50 bg-destructive/10 px-3 py-2 font-mono text-small text-destructive-text">
-          {nodeIssues.map((message, i) => <li key={i}>{message}</li>)}
-        </ul>
-      )}
-      {readOnly
-        ? <>
-          <dl className="space-y-4">{fields.filter((field) => field.required || node[field.name] !== undefined).map((field) => <ReadOnlyField key={field.name} field={field} node={node} issues={placed.get(field.name) ?? []} />)}</dl>
-          {branches && (
+  const renderFields = (group: NodeField[]) => readOnly
+      ? <>
+          <dl className="space-y-4">{group.filter((field) => field.required || node[field.name] !== undefined).map((field) => <ReadOnlyField key={field.name} field={field} node={node} issues={placed.get(field.name) ?? []} />)}</dl>
+          {group === main && branches && (
             <dl data-branch-criteria="" className="space-y-4">
               {branches.map((branch) => (
                 <div key={branch} data-branch={branch}>
-                  <dt className="caps text-small font-semibold">criteria · {branch}</dt>
-                  <dd className="mt-1 whitespace-pre-wrap break-words font-mono text-body">{criteriaOf(branch) || <span className="text-muted-foreground">Not set</span>}</dd>
+                  <dt className="caps text-small font-semibold">{format(words.criteria, { name: branch })}</dt>
+                  <dd className="mt-1 whitespace-pre-wrap break-words font-mono text-body">{criteriaOf(branch) || <span className="text-muted-foreground">{words.notSet}</span>}</dd>
                 </div>
               ))}
             </dl>
           )}
         </>
-        : fields.map((field) => {
-          const value = node[field.name];
-          const input: FieldInput = fits(field.input, value) ? field.input : { kind: "json" };
+      : group.map((field) => {
+          const raw = node[field.name];
+          // Requirements are paths. Keep malformed or multiline entries editable as JSON.
+          const paths = field.name === "requires" && (raw === undefined || (Array.isArray(raw) &&
+            raw.every((item) => typeof item === "string" && !/[\r\n]/.test(item) && item.trim() === item && item.length)));
+          const value = paths ? (raw as string[] | undefined)?.join("\n") : raw;
+          const input: FieldInput = paths ? { kind: "text", lines: "many" } : fits(field.input, value) ? field.input : { kind: "json" };
           const fieldIssues = placed.get(field.name) ?? [];
           const error = errors[field.name];
           const messages = [...(error ? [error] : []), ...fieldIssues];
           const mentions = renamed?.field === field.name ? renamed : null;
           const locked = field.name === "as" && underLabel;
-          const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities);
+          const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities, words);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
-          const rule = answerRule(doc, path, field.name, value);
+          const rule = answerRule(doc, path, field.name, value, words);
           // A node's state, the names its model is given, is a row for each key while it is an object of them.
           const state = field.name === "state" && !locked && (value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value)));
           // A decision node's images, a row for each token while each names its image as text.
@@ -243,10 +258,10 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
                 {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : images ? { "data-choice": "images" } : args ? { "data-choice": "args" } : {})}>
                 <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || images || args ? true : input.kind === "boolean" ? "heading" : undefined}
-                  hint={locked ? LABEL_KEY_HINT : undefined}
+                  hint={locked ? words.lockedResult : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
-                    {unset && <span data-unset="" className="block">Nothing before this node is known to set {unset.map((name) => `“${name}”`).join(", ")}.</span>}
+                    {unset && <span data-unset="" className="block">{format(words.unset, { names: unset.map((name) => `“${name}”`).join(", ") })}</span>}
                     {mentions && <MentionsNotice doc={doc} renamed={mentions} />}
                   </> : undefined}>
                   {locked
@@ -258,20 +273,20 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
-                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)} onValue={(next) => write(field, next)}
-                            extra={isTextMap(node.images) ? Object.keys(node.images).map((token) => ({ value: token, label: token, description: `The image ${token}, as the node sends it.` })) : []}
+                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep, words)} onValue={(next) => write(field, next)}
+                            extra={isTextMap(node.images) ? Object.keys(node.images).map((token) => ({ value: token, label: token, description: format(words.imageHelp, { name: token }) })) : []}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : images
-                            ? <StateMapField label={field.label} value={value as Record<string, string> | undefined} whole={false} words={IMAGE_WORDS} json={false}
-                              complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)}
+                            ? <StateMapField label={field.label} value={value as Record<string, string> | undefined} whole={false} words={{ key: words.imageToken, value: words.image, add: words.addImage, hint: words.imageHint }} json={false}
+                              complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep, words)}
                               onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : args
-                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix, true)}
+                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix, true, words)}
                               onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                              complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
+                              complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix, undefined, words) : undefined}
                               onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
                               onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
                 </Field>
@@ -279,17 +294,17 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
               {field.name === "out" && (outSchema !== undefined
                 ? <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={reads.asked} onDoc={onDoc} />
                 : !(node.node === "call" && node.via === "shell") && <div data-new-schema="" className="border-l-2 border-border pl-3">
-                  <Button type="button" size="xs" onClick={makeSchema}>{reads.asked ? "Add a question" : "Add a schema"}</Button>
+                  <Button type="button" size="xs" onClick={makeSchema}>{reads.asked ? words.addQuestion : words.addSchema}</Button>
                 </div>)}
               {field.name === branchesUnder && reads.named && (
-                <section ref={branchRows.box} data-branches="" {...(branches ? { "data-branch-criteria": "" } : {})} aria-label="Branches" className="space-y-4 border-l-2 border-border pl-3">
+                <section ref={branchRows.box} data-branches="" {...(branches ? { "data-branch-criteria": "" } : {})} aria-label={words.branches} className="space-y-4 border-l-2 border-border pl-3">
                   {reads.named.map((branch) => (
                     <div key={branch} {...branchRows.row(branch)} className="space-y-3">
-                      <Field label={`name · ${branch}`} note={byValue ? `The text at ${valuePath} that takes this branch, matched exactly.` : "One of the answers the question picks among."} error={errors[`name/${branch}`]}>
+                      <Field label={format(words.branchName, { name: branch })} note={byValue ? format(words.branchMatch, { path: valuePath }) : words.branchAnswer} error={errors[`name/${branch}`]}>
                         <DraftText one code value={branch} onCommit={(text) => writeName(branch, text)} onRevert={() => setErrors(without(`name/${branch}`))} />
                       </Field>
                       {branches && (
-                        <Field label={`criteria · ${branch}`} note="What makes this branch the answer." error={errors[`branches/${branch}`]}>
+                        <Field label={format(words.criteria, { name: branch })} note={words.branchHelp} error={errors[`branches/${branch}`]}>
                           <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} onRevert={() => setErrors(without(`branches/${branch}`))} />
                         </Field>
                       )}
@@ -299,7 +314,26 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
               )}
             </React.Fragment>
           );
-        })}
+        });
+  return (
+    <div data-node-form={path} className={cn("space-y-5", className)}>
+      <Chip>{kind}</Chip>
+      {nodeIssues.length > 0 && (
+        <ul data-node-issues="" className="space-y-1 border border-destructive/50 bg-destructive/10 px-3 py-2 font-mono text-small text-destructive-text">
+          {nodeIssues.map((message, i) => <li key={i}>{message}</li>)}
+        </ul>
+      )}
+      {renderFields(main)}
+      {advanced.length > 0 && (
+        <details>
+          <summary className="cursor-pointer border-t py-3 text-body font-semibold">
+            {words.advanced}
+            {advanced.some(({ name }) => errors[name] || placed.has(name)) &&
+              <span role="alert" className="ml-2 text-small text-destructive-text">{words.advancedIssues}</span>}
+          </summary>
+          <div className="space-y-5">{renderFields(advanced)}</div>
+        </details>
+      )}
     </div>
   );
 }
@@ -313,6 +347,7 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
   field: NodeField; input: FieldInput; value: unknown; draft: string | undefined; complete?: (prefix: string) => Completion[];
   onDraft: (text: string) => void; onCommit: () => void; onRevert: () => void; onValue: (value: unknown) => void;
 }) {
+  const words = useLabels();
   const text = draft ?? draftOf(input, value);
   const names = usePlaceholders(text, onDraft, complete);
   const keys = (many: boolean) => (event: React.KeyboardEvent) => {
@@ -334,8 +369,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
     case "enum": {
       const options = input.options.map((option) => ({ value: option, label: option }));
       // A field the node needs, empty, asks for a pick; one it may leave out reads as left out.
-      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
-        options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
+      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder={field.required ? words.pickOne : words.notSet} className="w-full"
+        options={field.required ? options : [{ value: "", label: words.notSet }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
     }
     case "number":
       // Text with a number keyboard, not type="number": a number field reads "" while it holds what it cannot parse
@@ -345,7 +380,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
     case "text":
       return listed(input.lines === "one"
         ? <Input value={text} spellCheck={false} {...typed} onKeyDown={keys(false)} />
-        : <Textarea value={text} rows={Math.min(12, Math.max(3, text.split("\n").length))} {...typed} onKeyDown={keys(true)} />);
+        : <Textarea value={text} className={field.name === "instructions" ? "font-sans" : undefined}
+          placeholder={field.name === "requires" ? words.requiresHint : undefined} rows={Math.min(12, Math.max(3, text.split("\n").length))} {...typed} onKeyDown={keys(true)} />);
     case "json":
       return listed(<Textarea value={text} spellCheck={false} rows={Math.min(10, Math.max(2, text.split("\n").length))} placeholder={input.takes === "array" ? "[ ]" : input.takes === "object" ? "{ }" : undefined}
         className="text-small" {...typed} onKeyDown={keys(true)} />);
@@ -362,6 +398,7 @@ const OTHER = "*";
  *  each, a new one ticked going last, and none ticked removing the field, or, with `none`, writing an empty list and
  *  saying what that means. A choice writes at once. */
 function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
+  const words = useLabels();
   const [typed, setTyped] = React.useState<string>();
   if (choices.many) {
     const ticked = Array.isArray(value) ? (value as string[]) : [];
@@ -385,11 +422,11 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
-        options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
+      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder={field.required ? words.pickOne : words.notSet} className="w-full"
+        options={[...(field.required ? [] : [{ value: "", label: words.notSet }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {shown !== undefined && (
-        <Input aria-label={`${field.label}, typed`} value={shown} spellCheck={false} autoFocus={typed !== undefined} onChange={(event) => setTyped(event.target.value)} onBlur={done}
+        <Input aria-label={format(words.typed, { name: field.label })} value={shown} spellCheck={false} autoFocus={typed !== undefined} onChange={(event) => setTyped(event.target.value)} onBlur={done}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setTyped(undefined); }
             else if (event.key === "Enter") { event.preventDefault(); done(); }
@@ -406,6 +443,7 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
 function RuleControl({ field, rule, value, onValue, onError }: {
   field: NodeField; rule: AnswerRule; value: unknown; onValue: (value: unknown) => void; onError: (message?: string) => void;
 }) {
+  const words = useLabels();
   const [held, setHeld] = React.useState<string>();
   const [text, setText] = React.useState<string>();
   const current = value as { [part: string]: unknown; gte?: number } | undefined;
@@ -414,7 +452,7 @@ function RuleControl({ field, rule, value, onValue, onError }: {
   const choose = (part: string) => {
     if (part === "") return done(undefined);
     // A gte typed and not yet written goes with the part, when it is a number.
-    const read = text === undefined ? undefined : readDraft("gte", { kind: "number", integer: false }, text);
+    const read = text === undefined ? undefined : readDraft(words.threshold, { kind: "number", integer: false }, text, words);
     const gte = read?.ok && typeof read.value === "number" ? read.value : current?.gte;
     if (rule.gteNeeded && gte === undefined) { setHeld(part); return onError(); }
     onError();
@@ -422,34 +460,35 @@ function RuleControl({ field, rule, value, onValue, onError }: {
   };
   const commit = () => {
     if (text === undefined) return;
-    const read = readDraft("gte", { kind: "number", integer: false }, text);
+    const read = readDraft(words.threshold, { kind: "number", integer: false }, text, words);
     if (!read.ok) return onError(read.message);
-    if (!named) return onError(`Pick the ${rule.pick} first.`);
-    if (read.value === undefined && rule.gteNeeded) return onError(`${field.label} needs a gte.`);
+    if (!named) return onError(format(words.chooseFirst, { part: rule.pick }));
+    if (read.value === undefined && rule.gteNeeded) return onError(format(words.needsThreshold, { label: field.label }));
     done({ [rule.pick]: named, ...(read.value !== undefined ? { gte: read.value } : {}) });
   };
   return (
     <div className="space-y-1.5">
       <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-2">
-        <Picker label={`${field.label} ${rule.pick}`} value={named} placeholder="Not set" className="w-full"
-          options={[{ value: "", label: "Not set" }, ...rule.options]} onChange={choose} />
-        <Input aria-label={`${field.label} gte`} inputMode="decimal" placeholder="gte" spellCheck={false}
+        <Picker label={`${field.label} ${rule.pick}`} value={named} placeholder={words.notSet} className="w-full"
+          options={[{ value: "", label: words.notSet }, ...rule.options]} onChange={choose} />
+        <Input aria-label={`${field.label} ${words.threshold}`} inputMode="decimal" placeholder={words.threshold} spellCheck={false}
           value={text ?? (current?.gte !== undefined ? String(current.gte) : "")} onChange={(event) => setText(event.target.value)} onBlur={commit}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setHeld(undefined); setText(undefined); onError(); }
             else if (event.key === "Enter") { event.preventDefault(); commit(); }
           }} />
       </div>
-      {held !== undefined && <p className="text-small text-muted-foreground">Written once it has a gte.</p>}
+      {held !== undefined && <p className="text-small text-muted-foreground">{words.thresholdHelp}</p>}
     </div>
   );
 }
 
 /** The code a rename did not rewrite: each node whose code or command still names the old key. */
 function MentionsNotice({ doc, renamed }: { doc: WorkflowDocument; renamed: Renamed }) {
+  const words = useLabels();
   return (
     <span data-mentions="" className="block">
-      Code still names “{renamed.from}”, and no edit rewrites code:{" "}
+      {format(words.mentions, { name: renamed.from })}:{" "}
       {renamed.mentions.map((mention, i) => {
         const label = nodeAt(doc, mention)?.label;
         return <span key={mention}>{i > 0 && ", "}{typeof label === "string" ? `${label} (${mention})` : mention}</span>;
@@ -461,9 +500,10 @@ function MentionsNotice({ doc, renamed }: { doc: WorkflowDocument; renamed: Rena
 
 /** One field as read only: its name and its value, with the server's issues about it. */
 function ReadOnlyField({ field, node, issues }: { field: NodeField; node: WorkflowNodeJson; issues: string[] }) {
+  const words = useLabels();
   const value = node[field.name];
   const shown = value === undefined
-    ? <span className="text-muted-foreground">Not set</span>
+    ? <span className="text-muted-foreground">{words.notSet}</span>
     : typeof value === "string"
       ? <span className="whitespace-pre-wrap break-words">{value}</span>
       : typeof value === "number" || typeof value === "boolean"

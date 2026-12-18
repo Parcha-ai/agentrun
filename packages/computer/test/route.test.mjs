@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
-import { defineProvider, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
+import { defineProvider, descriptorProblems, dialVolumes, entryOf, gpuStartingImage, ISOLATIONS, PHONE_HARNESS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
 import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
@@ -26,6 +26,30 @@ const row = (provider, more = {}) => ({ provider, kind: "sandbox", measuredFrom:
 const everyone = (providers) => ({ providers, ready: () => undefined });
 const ids = (picks) => picks.map((pick) => pick.provider);
 const reasons = (skipped) => Object.fromEntries(skipped.map((skip) => [skip.provider, skip.reason]));
+
+test("volumes asked: only a configuration that declares volumes is picked, every other skipped saying so; of the shipped ones, Modal's sandboxes alone declare them (Daytona's mount lets no file be deleted)", () => {
+	const providers = [entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]), entry("plain", [SANDBOX])];
+	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(ids(asked.picks), ["vols"]);
+	assert.deepEqual(reasons(asked.skipped), { plain: "PLAIN's sandbox mounts no named volumes: it declares none" });
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), [], OPTIONS).picks), ["plain", "vols"]);
+	const shipped = PROVIDERS.filter((one) => one.capabilities.some((configuration) => configuration.volumes !== undefined)).map((one) => one.id);
+	assert.deepEqual(shipped.sort(), ["modal"]);
+});
+
+test("volumes a server refuses (its machines dial it: dialVolumes) are skipped in its words; dialVolumes words name the connect setting and exec; a descriptor never says refused itself", () => {
+	const modal = PROVIDERS.find((one) => one.id === "modal");
+	const dialed = { ...modal, ...dialVolumes(modal) };
+	const words = dialed.capabilities.find((one) => one.volumes !== undefined)?.volumes?.refused;
+	assert.match(words ?? "", /^Modal's machines here dial this server.*set modalConnect to exec/);
+	// As a server has it: the entry's configurations refused after its descriptor was made (entryHere).
+	const plain = entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]);
+	const here = { ...plain, capabilities: plain.capabilities.map((one) => ({ ...one, volumes: { ...one.volumes, refused: words } })) };
+	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone([here]), [], OPTIONS);
+	assert.deepEqual([ids(asked.picks), reasons(asked.skipped)], [[], { vols: words }]);
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone([here]), [], OPTIONS).picks), ["vols"], "a start with no volumes still goes there");
+	assert.match(descriptorProblems({ ...modal, capabilities: dialed.capabilities }).join("; "), /volumes.refused is a server's/);
+});
 
 test("a provider that serves no such kind is skipped with why; its unserved words where it has them", () => {
 	const providers = [entry("box", [SANDBOX]), entry("screen", [DESKTOP]), entry("nodesk", [SANDBOX], { unserved: { desktop: "its window manager can't start" } })];
@@ -208,6 +232,24 @@ test("rows from the request's region rank first, then the rest; of a provider's 
 	}
 });
 
+test("a flat list price fills a missing price for a measured provider and never replaces a sweep price", () => {
+	const providers = [entry("flat", [SANDBOX], { usdPerHour: 3 }), entry("other", [SANDBOX], { usdPerHour: 5 })];
+	const table = [row("flat"), row("other", { usdPerHour: 2 })];
+	const { picks } = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(picks.map((one) => [one.provider, one.why.usdPerHour]), [["other", 2], ["flat", 3]]);
+	assert.equal(table[0].usdPerHour, undefined);
+});
+
+test("a descriptor's list price is a finite number of USD per hour, 0 or more: anything else is a descriptor problem, never a pick's price", () => {
+	const phone = PHONE_HARNESS;
+	assert.equal(phone.usdPerHour, 3);
+	assert.deepEqual(descriptorProblems(phone), []);
+	assert.deepEqual(descriptorProblems({ ...phone, usdPerHour: 0 }), []);
+	const words = "usdPerHour is a list price in USD per hour: a finite number, 0 or more";
+	for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, "3"]) assert.deepEqual(descriptorProblems({ ...phone, usdPerHour: bad }), [words], String(bad));
+	assert.throws(() => defineProvider({ ...phone, usdPerHour: -1 }), new RegExp(words));
+});
+
 test("a provider with no row is picked last, unmeasured, after even a slow measured one", () => {
 	const providers = ["zeta", "slow", "alpha"].map((id) => entry(id, [SANDBOX]));
 	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "cheap", region: "us-east" }, everyone(providers), [row("slow", { bootMs: 60_000, measuredFrom: "eu-west" })], OPTIONS);
@@ -268,21 +310,21 @@ test("an isolation need is met at its level or above: container < gvisor < micro
 	assert.deepEqual(ids(routeComputer({ kind: "sandbox", isolation: "gvisor", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone([gpus]), [], OPTIONS).picks), ["gpus"]);
 });
 
-test("over the real providers: an H100 is Daytona's or Modal's, as their descriptors declare; isolated as a VM, neither's", () => {
+test("over the real providers: an H100 can also be a Lambda VM", () => {
 	const gpu = { type: "H100", count: 1 };
 	const h100 = routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(ids(h100.picks), ["daytona", "modal"]);
+	assert.deepEqual(ids(h100.picks), ["daytona", "lambda", "modal"]);
 	assert.match(reasons(h100.skipped).e2b, /^E2B: this provider offers no GPU/);
 	const eight = routeComputer({ kind: "sandbox", gpu: { type: "H100", count: 8 }, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(ids(eight.picks), ["modal"], "Daytona gives one");
+	assert.deepEqual(ids(eight.picks), ["lambda", "modal"], "Daytona gives one");
 	const vm = routeComputer({ kind: "sandbox", gpu, isolation: "vm", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
-	assert.deepEqual(vm.picks, []);
+	assert.deepEqual(ids(vm.picks), ["lambda"]);
 	assert.deepEqual([reasons(vm.skipped).daytona, reasons(vm.skipped).modal], ["Daytona: its sandbox with GPUs is isolated by container, less than vm", "Modal: its sandbox with GPUs is isolated by gvisor, less than vm"]);
 	// Every real configuration declares one, so a need is read off each provider with no vendor call.
 	for (const one of PROVIDERS) for (const configuration of one.capabilities) assert.ok(ISOLATIONS.includes(configuration.isolation), `${one.id}: ${configuration.isolation}`);
 });
 
-test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none", (t) => {
+test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none when asked by name, and a GPU start that names no image starts from the GPU snapshot", (t) => {
 	const gpu = { type: "H100", count: 1 };
 	const daytona = PROVIDERS.find((one) => one.id === "daytona");
 	const dir = mkdtempSync(join(tmpdir(), "route-daytona-"));
@@ -290,21 +332,36 @@ test("over the real providers: GPUs and an image are judged together, as the pro
 	const daemonPath = join(dir, "computerd");
 	writeFileSync(daemonPath, "a stand-in for computerd\n");
 	const provider = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
-	// The image serve starts a Daytona sandbox from (computer-deps.ts computerSpecOf): the operator's snapshot, else the
-	// kind's default. The router says yes exactly where check() takes that image with the GPUs, the image asked or not.
+	// The image serve starts a Daytona sandbox from (computer-for-claim.ts specOf): the image asked; with none, the
+	// operator's snapshot, else the kind's default, and for a GPU computer the GPU snapshot where that is not one its GPUs
+	// start from (gpuStartingImage). The router says yes exactly where check() takes that image with the GPUs.
+	const config = daytona.capabilities.find((one) => one.gpu !== undefined);
 	for (const named of [undefined, "my-snapshot", "daytona-gpu", "default"]) {
 		const entry = named === undefined ? daytona : { ...daytona, namedImage: named };
-		const checked = provider.check({ image: named ?? daytona.defaultImage.sandbox, lifetimeMs: 600_000, network: "none", gpu });
 		for (const asked of named === undefined ? [undefined] : [undefined, named]) {
+			const image = asked ?? gpuStartingImage(config, named ?? daytona.defaultImage.sandbox);
+			const checked = provider.check({ image, lifetimeMs: 600_000, network: "none", gpu });
 			const refused = offerRefusal({ kind: "sandbox", gpu, ...(asked === undefined ? {} : { image: asked }) }, entry);
-			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() ${JSON.stringify(checked)}`);
+			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() of ${image} ${JSON.stringify(checked)}`);
 		}
 	}
 	const snapshot = { ...daytona, namedImage: "my-snapshot" };
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot", gpu }, snapshot), 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot" }, snapshot), undefined, "with no GPU, the snapshot is one of Daytona's");
+	// A GPU start that names no image, on a server whose operator names its box snapshot (AGENTRUN_DAYTONA_SNAPSHOT):
+	// Daytona is a pick, its computer made from the GPU snapshot, not refused for the box snapshot it never starts from.
+	assert.equal(gpuStartingImage(config, "my-snapshot"), "daytona-gpu");
+	assert.equal(gpuStartingImage(config, "default"), "default", "an image its GPUs start from is kept");
+	assert.equal(offerRefusal({ kind: "sandbox", gpu }, snapshot), undefined);
+	assert.ok(ids(routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS).picks).includes("daytona"));
 	const routed = routeComputer({ kind: "sandbox", image: "my-snapshot", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS);
+	// The snapshot is Daytona's by name: no other provider takes it as its caller's own (a Modal registry pull).
 	assert.deepEqual(routed.picks, [], "no provider gives an H100 from my-snapshot");
+	assert.match(reasons(routed.skipped).daytona, /starts from daytona-gpu or default alone, not "my-snapshot"/);
+	assert.equal(reasons(routed.skipped).modal, 'Modal names no image "my-snapshot"; Daytona names it');
+	// A name no provider has is each one's caller's own where it takes those: Modal's registry pull, Daytona's snapshot.
+	const pulled = routeComputer({ kind: "sandbox", image: "python:3.12-slim", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.deepEqual(ids(pulled.picks), PROVIDERS.filter((one) => one.images !== undefined).map((one) => one.id).sort());
 	// Modal's GPU computers take any of its images, and E2B gives none: only Daytona declares the images its GPUs start from.
 	assert.deepEqual(PROVIDERS.flatMap((one) => one.capabilities.filter((configuration) => configuration.gpu?.images !== undefined).map(() => one.id)), ["daytona"]);
 });

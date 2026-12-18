@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { agent, builtConsole, call, CONSOLE_INDEX, cookieOf, scratch, serve } from "./support.mjs";
 
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; frame-src 'self' blob:; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 /** A test password, no real one (built, so the source export's credential scan reads no literal). */
 const PASSWORD = ["not-a-secret", "owner"].join("-");
 
@@ -113,4 +113,17 @@ test("with accounts the console is public and its /v2 calls hold the owner's ses
   assert.equal((await call(server.port, { method: "POST", path: "/v2/agents", headers: { ...json, cookie }, body: agent("calc") })).status, 201);
   const elsewhere = await call(server.port, { method: "POST", path: "/v2/agents", headers: { ...json, origin: "https://evil.example", cookie }, body: agent("other") });
   assert.deepEqual([elsewhere.status, elsewhere.json.error.code], [401, "unauthenticated"], "a write from another origin gets nothing from the cookie");
+});
+
+test("/artifact-frame.html, the page a run's own HTML runs inside, is served under its own policy: inline script, nothing fetched, framed only by this server's pages", async (t) => {
+  const root = await consoleWithTraps(t);
+  const page = "<!doctype html><title>Run artifact</title><script>window.parent.postMessage({ type: 'agentrun-artifact-ready' }, '*');</script>";
+  await writeFile(join(root, "artifact-frame.html"), page);
+  const server = await serve(t, { console: root });
+  const frame = await call(server.port, { path: "/artifact-frame.html" });
+  assert.deepEqual([frame.status, frame.headers["content-type"], frame.text], [200, "text/html; charset=utf-8", page]);
+  const policy = frame.headers["content-security-policy"];
+  for (const part of ["default-src 'none'", "script-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'"]) assert.ok(policy.includes(part), `${part} in ${policy}`);
+  assert.ok(!policy.includes("'self' data: blob: https://www.google.com"), "never the console's own policy");
+  assert.deepEqual([frame.headers["x-content-type-options"], frame.headers["cache-control"]], ["nosniff", "no-store"]);
 });

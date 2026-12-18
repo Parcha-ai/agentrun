@@ -416,6 +416,11 @@ test("header parameters are flags; a required one is checked; a raw body goes as
   assert.equal(fielded.code, 0, fielded.err);
   assert.equal(server.requests.at(-1).headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(server.requests.at(-1).body.toString()), { content: "Use bun." });
+  // fs rm deletes one file, its path's slashes kept.
+  const removed = await run(env, ["fs", "rm", "desk/notes/probe.sh", ...at], { extra });
+  assert.equal(removed.code, 0, removed.err);
+  assert.equal(server.requests.at(-1).method, "DELETE");
+  assert.equal(server.requests.at(-1).url, "/v2/workspace/disk/files/desk/notes/probe.sh");
 
   const big = '{ "input": {"n": 9007199254740993} }';
   assert.equal((await run(env, ["runs", "start", "a", "--body", big, ...at], { extra })).code, 0);
@@ -910,4 +915,152 @@ test("template apply --grant names each MCP tool to grant, added to a --body's g
   const help = await run(env, ["template", "apply", "--help"]);
   assert.match(help.out, /--grant mcp:<toolkit>\/<tool>/);
   assert.match(help.out, /--grant-all/);
+});
+
+test("template apply that leaves the package's MCP tools ungranted ends with the line that grants them to the agent it made, on stderr; a parameter is named, never its value", async (t) => {
+  const { env } = scratch(t);
+  const template = "github:acme/agents/quick";
+  const warned = (agent) => ({ template, version: "1.0.0", agent_id: agent, warnings: [{ field: "grants", reason: "not_granted", message: "This apply grants none of the quick template's MCP tools: mcp:fal/run_model.", fix: "..." }] });
+  let answer = warned("ag_made_1");
+  const server = await listener(t, (request) => (request.url.endsWith("/apply") ? [201, "application/json", JSON.stringify(answer)] : [404, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+
+  const made = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(made.code, 0, made.err);
+  assert.equal(JSON.parse(made.out).agent_id, "ag_made_1", "the answer is printed as it was");
+  assert.ok(made.err.includes(`agentrun template apply ${template} --agent-id ag_made_1 --grant-all`), made.err);
+  assert.doesNotMatch(made.out, /--grant-all/, "the line is on stderr, never in the answer");
+
+  // The line goes to the server this apply went to: the --base-url it was given is in it.
+  assert.ok(made.err.includes(`--base-url ${server.base}`), made.err);
+
+  // Given parameters and a server pick: the line says to send them again, by name; a value is never printed.
+  const given = await run(env, ["template", "apply", template, "--body", '{"parameters":{"api_token":"tok-not-shown-123"},"servers":{"fal":"fal-work"}}', ...at], { extra });
+  assert.equal(given.code, 0, given.err);
+  assert.ok(given.err.includes("--agent-id ag_made_1 --grant-all"), given.err);
+  assert.match(given.err, /parameters \(api_token\)/);
+  assert.match(given.err, /\bservers\b/);
+  assert.doesNotMatch(given.err, /tok-not-shown-123|fal-work/);
+
+  // Every tool granted (no not_granted warning), or a dry run's plan: no line.
+  answer = { template, version: "1.0.0", agent_id: "ag_made_2", warnings: [] };
+  const granted = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(granted.code, 0, granted.err);
+  assert.doesNotMatch(granted.err, /--grant-all/);
+  answer = { plan: { action: "create" }, warnings: [] };
+  const planned = await run(env, ["template", "apply", template, "--body", "{}", "--dry-run", ...at], { extra });
+  assert.equal(planned.code, 0, planned.err);
+  assert.doesNotMatch(planned.err, /--grant-all/);
+});
+
+test("template apply says on stderr when it would make, or made, another agent from a template that already made one here, and names the apply onto it", async (t) => {
+  const { env } = scratch(t);
+  const template = "quick-image";
+  let answer = { plan: { action: "create", agent_id: null, twins: ["ag_first", "ag_second"] }, warnings: [] };
+  const server = await listener(t, (request) => (request.url.endsWith("/apply") ? [200, "application/json", JSON.stringify(answer)] : [404, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+
+  // A dry run whose plan makes a twin: the agents already made, and the apply that updates the first instead.
+  const planned = await run(env, ["template", "apply", template, "--dry-run", "--body", '{"parameters":{"api_token":"tok-not-shown-123"}}', ...at], { extra });
+  assert.equal(planned.code, 0, planned.err);
+  assert.deepEqual(JSON.parse(planned.out), answer, "the answer is printed as it was");
+  assert.match(planned.err, /would make another agent from the quick-image template/);
+  assert.ok(planned.err.includes("ag_first, ag_second"), planned.err);
+  assert.ok(planned.err.includes(`agentrun template apply quick-image --agent-id ag_first --grant-all --base-url ${server.base}`), planned.err);
+  assert.match(planned.err, /parameters \(api_token\)/);
+  assert.doesNotMatch(planned.err, /tok-not-shown-123/);
+  assert.doesNotMatch(planned.out, /--agent-id/, "the line is on stderr, never in the answer");
+
+  // An apply that made one anyway (its duplicate warning): which agent is the extra one, and how to archive it.
+  answer = { template, version: "1.0.0", agent_id: "ag_third", warnings: [{ field: "agent_id", reason: "duplicate", message: "The agent ag_first was made from the quick-image template with these parameters, and this apply made another. To change that one instead, apply with agent_id ag_first." }] };
+  const made = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(made.code, 0, made.err);
+  assert.match(made.err, /Agent ag_third is another agent from the quick-image template/);
+  assert.ok(made.err.includes(`agentrun agents archive ag_third --base-url ${server.base}`), made.err);
+
+  // No twin in the plan, or a revise: nothing said.
+  answer = { plan: { action: "create", agent_id: null, twins: [] }, warnings: [] };
+  const fresh = await run(env, ["template", "apply", template, "--dry-run", ...at], { extra });
+  assert.equal(fresh.code, 0, fresh.err);
+  assert.doesNotMatch(fresh.err, /another agent/);
+  answer = { plan: { action: "revise", agent_id: "ag_first", twins: [] }, warnings: [] };
+  const revise = await run(env, ["template", "apply", template, "--dry-run", "--agent-id", "ag_first", ...at], { extra });
+  assert.equal(revise.code, 0, revise.err);
+  assert.doesNotMatch(revise.err, /another agent/);
+});
+
+// `runs stop`: the server answers with the run as it reads when the stop is taken, and the runner applies it a few seconds
+// later, so a stopped turn's answer said `working`. The CLI reads the run until it settles (10 s at most) and prints that.
+const RUN = "01a25ada-d13c-7000-82d1-b1afb33ea354";
+const stopAnswer = (status = "working", stopped = true) => [200, "application/json", JSON.stringify({ run_id: RUN, stopped, status, state: "idle" })];
+const runRead = (status, state = "idle") => [200, "application/json", JSON.stringify({ run_id: RUN, status, state })];
+const stopTarget = async (t, reads) => {
+  const { env } = scratch(t);
+  let read = 0;
+  const server = await listener(t, (request) => (request.method === "POST" ? stopAnswer() : reads[Math.min(read++, reads.length - 1)]));
+  return { server, target: { ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") } };
+};
+
+test("runs stop prints the status the run settles on, read until it leaves working: input_required for a run that takes messages", async (t) => {
+  const { server, target } = await stopTarget(t, [runRead("working", "busy"), runRead("working"), runRead("input_required")]);
+  const done = await run(target, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "input_required", state: "idle" });
+  assert.deepEqual(server.requests.map((one) => [one.method, one.url]), [["POST", `/v2/runs/${RUN}/stop`], ...Array(3).fill(["GET", `/v2/runs/${RUN}`])]);
+});
+
+test("runs stop on a TUI pane's run prints cancelled, a failed read read again", async (t) => {
+  const { target } = await stopTarget(t, [[500, "application/json", '{"error":{"code":"internal","message":"x"}}'], runRead("cancelled")]);
+  const done = await run(target, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.equal(done.err, "");
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "cancelled", state: "idle" });
+});
+
+test("runs stop with no turn stopped prints the server's answer as it came, and reads nothing more", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t, () => stopAnswer("completed", false));
+  const done = await run({ ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") }, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: false, status: "completed", state: "idle" });
+  assert.equal(server.requests.length, 1);
+});
+
+test("runs stop prints status stopping when the run is still working after 10 s", { timeout: 30_000 }, async (t) => {
+  const { server, target } = await stopTarget(t, [runRead("working", "busy")]);
+  const began = Date.now();
+  const done = await run(target, ["runs", "stop", RUN]);
+  const took = Date.now() - began;
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "stopping", state: "idle" });
+  assert.ok(took >= 10_000 && took < 15_000, `bounded at about 10 s: ${took} ms`);
+  assert.ok(server.requests.length > 10, `read every 250 ms or so: ${server.requests.length}`);
+});
+
+// `fs ls`: a list the server cut (`truncated`) shows no sign of it in the files, so the CLI says so on stderr, with how to
+// list one folder; a whole list prints as it came and says nothing more.
+const diskList = (truncated) => [200, "application/json", JSON.stringify({ files: [{ path: "desk/AGENTS.md", size_bytes: 3 }], complete: true, truncated })];
+const diskTarget = async (t, truncated) => {
+  const { env } = scratch(t);
+  const server = await listener(t, () => diskList(truncated));
+  return { server, target: { ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") } };
+};
+
+test("fs ls on a cut list prints it and says on stderr to list one folder with --under", async (t) => {
+  const { server, target } = await diskTarget(t, true);
+  const done = await run(target, ["fs", "ls"]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), JSON.parse(diskList(true)[2]));
+  assert.match(done.err, /stopped at 2,000 files or 16 folders deep \(truncated\)\. List one folder with --under, such as --under desk or --under agents\/<agent>\./);
+  assert.deepEqual(server.requests.map((one) => [one.method, one.url]), [["GET", "/v2/workspace/disk/files"]]);
+});
+
+test("fs ls on a whole list prints it and nothing on stderr", async (t) => {
+  const { target } = await diskTarget(t, false);
+  const done = await run(target, ["fs", "ls", "--under", "desk"]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), JSON.parse(diskList(false)[2]));
+  assert.equal(done.err, "");
 });

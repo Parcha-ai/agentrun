@@ -213,6 +213,26 @@ test("a cap below what the model needs for one more step and an answer is named 
   assert.equal(wrapUpText(1, SOL.id, need), WRAP_UP_TEXT);
   assert.equal(wrapUpText(need, SOL.id, need), WRAP_UP_TEXT, "a cap at the need is not below it");
   assert.equal(wrapUpText(0.25, SOL.id, undefined), WRAP_UP_TEXT);
+  // A run with no rates, or a rate of 1, reads as above: the cap and the need are the provider's dollars.
+  assert.equal(wrapUpText(0.25, SOL.id, need, "medium", undefined), wrapUpText(0.25, SOL.id, need, "medium"));
+  assert.equal(wrapUpText(0.25, SOL.id, need, "medium", 1), wrapUpText(0.25, SOL.id, need, "medium"));
+});
+
+test("on a run with rates, a cap below the need names the cap as its host set it and the share of it left for the model: a $0.50 cap at a rate of 2 leaves Sol $0.25, below its about $0.32", async () => {
+  const { requestFigures } = await import("@parcha/agentrun-kernel/kernel/cap");
+  // The request above at a rate of 2 (limits.rates): every figure priced from it is the host's dollars, twice the
+  // provider's, so the need is some $0.63 of the host's against a $0.50 cap. Named in the host's dollars alone, the
+  // sentence would read a need the person never sees priced; named in the provider's alone, a cap they never set.
+  const SOL = { id: "gpt-6.1-sol", api: "openai-responses", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, outputCeiling: 128_000, reasoning: true };
+  const figures = requestFigures({ kind: "model", id: "p", model: SOL, inputTokens: 12_200, outputAsked: 32_000, outputTokensLeast: 9_216, rate: 2 });
+  const need = stepAndAnswerFor(figures, (step0Usd) => step0Usd);
+  assert.ok(Math.abs(need - 2 * 0.31678) < 1e-9, `the need in the host's dollars: $${need}`);
+  assert.equal(wrapUpText(0.5, SOL.id, need, "medium", 2), `${WRAP_UP_TEXT} This run's cap of $0.50 leaves $0.25 for gpt-6.1-sol at medium effort, below the about $0.32 it needs for one more step and an answer.`);
+  assert.equal(wrapUpText(0.5, SOL.id, need, undefined, 2), `${WRAP_UP_TEXT} This run's cap of $0.50 leaves $0.25 for gpt-6.1-sol, below the about $0.32 it needs for one more step and an answer.`);
+  // A cap that holds the need in the host's dollars is not below it, whatever the rate.
+  assert.equal(wrapUpText(1, SOL.id, need, "medium", 2), WRAP_UP_TEXT);
+  assert.equal(wrapUpText(need, SOL.id, need, "medium", 2), WRAP_UP_TEXT, "a cap at the need is not below it");
+  assert.equal(wrapUpText(0.5, SOL.id, undefined, "medium", 2), WRAP_UP_TEXT);
 });
 
 test("children whose reservations push the run near its cap wrap up: every conversation that started answers, the root answers, no request is refused for the cap, and nothing is billed past it", async (t) => {

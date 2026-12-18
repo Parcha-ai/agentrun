@@ -61,7 +61,7 @@ export async function bridgeCall<T>(path: string, body: unknown, signal: AbortSi
   return last.done as T;
 }
 
-/** The paths of pi's output files (utils/output-files.ts: `<TMPDIR>/pi-<kind>-<16 hex><ext>`) in `text`. */
+/** Distinct pi output paths found in the text for the given temporary directory. */
 export function spillPaths(text: string, dir: string = tmpdir()): string[] {
   const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return [...new Set(text.match(new RegExp(`${escaped}/pi-[a-z]+-[0-9a-f]{16}(?:\\.[A-Za-z0-9]{1,16})?`, "g")) ?? [])];
@@ -82,8 +82,8 @@ export async function keptIn<T>(value: T, keep: (path: string) => Promise<string
   return JSON.parse(swapped) as T;
 }
 
-/** The image pi reads a file as, from its first bytes, as pi's own check tells (utils/mime.ts): JPEG, PNG (not an
- *  animated one), GIF, WebP, BMP; else none, a text file. */
+/** Identify JPEG, non-animated PNG, GIF, WebP or BMP from the leading bytes.
+ * Return null for input the probe treats as text. */
 export function imageMimeType(head: Uint8Array): string | null {
   const at = (offset: number, text: string) => text.split("").every((char, i) => head[offset + i] === char.charCodeAt(0));
   const u32 = (offset: number) => offset + 4 <= head.length ? ((head[offset]! << 24) | (head[offset + 1]! << 16) | (head[offset + 2]! << 8) | head[offset + 3]!) >>> 0 : -1;
@@ -106,7 +106,7 @@ export function imageMimeType(head: Uint8Array): string | null {
   return null;
 }
 
-/** pi's BMP check (its utils/mime.ts isBmp): a header whose sizes, offsets, planes and depth hold together. */
+/** Recognize a BMP header with consistent file size, pixel offset, planes and depth. */
 function isBmp(head: Uint8Array): boolean {
   const u16 = (offset: number) => head[offset]! | (head[offset + 1]! << 8);
   const u32 = (offset: number) => (head[offset]! | (head[offset + 1]! << 8) | (head[offset + 2]! << 16) | (head[offset + 3]! << 24)) >>> 0;
@@ -294,6 +294,47 @@ export { SESSION_STATUS };
 export const CURRENT = "* ";
 const NOT_CURRENT = "  ";
 
+/** The most one request is taken to have cost, as the run's model proxy takes it
+ *  (packages/run-adapters/src/host/proxy.ts MAX_REQUEST_USD). */
+const MAX_REQUEST_USD = 1000;
+const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value > 0 && value <= MAX_REQUEST_USD ? value : undefined);
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The usage a provider's stream event carries, where it carries one: a Messages event's (message_start, message_delta,
+ *  as the run's translated route writes them too), a Chat Completions chunk's, a Responses event's response's. */
+export function usageOfEvent(data: unknown): Record<string, unknown> | undefined {
+  if (!isObject(data)) return undefined;
+  if (isObject(data.usage)) return data.usage;
+  if (isObject(data.message) && isObject(data.message.usage)) return data.message.usage;
+  if (isObject(data.response) && isObject(data.response.usage)) return data.response.usage;
+  return undefined;
+}
+
+/** What an answer's last usage says it cost, by the rule the run's model proxy books it by (packages/run-adapters/src/host/proxy.ts
+ *  usageCostOf): OpenRouter's `cost`, the run's translated route's (which passes OpenRouter's on); with the person's own
+ *  provider key (`is_byok`), that fee and the provider's charge beside it (`cost_details`), else unknown. Only a positive
+ *  figure counts; none is unknown, never $0. */
+export function statedCostOf(usage: unknown): number | undefined {
+  if (!isObject(usage)) return undefined;
+  const cost = figure(usage.cost);
+  if (cost === undefined || usage.is_byok !== true) return cost;
+  const details = usage.cost_details;
+  if (!isObject(details)) return undefined;
+  const part = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+  const prompt = part(details.upstream_inference_prompt_cost);
+  const completion = part(details.upstream_inference_completions_cost);
+  const upstream = part(details.upstream_inference_cost) ?? (prompt !== undefined && completion !== undefined ? prompt + completion : undefined);
+  return upstream === undefined ? undefined : figure(cost + upstream);
+}
+
+/** An answer of pi's with its cost at `usd`, the figure the run booked it at, where its provider stated one; else as pi
+ *  priced it, at the model's price in its models.json, which is the run's for an answer that states none. */
+export function bookedAnswer<M extends { role: string; stopReason?: string; usage?: { cost?: { total: number } } }>(message: M, usd: number | undefined): M | undefined {
+  if (usd === undefined || message.role !== "assistant" || message.stopReason === "aborted" || !message.usage?.cost) return undefined;
+  if (message.usage.cost.total === usd) return undefined;
+  return { ...message, usage: { ...message.usage, cost: { ...message.usage.cost, total: usd, totalFromProvider: true } } };
+}
+
 export default function piPane(pi: ExtensionAPI): void {
   // Each switch, whoever made it (a TUI's /new, another's /resume, a /tree), said to every TUI attached.
   let switches = 0;
@@ -302,6 +343,26 @@ export default function piPane(pi: ExtensionAPI): void {
     if (event.reason !== "startup" && event.reason !== "reload") switched(ctx);
   });
   pi.on("session_tree", (_event, ctx) => switched(ctx));
+  // Each answer's cost as the run booked it. pi prices an answer at its models.json price, the route's: what the run books
+  // where the provider states nothing. Where it states what it charged (OpenRouter's usage accounting, passed on by the
+  // run's translated route), the run books that figure (the model proxy's usageCostOf) and pi, whose provider here is the
+  // proxy and not OpenRouter, would not read it; so its footer and session file would say another figure than the run's.
+  // The last usage of the request in flight is kept and its stated figure set on the answer as it ends. A stopped answer
+  // (aborted) stays as pi priced it: the run books it by what it can have streamed.
+  let lastUsage: Record<string, unknown> | undefined;
+  pi.on("before_provider_request", () => {
+    lastUsage = undefined;
+  });
+  pi.on("provider_stream_event", (event) => {
+    lastUsage = usageOfEvent(event.data) ?? lastUsage;
+  });
+  pi.on("message_end", (event) => {
+    if (event.message.role !== "assistant") return undefined;
+    const usd = statedCostOf(lastUsage);
+    lastUsage = undefined;
+    const message = bookedAnswer(event.message as never, usd);
+    return message ? { message } : undefined;
+  });
   // Each call's operations are its own: a path probed once per call, the call's signal stopping its programs.
   const tools = [
     inSandbox(createReadToolDefinition(CWD), (signal) => createReadToolDefinition(CWD, { operations: sandboxOperations(signal, "r") })),

@@ -1,7 +1,10 @@
 // Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, or rollout-*.jsonl.zst where Codex compressed an older one. A subagent's thread names its parent in its session_meta.
+import { createHash } from "node:crypto";
+import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { addRequest, setUsage } from "../counts.js";
+import { type InternalReadOptions, REQUIRE_NEWLINE } from "../internal.js";
 import { type FileCursor, type LineSource, LineTooLong, lineReader, type ReadContext, resumes } from "../lines.js";
 import { entries, type Locator, type LocatorSize, type Reader, rememberUser } from "../reader.js";
 import type { Shape } from "../scan.js";
@@ -237,6 +240,7 @@ const FIELDS = {
     usage: true,
     message: true,
     info: true,
+    rate_limits: true,
     item: { id: true },
     role: true,
     content: [{ type: true, text: true, content: true }],
@@ -253,17 +257,42 @@ const FIELDS = {
 //   names the fork's own thread (Codex 0.152 stamps them); a spawned subagent's first record naming no thread ends it
 //   too, as spawned subagents never copy the parent's records. No boundary: the whole rollout.
 // - The window's leading usages are matched against the parent's usages from before the fork's time: the longest run
-//   equal to that stream's start, or to its end (the history a parent kept after it compacted), is copied.
+//   equal to that stream's start, or to its end (the history a parent kept after it compacted), is copied. Beyond
+//   ccusage: against each older ancestor's too, up the forked_from chain, as a fork of a fork can copy history its
+//   parent's rollout never wrote but an older ancestor's holds (a subagent of a subagent, Codex 0.144–0.153, copies the
+//   root thread's). The longest run against any of them is copied: every one is counted where that ancestor is read.
 // - Usage between the first marker naming another thread and the boundary is copied as well, when the parent is read.
 // - A parent whose rollout is not under the home has nothing to match: the usages count (ccusage warns and counts).
+// - Beyond ccusage: siblings (two subagents of one parent, say) can each copy the same history their parent never wrote,
+//   each copy the only record of it but the other. A usage in a fork's window that no ancestor holds is keyed by its root
+//   thread (the top of its forked_from chain) and its token_count as written: its usage, the running total it left and
+//   the rate limits read with it, which a copy repeats verbatim and two requests made apart do not; a key already read is
+//   a copy, counted where it was first read: the earliest rollout, as the import reads rollouts in their paths' order,
+//   which start with their time. Only the window's leading run, after any ancestor's copy: once a usage of the fork
+//   counts, no later one is a sibling's copy. Found before the fork's lines are read, as an ancestor's copy is, so the
+//   copied turns' answers open no requests of the fork's.
 // A usage is a token_count whose total moved, by its last_token_usage; records with a response id are never copies here.
 
 /** A fork's copy (forkReplay): the usages to skip, by ordinal, the last of them, the usages read so far, and the total
  *  the last skipped one left; `open`, whether the file ended before its copy's end could be known, so a read of more of it
- *  finds the copy again (codex.read). */
-type Replay = { skip: [number, number][]; until: number; seen: number; total?: string; open: boolean };
-/** The parent a fork's read looked for, and the rollout it read for it: null when there was none to read. */
-type Looked = { parent: string; path: string | null };
+ *  finds the copy again (codex.read). `root`, the thread its usages are keyed under for siblings' copies, and `end`, the
+ *  ordinal its window ends at (none: the whole rollout). */
+type Replay = { skip: [number, number][]; until: number; seen: number; total?: string; open: boolean; root?: string; end?: number; requireNewline?: true };
+
+/** A usage's key under its root thread, as `seen` holds it: its token_count's counts and rate limits, hashed short, as a
+ *  record index keeps each key whole. */
+function sharedKey(root: string, value: Record<string, unknown>): string {
+  const payload = isObject(value.payload) ? value.payload : {};
+  const written = `${root}\n${JSON.stringify(payload.info ?? null)}\n${JSON.stringify(payload.rate_limits ?? null)}`;
+  return `c:${createHash("sha256").update(written).digest("base64url").slice(0, 22)}`;
+}
+
+/** The parent a fork's read looked for, and the rollout it read for it: null when there was none to read; `up`, the
+ *  same for each older ancestor it went on to (none on a cursor written before reads looked past the parent). */
+type Ancestor = { parent: string; path: string | null; tailMark?: string };
+type Looked = Ancestor & { up?: Ancestor[] };
+/** How many ancestors a fork's copy is matched against, its parent first. */
+const ANCESTORS = 8;
 
 const usageFields = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"] as const;
 
@@ -311,7 +340,7 @@ function copiedLength(parent: string[], child: string[]): number {
 /** A rollout's lines, parsed, each record that is a JSON object. A line longer than `maxLine` bytes ends the reading with
  *  LineTooLong before it is decoded, as the line reader's does (a read pool's worker bounds its heap so). Its file is
  *  closed however the reading stops. */
-async function* recordsOf(file: string, maxLine = Number.POSITIVE_INFINITY): AsyncGenerator<Record<string, unknown>> {
+async function* recordsOf(file: string, maxLine = Number.POSITIVE_INFINITY, requireNewline = false, onTail?: () => void): AsyncGenerator<Record<string, unknown>> {
   const handle = await openSession(file);
   const parsed = (bytes: Buffer): Record<string, unknown> | undefined => {
     try {
@@ -349,8 +378,13 @@ async function* recordsOf(file: string, maxLine = Number.POSITIVE_INFINITY): Asy
         rest.push(Buffer.from(chunk.subarray(from)));
       }
     }
-    const last = rest.length ? parsed(Buffer.concat(rest)) : undefined;
-    if (last) yield last;
+    if (rest.length) {
+      if (requireNewline) onTail?.();
+      else {
+        const last = parsed(Buffer.concat(rest));
+        if (last) yield last;
+      }
+    }
   } finally {
     await handle.close();
   }
@@ -385,17 +419,19 @@ async function firstRecord(file: string, maxLine = Number.POSITIVE_INFINITY): Pr
   }
 }
 
-/** The parent's usages, each with its time, as its rollout holds them: the last few read kept, as a parent's forks are
- *  read one after another. */
-const parentUsages = new Map<string, { mark: string; uses: string[]; ats: (number | undefined)[] }>();
-async function usagesOf(file: string, maxLine?: number): Promise<{ uses: string[]; ats: (number | undefined)[] }> {
-  const stats = await stat(file);
-  const mark = `${stats.size}:${stats.mtimeMs}`;
+/** An ancestor's usages, each with its time, as its rollout holds them: as many kept as a fork has ancestors, as forks
+ *  under one chain are read one after another, each going up the whole of it. */
+type AncestorUsages = { mark: string; requireNewline: boolean; uses: string[]; ats: (number | undefined)[]; tailMark?: string };
+const parentUsages = new Map<string, AncestorUsages>();
+const fileMark = ({ dev, ino, size, mtimeMs }: Stats): string => `${dev}:${ino}:${size}:${mtimeMs}`;
+
+async function usagesOf(file: string, maxLine: number | undefined, requireNewline: boolean): Promise<AncestorUsages> {
+  const mark = fileMark(await stat(file));
   const kept = parentUsages.get(file);
-  if (kept?.mark === mark) return kept;
-  const out = { mark, uses: [] as string[], ats: [] as (number | undefined)[] };
+  if (kept?.mark === mark && kept.requireNewline === requireNewline) return kept;
+  const out: AncestorUsages = { mark, requireNewline, uses: [], ats: [] };
   const last: { total?: string } = {};
-  for await (const value of recordsOf(file, maxLine)) {
+  for await (const value of recordsOf(file, maxLine, requireNewline, () => { out.tailMark = mark; })) {
     const use = usageOf(value, last);
     if (use === undefined) continue;
     out.uses.push(use);
@@ -403,7 +439,7 @@ async function usagesOf(file: string, maxLine?: number): Promise<{ uses: string[
   }
   parentUsages.delete(file);
   parentUsages.set(file, out);
-  if (parentUsages.size > 4) parentUsages.delete(parentUsages.keys().next().value!);
+  if (parentUsages.size > ANCESTORS) parentUsages.delete(parentUsages.keys().next().value!);
   return out;
 }
 
@@ -464,62 +500,107 @@ async function parentNow(file: string, parent: string, lookups?: Map<string, unk
   return path ? stat(path).then(() => path, () => null) : null;
 }
 
-/** The parent's history `file` copied in, when it is a fork that did: read before the fork's own lines, so its records
- *  read as copies (record). And the parent it looked for, when it did, so a read going on from its cursor can tell
- *  whether that parent has come or gone since. Lines past `maxLine` bytes, in the fork or its parent, end it with
- *  LineTooLong. */
-async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?: number): Promise<{ replay: Replay | null; looked?: Looked }> {
+/** The thread a session_meta payload says its rollout forked, or was spawned, from. */
+function forkedFromIn(payload: Record<string, unknown>): string | undefined {
+  const spawn = isObject(payload.source) && isObject(payload.source.subagent) && isObject(payload.source.subagent.thread_spawn) ? payload.source.subagent.thread_spawn : undefined;
+  return str(payload.forked_from_id) ?? str(spawn?.parent_thread_id);
+}
+
+/** Whether each ancestor a fork's last read looked for is still where that read found it, or still missing. A cursor
+ *  from before reads looked past the parent (no `up`) is not: a read from the start finds a copy of an older ancestor's
+ *  history, which that cursor's counts hold twice. */
+async function sameAncestors(file: string, looked: Looked, lookups?: Map<string, unknown>): Promise<boolean> {
+  if (!looked.up) return false;
+  for (const { parent, path, tailMark } of [looked, ...looked.up]) {
+    if ((await parentNow(file, parent, lookups)) !== path) return false;
+    // A parent can acquire a count when it finishes its line. Match the fork's copy against the parent again.
+    if (path && tailMark !== undefined && (await stat(path).then(fileMark, () => undefined)) !== tailMark) return false;
+  }
+  return true;
+}
+
+/** The ancestors' history `file` copied in, when it is a fork that did: read before the fork's own lines, so its
+ *  records read as copies (record). And the ancestors it looked for, when it did, so a read going on from its cursor can
+ *  tell whether one has come or gone since. With the import's `seen`, the leading usages after that copy whose keys an
+ *  earlier rollout under the same root holds are copies too (siblings'). Lines past `maxLine` bytes, in the fork or an
+ *  ancestor, end it with LineTooLong. */
+async function forkReplay(file: string, { lookups, maxLine, seen, [REQUIRE_NEWLINE]: requireNewline = false }: InternalReadOptions = {}): Promise<{ replay: Replay | null; looked?: Looked }> {
   const first = await firstRecord(file, maxLine);
   const payload = isObject(first?.payload) ? first.payload : undefined;
   if (first?.type !== "session_meta" || !payload) return { replay: null };
   const own = str(payload.id)?.trim() || undefined;
   const spawn = isObject(payload.source) && isObject(payload.source.subagent) && isObject(payload.source.subagent.thread_spawn) ? payload.source.subagent.thread_spawn : undefined;
   const spawnedBy = str(spawn?.parent_thread_id);
-  const parent = str(payload.forked_from_id) ?? spawnedBy;
+  const parent = forkedFromIn(payload);
   // A rollout that names its history's base reads it by reference, copying none; one named <thread>_<rollout> whose
   // id is the thread goes on with that thread, as no fork.
   if (!parent || payload.history_base !== undefined) return { replay: null };
   const named = /-([0-9a-f-]{36})_([0-9a-f-]{36})\.jsonl$/i.exec(basename(plainName(file)));
   if (named && named[1] !== named[2] && own === named[1]) return { replay: null };
-  const records = recordsOf(file, maxLine);
+  const records = recordsOf(file, maxLine, requireNewline);
   let looked: Looked | undefined;
   try {
     await records.next();
     const forkedAt = timeOf(first.timestamp);
-    let stream: string[] | undefined;
-    const parentStream = async () => {
-      if (stream) return stream;
-      const path = await parentFile(file, parent, lookups);
-      // A parent gone or unreadable by the time it is read (the walk's index is the import's, listed once) is one the
-      // import does not count: the fork's copy is the only count of that history, as when there is no parent.
-      const parentRead = path
-        ? await usagesOf(path, maxLine).catch((error: unknown) => {
-            if (error instanceof LineTooLong) throw error;
-            return undefined;
-          })
-        : undefined;
-      looked = { parent, path: parentRead ? path! : null };
-      if (!parentRead) return (stream = []);
-      const { uses, ats } = parentRead;
-      const cut = forkedAt === undefined ? -1 : ats.findIndex((t) => t !== undefined && t > forkedAt);
-      return (stream = cut === -1 ? uses : uses.slice(0, cut));
+    let streams: string[][] | undefined;
+    let root: string | undefined;
+    // Each ancestor's usages from before the fork's time, its parent first: up the chain while an ancestor's rollout is
+    // read and names the thread it forked from, each thread once.
+    const ancestorStreams = async () => {
+      if (streams) return streams;
+      const found: string[][] = [];
+      const up: Ancestor[] = [];
+      const seen = new Set<string | undefined>([own, parent]);
+      for (let thread: string | undefined = parent; thread && up.length < ANCESTORS; ) {
+        const path = await parentFile(file, thread, lookups);
+        // An ancestor gone or unreadable by the time it is read (the walk's index is the import's, listed once) is one
+        // the import does not count: the fork's copy is the only count of that history, as when there is none.
+        const unread = (error: unknown) => {
+          if (error instanceof LineTooLong) throw error;
+          return undefined;
+        };
+        const read = path ? await usagesOf(path, maxLine, requireNewline).catch(unread) : undefined;
+        up.push({ parent: thread, path: read ? path! : null, ...(read?.tailMark === undefined ? {} : { tailMark: read.tailMark }) });
+        if (!read) break;
+        const { uses, ats } = read;
+        const cut = forkedAt === undefined ? -1 : ats.findIndex((t) => t !== undefined && t > forkedAt);
+        found.push(cut === -1 ? uses : uses.slice(0, cut));
+        const head = await firstRecord(path!, maxLine).catch(unread);
+        const next = head?.type === "session_meta" && isObject(head.payload) ? forkedFromIn(head.payload) : undefined;
+        thread = seen.has(next) ? undefined : next;
+        seen.add(next);
+      }
+      looked = { ...up[0]!, up: up.slice(1) };
+      root = up.at(-1)!.parent;
+      return (streams = found);
     };
     const uses: string[] = [];
     const last: { total?: string } = {};
     let foreign: number | undefined;
     let boundary: number | undefined;
+    // Where the fork's window ends, when the read saw it: its own marker, or a spawned subagent's first record.
+    let end: number | undefined;
     let marked = false;
+    // Whether each usage's key under the root is one an earlier rollout's read holds; none once the fork's
+    // token_usage_records count in place of its token_counts.
+    const held: boolean[] = [];
+    let recorded = false;
     // Whether the read reached the file's end with the copy's end unknown: no own marker, and the run could still grow.
     let ended = true;
-    // Whether the usages so far are the parent's first ones, and where in the parent's they could start a run that ends
-    // at its end: while either holds the copied run can grow, so the read goes on.
-    let prefix = true;
-    let starts: number[] = [];
-    const grows = (parentUses: string[], use: string): boolean => {
+    // For each ancestor, whether the usages so far are its first ones, and where in its usages they could start a run
+    // that ends at its end: while either holds for any ancestor the usages so far are a copied run, so the read goes on,
+    // to the usage after the longest such run ends (a sibling's copy can follow one).
+    const runs: { prefix: boolean; starts: number[] }[] = [];
+    const matches = (ancestors: string[][], use: string): boolean => {
       const i = uses.length - 1;
-      prefix &&= parentUses[i] === use;
-      starts = i === 0 ? parentUses.flatMap((u, j) => (u === use ? [j] : [])) : starts.filter((j) => j + i < parentUses.length && parentUses[j + i] === use);
-      return uses.length < parentUses.length && (prefix || starts.length > 0);
+      let any = false;
+      ancestors.forEach((stream, a) => {
+        const run = (runs[a] ??= { prefix: true, starts: [] });
+        run.prefix &&= stream[i] === use;
+        run.starts = i === 0 ? stream.flatMap((u, j) => (u === use ? [j] : [])) : run.starts.filter((j) => j + i < stream.length && stream[j + i] === use);
+        any ||= run.prefix || run.starts.length > 0;
+      });
+      return any;
     };
     for await (const value of records) {
       const p = isObject(value.payload) ? value.payload : undefined;
@@ -527,12 +608,14 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
       if (marker) {
         const thread = str(p?.thread_id)?.trim() || undefined;
         if (thread) marked = true;
+        if (marker === "record") recorded = true;
         if (thread && thread === own) {
-          boundary = uses.length;
+          boundary = end = uses.length;
           ended = false;
           break;
         }
         if (marker === "record" && !thread && spawnedBy) {
+          end = uses.length;
           ended = false;
           break;
         }
@@ -542,8 +625,11 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
       const use = usageOf(value, last);
       if (use === undefined) continue;
       uses.push(use);
-      // Read on only while the copied run can still grow, or while a thread's marker may yet bound one.
-      if (!grows(await parentStream(), use) && !marked) {
+      const copy = matches(await ancestorStreams(), use);
+      held.push(!recorded && seen !== undefined && seen.has(sharedKey(root!, value)));
+      // Read on only while the usages may still be copies (an ancestor's or a sibling's), or while a thread's marker may
+      // yet bound them.
+      if (!copy && !held.at(-1) && !marked) {
         ended = false;
         break;
       }
@@ -551,34 +637,59 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
     const window = uses.slice(0, boundary ?? uses.length);
     const skip: [number, number][] = [];
     if (window.length) {
-      const copied = copiedLength(await parentStream(), window);
-      if (copied) skip.push([0, copied]);
+      const copied = Math.max(0, ...(await ancestorStreams()).map((stream) => copiedLength(stream, window)));
+      let shared = copied;
+      while (shared < window.length && held[shared]) shared += 1;
+      if (shared) skip.push([0, shared]);
     }
-    // Copied, and counted in the parent, only when the parent's rollout was read: else nothing counts it but the fork.
-    if (foreign !== undefined && boundary !== undefined && boundary > foreign && looked?.path) skip.push([foreign, boundary]);
-    const found = looked ? { looked } : {};
-    if (!skip.length && !ended) return { replay: null, ...found };
-    return { replay: { skip, until: skip.length ? Math.max(...skip.map(([, to]) => to)) - 1 : -1, seen: 0, open: ended }, ...found };
+    if (foreign !== undefined && boundary !== undefined && boundary > foreign && looked?.path) {
+      let copiedThrough = boundary;
+      const unsealed = looked.tailMark !== undefined || looked.up?.some(({ tailMark }) => tailMark !== undefined);
+      if (unsealed) {
+        // An unfinished ancestor may still owe usage in this stamped part. Match against sealed history.
+        const stamped = uses.slice(foreign, boundary);
+        copiedThrough = foreign + Math.max(0, ...(await ancestorStreams()).map((stream) => copiedLength(stream, stamped)));
+      }
+      if (copiedThrough > foreign) skip.push([foreign, copiedThrough]);
+    }
+    // Every fork keeps a replay: its usages are keyed under its root, against its siblings' copies.
+    await ancestorStreams();
+    return {
+      replay: { skip, until: skip.length ? Math.max(...skip.map(([, to]) => to)) - 1 : -1, seen: 0, open: ended, root, ...(requireNewline ? { requireNewline } : {}), ...(end !== undefined ? { end } : {}) },
+      ...(looked ? { looked } : {}),
+    };
   } finally {
     await records.return(undefined);
   }
 }
 
+/** Whether a fork's usage numbered `ordinal` is in its window, keyed against its siblings' copies. */
+const keyed = (replay: Replay, ordinal: number): boolean => replay.root !== undefined && (replay.end === undefined || ordinal < replay.end);
+
 /** One record: a fork's copy of its parent's history is read as a copy (forkReplay); a turn_context in it still sets
- *  the model and effort, and a usage in it that is no copy counts. */
+ *  the model and effort, and a usage in it that is no copy counts. A usage in its window that counts is keyed under its
+ *  root, so a later sibling's copy of it is found. */
 function record(value: Record<string, unknown>, at: number, context: ReadContext<Own>): boolean | void {
   const { own } = context.state;
   const replay = own.replay;
-  if (!replay || replay.seen > replay.until || value.type === "session_meta") return readRecord(value, at, context);
+  if (!replay || value.type === "session_meta" || (replay.seen > replay.until && !keyed(replay, replay.seen))) return readRecord(value, at, context);
   const use = usageOf(value, replay);
   if (use !== undefined) {
     const ordinal = replay.seen;
     replay.seen += 1;
-    if (!replay.skip.some(([from, to]) => ordinal >= from && ordinal < to)) return readRecord(value, at, context);
+    if (!replay.skip.some(([from, to]) => ordinal >= from && ordinal < to)) {
+      // A rollout with token_usage_records counts those, not its token_counts: none of its usages is keyed.
+      if (keyed(replay, ordinal) && !own.records) {
+        const key = sharedKey(replay.root!, value);
+        if (!context.seen.has(key)) context.seen.add(key);
+      }
+      return readRecord(value, at, context);
+    }
     own.total = replay.total;
     own.openAt = own.unpaidAt = undefined;
     return false;
   }
+  if (replay.seen > replay.until) return readRecord(value, at, context);
   if (value.type === "turn_context") readRecord(value, at, context);
   else if (value.type === "token_usage_record") own.records = true;
   own.openAt = own.unpaidAt = undefined;
@@ -694,17 +805,20 @@ export function codexReader(source: LineSource<"codex", Own>): Reader<"codex", F
     ...lines,
     parentOf,
     stat: sizeOf,
-    async read(locator, cursor, options) {
+    async read(locator, cursor, options: InternalReadOptions = {}) {
       const fresh = async () => {
-        const { replay, looked } = await forkReplay(locator.file, options?.lookups, options?.maxLine);
+        const { replay, looked } = await forkReplay(locator.file, options);
         return replay || looked ? lineReader({ ...source, start: () => ({ ...source.start(), replay, ...(looked ? { looked } : {}) }) }).read(locator, undefined, options) : lines.read(locator, undefined, options);
       };
       if (!cursor || !(await resumes(source, locator.file, cursor, options))) return fresh();
       const own = (cursor.state as { own?: Own }).own;
+      // A fork cursor keeps the history match it was read with.
+      if (own?.replay && Boolean(own.replay.requireNewline) !== Boolean(options[REQUIRE_NEWLINE])) return fresh();
       if (own?.replay?.open === true && (await sessionSize(locator.file)) > cursor.offset) return fresh();
-      // The parent its last read looked for come or gone since (restored from an archive, archived): what the fork copied
+      // An ancestor its last read looked for come or gone since (restored from an archive, archived): what the fork copied
       // counts in one place again, as a read from its start would have it.
-      if (own?.looked && (await parentNow(locator.file, own.looked.parent, options?.lookups)) !== own.looked.path) return fresh();
+      // A fork's cursor whose replay has no root is from before forks keyed their usages for their siblings: read again.
+      if (own?.looked && (!own.replay?.root || !(await sameAncestors(locator.file, own.looked, options?.lookups)))) return fresh();
       // Rewritten between the check and this read, the line reader starts over without the copy and says so (resumed
       // false): the caller reads again from nothing (parseHome), and that read is fresh.
       return lines.read(locator, cursor, options);

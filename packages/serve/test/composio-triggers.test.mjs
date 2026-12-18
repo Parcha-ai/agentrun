@@ -158,6 +158,23 @@ test("several connected accounts: refused, naming each with when it was made, an
   assert.equal((await s.api("GET", "/triggers")).body.triggers.length, 0);
 });
 
+test("a trigger uses the selected toolkit's account on a later page", async (t) => {
+  const other = { id: "ca_other", status: "ACTIVE", auth_config: "ac_managed", shown: { toolkit: { slug: "gmail" } } };
+  const s = await setup(t, { composio: { accounts: { github: [other] }, accountsPage: 1 } });
+  const res = await s.api("POST", "/triggers", issueTrigger());
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  assert.deepEqual(upsertedAs(s.composio), ["ca_fake_github"]);
+});
+
+test("a trigger requires a complete account list before choosing a connection", async (t) => {
+  const s = await setup(t, { composio: { accountsPage: 1, accounts: { github: Array.from({ length: 10 }, (_, i) => ({
+    id: `ca_page_${i}`, status: "ACTIVE", auth_config: "ac_managed", shown: { toolkit: { slug: i === 0 ? "github" : "gmail" } },
+  })) } } });
+  const res = await s.api("POST", "/triggers", issueTrigger());
+  assert.equal(res.body.error?.code, "upstream_failed", JSON.stringify(res.body));
+  assert.deepEqual(upsertedAs(s.composio), []);
+});
+
 test("an account Composio answers as another user's is never the one a trigger runs as: with no account of the server's user, it is refused as not connected, and nothing is made", async (t) => {
   // A Composio that answers every user's accounts under the config, whatever user_ids names.
   const s = await setup(t, { connected: false, composio: { ignoreUserIds: true, accounts: { github: [{ id: "ca_someone_github", user: "someone-else", status: "ACTIVE", auth_config: "ac_managed", created_at: "2026-11-10T08:00:00.000Z" }] } } });

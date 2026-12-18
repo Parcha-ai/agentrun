@@ -20,6 +20,7 @@
 // through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read, and
 // a list never builds a run beside another build of it at the same mark: it joins that build, and a pass passes over a run
 // a list is building.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
 import { harnessTable } from "./harness-table.js";
 import { runKeyOf } from "./key-refusal.js";
@@ -106,11 +107,8 @@ export function listerTimesOf(env: NodeJS.ProcessEnv): { minMs: number; passMs: 
 export interface Lister {
   /** Starts its own passes: the first at once, then one each idle time (none with an idle time of Infinity). */
   start(): void;
-  /** Builds run `runId`'s listing over `deps` and writes it at `mark`, the mark read before the build (Runs.putListing:
-   *  not written when a write moved it since). A listing that read a workflow held for its owner's OK puts its agent's
-   *  folder among those each pass reads, with the statuses this build read: an approval that lands after that read is
-   *  then seen by the next pass, whoever built the listing (a pass, or a list). Undefined for an unknown run. A build of
-   *  the same run at the same mark under way is joined, never made again beside it. */
+  /** Builds at the given mark, joining a build of the same run and mark. A changed mark defeats the write. A held
+   *  listing whose folder still needs enrollment or invalidation can answer the list before it can be kept. */
   build(runId: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }>;
   /** Resolves once a pass finds nothing it may build now: every run's listing is current, but for a held run built within
    *  its rebuild time. For tests and benchmarks; the server never waits on it. */
@@ -156,37 +154,56 @@ export function createLister(
   const built = new Map<string, { at: number; ms: number }>();
   /** The agents with a run whose learning holds items for the owner's OK, with their folder's statuses as last read (for an
    *  agent first met in a build, as that build read them). */
-  const folders = new Map<string, unknown>();
+  type Statuses = ReadonlyMap<string, ItemStatus> | undefined;
+  const folders = new Map<string, Statuses>();
   /** When each run whose view failed to build last failed. */
   const failed = new Map<string, number>();
   /** The first pass marks behind each listing that read outside its run what moved while no server ran: the keys
    *  (KEYS_SETTING) and each agent's learning (FOLDERS_SETTING). */
   let relistKeys = true;
-  /** The writes of FOLDERS_SETTING, one after another (a pass's and a list's builds may write at once). */
-  let foldersWrite: Promise<unknown> = Promise.resolve();
-  /** Sets agent `agentId`'s fingerprint in FOLDERS_SETTING to `print`; with `onlyNew`, only when the row has none for it
-   *  (a build's: an agent the row names already is the start's and the passes' to move, once they relisted it). */
-  const keepFolders = (agentId: string, print: string | null, onlyNew: boolean): Promise<void> => {
-    const write = foldersWrite.then(async () => {
-      const row = await store.settings.get(FOLDERS_SETTING);
-      const saved = savedFolders(row);
-      // No row (or one this server cannot read): the next start relists every held listing whatever this write says, so
-      // none is kept until a start did.
-      if (!saved || (onlyNew && saved.has(agentId)) || saved.get(agentId) === print) return;
-      await store.settings.put(FOLDERS_SETTING, { ...Object.fromEntries(saved), [agentId]: print });
-    });
-    foldersWrite = write.catch(() => undefined);
-    return write;
-  };
-
   const say = (what: string, error: unknown) => options.log?.(what, error instanceof Error ? error : new Error(String(error)));
+  type Scope = Parameters<Store["runs"]["relist"]>[0];
+  type Fingerprint = { name: string; value: string | Record<string, string | null> };
+  let cacheWrites = Promise.resolve();
+  const background = AsyncLocalStorage.snapshot();
+  const queued = new Map<string, Promise<void>>();
+  /** One pending move per scope, in addition to any move already in flight. A later event cannot join a write that
+   *  may already have landed. The running move takes the current observation when it starts. */
+  function queueMove(scope: string, run: () => Promise<void>): Promise<void> {
+    const pending = queued.get(scope);
+    if (pending) return pending;
+    const done = cacheWrites.then(() => {
+      queued.delete(scope);
+      return background(run);
+    });
+    queued.set(scope, done);
+    cacheWrites = done.catch(() => undefined);
+    return done;
+  }
+
+  /** The only external cache writer. A changed fingerprint is acknowledged after its relist. Enrollment can add a
+   *  missing fingerprint before a first held listing is published. */
+  async function moveCache(event: "relist" | "enroll", scopes: readonly Scope[], save?: Fingerprint): Promise<number> {
+    if (event === "relist" && save && scopes.length === 0) throw new Error("a moved listing fingerprint requires a relist");
+    let marked = 0;
+    for (const scope of scopes) marked += await store.runs.relist(scope);
+    if (save) await store.settings.put(save.name, save.value);
+    return marked;
+  }
+
+  const keyed = { flags: LISTING_KEYED };
+  const heldFor = (agentId: string): Scope => ({ flags: LISTING_HELD, agentId });
+  const relist = (scope: Scope): Promise<void> => queueMove(`relist:${scope.flags}:${scope.agentId ?? ""}`, async () => { await moveCache("relist", [scope]); });
+  const heldWrites = new Map<string, number>();
+  const movingFolders = new Set<string>();
 
   /** The build of each run under way, with the mark it builds at. */
-  const building = new Map<string, { mark: number; done: Promise<{ listing: RunListing | undefined; written: boolean }> }>();
+  type Built = { listing: RunListing | undefined; written: boolean; deferred?: Promise<void> };
+  const building = new Map<string, { mark: number; done: Promise<Built> }>();
   /** Lister.build: a list's build of a run's listing, or a pass's. A build asked for at the mark of the one under way is
    *  that build, so a list and a pass never build one run at once, each holding the loop as long; one at another mark
    *  starts once it ends. A pass passes over a run whose build is under way (buildRow), so it never waits on a list. */
-  function build(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+  function build(id: string, mark: number, deps: ViewDeps): Promise<Built> {
     const under = building.get(id);
     if (under?.mark === mark) return under.done;
     const done = (under ? under.done.then(() => undefined, () => undefined) : Promise.resolve()).then(() => buildOnce(id, mark, deps));
@@ -198,87 +215,115 @@ export function createLister(
   }
 
   /** One build of run `id`'s listing at `mark` (Lister.build). */
-  async function buildOnce(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+  async function buildOnce(id: string, mark: number, deps: ViewDeps): Promise<Built> {
     // The folder statuses this build read, by agent: the baseline a later pass compares against, never a read made after
     // it, which a person's approval landing before this listing's write would already hold.
-    const read = new Map<string, unknown>();
+    const read = new Map<string, Statuses>();
     const statuses = deps.statuses;
     const buildDeps: ViewDeps = statuses ? { ...deps, statuses: async (agentId) => { const seen = await statuses(agentId); if (!read.has(agentId)) read.set(agentId, seen); return seen; } } : deps;
     // Under way while it builds, for a stall's line (loop-doing.ts). Its renderings over the run's journal yield to the
     // loop as they go (timeline.ts timelineOfYielding), so a long run's build costs its own time, never one long hold.
     const listing = await loopDoing.around(`listing ${id}`, () => listingOverStore(store, id, buildDeps));
-    const agentId = listing ? String(listing.item.agent_id) : "";
-    if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) {
-      // Kept before the listing is written: a start after a stop between the two still finds the agent named, so it
-      // relists this listing if its learning moved meanwhile. A write that fails fails the build, the listing unwritten,
-      // and the agent is not taken as met: the next build of one of its listings writes it again.
-      if (statuses) await keepFolders(agentId, foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined), true);
-      folders.set(agentId, read.get(agentId));
+    if (!listing) return { listing, written: false };
+    if (!(listing.flags & LISTING_HELD) || !statuses) return { listing, written: await store.runs.putListing(id, mark, listing) };
+    const agentId = String(listing.item.agent_id);
+    if (!folders.has(agentId)) {
+      // The request may serve its build, but a restart must know which agent to relist before it can be kept.
+      const started = startCache(depsOf());
+      const deferred = queueMove(`enroll:${agentId}`, async () => {
+        await started;
+        if (folders.has(agentId)) return;
+        const saved = savedFolders(await store.settings.get(FOLDERS_SETTING));
+        const seen = read.get(agentId);
+        if (saved && !saved.has(agentId)) {
+          await moveCache("enroll", [], { name: FOLDERS_SETTING, value: { ...Object.fromEntries(saved), [agentId]: foldersOf(seen) } });
+        }
+        folders.set(agentId, seen);
+      });
+      return { listing, written: false, deferred };
     }
-    const written = listing ? await store.runs.putListing(id, mark, listing) : false;
-    // A held listing written over statuses that moved since this build read them (an approval that landed meanwhile) is
-    // relisted at once. A pass that saw the move first relisted only the listings already written held, so it missed this
-    // one, and kept the new fingerprint (FOLDERS_SETTING), so no later start would relist it either. A move after this
-    // read finds the listing written held, and the pass that sees it relists it.
-    if (written && listing && listing.flags & LISTING_HELD && statuses) {
-      const now = await statuses(agentId);
-      if (foldersOf(now) !== foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined)) await store.runs.relist({ flags: LISTING_HELD, agentId });
+    if (movingFolders.has(agentId)) return { listing, written: false, deferred: cacheWrites };
+    const seen = read.get(agentId);
+    const latest = folders.get(agentId);
+    if (seen !== latest && foldersOf(seen) !== foldersOf(latest)) {
+      return { listing, written: false, deferred: observeFolder(agentId, deps) };
     }
-    return { listing, written };
+    heldWrites.set(agentId, (heldWrites.get(agentId) ?? 0) + 1);
+    try {
+      const written = await store.runs.putListing(id, mark, listing);
+      // An action's relist may have missed a row that had no held listing until this CAS landed.
+      if (written && foldersOf(await statuses(agentId)) !== foldersOf(seen)) {
+        return { listing, written, deferred: relist(heldFor(agentId)) };
+      }
+      return { listing, written };
+    } finally {
+      const left = (heldWrites.get(agentId) ?? 1) - 1;
+      if (left === 0) heldWrites.delete(agentId);
+      else heldWrites.set(agentId, left);
+    }
   }
 
   /** The rows the start's relist marked behind. */
   let startMarked = 0;
   const marked = (count: number): void => void (startMarked += count);
-  /** The start's relist of held listings: each agent's whose learning reads otherwise than FOLDERS_SETTING says, every
-   *  one's when the row is missing or unreadable (or the server reads no learning), then the row as each agent's
-   *  learning reads now. In FOLDERS_SETTING's write order, so a list's build before the start never writes between the
-   *  read and the write. */
-  function startFolders(deps: ViewDeps): Promise<void> {
+  /** Read the restart fingerprints before any held listing is enrolled for this lister. */
+  async function startFolders(deps: ViewDeps): Promise<void> {
     const statuses = deps.statuses;
-    const run = foldersWrite.then(async () => {
-      const saved = statuses ? savedFolders(await store.settings.get(FOLDERS_SETTING)) : undefined;
-      if (!saved) marked(await store.runs.relist({ flags: LISTING_HELD }));
-      if (!statuses) return;
-      const prints = new Map<string, string | null>();
-      // The agents the row names, and any a list's build met before this start (their listings are relisted above when
-      // there is no row; one the row does not name is relisted here).
-      for (const agentId of new Set([...(saved?.keys() ?? []), ...folders.keys()])) {
-        const read = await statuses(agentId);
-        if (!folders.has(agentId)) folders.set(agentId, read);
-        const print = foldersOf(read);
-        prints.set(agentId, print);
-        if (saved && (print === null || !saved.has(agentId) || saved.get(agentId) !== print)) marked(await store.runs.relist({ flags: LISTING_HELD, agentId }));
-      }
-      // Kept once the rows are marked: a start that stops between the two marks them again.
-      if (!saved || saved.size !== prints.size || [...prints].some(([agentId, print]) => saved.get(agentId) !== print)) await store.settings.put(FOLDERS_SETTING, Object.fromEntries(prints));
+    const saved = statuses ? savedFolders(await store.settings.get(FOLDERS_SETTING)) : undefined;
+    const scopes: Scope[] = saved ? [] : [{ flags: LISTING_HELD }];
+    const reads = new Map<string, Statuses>();
+    const prints = new Map<string, string | null>();
+    if (statuses) for (const agentId of saved?.keys() ?? []) {
+      const read = await statuses(agentId);
+      const print = foldersOf(read);
+      reads.set(agentId, read);
+      prints.set(agentId, print);
+      if (print === null || saved?.get(agentId) !== print) scopes.push(heldFor(agentId));
+    }
+    const changed = !saved || [...prints].some(([agentId, print]) => saved.get(agentId) !== print);
+    marked(await moveCache("relist", scopes, statuses && changed ? { name: FOLDERS_SETTING, value: Object.fromEntries(prints) } : undefined));
+    for (const [agentId, read] of reads) folders.set(agentId, read);
+  }
+
+  function startCache(deps: ViewDeps): Promise<void> {
+    if (!relistKeys) return Promise.resolve();
+    return queueMove("start", async () => {
+      if (!relistKeys) return;
+      startMarked = 0;
+      const keys = keysOf(deps);
+      const moved = keys === undefined || (await store.settings.get(KEYS_SETTING)) !== keys;
+      if (moved) marked(await moveCache("relist", [keyed], keys === undefined ? undefined : { name: KEYS_SETTING, value: keys }));
+      await startFolders(deps);
+      relistKeys = false;
+      options.relisted?.({ keyed: moved, marked: startMarked });
     });
-    foldersWrite = run.catch(() => undefined);
-    return run;
+  }
+
+  function observeFolder(agentId: string, deps: ViewDeps): Promise<void> {
+    return queueMove(`observe:${agentId}`, async () => {
+      const statuses = await deps.statuses?.(agentId);
+      if (statuses === folders.get(agentId) || heldWrites.has(agentId)) return;
+      // A build already writing can still publish the old observation. Keep the old fingerprint until its CAS and
+      // recheck finish. New builds may serve during this move without publishing a competing kept row.
+      movingFolders.add(agentId);
+      try {
+        const saved = deps.statuses ? savedFolders(await store.settings.get(FOLDERS_SETTING)) : undefined;
+        const print = foldersOf(statuses);
+        const save = saved && saved.get(agentId) !== print
+          ? { name: FOLDERS_SETTING, value: { ...Object.fromEntries(saved), [agentId]: print } } : undefined;
+        await moveCache("relist", [heldFor(agentId)], save);
+        folders.set(agentId, statuses);
+      } finally {
+        movingFolders.delete(agentId);
+      }
+    });
   }
 
   /** One pass: what moved outside the runs' writes, then each behind row this pass may build. The rows it built. */
   async function once(): Promise<number> {
     const deps = depsOf();
-    if (relistKeys) {
-      startMarked = 0;
-      const keys = keysOf(deps);
-      const moved = keys === undefined || (await store.settings.get(KEYS_SETTING)) !== keys;
-      if (moved) marked(await store.runs.relist({ flags: LISTING_KEYED }));
-      // Saved once the rows are marked: a start that stops between the two marks them again, as does the next pass of
-      // one whose relist failed.
-      if (moved && keys !== undefined) await store.settings.put(KEYS_SETTING, keys);
-      await startFolders(deps);
-      relistKeys = false;
-      options.relisted?.({ keyed: moved, marked: startMarked });
-    }
-    for (const [agentId, seen] of folders) {
-      const statuses = await deps.statuses?.(agentId);
-      if (statuses === seen) continue;
-      folders.set(agentId, statuses);
-      await store.runs.relist({ flags: LISTING_HELD, agentId });
-      if (deps.statuses) await keepFolders(agentId, foldersOf(statuses), false);
-    }
+    await startCache(deps);
+    for (const agentId of folders.keys()) await observeFolder(agentId, deps);
     // The rows no runner holds first, PASS_ROWS at a time in the store's order (Runs.behind), so a run that ended is built
     // ahead of every run still working; then the rows a runner holds, read whole (no more than the runs working now), the
     // one built longest ago first, so when the budget leaves rows for the next pass each working run waits its turn and
@@ -308,7 +353,9 @@ export function createLister(
       let listing: RunListing | undefined;
       let written: boolean;
       try {
-        ({ listing, written } = await build(id, mark, deps));
+        const result = await build(id, mark, deps);
+        ({ listing, written } = result);
+        await result.deferred;
         failed.delete(id);
       } catch (error) {
         failed.set(id, now());
@@ -359,16 +406,14 @@ export function createLister(
     async settled() {
       while ((await turn()) > 0);
     },
-    async keysChanged() {
-      await store.runs.relist({ flags: LISTING_KEYED });
-    },
-    async learningChanged(agentId) {
-      await store.runs.relist({ flags: LISTING_HELD, agentId });
-    },
+    keysChanged: () => relist(keyed),
+    learningChanged: (agentId) => relist(heldFor(agentId)),
     async stop() {
       closing = true;
       clearTimeout(timer);
       await pass;
+      await Promise.allSettled([...building.values()].map(({ done }) => done));
+      await cacheWrites;
     },
   };
 }

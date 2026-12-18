@@ -69,6 +69,23 @@ describe("an answer that ends in a JSON object", () => {
     await act(async () => { p.toggle()!.click(); });
     expect(p.fields()).not.toBeNull();
   });
+
+  // The answer shows from the timeline while the run still works; the run's end read then adds its main artifact (the
+  // answer as its report). The raw JSON a person opened in between stays open: the report is the same report.
+  it("the raw JSON opened while the run works stays open once the run completes with its artifact", async () => {
+    const answer = `Here is the lead.\n\n\`\`\`json\n${JSON.stringify(RECORD)}\n\`\`\``;
+    const working = { ...f.run, status: "running", ended_at: null, result: null } as unknown as Run;
+    const rows = [{ kind: "final_answer", text: answer }] as never[];
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => { root!.render(createElement(RunResult, { run: working, rows })); });
+    const raw = () => host.querySelector('pre[aria-label="The answer\'s JSON"]');
+    await act(async () => { [...host.querySelectorAll("button")].find((b) => b.textContent === "Show raw JSON")!.click(); });
+    expect(raw(), "opened while working").not.toBeNull();
+    const completed = { ...f.run, status: "completed", result: { final_answer: answer, artifact: { main: { kind: "report", field: "final_answer" }, embeds: [], problem: null } } } as unknown as Run;
+    await act(async () => { root!.render(createElement(RunResult, { run: completed, rows })); });
+    expect(raw(), "still open once completed").not.toBeNull();
+  });
 });
 
 describe("the closing record, wherever the answer's other blocks are", () => {

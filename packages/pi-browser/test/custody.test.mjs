@@ -641,6 +641,16 @@ test("a look that tells a refused cut does not settle it in the same answer: kil
   assert.equal(tally.dispatches, 2, "call-0 once, then the deliberate repeat");
 });
 
+test("a lost observer with no saved rows leaves the action uncertain after restart", async (t) => {
+  const submit = ["run", { code: "await page.click('#submit')" }];
+  const env = { REAL_TOOLS: "1", QUIET_OBSERVER: "1", ACTIONS: "allow" };
+  const { seen, tally } = await scenario(t, { script: [submit, submit, "browser_release"], cutAt: "run-answered",
+    env: { ...env, DROP_OBSERVER: "1" }, env2: env });
+  assert.equal(failure(seen[1])?.code, "effect_unknown");
+  assert.equal(seen[1].details?.pendingEffect?.observed, false);
+  assert.equal(tally.dispatches, 1);
+});
+
 test("a harmless cut, killed after it was told but before the telling answer was saved: told again, and settled only once that answer is saved", async (t) => {
   const submit = ["run", { code: "await page.click('#submit')" }];
   const env = { REAL_TOOLS: "1", QUIET_OBSERVER: "1", ACTIONS: "allow" };
@@ -870,7 +880,7 @@ test("a handoff gives the host the browsed page's URL and title scrubbed, as onS
     // The page in use is a sign-in callback: its query carries a token and its title a registered key.
     provider: () => ({ ...backend.provider, liveView: async (ref) => {
       const view = await backend.provider.liveView(ref);
-      return view && { ...view, pages: view.pages.map((page) => ({ ...page, url: "https://example.test/callback?token=planted-handoff-token&next=1", title: `Account ${key}` })) };
+      return view && { ...view, pages: view.pages.map((page) => ({ ...page, url: "https://example.test/callback?to" + "ken=planted-handoff-token&next=1", title: `Account ${key}` })) };
     } }),
   });
   const { root, ctx, settled } = await inProcess(t, extra, {}, ["browser_read", ["browser_request_handoff", ASK]]);

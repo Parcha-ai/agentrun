@@ -11,6 +11,8 @@ export interface SizeType {
 	readonly cpus: number;
 	readonly memoryGb: number;
 	readonly diskGb?: number;
+	/** Its list price while it runs, in USD per hour, where the vendor prices each size: the router's price for a computer of this size. */
+	readonly usdPerHour?: number;
 }
 
 /** A range a vendor sizes a computer in, each bound included; whole: only whole numbers. */
@@ -18,16 +20,18 @@ export interface SizeBounds {
 	readonly least: number;
 	readonly most: number;
 	readonly whole?: boolean;
+	/** The smallest increment the adapter takes, in this bound's units (1/1024 GiB for whole MB). */
+	readonly step?: number;
 }
 
 /**
  * The sizes a provider's create gives a sandbox, as its adapter takes them (spec.cpus, spec.memoryMb): a range it sizes
- * each computer in (with, where the vendor caps it, the most memory a CPU may have), named sizes its create picks by the
+ * each computer in (with, where the vendor caps it, the least and most memory a CPU may have), named sizes its create picks by the
  * CPUs and memory asked (Cloudflare's instance types, Render's plans), and the size a computer gets with none asked,
  * where it is fixed and known (E2B's template, Daytona's snapshot). Declare only what the adapter honors.
  */
 export interface ComputerSizes {
-	readonly range?: { readonly cpus: SizeBounds; readonly memoryGb: SizeBounds; readonly memoryGbPerCpu?: number };
+	readonly range?: { readonly cpus: SizeBounds; readonly memoryGb: SizeBounds; readonly minMemoryGbPerCpu?: number; readonly memoryGbPerCpu?: number };
 	readonly types?: readonly SizeType[];
 	readonly default?: SizeType;
 }
@@ -50,7 +54,7 @@ export interface SizeAsk {
  * picks by those same CPUs and memory; "configuration", an exact type among the provider's configurations (its pinned
  * image fixes the size: RouteRequest.type); "default", the size it gets with none asked (nothing to send).
  */
-export type SizeFit = { readonly via: "range" | "type" | "configuration" | "default"; readonly name?: string; readonly cpus?: number; readonly memoryGb?: number; readonly diskGb?: number };
+export type SizeFit = { readonly via: "range" | "type" | "configuration" | "default"; readonly name?: string; readonly cpus?: number; readonly memoryGb?: number; readonly diskGb?: number; readonly usdPerHour?: number };
 
 /**
  * One GPU type a provider gives a sandbox, as its catalog shows it: the most one computer has, and what comes with each
@@ -79,7 +83,8 @@ export function sizeCatalog(sizes: ComputerSizes | undefined, typed: readonly Si
 	const types = [
 		...(sizes?.types ?? []).map((one) => ({ ...one, via: "type" as const })),
 		...typed.map((one) => ({ ...one, via: "configuration" as const })),
-		...(sizes?.default ? [{ ...sizes.default, via: "default" as const }] : []),
+		// A default that is also a named plan stays a type for explicit requests, so create still receives its size.
+		...(sizes?.default && !sizes.types?.some((one) => one.name === sizes.default?.name) ? [{ ...sizes.default, via: "default" as const }] : []),
 	];
 	return { ...(sizes?.range ? { range: sizes.range } : {}), types };
 }
@@ -94,11 +99,26 @@ const catalogWords = (catalog: SizeCatalog): string =>
 		...catalog.types.map(sizeWords),
 	].join("; ");
 
-/** `value` raised to `bounds.least` and, where whole, to a whole number; undefined past `bounds.most`. */
+/** `value` raised to `bounds.least` and then to the next allowed increment; undefined past `bounds.most`. */
 function within(value: number, bounds: SizeBounds): number | undefined {
 	const raised = Math.max(value, bounds.least);
-	const taken = bounds.whole ? Math.ceil(raised) : raised;
+	const step = bounds.whole ? 1 : bounds.step;
+	const taken = step === undefined ? raised : Math.ceil(raised / step) * step;
 	return taken <= bounds.most ? taken : undefined;
+}
+
+/** Round memory to the unit that create will receive before sizing its CPUs. Apply the CPU floor to
+ *  memory in the same units. An adapter can check an exact allocation by comparing it with this fit. */
+export function rangeFit(ask: SizeAsk, range: NonNullable<ComputerSizes["range"]>): SizeFit | undefined {
+	const requested = ask.memoryGb === undefined ? undefined : within(ask.memoryGb, range.memoryGb);
+	if (ask.memoryGb !== undefined && requested === undefined) return undefined;
+	const least = requested !== undefined && range.memoryGbPerCpu !== undefined ? Math.max(ask.cpus ?? 0, requested / range.memoryGbPerCpu) : ask.cpus;
+	const cpus = least === undefined ? undefined : within(least, range.cpus);
+	if (least !== undefined && cpus === undefined) return undefined;
+	const floor = cpus !== undefined && range.minMemoryGbPerCpu !== undefined ? cpus * range.minMemoryGbPerCpu : undefined;
+	const memoryGb = floor === undefined ? requested : within(Math.max(requested ?? 0, floor), range.memoryGb);
+	if (floor !== undefined && memoryGb === undefined) return undefined;
+	return { via: "range", ...(cpus === undefined ? {} : { cpus }), ...(memoryGb === undefined ? {} : { memoryGb }) };
 }
 
 /**
@@ -116,12 +136,9 @@ export function sizeFit(ask: SizeAsk, catalog: SizeCatalog, label: string, unsiz
 		const { via, ...size } = named;
 		return { fit: { via, ...size } };
 	}
-	const { range } = catalog;
-	if (range !== undefined) {
-		const memoryGb = ask.memoryGb === undefined ? undefined : within(ask.memoryGb, range.memoryGb);
-		const least = ask.memoryGb !== undefined && range.memoryGbPerCpu !== undefined ? Math.max(ask.cpus ?? 0, (memoryGb ?? ask.memoryGb) / range.memoryGbPerCpu) : ask.cpus;
-		const cpus = least === undefined ? undefined : within(least, range.cpus);
-		if ((ask.memoryGb === undefined || memoryGb !== undefined) && (least === undefined || cpus !== undefined)) return { fit: { via: "range", ...(cpus === undefined ? {} : { cpus }), ...(memoryGb === undefined ? {} : { memoryGb }) } };
+	if (catalog.range) {
+		const fit = rangeFit(ask, catalog.range);
+		if (fit) return { fit };
 	}
 	const holds = catalog.types
 		.filter((one) => (ask.cpus === undefined || one.cpus >= ask.cpus) && (ask.memoryGb === undefined || one.memoryGb >= ask.memoryGb))
@@ -157,20 +174,22 @@ export function sizesProblems(sizes: unknown, at = "sizes"): string[] {
 	if (extra.length) problems.push(`${at} keeps no ${extra.join(", ")}: range, types or default`);
 	const bounds = (value: unknown): boolean => {
 		const b = value as Record<string, unknown> | null;
-		return typeof b === "object" && b !== null && typeof b.least === "number" && typeof b.most === "number" && b.least > 0 && b.most >= b.least && Number.isFinite(b.most) && (b.whole === undefined || typeof b.whole === "boolean");
+		return typeof b === "object" && b !== null && typeof b.least === "number" && typeof b.most === "number" && b.least > 0 && b.most >= b.least && Number.isFinite(b.most) && (b.whole === undefined || typeof b.whole === "boolean")
+			&& (b.step === undefined || (!b.whole && typeof b.step === "number" && Number.isFinite(b.step) && b.step > 0));
 	};
 	if (s.range !== undefined) {
 		const r = s.range as Record<string, unknown> | null;
-		if (typeof r !== "object" || r === null || !bounds(r.cpus) || !bounds(r.memoryGb) || (r.memoryGbPerCpu !== undefined && !(typeof r.memoryGbPerCpu === "number" && r.memoryGbPerCpu > 0))) problems.push("sizes.range is {cpus, memoryGb}, each {least, most, whole?} with 0 < least <= most, and memoryGbPerCpu? above 0".replace("sizes.", `${at}.`));
+		if (typeof r !== "object" || r === null || !bounds(r.cpus) || !bounds(r.memoryGb) || (r.memoryGbPerCpu !== undefined && !(typeof r.memoryGbPerCpu === "number" && r.memoryGbPerCpu > 0))) problems.push("sizes.range is {cpus, memoryGb}, each {least, most, whole?, step?} with 0 < least <= most, and memoryGbPerCpu? above 0".replace("sizes.", `${at}.`));
+		else if (r.minMemoryGbPerCpu !== undefined && !(typeof r.minMemoryGbPerCpu === "number" && Number.isFinite(r.minMemoryGbPerCpu) && r.minMemoryGbPerCpu > 0 && (typeof r.memoryGbPerCpu !== "number" || r.minMemoryGbPerCpu <= r.memoryGbPerCpu))) problems.push(`${at}.range.minMemoryGbPerCpu must be positive and at most memoryGbPerCpu`);
 	}
 	const typeProblem = (one: unknown): boolean => {
 		const t = one as Record<string, unknown> | null;
-		return typeof t !== "object" || t === null || typeof t.name !== "string" || t.name.trim() === "" || t.name !== t.name.trim() || !(typeof t.cpus === "number" && t.cpus > 0) || !(typeof t.memoryGb === "number" && t.memoryGb > 0) || (t.diskGb !== undefined && !(typeof t.diskGb === "number" && t.diskGb > 0));
+		return typeof t !== "object" || t === null || typeof t.name !== "string" || t.name.trim() === "" || t.name !== t.name.trim() || !(typeof t.cpus === "number" && t.cpus > 0) || !(typeof t.memoryGb === "number" && t.memoryGb > 0) || (t.diskGb !== undefined && !(typeof t.diskGb === "number" && t.diskGb > 0)) || (t.usdPerHour !== undefined && !(typeof t.usdPerHour === "number" && Number.isFinite(t.usdPerHour) && t.usdPerHour >= 0));
 	};
 	if (s.types !== undefined) {
-		if (!Array.isArray(s.types) || s.types.length === 0 || s.types.some(typeProblem)) problems.push(`${at}.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0`);
+		if (!Array.isArray(s.types) || s.types.length === 0 || s.types.some(typeProblem)) problems.push(`${at}.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0 and usdPerHour? a finite list price, 0 or more`);
 		else if (new Set(s.types.map((one: { name: string }) => one.name)).size !== s.types.length) problems.push(`two of ${at}.types have one name`);
 	}
-	if (s.default !== undefined && typeProblem(s.default)) problems.push(`${at}.default is a named size {name, cpus, memoryGb, diskGb?}`);
+	if (s.default !== undefined && typeProblem(s.default)) problems.push(`${at}.default is a named size {name, cpus, memoryGb, diskGb?, usdPerHour?}`);
 	return problems;
 }

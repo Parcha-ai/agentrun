@@ -69,7 +69,7 @@ test("demo: a body the spec's library signs fires once, with no token; the same 
   await follow(api, fired.run_id, ["completed"]);
 });
 
-test("a wrong signature, a stale or future timestamp, missing headers, an unknown trigger, one that is off and one that is not a webhook's are one and the same 401; a body past 256 KiB is 413", { timeout: 120_000 }, async (t) => {
+test("a wrong signature, a stale or future timestamp, missing headers, an unknown trigger, one that is off signed by any secret but its own, and one that is not a webhook's are one and the same 401; a body past 256 KiB is 413", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const lines = [];
   const { api, baseUrl } = await serve(t, { log: (line) => lines.push(line) });
@@ -86,7 +86,7 @@ test("a wrong signature, a stale or future timestamp, missing headers, an unknow
     await post(baseUrl, id, "{}", { secret, at: now() + 400 }),
     await post(baseUrl, id, "{}", { headers: {} }),
     await post(baseUrl, "trg_nothing", "{}", { secret }),
-    await post(baseUrl, off.id, "{}", { secret: off.signing_secret }),
+    await post(baseUrl, off.id, "{}", { secret }),
     await post(baseUrl, timed.id, "{}", { secret }),
   ];
   for (const answer of refused) {
@@ -103,6 +103,29 @@ test("a wrong signature, a stale or future timestamp, missing headers, an unknow
   assert.equal(signedJustInside.status, 202, "within the window");
   // Its run ends before the server closes, so nothing is still writing when the data directory goes.
   const [fired] = await firings(api, id, 1);
+  await follow(api, fired.run_id, ["completed"]);
+});
+
+test("a request signed by a turned-off webhook trigger's own secret is told the trigger is off (409 trigger_off), not that its signature is wrong; it fires nothing, and on again the trigger takes the next one", { timeout: 120_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const lines = [];
+  const { api, baseUrl } = await serve(t, { log: (line) => lines.push(line) });
+  await made(api, "triage");
+  const off = (await api("POST", "/triggers", hooked("triage", { name: "on push, off", enabled: false }))).body;
+  const told = await post(baseUrl, off.id, "{}", { secret: off.signing_secret });
+  assert.equal(told.status, 409, JSON.stringify(told.body));
+  const { request_id: _, ...error } = told.body.error;
+  assert.deepEqual(error, {
+    code: "trigger_off",
+    message: `the webhook trigger ${off.id} is turned off, so this request fired nothing: turn it on (PATCH /v2/triggers/${off.id} with enabled: true) to take its requests`,
+    retryable: false,
+  });
+  assert.ok(lines.some((line) => /condition=hook_trigger_off/.test(line) && line.includes(off.id)), `said in the log: ${JSON.stringify(lines)}`);
+  assert.deepEqual((await api("GET", `/triggers/${off.id}/firings`)).body.firings, [], "nothing fired");
+  await api("PATCH", `/triggers/${off.id}`, { enabled: true });
+  const taken = await post(baseUrl, off.id, "{}", { secret: off.signing_secret });
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+  const [fired] = await firings(api, off.id, 1);
   await follow(api, fired.run_id, ["completed"]);
 });
 

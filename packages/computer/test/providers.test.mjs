@@ -99,7 +99,8 @@ test("the registry is derived from the descriptors: one per provider file, each 
 test("loading the registry, the kind registry or a descriptor loads no provider and no vendor SDK: only descriptors, which import none", () => {
 	const descriptorFiles = readdirSync(new URL("../dist/descriptors/", import.meta.url)).filter((name) => name.endsWith(".js"));
 	assert.deepEqual(staticImports("../dist/providers.js"), ["./descriptors/index.js"], "the registry imports the descriptors alone");
-	assert.deepEqual(staticImports("../dist/kinds.js"), ["./descriptor.js", "./descriptors/index.js", "./setting-kinds.js"], "the kind registry imports the descriptors, their derived mounts and the setting kinds alone");
+	assert.deepEqual(staticImports("../dist/kinds.js"), ["./descriptor.js", "./descriptors/index.js", "./image-spec.js", "./setting-kinds.js"], "the kind registry imports the descriptors, their derived mounts, the caller's image spec and the setting kinds alone");
+	assert.deepEqual(staticImports("../dist/image-spec.js"), ["node:crypto"], "the image spec imports node's hash alone: no provider, no SDK");
 	assert.deepEqual(staticImports("../dist/descriptor.js"), ["./setting-kinds.js", "./sizes.js"], "the descriptor's type and check import the setting kinds and the size catalogs' check alone");
 	assert.deepEqual(staticImports("../dist/setting-kinds.js"), [], "the setting kinds are a leaf");
 	assert.deepEqual(staticImports("../dist/sizes.js"), [], "the size catalogs are a leaf");
@@ -200,9 +201,9 @@ test("every provider's descriptor declares network beside mounts: the network fo
 	}
 	// Which provider takes this server's allowlist, read from the descriptors alone: Docker and Local Chrome, each through
 	// its egress proxy, and the hosted computers whose init starts one (Daytona, Modal, E2B, Agent37, Morph, Cloudflare,
-	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil);
+	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil, Tensorlake);
 	// Orgo's adapter starts none, so Orgo declares none alone.
-	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]);
+	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]);
 	assert.deepEqual(index.descriptorOf("orgo").network, ["none"]);
 });
 

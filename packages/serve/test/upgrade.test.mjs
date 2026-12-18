@@ -150,7 +150,7 @@ const lineWith = (err, words) => {
 // earlier version's ~/.agentrun stops this one. The refusal gives the old folder moved aside whole, then the command the
 // person ran on a new, empty folder (one not there yet); it never says to delete it.
 test("started by npx @parcha/agentrun on an earlier version's data, the refusal names moving the old folder aside, then the command on a new folder", { timeout: 20_000 }, async (t) => {
-  const data = join(await scratch(t), ".agentrun");
+  const data = join(await scratch(t), "delete", "rm", ".agentrun");
   await oldHome(data, "old");
   await mkdir(`${data}-new`, { recursive: true });
   await mkdir(`${data}-earlier`, { recursive: true });
@@ -161,7 +161,7 @@ test("started by npx @parcha/agentrun on an earlier version's data, the refusal 
   const fresh = lineWith(err, `${LAUNCHER} --data ${data}-new-2${FLAGS}`);
   assert.ok(aside.at > 0 && fresh.at > aside.at, `the old folder moved aside first, then a new folder:\n${err}`);
   assert.ok(aside.line.includes(`--data ${data}-earlier-2`), "the earlier version opens the folder moved aside");
-  assert.doesNotMatch(err, /\bdelete\b|\brm\b/i, "it never says to delete the old folder");
+  assert.doesNotMatch(err.replaceAll(data, "<data>"), /\bdelete\b|\brm\b/i, "it never says to delete the old folder");
   assert.equal(err.match(/add your agents/gi).length, 1, err);
   assert.ok(!existsSync(`${data}-new-2`) && !existsSync(`${data}-earlier-2`), "the refusal only names the folders");
   assert.equal(err.match(/agentrun-serve:/g).length, 1, err);

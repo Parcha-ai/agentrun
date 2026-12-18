@@ -36,9 +36,11 @@ export function imageSize(bytes: Uint8Array): ImageSize | null {
 
 /** A region of the page in CSS pixels, from the viewport's top-left corner. */
 export type Clip = { x: number; y: number; width: number; height: number };
-/** `clip` captures that region alone, `fullPage` the whole document. `scale` is the image's size as a share of the
- *  browser's own capture of the same region (its device pixels): 0.5 is half as wide and half as high; absent, 1. */
-export type ScreenshotOptions = { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; scale?: number; clip?: Clip };
+/** `clip` captures that region alone, `fullPage` the whole document. `pageClip` is a region of the whole document in CSS
+ *  pixels from the document's top-left corner, captured whether or not it is scrolled into view: one tile of a full
+ *  page (tilesOf). `scale` is the image's size as a share of the browser's own capture of the same region (its device
+ *  pixels): 0.5 is half as wide and half as high; absent, 1. */
+export type ScreenshotOptions = { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; scale?: number; clip?: Clip; pageClip?: Clip };
 export type Capture = (options: ScreenshotOptions) => Promise<{ data: string; mimeType: string }>;
 export type BudgetedScreenshot = {
   data: string;
@@ -62,7 +64,8 @@ export function captureParams(options: ScreenshotOptions, layout: Layout): Recor
   const format = options.type ?? "png";
   const scale = options.scale ?? 1;
   const view = layout.cssVisualViewport;
-  const region = options.clip ? { ...options.clip, x: options.clip.x + view.pageX, y: options.clip.y + view.pageY }
+  const region = options.pageClip ? options.pageClip
+    : options.clip ? { ...options.clip, x: options.clip.x + view.pageX, y: options.clip.y + view.pageY }
     : options.fullPage ? { x: 0, y: 0, width: Math.ceil(layout.cssContentSize.width), height: Math.ceil(layout.cssContentSize.height) }
     : scale !== 1 ? { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight }
     : null;
@@ -70,7 +73,7 @@ export function captureParams(options: ScreenshotOptions, layout: Layout): Recor
     format,
     // CDP takes a quality for jpeg only, and only as an integer.
     ...(format === "jpeg" && options.quality !== undefined ? { quality: Math.round(options.quality) } : {}),
-    ...(options.fullPage && !options.clip ? { captureBeyondViewport: true } : {}),
+    ...((options.fullPage && !options.clip) || options.pageClip ? { captureBeyondViewport: true } : {}),
     ...(region ? { clip: { ...region, scale } } : {}),
   };
 }
@@ -87,13 +90,14 @@ const QUALITIES = [40, 25, 10];
  * A capture as requested, held to the budget. Over the long edge, the same region is retaken scaled to fit it (a full
  * page that would come out narrower than SCREENSHOT_MIN_SHORT_EDGE_PX is the viewport instead, itself scaled to fit);
  * over the byte budget, as a JPEG at quality 40, 25 and 10 (at most the requested quality), then smaller still. A capture
- * whose size cannot be read is retaken once as a viewport JPEG. Throws ScreenshotBudgetError only when no capture it can
+ * whose size cannot be read is retaken once as a viewport JPEG (a PNG, when a PNG was asked for under a budget with no
+ * byte bound: a capture saved as a file, which no model is sent). Throws ScreenshotBudgetError only when no capture it can
  * measure is made, or none fits within MAX_CAPTURES.
  */
 export async function captureWithinBudget(capture: Capture, requested: ScreenshotOptions, budget = { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: SCREENSHOT_MAX_BASE64_BYTES }): Promise<BudgetedScreenshot> {
   const ceiling = requested.type === "png" ? 40 : (requested.quality ?? 40);
   // The clip and the scale asked are kept on every capture; a retake only scales further down.
-  const clip = { ...(requested.clip ? { clip: requested.clip } : {}), ...(requested.scale === undefined ? {} : { scale: requested.scale }) };
+  const clip = { ...(requested.clip ? { clip: requested.clip } : {}), ...(requested.pageClip ? { pageClip: requested.pageClip } : {}), ...(requested.scale === undefined ? {} : { scale: requested.scale }) };
   let taken = 0;
   const take = async (options: ScreenshotOptions) => {
     taken += 1;
@@ -105,7 +109,10 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
     return { image, size, why, options };
   };
   const fit = (size: ImageSize) => budget.maxEdgePx / Math.max(size.width, size.height);
-  const viewport = (options: ScreenshotOptions): ScreenshotOptions => ({ fullPage: false, type: "jpeg", quality: Math.min(ceiling, options.type === "jpeg" ? options.quality ?? 40 : 40), ...clip });
+  // With no byte bound (a capture saved as a file, never shown to a model), a PNG asked for stays a PNG.
+  const keepPng = requested.type === "png" && !Number.isFinite(budget.maxBase64Bytes);
+  const viewport = (options: ScreenshotOptions): ScreenshotOptions => (keepPng ? { fullPage: false, type: "png", ...clip }
+    : { fullPage: false, type: "jpeg", quality: Math.min(ceiling, options.type === "jpeg" ? options.quality ?? 40 : 40), ...clip });
 
   let shot = await take({ fullPage: requested.fullPage ?? false, type: requested.type ?? "jpeg", ...(requested.type === "png" ? {} : { quality: ceiling }), ...clip });
   const adjusted: BudgetedScreenshot["adjusted"] = shot.why === null ? null : { why: shot.why, first: shot.size };
@@ -138,4 +145,38 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
     }
   }
   return { data: shot.image.data, mimeType: shot.image.mimeType, size: shot.size!, options: shot.options, adjusted };
+}
+
+/** The most tiles one full-page screenshot is captured as. At two device pixels per CSS pixel a tile of a page 1,288 CSS px
+ *  wide is 1,288 CSS px high, so 16 of them reach 20,608 CSS px down the page; a longer page is cut off there, and the
+ *  answer says where. */
+export const SCREENSHOT_MAX_TILES = 16;
+
+/** A document's size in CSS pixels, and the browser's device pixels per CSS pixel (`scale`), as `locate` reports it. */
+export type PageSize = { width: number; height: number; scale: number };
+/** A full page as tiles: consecutive regions of the document from its top (`pageClip`s), each its whole width and `step`
+ *  CSS px high (the last may be shorter), captured at `scale` (undefined: the browser's own pixels). `cutAt`: where the
+ *  last tile ends, when the page goes on past it (the tile cap); null when the tiles cover the whole page. */
+export type TilePlan = { tiles: Clip[]; scale: number | undefined; step: number; page: PageSize; cutAt: number | null };
+
+/**
+ * The tiles a full page of `page` is captured as, when its capture would be over `maxEdgePx` on its long edge; null when
+ * the whole page fits (or its size does not read). Each tile is as wide as the page, scaled down only when the page's
+ * width is over the edge, and as high as fits the edge at that scale, so each tile's image is within `maxEdgePx` on both
+ * edges. At most `maxTiles` of them, from the top.
+ */
+export function tilesOf(page: PageSize, maxEdgePx = SCREENSHOT_MAX_EDGE_PX, maxTiles = SCREENSHOT_MAX_TILES): TilePlan | null {
+  const width = Math.ceil(page.width);
+  const height = Math.ceil(page.height);
+  const device = Number.isFinite(page.scale) && page.scale > 0 ? page.scale : 1;
+  if (!(width > 0 && height > 0) || !Number.isFinite(width) || !Number.isFinite(height)) return null;
+  if (Math.max(width, height) * device <= maxEdgePx) return null;
+  const scale = width * device > maxEdgePx ? maxEdgePx / (width * device) : undefined;
+  // Scaled to the edge by its width, a tile as high as it is wide fits; at the browser's own pixels, the edge's CSS height.
+  const step = scale === undefined ? Math.max(1, Math.floor(maxEdgePx / device)) : width;
+  const tiles: Clip[] = [];
+  for (let y = 0; y < height && tiles.length < maxTiles; y += step) tiles.push({ x: 0, y, width, height: Math.min(step, height - y) });
+  const last = tiles[tiles.length - 1]!;
+  const end = last.y + last.height;
+  return { tiles, scale, step, page: { width, height, scale: device }, cutAt: end < height ? end : null };
 }

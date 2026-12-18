@@ -196,9 +196,10 @@ function preflightDrift(output: string, expectedSha: string): string[] {
 const ARCHIL_CLIENT = "/usr/bin/archil";
 /** Where the view's own archil client mounts the disk: in a folder only root enters, since a --read-only client is a
  *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone.
- *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked whole before it listens; and
- *  probe.SocketRoots): a walk there is a walk of the whole disk over the network, which held every pane's hello past
- *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). */
+ *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked before it listens; and
+ *  probe.SocketRoots): a walk there was a walk of the whole disk over the network, which held every pane's hello past
+ *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). The
+ *  /run walk now stops at a mount that is no tmpfs or ramfs, and is bounded; the probe's walk is bounded in time. */
 const VIEW_AT = "/mnt/agentrun-view/disk";
 
 /**

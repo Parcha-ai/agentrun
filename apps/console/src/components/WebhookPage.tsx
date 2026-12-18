@@ -12,7 +12,7 @@ import { when } from "@/lib/format";
 import type { ApiError, Webhook, WebhookAttempt } from "@/lib/v2";
 
 const apiError = (e: unknown): ApiError => (e instanceof ClientError ? e.toApiError() : { code: "network", message: e instanceof Error ? e.message : String(e), retryable: false });
-const SIGNING: Record<Exclude<Extract<Webhook, { configured: true }>["signing"], "sealed">, string> = {
+const SIGNING: Record<Exclude<Extract<Webhook, { configured: true }>["signing"], "sealed" | "env">, string> = {
   unreadable: "Its secret can't sign here: it was sealed under another key, or is damaged. Nothing is sent until its secret is rotated, or the webhook is removed and set again.",
 };
 
@@ -20,7 +20,9 @@ const SIGNING: Record<Exclude<Extract<Webhook, { configured: true }>["signing"],
  *  signed by the Standard Webhooks spec; whether its secret signs here; why it is off; the secret, shown only on the
  *  save or the rotation (POST .../secret, asked first) that made it, copied with one press, and never kept in the page
  *  after; a test send; and the last attempts (GET .../deliveries), newest first, with the receiver's answer or why each
- *  failed, and a redelivery of any (POST .../redeliver). */
+ *  failed, and a redelivery of any (POST .../redeliver). A webhook the server was started with (signing "env":
+ *  AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET) is read and tested here and changed where the server starts: no
+ *  save, rotation or removal is offered, which the server refuses. */
 export function WebhookPage({ v2 }: { v2: Client }) {
   const [webhook, setWebhook] = useState<Webhook | null>(null);
   const [attempts, setAttempts] = useState<WebhookAttempt[]>([]);
@@ -84,6 +86,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
     });
   };
 
+  const fromEnv = webhook?.configured === true && webhook.signing === "env";
   if (!webhook) return loadError
     ? <Banner tone="error" className="m-8" actions={<Button type="button" size="xs" onClick={load}>Try again</Button>}><p className="font-mono">The webhook could not be read: {loadError.code}: {loadError.message}</p></Banner>
     : <p className="p-8 text-center font-mono text-body text-muted-foreground">Loading...</p>;
@@ -117,12 +120,18 @@ export function WebhookPage({ v2 }: { v2: Client }) {
               {webhook.configured
                 ? <span className="min-w-0 break-all font-mono text-body">{webhook.url}</span>
                 : <span className="text-body text-muted-foreground">No webhook is set.</span>}
-              {webhook.configured && (webhook.disabled ? <Chip tone="error">off</Chip> : webhook.signing === "sealed" ? <Chip tone="success">on</Chip> : <Chip tone="warning">not signing</Chip>)}
+              {webhook.configured && (webhook.disabled ? <Chip tone="error">off</Chip> : webhook.signing === "sealed" || webhook.signing === "env" ? <Chip tone="success">on</Chip> : <Chip tone="warning">not signing</Chip>)}
             </div>
-            {webhook.configured && webhook.disabled && <p className="mt-2 text-body text-destructive-text">Off: {webhook.disabled.reason}, {when(webhook.disabled.at)}. Nothing is sent until the URL is saved again: enter it below.</p>}
-            {webhook.configured && webhook.signing !== "sealed" && (
+            {webhook.configured && webhook.disabled && <p className="mt-2 text-body text-destructive-text">Off: {webhook.disabled.reason}, {when(webhook.disabled.at)}. {fromEnv ? "Nothing is sent until the server starts again." : "Nothing is sent until the URL is saved again: enter it below."}</p>}
+            {webhook.configured && webhook.signing === "unreadable" && (
               <p className="mt-2 flex gap-2 text-body text-warning-text"><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{SIGNING[webhook.signing]}</p>
             )}
+            {fromEnv && <p className="mt-2 text-body text-muted-foreground" aria-label="Set where the server starts">Set where this server starts, with <span className="font-mono">AGENTRUN_WEBHOOK_URL</span> and <span className="font-mono">AGENTRUN_WEBHOOK_SECRET</span>: every message is signed with that secret. Change it there and start the server again.</p>}
+            {fromEnv ? (
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testWebhook()))}>Send a test</Button>
+              </div>
+            ) : (
             <form className="mt-4 flex flex-wrap gap-2" onSubmit={save}>
               <Input name="url" type="url" required maxLength={2048} placeholder={webhook.configured ? "The whole URL, to change it or save it again" : "https://..."} value={url} onChange={(e) => setUrl(e.target.value)}
                 className="h-9 min-w-[280px] flex-1" aria-label="Webhook URL" />
@@ -131,6 +140,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
               {webhook.configured && !rotating && <Button ref={rotateButton} type="button" variant="outline" disabled={busy} onClick={() => { setRemoving(false); setRotating(true); }}>Rotate secret</Button>}
               {webhook.configured && !removing && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRotating(false); setRemoving(true); }}>Remove</Button>}
             </form>
+            )}
             {rotating && (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-body" role="alertdialog" aria-label="Rotate the signing secret?" onKeyDown={(e) => { if (e.key === "Escape") closeRotate(); }}>
                 <span>The old secret stops signing at once; your receiver needs the new one.</span>

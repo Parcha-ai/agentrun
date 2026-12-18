@@ -7,8 +7,9 @@ import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-sna
 import type { Store } from "../store/store.js";
 import { SourcePreparationError } from "./prepare.js";
 import { sourceToolConnections } from "./destination.js";
-import { SourceSync, type SourcePreparation, type SourceSyncOptions } from "./registry.js";
+import { SourceSync, sourceOwnerMismatch, type SourcePreparation, type SourceSyncOptions } from "./registry.js";
 import { commitSourceSnapshot, readSourceSnapshot, validateSourceSnapshot, SnapshotError } from "./snapshots.js";
+import { readSource } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 import { sourceSnapshotReader, sourceWorkspace, type SourceWorkspaceOptions } from "./workspace.js";
 import { unresolvedProjects, type ProjectIssue } from "./checkpoint-gate.js";
@@ -39,7 +40,9 @@ export function sourceService(store: Store, workspace: SourceWorkspaceOptions,
   };
   const sync = new SourceSync(store, {
     authorize: async (agentId) => {
-      const record = await sync.get(agentId), entry = await getAgent(store, agentId);
+      const stored = await readSource(store.settings, agentId), entry = await getAgent(store, agentId);
+      if (stored.status === "invalid") throw sourceOwnerMismatch();
+      const record = stored.status === "valid" ? stored.row : undefined;
       const connection = record?.connection ?? nativeOf(entry?.revision?.body)?.remote;
       if (!connection) {
         if (localAuthorize) return localAuthorize(agentId, "move");

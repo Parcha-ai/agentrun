@@ -10,6 +10,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister, listerTimesOf, LISTER_IDLE_MS, LISTING_MIN_MS, PASS_MS } = await import("../dist/run-listing.js");
+const { LISTING_HELD, LISTING_KEYED } = await import("../dist/store/schema.js");
+const { listingOverStore } = await import("../dist/store-view.js");
 /** The settings row naming what each agent's held listings read (run-listing.ts FOLDERS_SETTING). */
 const FOLDERS_SETTING = "run_listing_folders";
 
@@ -228,6 +230,89 @@ async function heldRuns(store, count) {
   }
 }
 
+function watchingRelist(store, relist) {
+  const runs = { ...store.runs, relist: (options) => relist(options, store.runs.relist) };
+  return new Proxy(store, { get: (target, key) => key === "runs" ? runs : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key) });
+}
+
+test("an observed learning change is retried when the first relist fails", async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  let status = "pending";
+  let attempts = 0;
+  const d = deps({ statuses: async () => statusesAt(status) });
+  const watched = watchingRelist(store, async (options, relist) => {
+    if (options.agentId === "agent-1" && status === "active" && ++attempts === 1) throw new Error("the relist did not land");
+    return relist(options);
+  });
+  const errors = [];
+  const lister = createLister(watched, () => d, { idleMs: Infinity, log: (_line, error) => errors.push(error.message) });
+  t.after(() => lister.stop());
+  await lister.settled();
+  status = "active";
+  await lister.settled();
+  assert.deepEqual(errors, ["the relist did not land"]);
+  await lister.settled();
+  const [{ behind, listing }] = await store.runs.listings(["held-0"]);
+  assert.equal(behind, false);
+  const fresh = await listingOverStore(store, "held-0", d);
+  assert.equal(JSON.stringify(listing.item), JSON.stringify(fresh.item), "the next successful pass serves the new learning");
+  assert.equal(attempts, 2);
+});
+
+test("one hundred queued learning changes for the same agent make one relist", async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const seen = [];
+  const watched = watchingRelist(store, async (options, relist) => {
+    seen.push(options);
+    if (options.flags === LISTING_KEYED) {
+      entered.resolve();
+      await release.promise;
+    }
+    return relist(options);
+  });
+  const lister = createLister(watched, () => deps(), { idleMs: Infinity });
+  t.after(() => lister.stop());
+  const blocked = lister.keysChanged();
+  await entered.promise;
+  const burst = Array.from({ length: 100 }, () => lister.learningChanged("agent-1"));
+  release.resolve();
+  await Promise.all([blocked, ...burst]);
+  assert.deepEqual(seen, [{ flags: LISTING_KEYED }, { flags: LISTING_HELD, agentId: "agent-1" }]);
+});
+
+test("a list can build a held run while the invalidation writer is stuck", { timeout: 15_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const d = deps({ statuses: async () => statusesAt("pending") });
+  const watched = watchingRelist(store, async (options, relist) => {
+    if (options.flags === LISTING_HELD && options.agentId === undefined) {
+      entered.resolve();
+      await release.promise;
+    }
+    return relist(options);
+  });
+  const lister = createLister(watched, () => d, { idleMs: Infinity });
+  t.after(() => lister.stop());
+  const pass = lister.settled();
+  await entered.promise;
+  const deadline = AbortSignal.timeout(4_000);
+  const expired = new Promise((_, reject) => deadline.addEventListener("abort", () => reject(new Error("the request waited for the blocked relist")), { once: true }));
+  try {
+    const mark = await store.runs.listMark("held-0");
+    const { listing } = await Promise.race([lister.build("held-0", mark, d), expired]);
+    assert.match(listing.item.learning.detail, /Waiting for your OK/);
+  } finally {
+    release.resolve();
+    await pass;
+  }
+});
+
 /** A server's start over `store`: a new lister, settled. What it said it marked, and the listings it wrote. */
 async function start(t, store, d) {
   const count = counted(store, { now: 0 });
@@ -267,7 +352,7 @@ test("a start relists an agent's held listings when its learning moved since the
   assert.deepEqual(await start(t, store, deps({ sealKey, statuses: async () => undefined })), { marked: 3, written: 3 }, "at every start while it cannot");
 });
 
-test("an agent whose held listing a list built before the start is relisted at the next start when its learning moved", { timeout: 120_000 }, async (t) => {
+test("the first held listing is enrolled before it can be reused after a restart", { timeout: 120_000 }, async (t) => {
   const { store } = await storeOn(t);
   await heldRuns(store, 0);
   const sealKey = Buffer.alloc(32, 7);
@@ -282,13 +367,17 @@ test("an agent whose held listing a list built before the start is relisted at t
   await store.runs.update(claim, { state: "ended" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] });
   const lister = createLister(store, () => at("pending"), { idleMs: Infinity });
   const mark = await store.runs.listMark("held-new");
-  assert.equal((await lister.build("held-new", mark, at("pending"))).written, true);
+  const built = await lister.build("held-new", mark, at("pending"));
+  assert.ok(built.listing, "the request can serve its view while enrollment is pending");
+  assert.equal(built.written, false, "the request did not publish a row before enrollment");
+  await lister.settled();
   await lister.stop();
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, false);
   assert.ok(Object.hasOwn(await store.settings.get(FOLDERS_SETTING), "agent-1"), "the build named its agent before it wrote the listing");
   assert.deepEqual(await start(t, store, at("active")), { marked: 1, written: 1 }, "its learning moved: its held listing is relisted");
 });
 
-test("a build whose write of its agent's fingerprint fails writes no listing, and the next build of it writes both", { timeout: 120_000 }, async (t) => {
+test("a failed enrollment leaves the held listing behind while the request still answers", { timeout: 120_000 }, async (t) => {
   const { store } = await storeOn(t);
   await heldRuns(store, 0);
   const sealKey = Buffer.alloc(32, 7);
@@ -300,18 +389,62 @@ test("a build whose write of its agent's fingerprint fails writes no listing, an
   await store.runs.update(claim, { state: "ended" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] });
   // The store refuses the first write of the fingerprints row.
   let refuse = 1;
-  const settings = new Proxy(store.settings, { get: (target, key) => (key === "put" ? async (name, value) => { if (name === FOLDERS_SETTING && refuse-- > 0) throw new Error("the store is busy"); return target.put(name, value); } : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
+  const refused = Promise.withResolvers();
+  const settings = { ...store.settings, async put(name, value) {
+    if (name === FOLDERS_SETTING && refuse-- > 0) {
+      refused.resolve();
+      throw new Error("the store is busy");
+    }
+    return store.settings.put(name, value);
+  } };
   const flaky = new Proxy(store, { get: (target, key) => (key === "settings" ? settings : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)) });
   const lister = createLister(flaky, () => at("pending"), { idleMs: Infinity });
   t.after(() => lister.stop());
   const mark = await store.runs.listMark("held-new");
-  await assert.rejects(lister.build("held-new", mark, at("pending")), /the store is busy/);
+  const built = await lister.build("held-new", mark, at("pending"));
+  assert.ok(built.listing);
+  assert.equal(built.written, false);
+  await refused.promise;
   assert.equal((await store.runs.listings(["held-new"]))[0].behind, true, "no listing was written");
-  assert.equal((await lister.build("held-new", mark, at("pending"))).written, true);
+  await lister.settled();
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, false);
   assert.ok(Object.hasOwn(await store.settings.get(FOLDERS_SETTING), "agent-1"), "the second build named its agent");
   await lister.stop();
   assert.deepEqual(await start(t, store, at("active")), { marked: 1, written: 1 }, "so a start after its learning moved relists it");
 });
+
+for (const [failure, behind] of [["relist", false], ["fingerprint save", true]]) {
+  test(`a restart recovers a learning change interrupted at the ${failure}`, async (t) => {
+    const { store, file } = await storeOn(t);
+    await heldRuns(store, 1);
+    let status = "pending";
+    const d = deps({ sealKey: Buffer.alloc(32, 7), statuses: async () => statusesAt(status) });
+    await start(t, store, d);
+    const saved = await store.settings.get(FOLDERS_SETTING);
+    status = "active";
+    const runs = watchingRelist(store, (options, relist) => {
+      if (failure === "relist") throw new Error("interrupted");
+      return relist(options);
+    }).runs;
+    const settings = { ...store.settings, put(name, value) {
+      if (name === FOLDERS_SETTING && failure === "fingerprint save") throw new Error("interrupted");
+      return store.settings.put(name, value);
+    } };
+    const wrapped = Object.assign(Object.create(store), { runs, settings });
+    const interrupted = createLister(wrapped, () => d, { idleMs: Infinity });
+    await interrupted.settled();
+    await interrupted.stop();
+    assert.deepEqual(await store.settings.get(FOLDERS_SETTING), saved, "the old fingerprint survives either interruption");
+    assert.equal((await store.runs.listings(["held-0"]))[0].behind, behind);
+    await store.close();
+    const { store: reopened } = await storeOn(t, { file });
+    assert.equal((await reopened.runs.listings(["held-0"]))[0].behind, behind);
+    await start(t, reopened, d);
+    const [kept] = await reopened.runs.listings(["held-0"]);
+    assert.equal(kept.behind, false);
+    assert.equal(JSON.stringify(kept.listing.item), JSON.stringify((await listingOverStore(reopened, "held-0", d)).item));
+  });
+}
 
 test("a pass budget of 0 still builds one listing each pass", { timeout: 120_000 }, async (t) => {
   const clock = { now: T0 };
@@ -364,9 +497,9 @@ test("a held listing whose agent's learning moves while it is built is left behi
   const mark = await store.runs.listMark("held-new");
   const built = await lister.build("held-new", mark, d);
   assert.equal(built.written, true, "the list's build wrote the listing it read");
-  assert.equal((await store.runs.listings(["held-new"]))[0].behind, true, "and left it behind: it read statuses that moved before it was written");
-  await lister.settled();
   await lister.stop();
-  assert.equal((await store.runs.listings(["held-new"]))[0].behind, false, "the next pass built it again");
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, true, "and left it behind: it read statuses that moved before it was written");
+  await start(t, store, d);
+  assert.equal((await store.runs.listings(["held-new"]))[0].behind, false, "the first pass after restart built it again");
   assert.deepEqual(await start(t, store, d), { marked: 0, written: 0 }, "a restart finds every listing over the statuses it reads");
 });

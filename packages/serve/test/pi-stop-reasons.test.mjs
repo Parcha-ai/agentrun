@@ -2,7 +2,7 @@
 // the runner reads it:
 // - `length`: pi-ai's stop reason for an answer its provider cut at the output limit (runner/loop.ts cutLast), from a real
 //   request through pi-ai's Anthropic Messages client to a scripted provider;
-// - `aborted`: pi-durable's diagnostic code on the result of a tool call that was aborted (live/translate.ts shownResult),
+// - `aborted`: pi-durable's diagnostic code on a tool call that was aborted (timeline/timeline.ts abortedCall),
 //   from a real Harness whose conversation is aborted while its tool runs.
 // A pi rename of either fails here, by name, rather than in a run that silently stops reading a cut answer as cut, or a
 // stopped call as stopped. Local only: no network, no key.

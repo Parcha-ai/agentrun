@@ -96,7 +96,7 @@ Each row: entry point, then what makes it pass.
 8. **Runs per harness × effort**: `POST /v2/agents/{id}/runs {input:{content}, effort:"low"|"medium"}`. Poll
    `GET /v2/runs/{id}` to a terminal status (cap 300 s). Then check `GET /v2/runs/{id}/timeline` (`final: true`),
    `cost.usd`, `GET /v2/runs/{id}/files` and `GET /v2/runs/{id}/files/<path>`. Use a task that needs two files (two tool
-   calls in one turn): see the open findings.
+   calls in one turn), as in kernel check 6.
 9. **Spend cap**: a priced model and a tiny `max_cost_usd`. A cap that can't buy the next request's least pauses the run:
    `input_required` and `waiting`, `error` null, `pending.kind: "budget"` (with `cap_usd`, `spent_usd`, `needs_usd`,
    `least_cap_usd`, `suggested_cap_usd`), the timeline's `phase` row `Paused at the run's cap` and `waiting` row
@@ -547,15 +547,3 @@ _Written by the lane that owns this subsystem._
   suite of record).
 - Keys by name only. The launcher's first start prints the token into the server's stdout, so redact
   `ar_local_…` from any log copied into evidence.
-
-## Known open findings (2026-11-01; re-check each pass, do not suppress)
-
-- Fixed by #1363, re-check with kernel check 6: claude-agent and codex runs hung in `working` when the model made two
-  or more tool calls in one turn (4/4 reproductions). pi was unaffected.
-- Fixed by #1357, re-check with console check 2: the console's New agent with default tools was refused with 422,
-  because `pdf_pages` and `llm` (call-only tools) were ticked by default.
-- Fixed by #1356, re-check with tool plane check 1: tool keys listed `web_search` and the `monid.*` tools as unlocked,
-  but no such tool was bound. Fixed for `web_search` by its binding as well: it is bound on every harness now, and the
-  Parallel key lists it again as a tool it unlocks.
-- Not in the server yet: effort packs and output types, native web search, places and boxes, the kernel learning loop,
-  and `output`/`place` on the run request.

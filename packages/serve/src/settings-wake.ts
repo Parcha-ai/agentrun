@@ -1,6 +1,6 @@
 // A change of the server's tool settings (PUT /settings/tools) wakes the runs parked on an ask it answers. A call a person
 // was asked about and has not answered, whose tool now reads allow, is answered by the setting at the run's next claim
-// (runner/adapter-loop.ts allowedBySetting: the ask closes "Allowed by the tool's setting" and the call runs). That claim
+// (runner/loop/approval-answers.ts allowedBySetting: the ask closes "Allowed by the tool's setting" and the call runs). That claim
 // came only with a person's answer or another command; here the flip itself brings it, by the store's wake (runs.wake),
 // so the run goes on at once. No second resume path: the claim is any claim, and its gate decides as it always does.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";

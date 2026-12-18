@@ -18,7 +18,8 @@
 // PATCH and DELETE /warm-pools/{id} (the API's api.json, read 12-03: CreateWarmPool {snapshot, pool, target},
 // UpdateWarmPool {pool}).
 import { createHash } from "node:crypto";
-import { type BakeBuild, type BakedImage, type HostCall, HostError, type ListedBake, type MachineBake } from "./host.js";
+import { type BakeBuild, type BakedImage, type HostCall, HostError, type ListedBake, type MachineBake, type MachineHost } from "./host.js";
+import { type ImageSpec, imageSpecDockerfile } from "./image-spec.js";
 import type { ProviderNote } from "./mount-archil.js";
 import { orThrow } from "./hosted/process.js";
 import type { Rest } from "./hosted/rest.js";
@@ -37,6 +38,8 @@ const PINNED = /^[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PUT_MS = 300_000;
 /** The pause between two reads of a build's state. */
 const BUILD_POLL_MS = 3_000;
+/** A caller's built snapshot's entrypoint: one that never ends, as the sandbox lives as long as it runs. */
+const BUILT_ENTRYPOINT = ["sleep", "infinity"];
 /** The most pages of /snapshots read for a prefix. */
 const MAX_PAGES = 50;
 
@@ -91,6 +94,82 @@ export function bakeDockerfile(from: string, sha256: string, scriptSha256: strin
 }
 
 /**
+ * The snapshot calls a bake and a caller's build share: a read by id or name (undefined where Daytona has none), a
+ * delete by id, and a build waited on until active (an inactive one activated), answering its id; one that failed is
+ * deleted and thrown in Daytona's words. onState: each state the build reads as it changes.
+ */
+function snapshotCalls(rest: Rest, pause: (ms: number) => Promise<void>) {
+	const snapshotUrl = (idOrName: string, tail = "") => rest.url(`/snapshots/${encodeURIComponent(idOrName)}${tail}`);
+	const read = async (idOrName: string, signal?: AbortSignal): Promise<Snapshot | undefined> => {
+		const got = await rest.json("GET", snapshotUrl(idOrName), { retry: true }, signal);
+		if (!got.ok && got.error.code === "not_found") return undefined;
+		const found = orThrow(got) as Snapshot | null;
+		return typeof found?.id === "string" ? found : undefined;
+	};
+	const drop = async (id: string, signal?: AbortSignal) => {
+		const gone = await rest.call("DELETE", snapshotUrl(id), {}, signal);
+		if (!gone.ok && gone.error.code !== "not_found") throw new HostError(gone.error.code, gone.error.message);
+	};
+	const untilActive = async (name: string, until: number, signal?: AbortSignal, onState?: (state: string) => void): Promise<string> => {
+		let said: string | undefined;
+		for (;;) {
+			const found = await read(name, signal);
+			if (found === undefined) throw new HostError("vendor", `the snapshot ${name} Daytona was building is gone`);
+			if (found.state !== said && found.state !== undefined) onState?.((said = found.state));
+			if (found.state === "active") return found.id as string;
+			if (found.state === "error" || found.state === "build_failed") {
+				await drop(found.id as string, signal);
+				throw new HostError("vendor", `Daytona's build of ${name} ended ${found.state}${found.errorReason ? `: ${String(found.errorReason).slice(0, 300)}` : ""}; it was deleted`);
+			}
+			if (found.state === "inactive") orThrow(await rest.json("POST", snapshotUrl(found.id as string, "/activate"), {}, signal));
+			if (Date.now() + BUILD_POLL_MS >= until) throw new HostError("timeout", `Daytona's build of ${name} was not active in time (it reads ${found.state ?? "no state"})`);
+			await pause(BUILD_POLL_MS);
+			if (signal?.aborted) throw new HostError("aborted", `the build of ${name} was aborted`);
+		}
+	};
+	return { read, drop, untilActive };
+}
+
+/**
+ * A caller's image built by Daytona (MachineHost.buildImage): the snapshot `name` (the spec's digest's), its Dockerfile
+ * the spec's (image-spec.ts imageSpecDockerfile: FROM the ref, its env, each step) with no context, in target where
+ * one is set. One active under the name already is the answer, with no build; one a build left failed is deleted and
+ * built again; one building (another server's, 409 at the POST) is waited for. Answers the name, which a create takes
+ * as its snapshot. Each state the build reads is said.
+ */
+export function daytonaImageBuild({ rest, target, pause }: { rest: Rest; target?: string; pause: (ms: number) => Promise<void> }): NonNullable<MachineHost["buildImage"]> {
+	const { read, drop, untilActive } = snapshotCalls(rest, pause);
+	return async (spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string> => {
+		const until = Date.now() + ctx.timeoutMs;
+		const had = await read(name, ctx.signal);
+		if (had?.state === "active") return name;
+		const failed = had !== undefined && (had.state === "error" || had.state === "build_failed");
+		if (failed) await drop(had.id as string, ctx.signal);
+		if (had === undefined || failed) {
+			// sleep infinity as its entrypoint, as a bake's base has: a registry image's own command (python's REPL) ends, and
+			// the sandbox with it, before computerd is in. In the Dockerfile, as Daytona refuses an entrypoint beside a build
+			// ("Cannot specify an entrypoint when using a build info entry", live 12-08); an ENTRYPOINT drops the base's CMD.
+			const dockerfileContent = `${imageSpecDockerfile(spec)}ENTRYPOINT ${JSON.stringify(BUILT_ENTRYPOINT)}\n`;
+			const posted = await rest.json("POST", rest.url("/snapshots"), { json: { name, buildInfo: { dockerfileContent }, ...(target === undefined ? {} : { regionId: target }) }, named: true }, ctx.signal);
+			// 409: another server's build of the same spec, under the same name: waited for as this one's.
+			if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
+		}
+		await untilActive(name, until, ctx.signal, (state) => say(`Daytona's build of ${name} reads ${state}`));
+		return name;
+	};
+}
+
+/** Whether Daytona still holds the snapshot `name` a caller's build made (MachineHost.hasImage): one it reads under the
+ *  name, in any state but a failed one. */
+export function daytonaImageHeld({ rest, pause }: { rest: Rest; pause: (ms: number) => Promise<void> }): NonNullable<MachineHost["hasImage"]> {
+	const { read } = snapshotCalls(rest, pause);
+	return async (name: string, ctx: HostCall): Promise<boolean> => {
+		const found = await read(name, ctx.signal);
+		return found !== undefined && found.state !== "error" && found.state !== "build_failed";
+	};
+}
+
+/**
  * The hook. scope: a hash of the API's address, the target and the key (never the key). fetch: the raw fetch the
  * storage put goes through, with none of Daytona's headers. pause: between two reads of a build's state. warmPool: the
  * pool kept on the bake's snapshot in target, 0 for none (the provider holds a target for any other). onNote: told a
@@ -123,17 +202,7 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			}
 		}
 	};
-	/** A snapshot by id or name; undefined when Daytona has none. */
-	const read = async (idOrName: string, signal?: AbortSignal): Promise<Snapshot | undefined> => {
-		const got = await rest.json("GET", snapshotUrl(idOrName), { retry: true }, signal);
-		if (!got.ok && got.error.code === "not_found") return undefined;
-		const found = orThrow(got) as Snapshot | null;
-		return typeof found?.id === "string" ? found : undefined;
-	};
-	const drop = async (id: string, signal?: AbortSignal) => {
-		const gone = await rest.call("DELETE", snapshotUrl(id), {}, signal);
-		if (!gone.ok && gone.error.code !== "not_found") throw new HostError(gone.error.code, gone.error.message);
-	};
+	const { read, drop, untilActive } = snapshotCalls(rest, pause);
 
 	/** The base a build is FROM: the spec's snapshot, active, registered from an image pinned to a digest. */
 	const baseOf = async (image: string, signal?: AbortSignal): Promise<Snapshot & { imageName: string }> => {
@@ -152,23 +221,6 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 		// Its words name the fields alone, never a value.
 		if (given === null || missing.length > 0) throw new HostError("vendor", `Daytona's push access answered no ${missing.join(", ")}`);
 		return given as PushAccess;
-	};
-
-	/** The built snapshot read until active (an inactive one activated), its id; a failed one is deleted and thrown. */
-	const untilActive = async (name: string, until: number, signal?: AbortSignal): Promise<string> => {
-		for (;;) {
-			const found = await read(name, signal);
-			if (found === undefined) throw new HostError("vendor", `the snapshot ${name} Daytona was building is gone`);
-			if (found.state === "active") return found.id as string;
-			if (found.state === "error" || found.state === "build_failed") {
-				await drop(found.id as string, signal);
-				throw new HostError("vendor", `Daytona's build of ${name} ended ${found.state}${found.errorReason ? `: ${String(found.errorReason).slice(0, 300)}` : ""}; it was deleted`);
-			}
-			if (found.state === "inactive") orThrow(await rest.json("POST", snapshotUrl(found.id as string, "/activate"), {}, signal));
-			if (Date.now() + BUILD_POLL_MS >= until) throw new HostError("timeout", `Daytona's build of ${name} was not active in time (it reads ${found.state ?? "no state"})`);
-			await pause(BUILD_POLL_MS);
-			if (signal?.aborted) throw new HostError("aborted", `the build of ${name} was aborted`);
-		}
 	};
 
 	return {

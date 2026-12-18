@@ -363,6 +363,33 @@ test("fails closed on its read-back: a cut pass that leaves a known format or a 
   await assert.rejects(build({ scrub: blind }), ExportFailed);
 });
 
+test("a share bundle requires a successful final check", async () => {
+  const { registerHooks } = await import("node:module");
+  const source = new URL("../dist/secret-cut.js", import.meta.url).href;
+  for (const blocked of [true, undefined, false]) {
+    const hook = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier !== "./secret-cut.js" || !context.parentURL?.endsWith("run-export.js?check=" + blocked)) return next(specifier, context);
+        const module = `
+          export * from "${source}";
+          import { scrubWith as real } from "${source}";
+          export const scrubWith = (rules, text, options, limits) =>
+            options.mode === "count" && text.startsWith("{") && text.includes(${JSON.stringify(SHARE_FORMAT)})
+              ? { cuts: [], counts: {}, blocked: ${blocked} }
+              : real(rules, text, options, limits);
+        `;
+        return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(module) };
+      },
+    });
+    try {
+      const builder = await import("../dist/run-export.js?check=" + blocked);
+      const result = builder.exportBundle(inputOf({}));
+      if (blocked === false) assert.ok((await result).body);
+      else await assert.rejects(result, { name: "ExportFailed", why: "its read-back did not clear the bundle" });
+    } finally { hook.deregister(); }
+  }
+});
+
 test("a workflow run's graph is carried, every string in it cut", async () => {
   const graph = {
     read_at: "2026-11-23T11:00:00.000Z",

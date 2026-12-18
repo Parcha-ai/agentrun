@@ -64,7 +64,7 @@ export function stepDownBar(facts: { readonly on: boolean; readonly fast: string
   if (facts.fast === undefined) return "the host sets no fast model of its own (AGENT_MODEL_FAST): its fast tier is the agent's model";
   if (!facts.launch.model) return "this run names no model to tell the fast one from";
   if (sameModel(facts.fast, facts.launch.model)) return `the fast tier (${facts.fast}) is this run's own model: there is nothing cheaper to step down to`;
-  const writer = auditWriterOf(facts.revision);
+  const writer = auditWriterOf(facts.revision, facts.launch);
   if (writer !== undefined) return auditsOffWords(writer);
   if (!auditableLaunch(facts.launch)) return "this run can't be audited (a trigger started it, it has an origin, or it was handed files)";
   return undefined;

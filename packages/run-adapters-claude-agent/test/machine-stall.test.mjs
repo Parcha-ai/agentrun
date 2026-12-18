@@ -10,6 +10,10 @@ import { after, test } from 'node:test';
 import { localMachine } from '../dist/host/machine.js';
 import { gatewayHandler } from '../dist/host/process.js';
 
+// Requests here come from this test's own process, never the CLI's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-stall-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 /** The machine's bound in this test (the test's own timeout is far short of the default bound, so a machine that

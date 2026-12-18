@@ -130,7 +130,7 @@ class ExistingCodexUsage(unittest.TestCase):
         delivered = []
 
         def request(_origin, _token, _method, path, body=None):
-            if path.endswith('/capabilities'):
+            if path.partition('?')[0].endswith('/capabilities'):
                 return {'token_usage': {'polling': enabled}}
             if path.endswith('/heartbeat'):
                 return {'selections_revision': 1, 'selections': selections}

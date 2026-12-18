@@ -46,3 +46,24 @@ test("a direct route is its own provider's charge, no fallback; a served host st
   const unknown = usageLinesOf([...keys(), ...served(1, "mystery-7b", 0.001, undefined)], { model: { provider: "agent-model", modelId: "mystery-7b" } });
   assert.deepEqual(tokens(unknown.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]], "no primary to fall back to: none named, no mark");
 });
+
+/** The `tokens` lines' provider and charger, by model. */
+const routes = (lines) => lines.filter((one) => one.meter === "tokens").map((one) => ({ model: one.model, provider: one.provider, charged_by: one.charged_by, fallback: one.charged_by_fallback ?? false }));
+
+test("an agy pane on OpenRouter's Gemini: its requests, booked under the bare id Gemini's wire sends (gemini-4-neon), are the launch's own model, sent to openrouter and charged to it", () => {
+  const launch = { model: { provider: "openrouter", modelId: "google/gemini-4-neon" } };
+  const { lines } = usageLinesOf([...keys(), ...served(1, "gemini-4-neon", 0.02, undefined), ...served(2, "gemini-4-neon", 0.01, undefined)], launch);
+  assert.deepEqual(routes(lines), [{ model: "gemini-4-neon", provider: "openrouter", charged_by: "openrouter", fallback: false }]);
+  const pi = usageLinesOf([...keys(), ...served(1, "google/gemini-4-neon", 0.02, undefined)], launch);
+  assert.deepEqual(routes(pi.lines), [{ model: "google/gemini-4-neon", provider: "openrouter", charged_by: "openrouter", fallback: false }], "a harness that books the launch's own id reads as before");
+});
+
+test("a bare id is the launch's only where the launch's own model is sent as it: another model with the same last segment, or another provider's, is not", () => {
+  const none = [{ model: "gemini-4-neon", provider: null, charged_by: null, fallback: false }];
+  for (const model of [{ provider: "openrouter", modelId: "acme/gemini-4-neon" }, { provider: "acme", modelId: "google/gemini-4-neon" }]) {
+    const { lines } = usageLinesOf([...keys(), ...served(1, "gemini-4-neon", 0.02, undefined)], { model });
+    assert.deepEqual(routes(lines), none, `${model.provider}/${model.modelId} is not sent as gemini-4-neon`);
+  }
+  const other = usageLinesOf([...keys(), ...served(1, "gemini-4-flash", 0.02, undefined)], { model: { provider: "openrouter", modelId: "google/gemini-4-neon" } });
+  assert.deepEqual(routes(other.lines), [{ model: "gemini-4-flash", provider: null, charged_by: null, fallback: false }], "another Gemini model is not the launch's");
+});

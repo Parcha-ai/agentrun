@@ -274,7 +274,7 @@ test("codex with Codex not installed in the data, or not its pinned build: the r
   assert.match(line, / npm ci --prefix \S+ --ignore-scripts --include=optional && /);
   const reason = (load) => codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: `not-a-secret-${"k"}` }, needs, load).then(() => assert.fail("refused"), (error) => (assert.ok(error instanceof HarnessUnavailable, String(error)), error.message));
   const missing = await reason(async () => codex);
-  assert.match(missing, /^Codex \(@openai\/codex@0\.164\.0\) is not installed in /);
+  assert.match(missing, /^Codex \(@openai\/codex@0\.174\.0\) is not installed in /);
   assert.ok(missing.includes(line), missing);
   assert.doesNotMatch(missing, /npx -p|npm install /);
   // Installed, but not the pinned build: the adapter's own words, with the line that installs it into the data.

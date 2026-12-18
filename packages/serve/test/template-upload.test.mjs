@@ -11,7 +11,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { folderFiles, memoryFiles, readPackage } from "../dist/templates.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { folderFiles, memoryFiles, PackageError, readPackage } from "../dist/templates.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { KEY as FAUX_MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { serve, withEnv } from "./support.mjs";
@@ -214,7 +215,9 @@ test("an apply's dry run answers its plan and writes nothing: create or revise, 
   assert.deepEqual(needs.body.plan.missing_secrets, []);
   // Their tools are listed all the same, none granted: a need with no server here grants nothing, and is unmatched_mcp's to say.
   assert.deepEqual(needs.body.plan.mcp_tools, [{ tool: "mcp:slack/SLACK_SEND_MESSAGE", toolkit: "slack", required: false, granted: false }, { tool: "mcp:gmail/GMAIL_SEND_EMAIL", toolkit: "gmail", required: true, granted: false }]);
-  assert.deepEqual(needs.body.plan.warnings, []);
+  // The apply's own warning for each need it makes the agent without, in its words (template-plan/3): the plan warns what
+  // the apply would, once the required one is set up.
+  assert.deepEqual(needs.body.plan.warnings.map((one) => [one.field, one.reason]), [["mcp.slack", "not_set_up_here"], ["mcp.gmail", "not_set_up_here"]]);
 
   // A revise: the agent's current revision, the trigger the package keeps (update), one it adds, one it drops.
   const path = await upload(pkg());
@@ -446,4 +449,80 @@ test("an upload keeps a package's samples/ files and lists its samples", { timeo
   assert.deepEqual(imported.body.template.samples, [{ ...sample, files: [{ path: "samples/a.txt", size: 10 }] }]);
   const listed = (await api("GET", "/templates")).body.templates.find((one) => one.id === imported.body.template.id);
   assert.deepEqual(listed.samples, imported.body.template.samples, "kept, and listed as it was imported");
+});
+
+test("template upload, apply, restart reload, and package export accept agy, built-ins, and harness modules from the server's harness table, and refuse unknown harnesses naming the table's ids", { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "template-harness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runnerIndex = pathToFileURL(fileURLToPath(new URL("../dist/runner/adapters/index.js", import.meta.url))).href;
+  const customModule = join(dir, "custom-harness.mjs");
+  writeFileSync(customModule, `import { RUNNER_HARNESSES } from ${JSON.stringify(runnerIndex)};
+export const entries = (builtins) => ({ "custom-mod": {
+  label: "Custom", steer: false, runMib: 64, oneAlwaysFits: false,
+  runs: () => true, onWire: () => false,
+  model: (env, ref, available) => builtins.pi.model(env, ref, available),
+  priceModel: (_env, model) => model,
+  refusal: async () => undefined,
+  runner: { adapter: (launch, extra) => RUNNER_HARNESSES.pi.adapter(launch, extra) },
+} });\n`);
+  const agyTable = join(dir, "agy-table.mjs");
+  writeFileSync(agyTable, `export const entries = () => ({ agy: {
+  hidden: () => undefined,
+  refusal: async () => undefined,
+} });\n`);
+
+  // Standalone readPackage with explicit harnesses accepts agy and custom-mod (including model.choices) and refuses unknown ids naming the list.
+  const customFiles = pkg(agentMd({
+    name: "custom-choice",
+    extra: [
+      "harness: [agy, custom-mod]",
+      "model:",
+      "  tier: balanced",
+      "  choices:",
+      "    - { id: agy-choice, label: Agy choice, model: agent-model/gemini-2.5-pro, harness: agy }",
+    ],
+  }));
+  const parsed = readPackage(memoryFiles("custom-choice", "the upload custom-choice", customFiles), { harnesses: ["pi", "agy", "custom-mod"] });
+  assert.deepEqual(parsed.harness, ["agy", "custom-mod"]);
+  assert.equal(parsed.model.choices[0].harness, "agy");
+  assert.throws(
+    () => readPackage(memoryFiles("bad-harness", "the upload bad-harness", pkg(agentMd({ name: "bad-harness", extra: ["harness: [no-such-harness]"] }))), { harnesses: ["pi", "agy", "custom-mod"] }),
+    (error) => error instanceof PackageError && error.problems.some((problem) => /harness is a non-empty preference list of pi, agy, custom-mod/.test(problem)),
+  );
+
+  // Server whose capabilities list agy and custom-mod accepts agy, custom-mod, and all four built-in ids, and refuses unknown harnesses naming the server's harness ids.
+  const server = await serve(t, { runner: false, harnessTable: agyTable, harnessModules: [customModule] });
+  const caps = (await server.api("GET", "/capabilities")).body;
+  const servedIds = caps.harnesses.map((offer) => offer.id);
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    assert.ok(servedIds.includes(id), `capabilities lists ${id}: ${servedIds.join(", ")}`);
+  }
+
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    const name = `pkg-${id}`;
+    const uploaded = await server.api("POST", "/templates/import", { files: filesOf(pkg(agentMd({ name, extra: [`harness: [${id}]`] }))) });
+    assert.equal(uploaded.status, 201, `${id}: ${JSON.stringify(uploaded.body)}`);
+    assert.deepEqual(uploaded.body.template.harness, [id]);
+    const applied = await server.api("POST", `/templates/${enc(`upload:${name}`)}/apply`, { parameters: {} });
+    assert.equal(applied.status, 201, `${id}: ${JSON.stringify(applied.body)}`);
+    const agent = (await server.api("GET", `/agents/${applied.body.agent_id}`)).body;
+    assert.equal(agent.definition.harness, id);
+    const exported = await server.api("GET", `/agents/${applied.body.agent_id}/package`);
+    assert.equal(exported.status, 200, `${id}: ${JSON.stringify(exported.body)}`);
+    assert.deepEqual(exported.body.report.blocked, [], `${id}: export blocked: ${JSON.stringify(exported.body.report.blocked)}`);
+  }
+
+  // Unknown harness is refused with 422 naming all served harness ids.
+  const unknown = await server.api("POST", "/templates/import", { files: filesOf(pkg(agentMd({ name: "pkg-unknown", extra: ["harness: [no-such-harness]"] }))) });
+  assert.equal(unknown.status, 422, JSON.stringify(unknown.body));
+  for (const id of servedIds) {
+    assert.match(unknown.body.error.message, new RegExp(`\\b${id}\\b`), `refusal names ${id}: ${unknown.body.error.message}`);
+  }
+
+  // Reloading across a server restart keeps the uploaded agy and custom-mod packages.
+  await server.stop();
+  const restarted = await serve(t, { data: server.data, runner: false, harnessTable: agyTable, harnessModules: [customModule] });
+  const reloadedIds = (await restarted.api("GET", "/templates")).body.templates.filter((one) => !one.bundled).map((one) => one.id);
+  assert.ok(reloadedIds.includes("upload:pkg-agy"), `reloaded templates include upload:pkg-agy: ${reloadedIds.join(", ")}`);
+  assert.ok(reloadedIds.includes("upload:pkg-custom-mod"), `reloaded templates include upload:pkg-custom-mod: ${reloadedIds.join(", ")}`);
 });

@@ -582,6 +582,65 @@ export const MEMORY_END_FREED_READS = 2;
  *    other users' processes). */
 export type MemoryEndHeld = "not_freed" | "none_covers" | "none_seen";
 
+type EndBaseline = Pick<ContainerMemory, "usedBytes" | "level"> & { readonly memBytes: number };
+type WalkHold = { readonly why: Exclude<MemoryEndHeld, "not_freed">; readonly at: number; readonly most: number };
+
+/** The end timestamp survives ordinary expiry in case the clock moves back. Two samples with a large enough drop release it early. */
+type MemoryEndState = { readonly lastEndAt?: number } & (
+  | { readonly kind: "selecting" }
+  | { readonly kind: "ending"; readonly baseline: EndBaseline }
+  | { readonly kind: "measuring"; readonly baseline: EndBaseline; readonly reads: number; readonly lowest?: number }
+  | { readonly kind: "blocked" }
+  | { readonly kind: "cooling"; readonly hold?: WalkHold }
+);
+
+type MemoryEndEvent =
+  | { readonly kind: "chosen"; readonly baseline: EndBaseline }
+  | { readonly kind: "settled"; readonly baseline: EndBaseline; readonly as: MemoryEndAs; readonly at: number }
+  | { readonly kind: "sample"; readonly used: number | undefined }
+  | { readonly kind: "release-pace" }
+  | { readonly kind: "selection"; readonly low: boolean; readonly keepWalk: boolean }
+  | { readonly kind: "walk-held"; readonly hold: WalkHold };
+
+const freedBytes = (baseline: EndBaseline, lowest: number): number => baseline.usedBytes - lowest;
+
+/** Undefined refuses a move. The caller installs a chosen end before invoking its callback. */
+export function moveMemoryEnd(state: MemoryEndState, event: MemoryEndEvent): MemoryEndState | undefined {
+  const history = state.lastEndAt === undefined ? {} : { lastEndAt: state.lastEndAt };
+  switch (event.kind) {
+    case "chosen":
+      return state.kind === "selecting" ? { kind: "ending", baseline: event.baseline } : undefined;
+    case "settled":
+      if (state.kind !== "ending" || state.baseline !== event.baseline) return undefined;
+      return event.as === false
+        ? { kind: "cooling", lastEndAt: event.at }
+        : { kind: "measuring", lastEndAt: event.at, baseline: state.baseline, reads: 0 };
+    case "sample": {
+      if (state.kind !== "measuring") return undefined;
+      if (state.reads >= MEMORY_END_FREED_READS) return state;
+      const { used } = event;
+      const lowest = used !== undefined && (state.lowest === undefined || used < state.lowest) ? used : state.lowest;
+      return { ...state, reads: state.reads + 1, ...(lowest === undefined ? {} : { lowest }) };
+    }
+    case "release-pace": {
+      if (state.kind !== "measuring" || state.lastEndAt === undefined || state.reads < MEMORY_END_FREED_READS || state.lowest === undefined) return undefined;
+      const { baseline, lowest } = state;
+      if (!(freedBytes(baseline, lowest) >= MEMORY_END_FREED_SHARE * baseline.memBytes)) return undefined;
+      const { lastEndAt: _released, ...measured } = state;
+      return measured;
+    }
+    case "selection":
+      if (state.kind === "ending") return undefined;
+      if (event.low) return { kind: "selecting", ...history };
+      if (state.kind === "blocked" || (state.kind === "cooling" && state.hold && event.keepWalk)) return state;
+      if (state.kind === "measuring" && state.lowest !== undefined &&
+          freedBytes(state.baseline, state.lowest) < MEMORY_END_FREED_SHARE * state.baseline.memBytes) return { kind: "blocked", ...history };
+      return { kind: "selecting", ...history };
+    case "walk-held":
+      return state.kind === "selecting" ? { kind: "cooling", hold: event.hold, ...history } : undefined;
+  }
+}
+
 /** The runner's end at MEMORY_END_PCT: `check` reads the container's memory (`read`) and, from MEMORY_END_PCT, ends the
  *  run among `runs` whose processes (`procs`, processesOf each run's) hold the most, when that is at least the memory over
  *  MEMORY_END_PCT; a `runner_memory_end` line once its processes were killed so (`as`: failed, or the person's stop or
@@ -596,17 +655,15 @@ export type MemoryEndHeld = "not_freed" | "none_covers" | "none_seen";
 export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number; last(): ContainerMemory | undefined } {
   let lastRead: ContainerMemory | undefined;
   const fresh = (): ContainerMemory | undefined => (lastRead = read());
-  let ending: Promise<void> | undefined;
-  let lastAt: number | undefined;
+  let state: MemoryEndState = { kind: "selecting" };
+  const move = (event: MemoryEndEvent): MemoryEndState | undefined => {
+    const next = moveMemoryEnd(state, event);
+    if (next !== undefined) state = next;
+    return next;
+  };
   let ended = 0;
-  /** The last end's memory, as read when it was chosen (its cgroup level's), what its run held, and the least that level
-   *  read in the first MEMORY_END_FREED_READS reads after it (`reads` of them so far): the next end is held to it. */
-  let freeing: { usedBytes: number; level?: string; memBytes: number; lowest?: number; reads: number } | undefined;
-  let notFreed = false;
-  /** The reason last said since the memory reached MEMORY_END_PCT or the last end: a line only when it changes. */
+  /** The reason last said since the memory reached MEMORY_END_PCT or the last end. */
   let said: MemoryEndHeld | undefined;
-  /** A hold read from the processes (none_seen, none_covers), and when: kept, unread again, for `paceMs`. */
-  let walked: { why: "none_seen" | "none_covers"; at: number; most: number } | undefined;
   const say = (line: string) => {
     try {
       write(line);
@@ -621,30 +678,27 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
   };
   /** What `memory` reads at `last`'s cgroup level: the fullest level now may be another (a pod's, once its container's end
    *  freed it), and a level not read again tells nothing. */
-  const usedAtLevel = (last: NonNullable<typeof freeing>, memory: ContainerMemory): number | undefined => (last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level));
-  /** One of the first MEMORY_END_FREED_READS reads after the last end: the least of them is what it freed. */
+  const usedAtLevel = (last: EndBaseline, memory: ContainerMemory): number | undefined =>
+    last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level);
   const keepFreed = (memory: ContainerMemory | undefined) => {
-    if (!freeing || !memory || freeing.reads >= MEMORY_END_FREED_READS) return;
-    freeing.reads += 1;
-    const used = usedAtLevel(freeing, memory);
-    if (used !== undefined && (freeing.lowest === undefined || used < freeing.lowest)) freeing.lowest = used;
+    if (state.kind === "measuring" && memory && state.reads < MEMORY_END_FREED_READS) {
+      move({ kind: "sample", used: usedAtLevel(state.baseline, memory) });
+    }
   };
   const pick = (): { run: EndableRun; memBytes: number; memory: ContainerMemory } | undefined => {
     const memory = fresh();
     if (memory === undefined) return undefined;
     keepFreed(memory);
-    const last = freeing;
-    freeing = undefined;
-    if (memoryPct(memory) < MEMORY_END_PCT) {
-      notFreed = false;
+    const low = memoryPct(memory) < MEMORY_END_PCT;
+    const keepWalk = !low && state.kind === "cooling" && state.hold !== undefined && now() - state.hold.at < paceMs;
+    const next = move({ kind: "selection", low, keepWalk });
+    if (low) {
       said = undefined;
-      walked = undefined;
       return undefined;
     }
-    if (last && last.lowest !== undefined && last.usedBytes - last.lowest < MEMORY_END_FREED_SHARE * last.memBytes) notFreed = true;
-    if (notFreed) return held("not_freed", memory);
-    if (walked && now() - walked.at < paceMs) return held(walked.why, memory, walked.most);
-    walked = undefined;
+    if (next?.kind === "blocked") return held("not_freed", memory);
+    if (next?.kind === "cooling" && next.hold) return held(next.hold.why, memory, next.hold.most);
+    if (next?.kind !== "selecting") return undefined;
     const scoped = runs().flatMap((run) => {
       const scope = run.processes();
       return scope ? [{ run, scope }] : [];
@@ -657,34 +711,29 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
       if (memBytes > 0 && (most === undefined || memBytes > most.memBytes)) most = { run, memBytes, memory };
     }
     if (!most) {
-      walked = { why: "none_seen", at: now(), most: 0 };
+      move({ kind: "walk-held", hold: { why: "none_seen", at: now(), most: 0 } });
       return held("none_seen", memory);
     }
     const over = memory.usedBytes - (MEMORY_END_PCT / 100) * memory.limitBytes;
     if (most.memBytes < over) {
-      walked = { why: "none_covers", at: now(), most: most.memBytes };
+      move({ kind: "walk-held", hold: { why: "none_covers", at: now(), most: most.memBytes } });
       return held("none_covers", memory, most.memBytes);
     }
     return most;
   };
-  /** Whether the last end's memory was seen freed: its first MEMORY_END_FREED_READS reads read, and the least of them at
-   *  least MEMORY_END_FREED_SHARE of its run's memory under what was held at its choice. */
-  const seenFreed = (): boolean => freeing !== undefined && freeing.reads >= MEMORY_END_FREED_READS && freeing.lowest !== undefined && freeing.usedBytes - freeing.lowest >= MEMORY_END_FREED_SHARE * freeing.memBytes;
   return {
     ends: () => ended,
     last: () => lastRead,
     check() {
-      if (ending) return Promise.resolve();
-      if (lastAt !== undefined && now() - lastAt < paceMs) {
+      if (state.kind === "ending") return Promise.resolve();
+      if (state.lastEndAt !== undefined && now() - state.lastEndAt < paceMs) {
         try {
-          if (freeing && freeing.reads < MEMORY_END_FREED_READS) keepFreed(fresh());
+          if (state.kind === "measuring" && state.reads < MEMORY_END_FREED_READS) keepFreed(fresh());
         } catch {
           // A read that failed keeps nothing.
         }
-        // The last end's memory seen freed: the pace is over, so a burst that grows on past it gets the next end now, not
-        // the OOM kill a minute's wait would leave it to.
-        if (!seenFreed()) return Promise.resolve();
-        lastAt = undefined;
+        // With enough freed in the first two reads, a burst can get the next end without waiting a minute.
+        if (!move({ kind: "release-pace" })) return Promise.resolve();
       }
       let most: ReturnType<typeof pick>;
       try {
@@ -695,23 +744,19 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
       if (!most) return Promise.resolve();
       const { run, memBytes, memory } = most;
       const pct = Math.round(memoryPct(memory));
-      lastAt = now();
-      // The pace runs from the end's close, once its processes are gone: the next check reads the memory that freed.
-      ending = (async () => {
-        const as = await run.end(memoryEndCause(pct, memBytes));
+      const baseline: EndBaseline = { usedBytes: memory.usedBytes, level: memory.level, memBytes };
+      if (!move({ kind: "chosen", baseline })) return Promise.resolve();
+      let as: MemoryEndAs = false;
+      return (async () => {
+        as = await run.end(memoryEndCause(pct, memBytes));
         if (as === false) return;
         if (as === "failed") ended += 1;
-        freeing = { usedBytes: memory.usedBytes, ...(memory.level === undefined ? {} : { level: memory.level }), memBytes, reads: 0 };
         said = undefined;
-        walked = undefined;
         say(logLine("runner_memory_end", { runner, run: run.runId, as, run_mib: Math.round(memBytes / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
       })()
         .catch(() => undefined)
-        .finally(() => {
-          lastAt = now();
-          ending = undefined;
-        });
-      return ending;
+        // The pace starts when the end settles, once its processes are gone.
+        .finally(() => { move({ kind: "settled", baseline, as, at: now() }); });
     },
   };
 }

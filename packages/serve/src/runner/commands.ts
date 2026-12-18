@@ -3,6 +3,7 @@
 // taken_at is set once: by the loop's journal commit that applies it, or by the runner's refusal with a reason.
 import { originOf } from "../timeline/index.js";
 import type { Command } from "./loop-contract.js";
+import type { CommandReceipt } from "../store/mutation-receipt.js";
 import type { CommandWrite } from "../store/store.js";
 
 /** stop and cancel both end the run, stopped: a cancel's end says it was cancelled, as main's cancel ends a run for good.
@@ -20,7 +21,7 @@ export interface CommandInput {
 
 /** The store's insert: refuses a run that is final (RunFinal) in the insert itself, so it never races the run's end. */
 export interface CommandSink {
-  command(runId: string, command: { kind: string; body: Record<string, unknown> }, options?: CommandWrite): Promise<Command>;
+  command(runId: string, command: { kind: string; body: Record<string, unknown> }, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
 }
 
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -47,6 +48,8 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
       if (body.said !== undefined && !text(body.said)) return "a steer's said is text";
       // Learning keeps nothing of it (runs-over-store.ts message `learn`): false when there, and never beside said.
       if (body.learn !== undefined && (body.learn !== false || body.said !== undefined)) return "a steer's learn is false when there, never beside said";
+      // A steer its host held no turn for never opens the run again at its end (runs-over-store.ts message `steerOnly`).
+      if (body.reopens !== undefined && body.reopens !== false) return "a steer's reopens is false when there";
       // A trigger's message names who wrote it, as the Timeline shows it: never a person's.
       return body.origin === undefined || originOf(body.origin) !== undefined ? undefined : "a steer's origin is a message origin (a trigger's, or the server's)";
     case "approve":
@@ -93,7 +96,7 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
 
 /** Inserts a command row for a run, after checking its kind and body. Rejects RunFinal (from the store) when the run is
  *  final, and a TypeError for a kind or body no runner would take. */
-export async function sendCommand(store: CommandSink, runId: string, input: CommandInput, options?: CommandWrite): Promise<Command> {
+export async function sendCommand(store: CommandSink, runId: string, input: CommandInput, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }> {
   if (!COMMAND_KINDS.has(input.kind)) {
     throw new TypeError(`a command's kind is one of ${[...COMMAND_KINDS].join(", ")}, not ${JSON.stringify(input.kind)}`);
   }

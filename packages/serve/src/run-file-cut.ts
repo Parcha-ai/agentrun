@@ -2,7 +2,7 @@
 // GET /runs/{id}/files/{path}?cut=run) and a share's export (run-export.ts) both take, so a file a bundle carries is
 // cut at least as the server's own cut read of it is, before the share scrubber reads it.
 
-import { redactSecrets } from "./learn/secrets.js";
+import { redactSecrets } from "./redact/secrets.js";
 
 /** File text `text` cut of the run's cut set `values` through redactSecrets over the whole text: each value and secret
  *  shape replaced by "[redacted]" in place, and the text "[redacted]" whole when a value still shows in another form

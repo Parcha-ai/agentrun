@@ -233,7 +233,9 @@ export function codexSession(home, cwd, n, { prompt = "Run the tests.", output =
     const count = {
       timestamp: at(minute),
       type: "event_msg",
-      payload: { type: "token_count", info: { total_token_usage: total, last_token_usage: requests[k], model_context_window: 272000 }, rate_limits: null },
+      // The rate limits read with the request, as Codex writes them: each session's its own, so two sessions' alike
+      // requests are not taken for copies of one (the import keys a fork's copied requests by them).
+      payload: { type: "token_count", info: { total_token_usage: total, last_token_usage: requests[k], model_context_window: 272000 }, rate_limits: { primary: { used_percent: n % 100, window_minutes: 300 } } },
     };
     const record = { timestamp: at(minute), type: "token_usage_record", payload: { thread_id: id, turn_id: `turn_${k}`, response_id: `resp_${n}_${k}`, usage: requests[k] } };
     return [...(usage === "records" ? (again ? [record, record] : [record]) : []), count, ...(again ? [count] : [])];

@@ -478,7 +478,8 @@ flowchart LR
 - **Runners.** Each runner claims runs from the store and runs many at once. Every approval check, cap and model call
   happens here. Add runners to scale out.
 - **Hands.** Where the agent's tools act. Each run has a run folder for its files. A sandbox mounts that folder at
-  `/workspace` and the tools run inside it; a desktop, phone or browser leaves the folder on the runner.
+  `/workspace` and the tools run inside it; a desktop, phone or browser leaves the folder on the runner. The `browser`
+  tool always runs on the runner, a sandbox agent's too, and files what it saves into that same folder.
 
 ## From the terminal and from code
 

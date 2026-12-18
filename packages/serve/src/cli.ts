@@ -21,10 +21,12 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
+import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
+import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
 import { installEnvProxy } from "./env-proxy.js";
 import { startTelemetry, type UsageEventName } from "./telemetry.js";
@@ -40,7 +42,7 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-parallel MODULE] [--faux-openrouter MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
        agentrun-serve secrets disconnect 1password [--data DIR]
@@ -57,6 +59,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
 ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
+       agentrun-serve migrate [--plan] [--json] [--data DIR]
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
@@ -75,6 +78,15 @@ ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
   --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
                     for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
                     reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
+  --faux-parallel MODULE
+                    with --faux only: the fetch Parallel's decisions and web tools send through, from MODULE's default
+                    export (a fake Parallel API), so none reaches Parallel. Its key (PARALLEL_API_KEY) goes to the fake alone
+  --faux-openrouter MODULE
+                    with --faux only: the fetch OpenRouter's decision models send through, from MODULE's default export,
+                    so none reaches OpenRouter, its catalog read and an apply's price check included. MODULE is a file
+                    path; for the packaged fake, a file holding
+                    export { default } from "@parcha/agentrun-decisions/testing/faux-system-one";
+                    Its key (OPENROUTER_API_KEY) goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -156,6 +168,14 @@ AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): eac
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
 
+AGENTRUN_EMAIL_HOOK_URL with AGENTRUN_EMAIL_HOOK_SECRET (a whsec_ secret): each email_send call of a run is POSTed to
+that URL, signed as Standard Webhooks, and the host sends it from its own sender to the recipients it allows; a send it
+refuses or can't take ends the run failed. The tools that read a mailbox are not offered. Set both, or neither.
+
+AGENTRUN_WEBHOOK_URL with AGENTRUN_WEBHOOK_SECRET (a whsec_ secret you make): the outbound webhook is that URL, each
+message signed with that secret, in place of the one /v2/settings/webhook sets; its PUT, rotation and removal are
+refused, so neither the token nor the console changes it. Set both, or neither.
+
 The page is for one person, who signs in with a password (AGENTRUN_ACCOUNTS=0 turns this off; the token works for
 scripts and the CLI either way). With no AGENTRUN_PUBLIC_URL, listening on loopback, the first visit to the page sets the
 password; with it, or on any other address, the setup link this server prints carries a code. Sign-in tries are limited
@@ -182,10 +202,21 @@ included, and the address to open the console at (--port as the server takes it)
 
 \`agentrun-serve store-schema\` prints, as one line of JSON, the store's schema version and runner floor (the oldest version
 a runner's build must know to run on it) beside the version this build knows, and what this build's server and runner do
-on it: for a deploy's check before it starts a build, which must not be older than the store. It reads and changes
+on it: for a deploy's check before it starts a build. On Postgres a build older than the store opens it while the
+store's runner floor is at most this build's version (a rollback across additive migrations). It reads and changes
 nothing (no lock, no migration). The store is the server's: AGENTRUN_STORE_URL's Postgres, else SQLite in --data. Exit 0
 once read, 1 when the store could not be read, 2 for bad arguments. --build reads no store and prints only the versions
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
+
+\`agentrun-serve migrate\` applies the Postgres store's pending migrations (AGENTRUN_STORE_URL, in AGENTRUN_STORE_SCHEMA) as
+a deploy step of its own, before the server of this build starts: in one transaction under the migration lock, each
+applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
+migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
+build, naming the pending files. --plan runs the checks in one read-only snapshot. It lists pending files and, when
+the plan passes, their SQL. Stop the previous release before applying any pending files it names through 0044.
+--json prints a single plan or result for automation (deploy/README.md). Exit 0 on a clean plan or completed apply,
+1 on a refusal, a check that could not run or a database error, 2 for bad arguments or SQLite. After commit, incomplete
+validation warns in text mode (exit 0) and exits 3 with --json. Run migrate again even with no pending files to retry.
 
 \`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
 or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
@@ -208,10 +239,12 @@ bad arguments or a run the store does not hold.
 
 \`agentrun-serve workspace-backfill FILE\` puts agents made before an API-only server's backend sent the AgentRun-Workspace
 header in a workspace: FILE is JSON, {"<agent id>": "<workspace>"}. An agent with none is set; one in another workspace is
-refused and kept as it is. It writes nothing without --apply, and prints what it would do. The store is the server's
-(AGENTRUN_STORE_URL's Postgres, else SQLite in --data), the server running or not; on SQLite it adds the workspace
-columns first when no server of this build has opened the store yet. Exit 0 when every agent is set or already there, 1
-when any is refused or missing, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
+refused and kept as it is; one the server owns (the shared agent behind its own starts) is never written, and is named
+when a workspace already holds it. It
+writes nothing without --apply, and prints what it would do. The store is the server's (AGENTRUN_STORE_URL's Postgres,
+else SQLite in --data), the server running or not; on SQLite it adds the workspace columns first when no server of this
+build has opened the store yet. Exit 0 when every agent is set or already there, 1 when any is refused, missing or
+skipped, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
 Postgres, below migration 0037), which it never migrates: start a server of this build once.
 
 \`agentrun-serve eval-template DIR\` runs a template package's eval cases (all, or each --case) as real runs of its agent
@@ -392,8 +425,7 @@ if (process.argv[2] === "sentry-check") {
   const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
-      // the check reads the environment alone.
+      // Accept the common --data option passed by packages/agentrun/lib/start.mjs. The check reads the environment alone.
       return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
     } catch (error) {
       return usage((error as Error).message);
@@ -433,14 +465,17 @@ if (process.argv[2] === "check-harness") {
 // it holds as one JSON line and 0, or each problem and 1. Nothing in the package runs.
 if (process.argv[2] === "validate-template") {
   const { checkWorkflowPackage, PackageError, readPackage } = await import("./templates.js");
-  const { positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
+  const { harnessModulesEnv, harnessRecipesEnv, tableIds } = await import("./harness-table.js");
+  const { values, positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
   if (positionals.length !== 1) {
     console.error(`agentrun-serve validate-template takes one folder.\n\n${USAGE}`);
     process.exit(2);
   }
   try {
     const dir = resolve(positionals[0]!);
-    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir), dir);
+    const data = resolve(values.data ?? defaultData());
+    const harnesses = tableIds({ ...process.env, ...harnessModulesEnv(harnessModulesOf(undefined, process.env), data), ...harnessRecipesEnv(harnessRecipesOf(undefined, process.env), data) });
+    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir, { harnesses }), dir);
     console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals, ...(workflowFile ? { workflow: workflowFile } : {}) }));
     process.exit(0);
   } catch (error) {
@@ -538,6 +573,10 @@ if (process.argv[2] === "eval-template") {
     console.error(error.message);
     process.exitCode = 2;
   }
+} else if (process.argv[2] === "migrate") {
+  // A full plan can exceed a pipe's buffer. Let stdout drain before exiting.
+  const { migrateMain } = await import("./store/migrate-command.js");
+  process.exitCode = await migrateMain(process.argv.slice(3), defaultData(), USAGE);
 } else {
   // The runner process (runner/main.ts): beside the server, its own store connection in --data, claiming runs until SIGTERM
   // or SIGINT. Its exit: 2 bad arguments, 3 a store schema it does not know (or one whose runner floor rose above it while it
@@ -588,6 +627,8 @@ if (process.argv[2] === "eval-template") {
         faux: { type: "string" },
         "faux-browser": { type: "string" },
         "faux-jev": { type: "string" },
+        "faux-parallel": { type: "string" },
+        "faux-openrouter": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
@@ -634,9 +675,11 @@ if (process.argv[2] === "eval-template") {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
-  if (values["faux-jev"] && !values.faux) {
-    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
-    process.exit(2);
+  for (const flag of ["faux-jev", "faux-parallel", "faux-openrouter"] as const) {
+    if (values[flag] && !values.faux) {
+      console.error(`--${flag} goes with --faux\n\n${USAGE}`);
+      process.exit(2);
+    }
   }
   if (values["faux-github"] && !values.faux) {
     console.error(`--faux-github goes with --faux\n\n${USAGE}`);
@@ -691,6 +734,9 @@ if (process.argv[2] === "eval-template") {
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
+    pageGuardFrom(process.env);
+    resultGuardFrom(process.env);
+    webResultGuardFrom(process.env);
     apiOnlyMcpOrigins = apiOnly ? apiOnlyMcpOriginsFrom(process.env[API_ONLY_MCP_ORIGINS_ENV]) : [];
     workspaceMcpPublicHttps = apiOnly && switchFrom(WORKSPACE_MCP_PUBLIC_HTTPS_ENV);
   } catch (error) {
@@ -702,6 +748,23 @@ if (process.argv[2] === "eval-template") {
   let launchHook: LaunchHook | undefined;
   try {
     launchHook = launchHookFrom({ url: process.env[LAUNCH_HOOK_URL_ENV], secret: secret(LAUNCH_HOOK_SECRET_ENV) });
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
+  // The email hook, read as the launch hook is: half set or malformed stops here, in words that never hold the secret.
+  let emailHook: LaunchHook | undefined;
+  try {
+    emailHook = emailHookFrom({ url: process.env[EMAIL_HOOK_URL_ENV], secret: secret(EMAIL_HOOK_SECRET_ENV) });
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
+  // The outbound webhook the operator sets here, as the launch hook is: half set or malformed stops here, in words that
+  // never hold the secret.
+  let envWebhook: EnvWebhook | undefined;
+  try {
+    envWebhook = webhookFromEnv({ url: process.env[WEBHOOK_URL_ENV], secret: secret(WEBHOOK_SECRET_ENV) });
   } catch (error) {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
@@ -767,7 +830,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),
@@ -778,7 +841,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
@@ -839,6 +902,8 @@ if (process.argv[2] === "eval-template") {
   const source = given ? "env" : givenList ? "list" : serve.tokenMade ? "made" : "file";
   for (const line of banner({ url: serve.url, baseUrl: serve.baseUrl, data, token: serve.token, source, tokenIds: serve.tokenIds, accounts, ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(serve.launchCode ? { launchCode: serve.launchCode } : {}), ...(shareHost ? {} : { boxes: serve.boxesLine }), ...(values.listen ? { listen: values.listen } : {}), ...(publicUrl ? { publicUrl } : {}) })) console.log(line);
   if (launchHook) console.log(`Launch hook (${LAUNCH_HOOK_URL_ENV}): trigger firings go to ${hookOrigin(launchHook)}, whose host starts their runs; this server starts none for them.`);
+  if (emailHook) console.log(`Email hook (${EMAIL_HOOK_URL_ENV}): each email_send goes to ${hookOrigin(emailHook)}, whose host sends it; this server reads no mailbox.`);
+  if (envWebhook) console.log(`Webhook (${WEBHOOK_URL_ENV}): messages go to ${shownUrl(envWebhook.url)}, signed with ${WEBHOOK_SECRET_ENV}; /v2/settings/webhook reads it and changes nothing.`);
   // Open setup (no public address, a loopback listener): the link that sets the password. Any other start printed the
   // setup link with its code as the code was made (owner.ts).
   if (serve.setupUrl && serve.setupOpen) console.log(`Set your password: ${serve.setupUrl} (the first visit sets it)`);

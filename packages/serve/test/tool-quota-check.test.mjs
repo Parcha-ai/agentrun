@@ -3,7 +3,7 @@
 // tool as its settings key asks it, and the call's arguments (learning-judge.ts). The call runs only on the host's
 // allow; a refusal is said in the host's words, and any other answer, or none, refuses the call as unchecked. A refused
 // call frees its slot. A call parked for a person is put to the host only once they approve it, so the host never hears
-// of a call that does not run. A call no quota checks never reaches the host. A server with no launch hook has no host
+// of a call that does not run. A call no quota checks sends no tool_check. A server with no launch hook has no host
 // to ask: it refuses `check` at the start and says so in its capabilities. pi on the faux model against the fake MCP
 // server, the host a server on 127.0.0.1 that checks the signature; the gate alone through adapterRunGate on a real
 // store. No key, no network.
@@ -20,6 +20,7 @@ import { promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { agent, call, clientOwnerSession, follow, serve, whenFree, withEnv } from "./support.mjs";
 import { stores } from "./runner-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
+import { LoopWatch } from "../dist/liveness.js";
 
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
@@ -33,11 +34,19 @@ const TOKEN = `not-a-secret-${"tool-quota-check-0001"}`;
 const json = { "content-type": "application/json" };
 const note = (text) => ["mcp__fake__note", { text }];
 const add = (a, b) => ["mcp__fake__add", { a, b }];
+// The hook also receives result checks after a tool runs. Quotas count only the checks before it runs.
+const toolChecks = hook => hook.got.filter(({ sent }) => sent.kind === "tool_check");
 const answer = (res, status, body) => res.writeHead(status, json).end(JSON.stringify(body));
+
+async function read(api, path) {
+  const response = await api("GET", path);
+  if (response.status !== 200) assert.fail(`GET ${path} returned HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+  return response;
+}
 
 /** A server with a launch hook whose host answers each tool check with `host(sent)` ({ status, body }), on the faux calls
  *  model (or `faux`) with the fake MCP server saved as `fake`: `add` read-only, `note` and `mail` writes, all allowed. */
-async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = false }) {
+async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = false, loopWatch }) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const secret = mintSecret();
   const hook = await hookServer(t, (res, sent) => {
@@ -45,7 +54,7 @@ async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = fa
     answer(res, status, body);
   });
   // `split`: each run in a process of its own, as the runner subcommand runs them (run-child-host.ts).
-  const server = await serve(t, { faux, accounts, openSetup: accounts, launchHook: { url: hook.url, secret }, ...(split ? { childRuns: {} } : {}) });
+  const server = await serve(t, { faux, accounts, openSetup: accounts, loopWatch, shed: false, launchHook: { url: hook.url, secret }, ...(split ? { childRuns: {} } : {}) });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
@@ -59,7 +68,8 @@ async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = fa
   fake.tools.mail = { description: "Send a mail.", input: mail, annotations: { readOnlyHint: false, destructiveHint: false }, run: (args) => (mailed.push(args), { content: [{ type: "text", text: "mailed" }] }) };
   assert.equal((await server.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN } })).status, 200);
   assert.equal((await server.api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
-  return { server, api: server.api, notes, mailed, hook, secret };
+  const api = (method, path, body) => method === "GET" ? read(server.api, path) : server.api(method, path, body);
+  return { server, api, notes, mailed, hook, secret };
 }
 
 /** Agent `id` run on `calls` with `tool_quotas` and `labels`: the run's id. */
@@ -72,8 +82,9 @@ async function started(api, id, calls, toolQuotas, { labels, extra = {} } = {}) 
 }
 
 /** The run once it waits on a person or has ended: its read, and what the model was handed for each call. */
-async function settled(api, runId) {
-  await follow(api, runId, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+async function settled(api, runId, beforeRead) {
+  const { last } = await follow(api, runId, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+  beforeRead?.(last);
   const view = (await api("GET", `/runs/${runId}`)).body;
   const final = view.result?.final_answer ?? "";
   return { view, saw: final.startsWith("Saw: ") ? JSON.parse(final.slice(5)) : undefined };
@@ -91,11 +102,12 @@ for (const [where, split] of [["", false], [" (a run in a process of its own, as
   assert.equal(saw[2], "3", "the read-only add no quota covers ran");
   assert.equal(view.tool_quotas[0].used, 2);
   assert.equal(view.tool_quotas[0].check, true, "the run read serves the quota as given");
-  const asked = hook.got.map((one) => one.sent);
+  const asked = toolChecks(hook).map((one) => one.sent);
   assert.deepEqual(asked.map((one) => one.arguments), [{ text: "ok1" }, { text: "bad" }, { text: "ok2" }], "only the covered calls were put to the host, the add never");
   for (const one of hook.got) {
     assert.equal(verify(secret, one.headers, one.body, Date.now()), undefined, "signed with the hook's secret");
     assert.equal(one.headers["webhook-id"], one.sent.event_id);
+    if (one.sent.kind === "connector_result") continue;
     assert.deepEqual({ ...one.sent, event_id: undefined, arguments: undefined }, { kind: "tool_check", agent_id: "checked", run_id: runId, labels: { job: "job-7" }, tool: "mcp:fake/note", event_id: undefined, arguments: undefined });
   }
 });
@@ -125,7 +137,7 @@ test("check with ask: a call parked for a person is not put to the host; approve
   assert.equal(answered.status, 204, JSON.stringify(answered.json));
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
-  assert.equal(hook.got.length, 1, "approved, the call was put to the host once");
+  assert.equal(toolChecks(hook).length, 1, "approved, the call was put to the host once");
   assert.deepEqual(notes, ["hi"]);
 });
 
@@ -189,26 +201,36 @@ for (const [what, quota] of [["most", { tools: [LEARNED_WORKFLOW_TOOL], most: 1 
 
 test("a server with no launch hook refuses check at the start (422 under tool_quotas[i].check) and says tool_quota_check false; one with a hook says true", { timeout: 120_000 }, async (t) => {
   const bare = await serve(t, {});
-  assert.equal((await bare.api("GET", "/capabilities")).body.features.tool_quota_check, false);
+  assert.equal((await read(bare.api, "/capabilities")).body.features.tool_quota_check, false);
   assert.equal((await bare.api("POST", "/agents", agent("unhooked", { harness: "pi" }))).status, 201);
   const refused = await bare.api("POST", "/agents/unhooked/runs", { input: { content: "hi" }, tool_quotas: [{ tools: ["email_send"], most: 3 }, { tools: ["mcp:fake/note"], check: true }] });
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
   assert.deepEqual(refused.body.error.fields.map((field) => [field.field, field.reason]), [["tool_quotas[1].check", "not_allowed"]]);
   await bare.stop();
   const hooked = await serve(t, { launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
-  assert.equal((await hooked.api("GET", "/capabilities")).body.features.tool_quota_check, true);
+  assert.equal((await read(hooked.api, "/capabilities")).body.features.tool_quota_check, true);
 });
 
 test("check: a call's attachment is put to the host as its name, type and size, by the schema the run's pin holds: one whose base64 is past the 256 KiB a check takes is checked and allowed, and sent whole", { timeout: 120_000 }, async (t) => {
-  const { api, mailed, hook } = await served(t, { faux: FAUX_ATTACHMENT, host: () => ({ status: 200, body: { verdict: "allow" } }) });
+  let clock = 0;
+  const loopWatch = new LoopWatch({ now: () => clock, tickMs: 250, windowMs: 5_000 });
+  const { api, mailed, hook } = await served(t, { faux: FAUX_ATTACHMENT, loopWatch, host: () => ({ status: 200, body: { verdict: "allow" } }) });
   const quota = { tools: ["mcp:fake/mail"], most: 5, check: true };
   const runId = await started(api, "attached", [], [quota], { extra: { tools: ["mcp:fake/mail"] } });
-  const { view, saw } = await settled(api, runId);
+  const { view, saw } = await settled(api, runId, (last) => {
+    assert.deepEqual([last.status, last.final], ["completed", true]);
+    // Model a three-second loop hold after the final timeline and before reading the run summary.
+    clock += 3_250;
+    loopWatch.tick();
+  });
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.deepEqual(saw, ["mailed"], "the call ran on the host's allow");
-  assert.equal(hook.got.length, 1, "the call was put to the host, not refused as too large");
+  assert.equal(toolChecks(hook).length, 1, "the call was put to the host, not refused as too large");
   assert.deepEqual(hook.got[0].sent.arguments, { to: "ana@example.com", subject: "The deck", attachments: [{ name: "deck.pdf", type: "application/pdf", content: `[${ATTACHMENT_BYTES} bytes of encoded content, left out of the check]` }] });
-  assert.ok(hook.got[0].body.length < quotas.MAX_CHECKED_ARGUMENT_BYTES, "the host is sent no bytes of the attachment");
+  for (const one of hook.got) {
+    assert.deepEqual(one.sent.arguments, hook.got[0].sent.arguments, "the same attachment metadata for the call and its result");
+    assert.ok(one.body.length < quotas.MAX_CHECKED_ARGUMENT_BYTES, "the host is sent no bytes of the attachment");
+  }
   assert.equal(Buffer.from(mailed[0].attachments[0].content, "base64").length, ATTACHMENT_BYTES, "the mail went with the whole attachment");
 });
 

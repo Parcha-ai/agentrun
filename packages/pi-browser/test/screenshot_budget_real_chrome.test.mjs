@@ -1,8 +1,8 @@
 // The screenshot budget on a real Chrome at two device pixels per CSS pixel (a Retina display, or a vendor browser whose
 // fingerprint is one), through the page tools on the raw-CDP driver, the stack every browser computer runs: a long
 // pricing page's viewport (2576x1422 device pixels) is scaled down to the 2,000 px long edge, never refused; its full page
-// (tens of thousands of pixels long) is the viewport, scaled; and a page short enough to stay readable is its whole self,
-// shrunk.
+// (tens of thousands of pixels long) is captured as tiles from the top, each within the edge, cut off at the tile cap; a
+// shorter full page is a few tiles; and a save_as saves every tile as a numbered PNG.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -55,7 +55,9 @@ test("on a display of two device pixels per CSS pixel, a long page's screenshots
     dispatching: async () => {}, journal: async () => {}, mark: async () => {}, settle: async () => {}, navigated: async () => {}, ended: async () => false, dropped: async () => {},
   };
   let n = 0;
-  const call = () => ({ callId: `c${++n}`, conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null } });
+  const written = new Map();
+  const files = { resolve: async () => ({ refused: "none" }), write: async (rel, bytes) => { written.set(rel, Buffer.from(bytes)); return { path: rel }; } };
+  const call = () => ({ callId: `c${++n}`, conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null }, files });
   const tools = pageTools();
   const run = async (name, args = {}) => { const out = await tools[name](args, port, call()); assert.notEqual(out.isError, true, `${name} ${JSON.stringify(args)}: ${textOf(out)}`); return out; };
 
@@ -65,13 +67,25 @@ test("on a display of two device pixels per CSS pixel, a long page's screenshots
   assert.ok(imageOf(viewport).size.width >= 1900, `the viewport kept as large as the edge allows: ${JSON.stringify(imageOf(viewport).size)}`);
   assert.match(textOf(viewport), /adjusted: the first capture \(2576x\d+\) was over the 2,000 px long edge budget; this is the viewport at \d+x\d+, scaled down/);
 
-  const full = await run("screenshot", { fullPage: true, type: "png" });
-  within(imageOf(full), "the full page");
-  assert.match(textOf(full), /adjusted: the first capture \(\d+x\d{5}\) was over the 2,000 px long edge budget; this is the viewport at \d+x\d+, scaled down/);
+  const full = await run("screenshot", { fullPage: true, save_as: "long.png" });
+  within(imageOf(full), "the full page's first tile");
+  assert.match(textOf(full), /tiles: the full page \(\d{4}x\d{5}\) is over the 2,000 px long edge budget, so it was captured from the top as 16 tiles, each the page's full width and up to 12\d\d CSS px of its height/);
+  assert.match(textOf(full), /\ncut off: the page is \d{5} CSS px high, and only its first 16 tiles were captured, down to y \d{5}\./);
+  const names = Array.from({ length: 16 }, (_, i) => `long-${i + 1}.png`);
+  assert.deepEqual([...written.keys()], names, "every tile saved, numbered from the top");
+  for (const name of names) {
+    const size = imageSize(written.get(name));
+    assert.equal(size?.type, "png", name);
+    assert.ok(Math.max(size.width, size.height) <= SCREENSHOT_MAX_EDGE_PX, `${name}: ${size.width}x${size.height} within the long edge`);
+    assert.ok(size.width >= 1990, `${name}: the page's full width, scaled to the edge: ${size.width}`);
+  }
+  assert.equal(new Set(names.map((name) => written.get(name).toString("base64"))).size, 16, "each tile is its own part of the page, not one region captured again");
 
   await run("run", { actions: [{ op: "goto", url: `${base}/short` }] });
   const whole = await run("screenshot", { fullPage: true });
-  within(imageOf(whole), "a page short enough to read shrunk");
-  assert.ok(imageOf(whole).size.height >= SCREENSHOT_MAX_EDGE_PX - 10, `its whole length, at the long edge: ${JSON.stringify(imageOf(whole).size)}`);
-  assert.match(textOf(whole), /this is the full page at \d+x\d+, scaled down/);
+  within(imageOf(whole), "a shorter full page's first tile");
+  assert.ok(imageOf(whole).size.width >= SCREENSHOT_MAX_EDGE_PX - 10, `the page's full width at the long edge: ${JSON.stringify(imageOf(whole).size)}`);
+  assert.match(textOf(whole), /captured from the top as [2-9] tiles/);
+  assert.doesNotMatch(textOf(whole), /cut off/);
+  assert.match(textOf(whole), /\nNot saved to your files: pass save_as to save it\.$/);
 });

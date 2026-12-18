@@ -19,7 +19,7 @@ import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, gatewayBilledCost, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
@@ -55,8 +55,9 @@ export interface ModelRoute {
    *  this route's own translation of one (ROUTE_ORIGIN). */
   /** `key`: the server's own key the route sends (model.ts MODEL_KEYS' id), never a run's model key or a gateway's: what
    *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
-   *  gives it one (watchedRoute). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch };
+   *  gives it one (watchedRoute). `maxOutputTokens`: the most output its proxy's policy lets a request ask, on a gateway
+   *  model's Responses route alone (its ceiling, model.ts gatewayOutputCeiling); absent, the policy's own (codex's 32,000). */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -109,8 +110,8 @@ type PiModel = { id: string; provider: string; api: string; baseUrl?: string; co
 /** The wires a caller of routeOf speaks when it names none: Anthropic's Messages alone. */
 const MESSAGES_ONLY: readonly Wire[] = ["anthropic-messages"];
 type PiModels = { getModel(provider: string, id: string): unknown; streamSimple(model: never, context: never, options?: never): AsyncIterable<PiEvent> };
-type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
-type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; content?: { type: string; text?: string; thinking?: string }[] };
+type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number }; responseId?: string }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
+type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; responseId?: string; content?: { type: string; text?: string; thinking?: string }[] };
 
 /** The route of `model` ("provider/model-id"; undefined for the host's model of `tier`; a claimed run's pin, sent as
  *  pinned: chooseModel's PinnedModel), resolved from `env` as main resolves a run's model, on a wire of `wires` (the
@@ -119,6 +120,26 @@ type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: str
  *  which the translation's error text passes through (absent, one over every secret `env` holds). Refuses, in main's
  *  words, a model this host cannot run. */
 export async function routeOf(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv = process.env, tier: Tier = "default", wires: readonly Wire[] = MESSAGES_ONLY, upstream?: typeof fetch, redact?: Redact): Promise<ModelRoute> {
+  return underPriceTier(await routeFor(model, env, tier, wires, upstream, redact));
+}
+
+/** `route` with its window held under its model's first price tier (the input size past which the catalog prices every
+ *  token higher, `cost.tiers`): the window pi's session reads (`like`, else STAND_IN_WINDOW) and the one each tool result
+ *  is held to its share of (`contextWindow`). pi compacts at the tier, so no request of a long conversation pays the higher
+ *  rate (Haiku 5.5's 100k, qwen3-coder-flash's 32k), on every route alike, as the gateway already holds gpt-6.1 to gpt-6.3
+ *  (model.ts catalogWindow). A window under the tier stays as it is: nothing goes up. A route with no price of its own
+ *  (`unpriced`: a ChatGPT plan's, a model serve has no price for) takes no tier. */
+function underPriceTier(route: ModelRoute): ModelRoute {
+  if (route.unpriced) return route;
+  const tiers = (route.cost?.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  if (!tiers.length) return route;
+  const first = Math.min(...tiers);
+  const said = route.like?.contextWindow ?? STAND_IN_WINDOW;
+  if (said <= first && (route.contextWindow === undefined || route.contextWindow <= first)) return route;
+  return { ...route, like: { ...route.like, contextWindow: Math.min(said, first) }, ...(route.contextWindow === undefined ? {} : { contextWindow: Math.min(route.contextWindow, first) }) };
+}
+
+async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv, tier: Tier, wires: readonly Wire[], upstream: typeof fetch | undefined, redact: Redact | undefined): Promise<ModelRoute> {
   const chosen = await chooseModel(env, model, tier);
   if ("why" in chosen) throw new Error(chosen.why);
   // A tier's own model, when one is named (a subagent's model_tiers), is the one registered, at the tier's price: a gateway
@@ -157,7 +178,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
   if (target.api === "anthropic-messages" && chosen.model.provider === MODEL_PROVIDER && wires.includes("anthropic-messages")) {
     const to = providerFor("anthropic-messages", env, chosen.model, "pi");
-    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}) }, like: settings };
+    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}) }, like: settings };
   }
   // A model pi-ai speaks Responses to at OpenAI's API (OpenAI's own, through OpenRouter, a ChatGPT plan's, the gateway's),
   // for a caller that speaks it: that wire itself, where main sends it (provider.ts). Another vendor's Responses API
@@ -168,10 +189,15 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     // developer message (the plan takes no system one).
     const onPlan = to.billing === "plan";
     const plan = onPlan ? { price: () => null, unpriced: true as const } : {};
+    // A gateway model's proxy lets a request ask its whole ceiling (gatewayOutputCeiling), which pi asks for: the codex
+    // policy the wire takes (pi.ts policyFor) would cut it to 32,000. Any other model's keeps the policy's own.
+    const most = chosen.model.provider === MODEL_PROVIDER && target.maxTokens ? { maxOutputTokens: target.maxTokens } : {};
     return {
       ...route, ...heldOn(to), model: to.modelId, ...plan,
-      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}) },
-      like: onPlan ? { ...settings, developerRole: true } : settings,
+      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
+      // A gateway model that takes its tools as text (local-models.ts gatewayToolsAs): pi's session writes them into each
+      // request and reads its calls back (text-tools-session.ts); the request still goes on this route.
+      like: { ...settings, ...(onPlan ? { developerRole: true } : {}), ...(target.toolsAs === "text" && chosen.model.provider === MODEL_PROVIDER ? { toolsAsText: true } : {}) },
     };
   }
   // The translation writes an answer's cost in its usage only where pi-ai read the provider's own (OpenRouter's): the
@@ -193,8 +219,9 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
 
 /** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
  *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
- *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1, gpt-6.2) takes its own under its
- *  first price tier, as there (272k). None when the entry names none. */
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised, RAISED_WINDOWS) takes its own under its
+ *  first price tier, as there (272k). None when the entry names none. routeOf then holds either under the model's first
+ *  price tier (underPriceTier). */
 function translatedWindow(target: PiModel): number | undefined {
   const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
   if (!whole(target.contextWindow)) return undefined;
@@ -213,6 +240,22 @@ export function watchedRoute<R extends { readonly provider: ModelRoute["provider
 
 /** Whether pi-ai sends `target`'s requests to OpenRouter (pi-ai's own test, utils/openrouter-cost.js isOpenRouterModel). */
 const piOnOpenRouter = (target: PiModel): boolean => target.provider === "openrouter" || onOpenRouter(target.baseUrl ?? "");
+
+/** The OpenRouter vendors whose models reason in plain text that OpenRouter takes back in an assistant turn's
+ *  `reasoning` field and puts in the model's prompt. Measured 2026-12-08 on particle-1 (one provider, Particle AI):
+ *  an earlier turn's reasoning sent back that way raised the prompt from 261 to 736 tokens, and a code written only in
+ *  it was recalled in 3 of 3 answers, 0 of 3 without it, with a tools-as-text result turn after it. A vendor whose
+ *  reasoning OpenRouter signs or encrypts (Anthropic's, OpenAI's, Gemini's, xAI's) needs its `reasoning_details`
+ *  unmodified, which the translation no longer holds once the run's redactor has read the text: it is handed none. */
+const OPENROUTER_PLAIN_REASONING: ReadonlySet<string> = new Set(["particle-ai"]);
+
+/** The assistant-message field `target`'s earlier reasoning goes back in on the translation (pi-ai's
+ *  `thinkingSignature` names it), else undefined: the translation drops it. Particle's own API reads
+ *  `reasoning_content`; OpenRouter, for a vendor OPENROUTER_PLAIN_REASONING names, `reasoning`. */
+function reasoningFieldOf(target: PiModel): "reasoning_content" | "reasoning" | undefined {
+  if (target.provider === "particle") return "reasoning_content";
+  return piOnOpenRouter(target) && OPENROUTER_PLAIN_REASONING.has(target.id.split("/")[0] ?? "") ? "reasoning" : undefined;
+}
 
 /** How much of an answer's text the error tap keeps: its end, where a stream's error event is. */
 const TAP_WINDOW = 64 * 1024;
@@ -365,6 +408,20 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           }
           send({ type: "error", message: words, error: { type: errorTypeOf(failed), message: words } });
         };
+        // The provider's own id for the answer (pi-ai's `responseId`: OpenRouter's generation id), in one `ping` as soon as
+        // pi-ai has it, which Messages clients skip. message_start keeps this translation's own `msg_` id; the model proxy
+        // reads the provider's from the start of the stream (openRouterGenerationOf), so a request a person stops can be
+        // booked at what OpenRouter's record of it says it cost, as a route that passes OpenRouter's stream on is. Only one
+        // request to the provider: a reply read whole (tools as text) may be asked again, each try its own generation, and
+        // one try's record is not what the request cost, so it sends none and stays booked at its bound.
+        let idSent = false;
+        const sendId = (event: PiEvent) => {
+          if (idSent) return;
+          const id = event.partial?.responseId ?? (event.type === "done" ? event.message : event.type === "error" ? event.error : undefined)?.responseId;
+          if (typeof id !== "string" || id === "") return;
+          idSent = true;
+          send({ type: "ping", responseId: id });
+        };
         // Its own id, never the clock's: two answers started in the same millisecond (a stalled stream and the whole one asked
         // again, or two requests side by side) are two messages, and the claude-agent transcript tells them apart by it.
         send({ type: "message_start", message: { id: `msg_${randomUUID().replaceAll("-", "")}`, type: "message", role: "assistant", model: body.model ?? target.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
@@ -421,6 +478,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           // provider's came, and a stop prices its input by what the provider reported, its cache reads at their rate.
           let inputTold = false;
           for await (const event of asText ? [] : events) {
+            sendId(event);
             const at = event.contentIndex;
             const started = inputTold ? undefined : event.partial?.usage;
             if (started && (started.input ?? 0) + (started.cacheRead ?? 0) + (started.cacheWrite ?? 0) > 0) {
@@ -489,7 +547,8 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             // only out of what the cap held for this one request (reaskTokens): the re-ask's output limit is what is
             // left of it once the tries so far and the re-ask's own input, uncached, are paid.
             const tools = built.tools ?? [];
-            const used = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+            // Its reasoning tokens too, when a reply states them (Particle's), as the streamed branch reports them.
+            const used: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number } = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
             // The provider's cost of every try, summed while each stated one; unknown once one did not.
             let reported: number | undefined = 0;
             const outputHeld = body.max_tokens ?? target.maxTokens;
@@ -533,6 +592,8 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                 used.output += part.output;
                 used.cacheRead += part.cacheRead;
                 used.cacheWrite += part.cacheWrite;
+                const thinking = (message.usage as { reasoning?: number } | undefined)?.reasoning;
+                if (thinking !== undefined) used.reasoning = (used.reasoning ?? 0) + thinking;
                 const cost = reportedOf(message.usage);
                 reported = reported === undefined || cost === undefined ? undefined : reported + cost;
                 if (attempt === 1 && outputHeld !== undefined) heldUsd = priceOn(target, { ...part, output: outputHeld });
@@ -571,7 +632,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                   send({ type: "content_block_stop", index });
                 }
                 const reason = read.calls.length ? "tool_use" : stopReasonOf(event.reason === "toolUse" ? "stop" : event.reason ?? message.stopReason);
-                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(reported === undefined ? {} : { cost: reported }) } });
+                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(reported === undefined ? {} : { cost: reported }) } });
                 send({ type: "message_stop" });
               }
               if (!again) break;
@@ -956,14 +1017,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
   const named = new Map<string, string>();
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const messages: unknown[] = [];
+  const reasoningField = reasoningFieldOf(target);
   for (const message of body.messages ?? []) {
     const blocks: MessagesBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     if (message.role === "assistant") {
       const content = blocks.flatMap((block): Part[] => {
         if (block.type === "text") return [{ type: "text", text: block.text ?? "" }];
-        // Retain Particle's native reasoning alongside the assistant tool call on continuation. The Messages
-        // hop has already redacted this text; restore only the field name, never a foreign provider's signature.
-        if (target.provider === "particle" && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: "reasoning_content" }];
+        // Retain the native reasoning alongside the assistant tool call on continuation, where the provider reads it
+        // back (reasoningFieldOf). The Messages hop has already redacted this text; restore only the field name, never
+        // a foreign provider's signature.
+        if (reasoningField && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: reasoningField }];
         if (block.type === "tool_use") {
           named.set(block.id ?? "", block.name ?? "");
           return [{ type: "toolCall", id: providerId(block.id ?? ""), name: block.name ?? "", arguments: (block.input ?? {}) as object }];
@@ -991,13 +1054,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
 /** How many times a text-tools reply is asked for when it opens a call block that holds no call it can read. */
 const TEXT_TOOL_TRIES = 3;
 
-/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's). */
+/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's).
+ *  Where the host says its gateway bills uncached input as cache writes (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a
+ *  Responses answer that reports no writes has its uncached input at the cache-write rate (model.ts gatewayBilledCost). */
 function priceOn(target: PiModel, given: RouteUsage | (Omit<RouteUsage, "cacheWrite"> & { cacheWrite?: number })): number {
   // A usage that says no cache write wrote none: Gemini's (agy's proxy, gemini-proxy.ts geminiUsage) never does, its cache
   // being implicit. Never undefined in the sum, which would price every such answer at NaN, booked as no price at all.
   const used = { ...given, cacheWrite: given.cacheWrite ?? 0 };
   const usage = { ...used, totalTokens: used.input + used.output + used.cacheRead + used.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  return calculateCost(target as never, usage as never).total;
+  const billed = gatewayBilledCost(target, target.cost, used);
+  return calculateCost((billed === target.cost ? target : { ...target, cost: billed }) as never, usage as never).total;
 }
 
 /** A text-tools re-ask's output limit: the most tokens it may answer with when what is left of the request's hold is

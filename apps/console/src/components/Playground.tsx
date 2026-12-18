@@ -15,7 +15,7 @@ import { Input, Textarea } from "@/components/ui/field";
 import type { Agent } from "@/lib/agentForm";
 import { agentsByName } from "@/lib/agents";
 import { ClientError, type FieldIssue } from "@/lib/client";
-import { agentInputOf, clearsContentIssue, contentIssueOf, type FieldSpec, fieldIssueWords, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues, inputOf } from "@/lib/inputForm";
+import { agentInputOf, clearsContentIssue, contentIssueOf, type FieldSpec, fieldIssueWords, fieldLabel, fieldOfIssue, fieldValid, runStartText, fieldValues, inputOf } from "@/lib/inputForm";
 import { curlFor, exampleHint, exampleInput, keeper, type StartBody, startBody, submitStart } from "@/lib/runStart";
 import { type ParameterText, paramHelp } from "@/lib/templatePackages";
 import { SpendCapMinimum } from "@/lib/spendCap";
@@ -104,7 +104,7 @@ export function Playground({ lead, notice, agents: given, revisions = [], effort
   const form = shape?.kind === "fields" ? shape.form : null;
   const json = kind === "workflow" || shape?.kind === "json";
   const [values, setValues] = useState<ParameterText>({});
-  useEffect(() => { setValues(form ? fieldStartText(form) : {}); }, [agentId, schemaKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setValues(form ? runStartText(form) : {}); }, [agentId, schemaKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const example = kind === "workflow" ? exampleInput(agent?.definition.workflow) : shape?.kind === "json" ? shape.example : null;
   // A workflow agent opens with its example input (its schema's, else its fields empty), replaced on a switch of agent
   // unless it was edited.

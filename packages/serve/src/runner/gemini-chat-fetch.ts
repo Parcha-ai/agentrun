@@ -14,13 +14,16 @@
 //  - the answer streams back as Gemini's chunks: text as it comes, the model's reasoning as thought parts (only where
 //    thinkingConfig.includeThoughts asks for them), each tool call whole once its arguments are, and a last chunk with the
 //    finish reason and `usageMetadata` (the prompt, the cache read, the answer and its thoughts), the fields the Gemini
-//    proxy books from by their place (run-adapters-acp host/gemini-proxy.ts);
+//    proxy books from by their place (run-adapters-acp host/gemini-proxy.ts), and, where OpenRouter stated what the
+//    answer cost, that figure as `usage.cost` beside them, where the kernel's model proxy reads an answer's own cost
+//    (usageCostOf), as the route's Messages and Responses translations pass it on;
 //  - OpenRouter's `reasoning_details` (Gemini's own thought signatures, which a Gemini model needs back with its tool
 //    calls on the next request) ride in the answer's `thoughtSignature`, base64 of their JSON, and are put back on the
 //    assistant message when the client sends that part again: nothing is kept here between requests;
 //  - an OpenRouter refusal answers as Gemini's error (`{error: {code, message, status}}`) at the same status, its words
 //    with the key and the server's secrets cut; an error inside OpenRouter's stream ends the stream with one.
 // The client's abort ends the request to OpenRouter.
+import { applyOpenRouterReportedCost } from "@earendil-works/pi-ai/utils/openrouter-cost";
 import { OPENROUTER_BASE } from "../provider.js";
 
 export type GeminiChatOptions = {
@@ -312,6 +315,27 @@ class Answer {
     return parts;
   }
 
+  /** What OpenRouter said the answer cost, by pi-ai's rule for its usage accounting (applyOpenRouterReportedCost), the
+   *  one the route's Messages and Responses translations pass on (model-route.ts reportedOf): its `cost`, the provider's
+   *  charge added on a person's own key (`is_byok`); undefined when it said none, or not all of it. Only a figure above
+   *  0, as there. */
+  statedCost(): number | undefined {
+    if (!this.usage) return undefined;
+    // From $0: only the rule sets a total, and only from OpenRouter's own figures.
+    const priced = { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    applyOpenRouterReportedCost(priced as never, this.usage as never);
+    const total = priced.cost.total;
+    return Number.isFinite(total) && total > 0 ? total : undefined;
+  }
+
+  /** The usage fields of the answer's last chunk: Gemini's `usageMetadata`, and OpenRouter's stated cost as
+   *  `usage.cost` where it stated one (statedCost). */
+  usageFields(): Json {
+    const metadata = this.usageMetadata();
+    const cost = this.statedCost();
+    return { ...(metadata ? { usageMetadata: metadata } : {}), ...(cost === undefined ? {} : { usage: { cost } }) };
+  }
+
   usageMetadata(): Json | undefined {
     const usage = this.usage;
     if (!usage) return undefined;
@@ -330,11 +354,11 @@ class Answer {
   }
 }
 
-/** A Gemini answer object of `parts`, `finish` and `usage` where given. */
+/** A Gemini answer object of `parts`, `finish` and the usage fields where given (Answer.usageFields). */
 function chunkOf(parts: readonly Json[], modelVersion: string, id: string | undefined, finish?: string, usage?: Json): Json {
   return {
     candidates: [{ content: { role: "model", parts }, ...(finish ? { finishReason: finish } : {}), index: 0 }],
-    ...(usage ? { usageMetadata: usage } : {}),
+    ...usage,
     modelVersion,
     ...(id ? { responseId: id } : {}),
   };
@@ -452,20 +476,19 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
       }
       // An answer OpenRouter ended before its finish is no answer: its text may be cut and a tool call's arguments partial.
       if (answer.finish === undefined) return answer.began ? errorResponse(504, `${BEGAN_THEN} ${UNFINISHED}`) : errorResponse(502, UNFINISHED);
-      return Response.json(chunkOf([...joined, ...answer.end()], version, answer.id, finishOf(answer.finish), answer.usageMetadata()));
+      return Response.json(chunkOf([...joined, ...answer.end()], version, answer.id, finishOf(answer.finish), answer.usageFields()));
     }
 
     const encoder = new TextEncoder();
     const line = (object: Json) => encoder.encode(`data: ${JSON.stringify(object)}\r\n\r\n`);
     let sent = false;
     // The answer's end in Gemini's error event (what agy and the turn's watch read as a failure), with the usage OpenRouter
-    // reported before it (the proxy books it). A model that began with nothing sent yet (reasoning agy did not ask to
-    // see, a tool call's arguments) is told by a thought of no text first, so the proxy books it as work cut short, never
-    // a free refusal.
+    // reported before it, its stated cost too (the proxy books it). A model that began with nothing sent yet (reasoning
+    // agy did not ask to see, a tool call's arguments) is told by a thought of no text first, so the proxy books it as
+    // work cut short, never a free refusal.
     const fail = (controller: ReadableStreamDefaultController<Uint8Array>, status: number, message: string) => {
       if (answer.began && !sent) controller.enqueue(line(chunkOf([{ text: "", thought: true }], version, answer.id)));
-      const usage = answer.usageMetadata();
-      controller.enqueue(line({ ...geminiError(status, message), ...(usage ? { usageMetadata: usage } : {}) }));
+      controller.enqueue(line({ ...geminiError(status, message), ...answer.usageFields() }));
     };
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
@@ -474,7 +497,7 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
             const next = await chunks.next();
             if (next.done) {
               if (answer.finish === undefined) fail(controller, 502, UNFINISHED);
-              else controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageMetadata())));
+              else controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageFields())));
               controller.close();
               return;
             }

@@ -162,7 +162,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });
   await swept;
-  const cut = heldFilesWorkspace(workspace, redact);
+  const cut = heldFilesWorkspace(workspace, redact, undefined, say);
   let ended: Promise<void> | undefined;
   return { workspace: cut, ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }

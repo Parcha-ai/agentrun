@@ -37,7 +37,7 @@ test("a browser charge folds into its call's row: no Tool cost row, each call's 
   assert.ok(!rows.some((row) => row.kind === "tool_result" && row.usage), "the call's row alone carries it, never its result's too");
   // Three model requests at $0.01 each and $0.0018 of browser time, three charges: as when each charge had its own row.
   assert.deepEqual(rows.at(-1).usage, { usd: 0.0318, requests: 3 });
-  assert.equal(rows.at(-1).summary, "Cost so far: $0.0318 over 3 model requests and 2 paid tool calls", "two calls, each counted once: the release adds a charge, never a call");
+  assert.equal(rows.at(-1).summary, "Cost so far: $0.0318 over 3 model requests and 2 metered tool calls", "two calls, each counted once: the release adds a charge, never a call");
   assert.equal(pico(browserRows(rows).reduce((sum, row) => sum + (row.usage?.usd ?? 0), 0)), 0.0018, "the rows sum to the browser's charges");
 });
 
@@ -91,23 +91,23 @@ test("a paid tool call counts once however many charges it books: one browser ca
   const one = (release) => [user("Open the page", 0), assistant([call("b1", "snapshot")], 1), charge(0.0001, "b1"), result("b1", "snapshot", "[1-1] page", 2), assistant([{ type: "text", text: "Done." }], 3), release];
   for (const [name, release] of [["under its call", charge(0.0016, "b1", { final: true })], ["with no call, its session's", charge(0.0016, null, { final: true })]]) {
     const usage = timelineOf(one(release)).at(-1);
-    assert.equal(usage.summary, "Cost so far: $0.0217 over 2 model requests and 1 paid tool call", name);
+    assert.equal(usage.summary, "Cost so far: $0.0217 over 2 model requests and 1 metered tool call", name);
     assert.deepEqual(usage.usage, { usd: 0.0217, requests: 2 }, `${name}: the charge still counts once in the cost`);
   }
   // A release whose session no charge named before, with no call: a charge the run cannot place adds a call of its own.
-  assert.match(timelineOf(one(charge(0.0016, null, { tag: "s9", final: true }))).at(-1).summary, / and 2 paid tool calls$/);
+  assert.match(timelineOf(one(charge(0.0016, null, { tag: "s9", final: true }))).at(-1).summary, / and 2 metered tool calls$/);
 });
 
 test("a call whose charges have no price is one charge not priced, however many it books", () => {
   const usage = timelineOf([assistant([call("b1", "snapshot")], 0), charge(null, "b1"), result("b1", "snapshot", "a", 1), assistant([{ type: "text", text: "Done." }], 2), charge(null, "b1", { final: true })]).at(-1);
   assert.deepEqual(usage.usage, { usd: null, requests: 2, so_far_usd: 0.02, unpriced: 1 });
-  assert.equal(usage.summary, "Cost so far: $0.0200 known, 1 not priced, over 2 model requests and 1 paid tool call");
+  assert.equal(usage.summary, "Cost so far: $0.0200 known, 1 not priced, over 2 model requests and 1 metered tool call");
 });
 
 test("other tools' counts do not change: one monid call is 1 paid tool call, two are 2", () => {
   const monid = (call, usd = 0.003) => custom(TOOL_COST, { tool: "monid.run", charged_by: "monid", call, usd });
-  assert.match(timelineOf([assistant([call("m1", "monid_run")], 0), monid("m1"), result("m1", "monid_run", "ok", 1)]).at(-1).summary, / and 1 paid tool call$/);
-  assert.match(timelineOf([assistant([call("m1", "monid_run"), call("m2", "monid_run")], 0), monid("m1"), monid("m2"), result("m1", "monid_run", "ok", 1), result("m2", "monid_run", "ok", 1)]).at(-1).summary, / and 2 paid tool calls$/);
+  assert.match(timelineOf([assistant([call("m1", "monid_run")], 0), monid("m1"), result("m1", "monid_run", "ok", 1)]).at(-1).summary, / and 1 metered tool call$/);
+  assert.match(timelineOf([assistant([call("m1", "monid_run"), call("m2", "monid_run")], 0), monid("m1"), monid("m2"), result("m1", "monid_run", "ok", 1), result("m2", "monid_run", "ok", 1)]).at(-1).summary, / and 2 metered tool calls$/);
 });
 
 test("a run that mixes browser and monid charges: the browser's fold into its calls' rows ($0.0018), monid's keeps its own Tool cost row ($0.003), and the run's cost counts each once: $0.0448 over 3 paid tool calls", () => {
@@ -129,7 +129,7 @@ test("a run that mixes browser and monid charges: the browser's fold into its ca
     charge(0.0016, "b2", { final: true }),
   ]);
   const usage = rows.at(-1);
-  assert.deepEqual([usage.kind, usage.usage, usage.summary], ["usage", { usd: 0.0448, requests: 4 }, "Cost so far: $0.0448 over 4 model requests and 3 paid tool calls"], "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
+  assert.deepEqual([usage.kind, usage.usage, usage.summary], ["usage", { usd: 0.0448, requests: 4 }, "Cost so far: $0.0448 over 4 model requests and 3 metered tool calls"], "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
   const browser = rows.filter((row) => row.kind === "tool_use" && row.usage);
   assert.deepEqual(browser.map((row) => [row.tool_name, row.usage.usd]), [["snapshot", 0.0001], ["browser_read", 0.0017]]);
   assert.equal(pico(browser.reduce((sum, row) => sum + row.usage.usd, 0)), 0.0018);
@@ -160,7 +160,7 @@ test("a browser call's row counts its charges with no price as the usage row doe
   const rows = timelineOf([assistant([call("b1", "snapshot")], 0), charge(null, "b1"), result("b1", "snapshot", "a", 1), assistant([{ type: "text", text: "Done." }], 2), charge(null, "b1", { final: true })]);
   assert.deepEqual(browserRows(rows)[0].usage, { usd: null, requests: 0, so_far_usd: 0, unpriced: 1 }, "the call's row: 1, as on the usage row");
   assert.deepEqual(rows.at(-1).usage, { usd: null, requests: 2, so_far_usd: 0.02, unpriced: 1 });
-  assert.equal(rows.at(-1).summary, "Cost so far: $0.0200 known, 1 not priced, over 2 model requests and 1 paid tool call");
+  assert.equal(rows.at(-1).summary, "Cost so far: $0.0200 known, 1 not priced, over 2 model requests and 1 metered tool call");
   // A known charge and an unknown one on the same call: what is known, and the call not priced once.
   const mixed = timelineOf([assistant([call("b1", "snapshot")], 0), charge(0.0001, "b1"), result("b1", "snapshot", "a", 1), charge(null, "b1", { final: true }), charge(null, "b1", { final: true })]);
   assert.deepEqual(browserRows(mixed)[0].usage, { usd: null, requests: 0, so_far_usd: 0.0001, unpriced: 1 });

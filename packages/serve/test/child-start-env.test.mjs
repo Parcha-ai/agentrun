@@ -95,6 +95,7 @@ const BY_HAND = {
   "serve/src/runner/pi-attach.ts": [1, "a pane's pi: every name written out but the model proxy's key's and the pane MCP's token's, whose names are consts of the start, and the pane bridge's two (pane-bridge.ts)"],
   "serve/src/runner/run-child-host.ts": [1, "a run's process under the subreaper shim: childEnv's list (run-env.ts), less the shim's own names and with perl's startup names renamed for the shim to give back (subreaper.ts subreaperEnv)"],
   "serve/src/workspace/local.ts": [1, "a workspace's exec: its caller gives the command's whole environment (options.env, checked to be names and strings), none of this process's"],
+  "client/src/held-testing.ts": [1, "a test fake's command (FakeComputers, the computers SDK's): the launcher's test gives its environment as exec's env, over PATH and HOME written out; none of this process's but PATH"],
 };
 
 const STARTS = new Set(["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]);

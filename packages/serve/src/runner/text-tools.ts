@@ -64,7 +64,10 @@ export function toolsAsText(context: PiContext): PiContext {
       const said = message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("").trim();
       const calls = message.content.filter((part) => part.type === "toolCall").map((part) => invokeOf(part.name ?? "", part.arguments));
       const text = [said, calls.length ? ["<function_calls>", ...calls, "</function_calls>"].join("\n") : ""].filter(Boolean).join("\n\n");
-      messages.push({ ...message, content: [{ type: "text", text: text || "(no text)" }] });
+      // The turn's reasoning stays reasoning, beside the text its calls became: the provider reads it back from its own
+      // field (model-route.ts reasoningFieldOf), never as words the assistant said.
+      const reasoning = message.content.filter((part) => part.type === "thinking");
+      messages.push({ ...message, content: [...reasoning, { type: "text", text: text || "(no text)" }] });
       continue;
     }
     if (message.role === "toolResult") {

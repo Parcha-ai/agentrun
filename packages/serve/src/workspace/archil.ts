@@ -4,9 +4,10 @@
 // Keys. The workspace's root is a folder of the disk (paths.ts runKey); every key, prefix, directory
 // and exec mount it sends is the root or under it, or its exec spill folder beside it (spillFolderOf: a run's
 // "exec-out"), built from paths paths.ts has checked. An exec mounts those two folders alone (each a mount's
-// subdirectory): the rest of the owner's disk is not in its container. The spill folder holds an exec's stdin and its
-// output while the exec runs (archil-exec.ts); the workspace's own calls are rooted at the root, so they never meet it,
-// each exec's files are deleted on every path, and sweep() clears what a killed exec left.
+// subdirectory): the rest of the owner's disk is not in its container. The spill folder holds an exec's output, and a
+// stdin past INLINE_STDIN_MAX (a smaller one rides in the line, never on the disk), while the exec runs (archil-exec.ts);
+// the workspace's own calls are rooted at the root, so they never meet it, each exec's files are deleted on every path,
+// and sweep() clears what a killed exec left.
 //
 // An exec asked to run with no network (ExecOptions.network "deny", a bash policy's shell: run-tools.ts) is sent with
 // its egress denied (DENY_EGRESS): the container reaches the two mounted folders and nothing else. Archil refuses a
@@ -52,10 +53,11 @@
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
-import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
+import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
-import { globRegex } from "./glob.js";
+import { GLOB_MAX, globMatcher } from "./glob.js";
+import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
@@ -236,6 +238,8 @@ const ripgrepGlob = (glob: string): string => glob.replace(/[\\[\]{}!]/g, "\\$&"
  *  run's ".../runs/<run>/work" spills to ".../runs/<run>/exec-out"; any other root to "<root>.exec-out". */
 export const spillFolderOf = (root: string): string => (root.endsWith("/work") ? `${root.slice(0, -"/work".length)}/exec-out` : `${root}.exec-out`);
 
+/** How long the glob's tests of a grep's matched files run on serve's thread before it lets the event loop turn. */
+const GREP_SLICE_MS = 5;
 /** A JavaScript regex that ripgrep's engine cannot run: lookaround or a backreference. */
 const NOT_RIPGREP = /\(\?<?[=!]|\\[1-9]|\\k</;
 
@@ -527,14 +531,28 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The size of file `rel` from its folder's listing (0 when it is not there yet). */
+  /** The size before or after an append (0 when the file is not there yet). */
   async #sizeOf(rel: string): Promise<number> {
+    return (await this.#fileAt(rel))?.size ?? 0;
+  }
+
+  /** A key prefix can also match longer names. Only the exact key supplies file metadata. */
+  async #fileAt(rel: string): Promise<Entry | undefined> {
     const key = this.#key(rel);
     for await (const page of this.#pages(key, false)) {
       const found = page.objects.find((o) => o.key === key);
-      if (found !== undefined) return found.size;
+      if (found !== undefined) return { name: rel.slice(rel.lastIndexOf("/") + 1), kind: "file", size: found.size, mtimeMs: found.mtimeMs ?? 0 };
     }
-    return 0;
+    return undefined;
+  }
+
+  async fileEntry(path: string): Promise<Entry | undefined> {
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    try {
+      return await this.#fileAt(rel);
+    } catch (error) {
+      throw this.#failed(error, rel, "list");
+    }
   }
 
   /** What is at `path`, from its folder's listing: a file (its size, and its time when the listing gives one, else 0),
@@ -586,6 +604,34 @@ class ArchilWorkspace implements Workspace {
     return [...entries.values()].sort((a, b) => byName(a.name, b.name));
   }
 
+  /** Everything under `dir`, flat: the disk's recursive listing of its prefix, a page (up to 1,000 keys) a call, so a
+   *  folder of many folders is a few calls, not one a folder. A folder is its own entry where the disk keeps its key
+   *  ("<key>/"). `after` is the disk's start-after, so a caller passing a folder by starts the next listing past it. */
+  async *listDeep(dir: string, { after }: { readonly after?: string } = {}): AsyncGenerator<readonly Entry[]> {
+    const rel = relativeSegments(dir).join("/");
+    const prefix = `${this.#key(rel)}/`;
+    let token: string | undefined;
+    const seen = new Set<string>();
+    do {
+      let page: ArchilListPage;
+      try {
+        page = await this.#disk.listPage(prefix, { recursive: true, ...(token !== undefined ? { token } : after !== undefined ? { startAfter: `${prefix}${after}` } : {}) });
+      } catch (error) {
+        throw this.#failed(error, rel, "list");
+      }
+      const entries: Entry[] = [];
+      for (const { key, size, mtimeMs } of page.objects) {
+        if (!key.startsWith(prefix) || key === prefix) continue;
+        const name = key.slice(prefix.length);
+        entries.push(name.endsWith("/") ? { name: name.slice(0, -1), kind: "dir", size: 0, mtimeMs: mtimeMs ?? 0 } : { name, kind: "file", size, mtimeMs: mtimeMs ?? 0 });
+      }
+      yield entries;
+      token = page.next;
+      if (token !== undefined && seen.has(token)) break;
+      if (token !== undefined) seen.add(token);
+    } while (token !== undefined);
+  }
+
   async mkdir(dir: string): Promise<void> {
     const rel = relativeSegments(dir).join("/");
     try {
@@ -630,11 +676,16 @@ class ArchilWorkspace implements Workspace {
     if (NOT_RIPGREP.test(pattern)) {
       throw new WorkspaceError("REFUSED", `${JSON.stringify(pattern)}: the disk's grep runs ripgrep's regex, which has no lookaround and no backreference`);
     }
+    if (options.glob !== undefined && options.glob.length > GLOB_MAX) {
+      throw new WorkspaceError("REFUSED", `grep's glob is ${options.glob.length} characters; at most ${GLOB_MAX}`);
+    }
     const max = options.max ?? GREP_MAX;
     if (!Number.isSafeInteger(max) || max < 1) throw new WorkspaceError("REFUSED", "grep's max is a whole number, 1 or more");
     const timeMs = options.timeMs ?? GREP_TIME_MS;
     if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
     const from = relativeSegments(options.path ?? "").join("/");
+    // ripgrep's lines are split at line breaks: a path holding one would name made-up files (archil-grep.ts).
+    if (from.includes("\n")) throw new WorkspaceError("REFUSED", `grep's path ${JSON.stringify(from)} holds a line break`, { path: from });
     const skip = options.skip === undefined ? undefined : skipSegments(options.skip);
     // ONE deadline for all of it, from now: the path's check, the disk's grep, and the size checks' listings. Past it,
     // grep returns what it has (truncated "time"), whatever the disk is still doing.
@@ -656,22 +707,22 @@ class ArchilWorkspace implements Workspace {
     // searched; the port's "/" glob is from the root, so under a path it is matched here instead.
     let globs: string[] | undefined;
     let only: ((path: string) => boolean) | undefined;
-    let directory = this.#key(from);
+    // The run's root is the folder mounted; `within` is searched in it (archil-grep.ts).
+    let within = from;
     let recursive = true;
     if (kind === "file") {
       // One file: its folder, not walked down, with a glob of its name; a glob given too is matched here.
       const cut = from.lastIndexOf("/");
       const name = from.slice(cut + 1);
-      if (options.glob !== undefined && !globRegex(options.glob).test(options.glob.includes("/") ? from : name)) return { matches: [], truncated: false };
-      directory = this.#key(cut === -1 ? "" : from.slice(0, cut));
+      if (options.glob !== undefined && !globMatcher(options.glob)(options.glob.includes("/") ? from : name)) return { matches: [], truncated: false };
+      within = cut === -1 ? "" : from.slice(0, cut);
       globs = [literalGlob(name)];
       recursive = false;
       only = (path) => path === from;
     } else if (options.glob !== undefined) {
       if (!options.glob.includes("/") || from === "") globs = [ripgrepGlob(options.glob)];
       else {
-        const regex = globRegex(options.glob);
-        only = (path) => regex.test(path);
+        only = globMatcher(options.glob);
       }
     }
     // The disk's grep takes no folder to skip, and ripgrep's globs never fold names: the skipped folder's matches are
@@ -685,13 +736,13 @@ class ArchilWorkspace implements Workspace {
     let answer;
     try {
       answer = await Promise.race([quiet(this.#disk.grep({
-        directory, pattern, recursive,
+        directory: this.#root, within, pattern, recursive,
         maxResults: only === undefined || kind === "file" ? limit : GREP_MAX,
         maxDurationSeconds: seconds,
         ...(globs === undefined ? {} : { globs }),
       })), late]);
     } catch (error) {
-      if (statusOf(error) === 400) throw new WorkspaceError("REFUSED", `the disk's grep refused ${JSON.stringify(pattern)}: ${describe(error)}`, { path: from, cause: error });
+      if (error instanceof GrepPatternRefused) throw new WorkspaceError("REFUSED", `the disk's grep refused ${JSON.stringify(pattern)}: ${describe(error)}`, { path: from, cause: error });
       throw this.#failed(error, from, "grep");
     }
     if (answer === "late") return { matches: [], truncated: "time" };
@@ -701,25 +752,46 @@ class ArchilWorkspace implements Workspace {
     }
     const base = `${this.#root}/`;
     const found = answer.matches.filter(({ file }) => file.startsWith(base));
-    // A file over GREP_FILE_MAX is skipped, as Local skips it: the disk's grep has no size option, so the sizes of the
-    // files it matched in are read from their folders' listings (one per folder that matched, all at once, under the
-    // same deadline). A match whose folder was not listed by then is left out, and the answer is truncated "time".
+    // The disk's grep searches the folder alone (archil-grep.ts: ripgrep in an exec that mounts it, read-only, so a
+    // link's target outside it is not there); here, a file over GREP_FILE_MAX is skipped too, as Local skips it, its size
+    // read from the matched folder's listing (one per folder, under the same deadline: a match whose folder was not
+    // listed by then is left out, and the answer is truncated "time"). Each folder is listed, and its files' paths
+    // tested against the glob (once a file, on serve's own thread, in slices of GREP_SLICE_MS between turns of the event
+    // loop), apart from the others.
+    let pastDeadline = false;
+    void late.then(() => { pastDeadline = true; });
+    let slice = performance.now();
+    const turn = async (): Promise<void> => {
+      if (performance.now() - slice <= GREP_SLICE_MS) return;
+      await new Promise((resolve) => setImmediate(resolve));
+      slice = performance.now();
+    };
     const folderOf = (file: string): string => file.slice(0, file.lastIndexOf("/") + 1);
-    const tooBig = new Set<string>();
-    const listed = new Set<string>();
-    const listings = Promise.all([...new Set(found.map(({ file }) => folderOf(file)))].map(async (folder) => {
-      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size > GREP_FILE_MAX) tooBig.add(key);
-      listed.add(folder);
-    }));
-    const done = await Promise.race([quiet(listings), late]).catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
+    const byFolder = new Map<string, Set<string>>();
+    for (const { file } of found) {
+      const files = byFolder.get(folderOf(file)) ?? new Set<string>();
+      byFolder.set(folderOf(file), files.add(file));
+    }
+    const kept = new Set<string>();
+    const checkFolder = async (folder: string, files: ReadonlySet<string>): Promise<void> => {
+      const sized = new Set<string>();
+      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size <= GREP_FILE_MAX) sized.add(key);
+      for (const file of files) {
+        if (pastDeadline) return;
+        if (!sized.has(file)) continue;
+        await turn();
+        if (only === undefined || only(file.slice(base.length))) kept.add(file);
+      }
+    };
+    const checked = await Promise.race([quiet(Promise.all([...byFolder].map(([folder, files]) => checkFolder(folder, files)))), late])
+      .catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
     const matches: GrepMatch[] = [];
     for (const { file, line, text } of found) {
-      const path = file.slice(base.length);
-      if (!listed.has(folderOf(file)) || tooBig.has(file) || (only !== undefined && !only(path))) continue;
-      matches.push({ path, line, text: text.replace(/\r?\n$/, "").slice(0, GREP_LINE_MAX) });
+      if (!kept.has(file)) continue;
+      matches.push({ path: file.slice(base.length), line, text: text.replace(/\r?\n$/, "").slice(0, GREP_LINE_MAX) });
     }
     matches.sort((a, b) => byName(a.path, b.path) || a.line - b.line);
-    if (done === "late") return { matches: matches.slice(0, max), truncated: "time" };
+    if (checked === "late") return { matches: matches.slice(0, max), truncated: "time" };
     if (matches.length > max) return { matches: matches.slice(0, max), truncated: "max" };
     return { matches, truncated: truncatedBy };
   }
@@ -811,14 +883,21 @@ class ArchilWorkspace implements Workspace {
       const name = spillName();
       const files = spillKeys(this.#spill, name);
       try {
-        if (options.stdin !== undefined) {
+        // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
+        // which other clients of the disk may read.
+        const inline = options.stdin !== undefined && options.stdin.length <= INLINE_STDIN_MAX ? options.stdin : undefined;
+        if (options.secretStdin === true && options.stdin !== undefined && inline === undefined) {
+          throw new WorkspaceError("REFUSED", `a secret stdin rides in an Archil exec's line, which carries ${INLINE_STDIN_MAX} bytes at most: ${options.stdin.length} were given, and a secret is never staged on the disk`);
+        }
+        if (options.stdin !== undefined && inline === undefined) {
           const stdin = options.stdin;
           await this.#settle("", () => this.#disk.putObject(files.in, stdin)).catch((error: unknown) => { throw this.#failed(error, "", "exec's stdin"); });
         }
-        const job: ExecJob = {
+        let job: ExecJob = {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
-          stdin: options.stdin !== undefined, tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
+          stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
+        if (options.mounts !== undefined) job = { ...job, mounts: extraMounts(options.mounts) };
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
@@ -1150,5 +1229,18 @@ function folderMetaOf(bytes: Uint8Array): FolderMeta {
 }
 
 /** A Workspace on folder `root` of Archil disk `disk` (a relative key, e.g. agents/<agent>/runs/<run>/work). */
+/** ExecOptions.mounts checked: each name lowercase letters, never the exec's own two; each folder a key from the disk's
+ *  root of plain segments (no ".", "..", empty or link-like part). */
+function extraMounts(mounts: Readonly<Record<string, string>>): Record<string, string> {
+  const checked: Record<string, string> = {};
+  for (const [name, folder] of Object.entries(mounts)) {
+    if (!/^[a-z]{1,32}$/.test(name) || name === EXEC_MOUNT || name === SPILL_MOUNT) throw new WorkspaceError("REFUSED", `${JSON.stringify(name)} is no name for an exec's mount: lowercase letters, never "${EXEC_MOUNT}" or "${SPILL_MOUNT}"`);
+    const parts = folder.split("/");
+    if (!parts.every((part) => /^[A-Za-z0-9._@-]{1,255}$/.test(part) && part !== "." && part !== "..")) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount`);
+    checked[name] = folder;
+  }
+  return checked;
+}
+
 export const archilWorkspace = (disk: ArchilDisk, root: string, options?: ArchilWorkspaceOptions): ArchilWorkspace => new ArchilWorkspace(disk, root, options);
 export type { ArchilWorkspace };

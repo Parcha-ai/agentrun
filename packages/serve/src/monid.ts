@@ -13,8 +13,9 @@
 // endpoint's inspect is kept for PIN_READ_MS, so a save that ran out of time leaves what it read to the next save of the
 // agent. A run reads only its pin.
 //
-// An endpoint priced by usage (per result, per unit, metered, a matrix or tier with a usage part) is pinned too, with no
-// fixed price, and the save's warnings name it (usageWords): monid can't cap what such a call charges. Its maxCost
+// An endpoint priced by usage (per result, per unit, metered, a per-unit matrix, a tiered price: every price but a flat
+// per-call one, fixedUsd) is pinned too, with no fixed price, and the save's warnings name it (usageWords): monid can't
+// cap what such a call charges. Its maxCost
 // checks only monid's estimate, which such a call can pass (monid's API reference, POST /v1/run). Which endpoints an
 // agent may call is the control: named grants, a provider's wildcard, and deny or ask per tool. An endpoint that searches
 // the web or reads its pages (tool-names.ts MONID_WEB), granted beside the built-in web_search or
@@ -22,8 +23,9 @@
 //
 // At a run (runner/monid-run.ts): each pinned endpoint is one host tool, by its catalog name (its wire name on the
 // harness, catalog.ts wireName). The gate asks about it by that name, its card shows what it is held at, and a call is a
-// paid step on the run's one ledger (paid-calls.ts paidStep) named by it: held before it is sent, at its pinned price,
-// or for one priced by usage at monid's estimate for the call's own input (estimateOf); refused unsent unless that fits
+// paid step on the run's one ledger (paid-calls.ts paidStep) named by it: held before it is sent, at its pinned price
+// (sent at monid's price now, never above the pin), or for one priced by usage, at the save or since, at monid's
+// estimate for the call's own input (estimateOf); refused unsent unless that fits
 // the cap with what the run has spent and holds, then settled once at what monid says it charged, else at its hold
 // unless monid says it charged nothing. It is sent with its hold as maxCost: monid refuses it unrun when its estimate is
 // above it, so a fixed-price call is never charged past what it was held at. A call priced by usage can be; its charge
@@ -31,9 +33,13 @@
 //
 // A run is sent once and never again: it spends money, and a request that failed after it left may have run. An async
 // provider answers 202 with a run id, read again every POLL_MS until it ends, for at most WAIT_MS in all; a run the
-// caller stops, or one that outlasts the wait, is asked to stop. Every answer reaches the model as JSON, cut at CLIP
+// caller stops, one that outlasts the wait, or one monid's reads of have failed for UNREAD_MS, is asked to stop, and
+// read once more when monid does not take the stop (it may have ended). A gateway's web page in place of an answer is
+// said as its status in words, never as markup. Every answer reaches the model as JSON, cut at CLIP
 // characters, the whole of it then filed under the run's work/evidence/monid/.
 import { createHash, randomUUID } from "node:crypto";
+import type { AwaitingCharge } from "@parcha/agentrun-kernel";
+import { setTimeout as delay } from "node:timers/promises";
 import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { wireName } from "./catalog.js";
 import { BUILT_IN_WEB_REASON, builtInWebWords, formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
@@ -51,6 +57,14 @@ export const CLIP = 60_000;
 /** The most endpoints one provider's wildcard pins: a provider that lists more is granted endpoint by endpoint. */
 const MONID_WILDCARD_MAX = 50;
 const TERMINAL = ["COMPLETED", "FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"];
+/** How long monid's reads of an async run may keep failing before its wait ends early: 30 s, a gateway's outage, not a
+ *  slow run. The run is then asked to stop and read once more, as at the deadline. */
+const UNREAD_MS = 30_000;
+/** The limit of a stop, and of the read after one monid did not take. */
+const STOP_MS = 10_000;
+/** How long a run monid took the stop of is read after, for how it ended and what it charged: 15 s. A stop lands in a
+ *  few seconds, and its record then says the cost, so the call settles at monid's own figure, not unknown. */
+export const STOP_READ_MS = 15_000;
 /** The shortest limit a read of a run gets near the deadline: it outlives the deadline by this much at most. */
 const MIN_READ_MS = 100;
 /** How many inspects a save has out at once. */
@@ -106,6 +120,23 @@ const namedEstimate = (body: Json): number | undefined => {
   const usd = said === undefined ? NaN : Number(said);
   return Number.isFinite(usd) && usd >= 0 ? usd : undefined;
 };
+/** On a run refused for its rate (a 429: monid's own, or a provider's that monid passes through): the wait it named, in
+ *  seconds. A symbol, as UNCHARGED. */
+const RATE_WAIT = Symbol("monid.rateWait");
+/** The wait in seconds the rate limit that refused `answer` named; undefined for any other answer, or one naming none. */
+export const rateWaitOf = (answer: MonidAnswer): number | undefined => (answer as { [RATE_WAIT]?: number })[RATE_WAIT];
+/** The wait a 429 names, in seconds: its Retry-After header (`retryAfter`), else a number its error `said` gives
+ *  (`retryAfter`, `retry_after`), else one its words give ("resend the same request in 80881 seconds", AnyAPI's). */
+const namedWait = (retryAfter: number | undefined, said: unknown): number | undefined => {
+  if (retryAfter !== undefined) return retryAfter;
+  const field = isObject(said) ? (said.retryAfter ?? said.retry_after) : undefined;
+  if (typeof field === "number" && Number.isFinite(field) && field >= 0) return field;
+  const words = typeof said === "string" ? said : isObject(said) ? JSON.stringify(said) : "";
+  const named = /\b(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)\b/i.exec(words)?.[1];
+  return named === undefined ? undefined : Number(named);
+};
+/** `answer` marked with the wait its rate limit named (RATE_WAIT), when it named one. */
+const rateLimited = (answer: MonidAnswer, seconds: number | undefined): MonidAnswer => seconds === undefined ? answer : Object.assign(answer, { [RATE_WAIT]: seconds });
 export type MonidOptions = {
   key: string;
   fetch?: typeof fetch;
@@ -115,6 +146,12 @@ export type MonidOptions = {
   pollMs?: number;
   /** The most a run is waited for, its first request and every read together (150 s: monid's runs take 1 to 120 s). */
   waitMs?: number;
+  /** How long monid's reads of an async run may keep failing (no answer, a 429 or a 5xx), from when the first failing
+   *  one was sent, before the wait ends early and the run is asked to stop (UNREAD_MS). */
+  unreadMs?: number;
+  /** How long a run monid took the stop of is read after, every `pollMs`, for how it ended and its cost (STOP_READ_MS). */
+  stopReadMs?: number;
+  /** A sleep waits until `ms` passes on the wall clock, the monotonic budget of `ms` plus clock slack is spent, or `signal` aborts. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** When a save's reads (the listing, an inspect) stop being sent (epoch ms); READ_BUDGET_MS after the first, unset. */
   readsEnd?: number;
@@ -122,15 +159,43 @@ export type MonidOptions = {
   pace?: MonidPace;
 };
 
-const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-});
+/** Two milliseconds of timer slack plus 1,000 ppm of clock slew. */
+const CLOCK_SLACK = (ms: number): number => 2 + ms / 1_000;
+
+const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  const cap = ms + CLOCK_SLACK(ms);
+  const started = performance.now();
+  const target = Date.now() + ms;
+  try {
+    while (!signal?.aborted) {
+      const left = Math.min(target - Date.now(), cap - (performance.now() - started));
+      if (left <= 0) break;
+      await delay(left, undefined, { signal });
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "AbortError") throw error;
+  }
+};
 
 /** An amount monid reports (`{value, currency, unit?}`), in its currency: a micro-dollar amount in dollars. */
 const money = (amount: unknown) => (isObject(amount) && typeof amount.value === "number" ? { value: amount.unit === "MICRO_DOLLAR" ? amount.value / 1e6 : amount.value, currency: String(amount.currency ?? "USD") } : undefined);
 /** What a run cost: `cost` on a run read back, else a sync answer's settled `billing.reportedCost`. */
 const costOf = (record: Json) => money(record.cost) ?? money(isObject(record.billing) ? record.billing.reportedCost : undefined);
+
+/** Whether `text` is a web page (an HTML or XML document, or a gateway's error page) rather than an answer: never
+ *  passed to the model, which would read markup in place of words. */
+const markup = (text: string) => /^\s*<(?:!doctype|html|head|body|\?xml)\b/i.test(text) || /<\/?(?:html|head|body|title|center|h1)\b[^>]*>/i.test(text);
+/** What a gateway's web page in place of an answer says, by its HTTP `status`: a 502, 503 or 504 is the gateway
+ *  failing (timed out, unavailable, a bad answer upstream), any other status a page where JSON was due. */
+function pageWords(status: number, who: string): string {
+  if (status === 504) return `${who} gateway timed out (504)`;
+  if (status === 503) return `${who} gateway was unavailable (503)`;
+  if (status === 502) return `${who} gateway got no good answer upstream (502)`;
+  return `${who} answered with a web page, not JSON${status ? ` (${status})` : ""}`;
+}
+/** A body that is not JSON, as its words: a web page as pageWords says it, else its first 500 characters with control
+ *  characters taken out. */
+const textWords = (text: string, status: number) => (markup(text) ? pageWords(status, "monid's") : text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, 500));
 
 /** Why a request got no answer to pass on, in words. A read never sent (`unsent`) is said as its reason alone. */
 function failure(status: number, body: Json, unsent?: true): MonidAnswer {
@@ -141,25 +206,52 @@ function failure(status: number, body: Json, unsent?: true): MonidAnswer {
   return status ? { error: `monid answered ${status}: ${said}`, status } : { error: `monid could not be reached: ${said}` };
 }
 
-/** A run's record as the model reads it: its output, or why it has none, with its id and cost. */
-function outcome(status: number, record: Json): MonidAnswer {
+/** The most characters of a provider's error the model reads in a refusal's words (providerWords). */
+export const PROVIDER_ERROR_MAX = 1_000;
+/** Keys of a provider's error object that carry no words of their own: an object of a `message` and only these reads as
+ *  that message. */
+const STATUS_KEYS = new Set(["status", "code", "statusCode", "httpStatus"]);
+/** What a provider's error says, as monid passes its body through (`providerResponse.error`, which may be a string, an
+ *  object with a `message`, or one whose words sit under `error`, `detail`, `errors` or a body of its own; else the run's
+ *  `output`): a lone message as it is, anything else as compact JSON, so a field the provider names (which body field it
+ *  wants, which value it refused) reaches the model. Cut of `key` and of every secret-shaped run (key-refusal.ts
+ *  redacted), and shown to PROVIDER_ERROR_MAX characters, a longer one ending "...". "no message" when the provider sent
+ *  nothing. */
+export function providerWords(error: unknown, key: string, status = 0): string {
+  const lone = isObject(error) && typeof error.message === "string" && Object.keys(error).every((name) => name === "message" || STATUS_KEYS.has(name));
+  const said = typeof error === "string" ? error.trim() : lone ? String((error as { message: string }).message).trim() : error === undefined || error === null || (isObject(error) && !Object.keys(error).length) ? "" : JSON.stringify(error);
+  // A gateway's web page in place of the provider's error: its status in words, never its markup. The provider's error
+  // is not charged, so a gateway that failed is worth a later try.
+  if (said && markup(said)) return status >= 502 && status <= 504 ? `${pageWords(status, "the provider's")}; retry later` : pageWords(status, "the provider");
+  return said ? redacted(said, key ? [key] : [], PROVIDER_ERROR_MAX) : "no message";
+}
+
+/** A run's record as the model reads it: its output, or why it has none, with its id and cost. A provider's error is
+ *  said in its own words (providerWords), cut of `key`. A 429, monid's or the provider's, is marked with the wait it
+ *  names (rateWaitOf), from the answer's Retry-After header `retryAfter` or its error. */
+function outcome(status: number, record: Json, key: string, retryAfter?: number): MonidAnswer {
   const cost = costOf(record);
   const at = { ...(typeof record.runId === "string" ? { runId: record.runId } : {}), ...(cost ? { cost } : {}) };
   const state = typeof record.status === "string" ? record.status : status === 408 ? "TIMED_OUT" : undefined;
   const provider = isObject(record.providerResponse) ? record.providerResponse : {};
   const code = Number(provider.httpStatus ?? 200);
   if (state === "COMPLETED" && code >= 400) {
-    const said = isObject(provider.error) && typeof provider.error.message === "string" ? provider.error.message : "no message";
-    return uncharged({ error: `the provider answered ${code}: ${said} (monid charges nothing for a provider's error)`, status: code, ...at });
+    const error = provider.error ?? provider.body ?? provider.detail ?? record.output;
+    const said = providerWords(error, key, code);
+    const answer = uncharged({ error: `the provider answered ${code}: ${said} (monid charges nothing for a provider's error)`, status: code, ...at });
+    return code === 429 ? rateLimited(answer, namedWait(retryAfter, error)) : answer;
   }
   if (state === "COMPLETED") return { ...record, ...at };
   if (state === "BLOCKED") return uncharged({ error: `a control gate of the monid workspace, such as its budget, refused the run (BLOCKED): ${typeof record.reason === "string" ? record.reason : "no reason given"}`, ...(record.controls !== undefined ? { controls: record.controls } : {}), ...at });
   if (state === "FAILED") return { error: "the run failed inside monid (FAILED); it is not sent again", ...at };
   if (state === "TIMED_OUT") return { error: "the run went past monid's time budget (TIMED_OUT)", status: 408, ...at };
   if (state === "STOPPED") return uncharged({ error: "the run was stopped before it completed (STOPPED); a stopped run is not billed", ...at });
-  // Refused as it was sent (a 4xx other than a timeout): it never ran. Any other answer with no state may have run.
+  // Refused as it was sent (a 4xx other than a timeout): it never ran. Any other answer with no state may have run, so
+  // it says so, and is never sent again: sending it again could run and charge it twice.
   const refused = { ...failure(status, record), ...at };
-  return status >= 400 && status < 500 && status !== 408 ? uncharged(refused) : refused;
+  if (status === 429) return rateLimited(uncharged(refused), namedWait(retryAfter, record.message));
+  if (status >= 400 && status < 500 && status !== 408) return uncharged(refused);
+  return { ...refused, error: `${refused.error}: the run may have gone ahead at monid, and is not sent again` };
 }
 
 /** What a run's answer says monid charged, in USD: its cost; else undefined when monid charged nothing (UNCHARGED), and
@@ -172,9 +264,16 @@ export function chargeOf(answer: MonidAnswer): number | null | undefined {
   return (answer as { [UNCHARGED]?: true })[UNCHARGED] ? undefined : null;
 }
 
+/** The receipt of a call whose answer names monid's run and no charge (a run stopped, cut or unread, whose end said no
+ *  cost): `monid:run:<runId>`, kept on the call's booking (its runner.turn's awaitingCharge) beside its unknown figure, so
+ *  the run can be read back by its id for what monid charged. None for an answer with a charge, or with no run id. */
+export function monidReceipt(answer: MonidAnswer): AwaitingCharge | undefined {
+  return typeof answer.runId === "string" && answer.runId !== "" && chargeOf(answer) === null ? { key: `monid:run:${answer.runId}` } : undefined;
+}
+
 /** monid's calls on `key`, each answering what its caller reads, never throwing. */
 export function monidClient(options: MonidOptions) {
-  const { key, requestMs = 30_000, pollMs = 2_000, waitMs = 150_000, sleep = pause } = options;
+  const { key, requestMs = 30_000, pollMs = 2_000, waitMs = 150_000, unreadMs = UNREAD_MS, stopReadMs = STOP_READ_MS, sleep = pause } = options;
   const send = options.fetch ?? fetch;
   const call = async (method: string, path: string, body: Json | undefined, signal?: AbortSignal, ms = requestMs): Promise<{ status: number; body: Json; retryAfter?: number; spentFor?: number; timedOut?: true }> => {
     const limit = AbortSignal.timeout(ms);
@@ -183,10 +282,12 @@ export function monidClient(options: MonidOptions) {
       const text = await res.text();
       const json: unknown = (() => { try { return JSON.parse(text); } catch { return undefined; } })();
       const header = (name: string) => Number(res.headers?.get?.(name) ?? NaN);
-      const retryAfter = header("retry-after");
+      // Retry-After in seconds, or as an HTTP date: the seconds until it (none for one already passed).
+      const said = res.headers?.get?.("retry-after");
+      const retryAfter = typeof said !== "string" ? NaN : /^\s*\d+(?:\.\d+)?\s*$/.test(said) ? Number(said) : Math.ceil((Date.parse(said) - Date.now()) / 1000);
       // monid's count of the key's calls: none left until RateLimit-Reset (seconds).
       const spentFor = header("ratelimit-remaining") === 0 ? Math.max(1, header("ratelimit-reset") || 1) : undefined;
-      return { status: res.status, body: isObject(json) ? json : { message: text.slice(0, 500) }, ...(retryAfter >= 0 ? { retryAfter } : {}), ...(spentFor !== undefined ? { spentFor } : {}) };
+      return { status: res.status, body: isObject(json) ? json : { message: textWords(text, res.status) }, ...(retryAfter >= 0 ? { retryAfter } : {}), ...(spentFor !== undefined ? { spentFor } : {}) };
     } catch (error) {
       const timedOut = !signal?.aborted && limit.aborted;
       return { status: 0, body: { message: signal?.aborted ? "stopped by the caller" : timedOut ? `no answer in ${ms / 1000} s` : String((error as Error)?.message ?? error) }, ...(timedOut ? { timedOut: true as const } : {}) };
@@ -217,14 +318,53 @@ export function monidClient(options: MonidOptions) {
       else if (!(await pace.slot(end, sleep, signal, res.status === 429 ? 0 : wait))) return res;
     }
   };
+  /** Run `runId` read every `pollMs` for up to stopReadMs, after monid took its stop (`why` its reason): its record once
+   *  it has ended (its output and cost; an error said after the reason), else none. Its caller is gone, so no signal cuts
+   *  it short: the read is what books its charge. None read with a stopReadMs of 0. */
+  const endOf = async (runId: string, why: string): Promise<MonidAnswer | undefined> => {
+    if (stopReadMs <= 0) return undefined;
+    const until = Date.now() + stopReadMs;
+    for (;;) {
+      const read = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, undefined, Math.max(MIN_READ_MS, Math.min(STOP_MS, until - Date.now())));
+      if (read.status === 200 && TERMINAL.includes(String(read.body.status))) {
+        const ended = outcome(200, read.body, key);
+        return typeof ended.error === "string" ? { ...ended, error: `the run ${why}; monid was asked to stop it, and then: ${ended.error}` } : ended;
+      }
+      const left = until - Date.now();
+      if (left <= 0) return undefined;
+      await sleep(Math.min(pollMs, left));
+    }
+  };
+  /** Asks monid to stop the run `runId`, which `why` says why. One monid took the stop of is read until it has ended
+   *  (endOf), for its output and cost. One monid will not stop (a 409: it ended already, or cannot be stopped) or does
+   *  not answer is read once more: one that has ended answers as it ended, its output and cost; else it is said as still
+   *  out, with what may be charged. */
   const stop = async (runId: string, why: string): Promise<MonidAnswer> => {
-    const res = await call("POST", `/v1/runs/${encodeURIComponent(runId)}/stop`, undefined, undefined, 10_000);
-    return { error: `the run ${why}; ${res.status === 202 ? "monid was asked to stop it" : `monid refused to stop it (${res.status || "no answer"})`}, and a metered endpoint bills what it used before the stop`, runId };
+    const res = await call("POST", `/v1/runs/${encodeURIComponent(runId)}/stop`, undefined, undefined, STOP_MS);
+    if (res.status === 202) return (await endOf(runId, why)) ?? { error: `the run ${why}; monid was asked to stop it, and a metered endpoint bills what it used before the stop`, runId };
+    const last = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, undefined, STOP_MS);
+    if (last.status === 200 && TERMINAL.includes(String(last.body.status))) return outcome(200, last.body, key);
+    const refusal = res.status === 409 ? "monid would not stop it (409: it may not be stoppable)" : `monid did not take the stop (${res.status || "no answer"})`;
+    return { error: `the run ${why}; ${refusal}, and it may still run and bill what it uses`, runId };
   };
   return {
     /** One page of monid's listing (GET /v1/endpoints): `items`, and `cursor` for the next page when there is one. */
     endpoints: async (cursor: string | undefined, signal?: AbortSignal) => answer(await read("GET", `/v1/endpoints?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, undefined, signal)),
     inspect: async (args: { provider: string; endpoint: string }, signal?: AbortSignal) => answer(await read("POST", "/v1/inspect", args, signal)),
+    /** A usage probe can execute at maxCost zero. Only a terminal receipt for that exact run
+     * can supply its missing charge. Retry the read alone, within the caller's deadline. */
+    async receiptCost(runId: string, signal: AbortSignal) {
+      const path = `/v1/runs/${encodeURIComponent(runId)}`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await sleep(150, signal);
+        if (signal.aborted) break;
+        const res = await call("GET", path, undefined, signal, Math.min(requestMs, 600));
+        if (res.status !== 200 || res.body.runId !== runId || !TERMINAL.includes(String(res.body.status))) continue;
+        const cost = costOf(res.body);
+        if (cost && cost.currency === "USD" && Number.isFinite(cost.value) && cost.value >= 0) return cost;
+      }
+      return undefined;
+    },
     /** One run, `maxCost` its most in USD when given: monid refuses a run whose estimate is above it, unrun and
      *  uncharged (400 MAX_COST_EXCEEDED), naming the estimate (estimateOf); so maxCost 0 reads the estimate of a run
      *  that is not free, and runs one monid estimates at $0. It is sent in whole micro-dollars (monid takes at most 6
@@ -235,22 +375,36 @@ export function monidClient(options: MonidOptions) {
       const first = await call("POST", "/v1/run", { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost }, signal, waitMs);
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
-        const answered = outcome(first.status, first.body);
+        const answered = outcome(first.status, first.body, key, first.retryAfter);
         const estimate = first.status === 400 ? namedEstimate(first.body) : undefined;
         return estimate === undefined ? answered : Object.assign(answered, { [ESTIMATE]: estimate });
       }
       const runId = first.body.runId;
+      // Since when monid's reads of the run have failed (no answer, a 429 or a 5xx), and the last one's status.
+      let unreadSince: number | undefined;
+      let unread = 0;
+      const unreadLeftAt = (at: number) => unreadSince === undefined ? unreadMs : unreadMs - (at - unreadSince);
+      const tooShortForRead = (left: number) => unreadSince !== undefined && left < MIN_READ_MS;
       for (let record = first.body; ; ) {
-        if (TERMINAL.includes(String(record.status))) return outcome(200, record);
+        if (TERMINAL.includes(String(record.status))) return outcome(200, record, key);
         if (signal?.aborted) return stop(runId, "was stopped by the caller");
         if (Date.now() >= deadline) return stop(runId, `did not end in ${waitMs / 1000} s`);
-        await sleep(Math.max(0, Math.min(pollMs, deadline - Date.now())), signal);
+        const left = unreadLeftAt(performance.now());
+        if (unreadSince !== undefined && left <= 0) return stop(runId, `could not be read for ${Math.round(unreadMs / 1000)} s (monid's last read: ${unread || "no answer"})`);
+        // Count from the first failed read's send time, on the same clock as the read timer. If another read cannot
+        // fit its minimum, wait for the rest of the unread window without polling.
+        const wait = unreadSince === undefined ? pollMs : tooShortForRead(left) ? left : Math.min(pollMs, left);
+        await sleep(Math.max(0, Math.min(wait, deadline - Date.now())), signal);
         // Past the deadline, or stopped, the stop goes now: a read here would hold it while the paid run goes on.
-        if (signal?.aborted || Date.now() >= deadline) continue;
-        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - Date.now())));
+        const wall = Date.now();
+        const sent = performance.now();
+        const remaining = unreadLeftAt(sent);
+        if (signal?.aborted || wall >= deadline || remaining <= 0 || tooShortForRead(remaining)) continue;
+        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - wall), Math.max(MIN_READ_MS, Math.ceil(remaining))));
         // A read is safe to repeat: no answer, a 429 or a 5xx is read again until the deadline; any other refusal ends it.
-        if (polled.status === 200) record = polled.body;
+        if (polled.status === 200) (record = polled.body), (unreadSince = undefined);
         else if (polled.status >= 400 && polled.status < 500 && polled.status !== 429) return { ...failure(polled.status, polled.body), runId };
+        else (unreadSince ??= sent), (unread = polled.status);
       }
     },
   };
@@ -275,23 +429,18 @@ export async function monidText(answer: MonidAnswer, work: Workspace, label: str
   return `${cut}the whole answer is in the run's files at evidence/monid/${name}]`;
 }
 
-/** The fixed USD price of one call priced `price` (monid's listing): a per-call amount; the dearest variant of a matrix
- *  of fixed prices; a tiered price's default and every tier added up (tiers add, so all of them is the most one call
- *  can be charged): a call's hold and maxCost. Undefined for a price by usage, or one in another currency. */
+/** The fixed USD price of one call priced `price` (monid's listing): a per-call amount, and its flat fee when it has
+ *  one: a call's hold and maxCost. Undefined for every other price, which is priced by usage: per result, per unit,
+ *  metered, a matrix (its variant picks a rate per unit of the call's own input) and a tiered price (its tier is picked
+ *  by the call's input or output), each held at monid's estimate for the call's input (runner/monid-run.ts); and for a
+ *  price in another currency. */
 export function fixedUsd(price: unknown): number | undefined {
-  if (!isObject(price)) return undefined;
-  const of = (parts: readonly unknown[]) => (parts.every((part) => fixedUsd(part) !== undefined) ? parts.map((part) => fixedUsd(part)!) : undefined);
-  if (price.type === "PER_CALL") {
-    const amount = money(price.amount);
-    return amount?.currency === "USD" && amount.value >= 0 ? amount.value : undefined;
-  }
-  const variants = Array.isArray(price.variants) ? of(price.variants.map((variant) => (isObject(variant) ? variant.price : undefined))) : undefined;
-  if (price.type === "PER_UNIT_MATRIX") return variants?.length ? Math.max(...variants) : undefined;
-  if (price.type === "TIERED" && Array.isArray(price.tiers)) {
-    const parts = of([...(price.default === undefined ? [] : [price.default]), ...price.tiers.map((tier) => (isObject(tier) ? tier.price : undefined))]);
-    return parts?.reduce((sum, usd) => sum + usd, 0);
-  }
-  return undefined;
+  if (!isObject(price) || price.type !== "PER_CALL") return undefined;
+  const amount = money(price.amount);
+  if (amount?.currency !== "USD" || !(amount.value >= 0)) return undefined;
+  if (price.flatFee === undefined) return amount.value;
+  const fee = money(price.flatFee);
+  return fee?.currency === "USD" && fee.value >= 0 ? amount.value + fee.value : undefined;
 }
 
 /** The reason of a save's warning (usageWords). */
@@ -378,18 +527,18 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
   /** When each read inside the last window went or is to go, in order. */
   const sends: number[] = [];
   let heldUntil = 0;
-  const due = (after = 0) => {
-    const now = Date.now();
+  const dueAt = (now: number, after: number) => {
     while (sends.length && sends[0]! <= now - windowMs) sends.shift();
     // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
     return Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
   };
+  const due = (after = 0) => dueAt(Date.now(), after);
   return {
     due,
     async slot(end, sleep, signal, after = 0) {
       for (;;) {
         const now = Date.now();
-        const at = due(after);
+        const at = dueAt(now, after);
         if (at >= end || signal?.aborted) return false;
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;

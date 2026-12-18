@@ -10,6 +10,10 @@ import { ADDED_MODELS, isFree } from "../dist/local-models.js";
 import { catalogPrice, catalogPrices, chooseModel, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const FREE = "inclusionai/ling-3.2-flash:free";
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -38,7 +42,7 @@ test("an added model never takes its sibling's toolsAs: a stub sibling that take
 });
 
 test("every added model is chosen on its provider's key and runs at its own price, the free ones at a known $0: a capped run on it has its price", async () => {
-  const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}`, GEMINI_API_KEY: `not-a-secret-${"gemini"}`, GOOGLE_CLOUD_API_KEY: `not-a-secret-${"vertex"}` };
+  const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}`, GEMINI_API_KEY: `not-a-secret-${"gemini"}`, GOOGLE_CLOUD_API_KEY: `not-a-secret-${"vertex"}`, META_API_KEY: `not-a-secret-${"meta"}` };
   for (const { provider, id, cost } of ADDED_MODELS) {
     const ref = `${provider}/${id}`;
     const chosen = await chooseModel(keys, ref, "default", "pi");
@@ -121,4 +125,8 @@ test("on OpenRouter's key, pi's free models are listed with their context window
 test("with no OpenRouter key no free model is offered", async (t) => {
   const harnesses = await capsOn(t, { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` });
   for (const h of harnesses) assert.deepEqual(h.free_models, [], h.id);
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

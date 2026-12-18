@@ -21,7 +21,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
@@ -126,7 +126,7 @@ async function opened(t, body = {}) {
     const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);
     const runner = startRunner({ store, name, ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
     runners.push(runner);
@@ -207,7 +207,7 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
 
 const HOLD = "The sandbox is kept for 10 minutes while you decide.";
 const SAME = `${READY} It's the same sandbox, as the wait left it.`;
-const LAPSED_NEW = `${READY} The sandbox wasn't kept: 10 minutes passed. It's a new sandbox: the one before is gone, with what was on it.`;
+const LAPSED_NEW = `${READY} The time to keep the sandbox has expired. It's a new sandbox: the one before is gone, with what was on it.`;
 const BASH_ASKS = { tools: ["bash", "read"], toolSettings: { bash: { permission: "ask" } } };
 /** A read first, which makes the run's sandbox (at its first tool call that uses it), then the bash that asks. */
 const CAT = [READ, { call: "bash", args: { command: "cat /tmp/outside-1" } }, { say: "done" }];

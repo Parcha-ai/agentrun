@@ -515,6 +515,28 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "panes"
+    ],
+    "operationId": "listAgentPanes",
+    "method": "GET",
+    "path": "/agents/{agent_id}/panes",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the agent's panes that have not ended"
+  },
+  {
+    "command": [
+      "agents",
       "resolve-source-sync"
     ],
     "operationId": "resolveSourceSync",
@@ -1183,6 +1205,28 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "delete-volume"
+    ],
+    "operationId": "deleteComputerVolume",
+    "method": "DELETE",
+    "path": "/computers/volumes/{name}",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Delete a named volume and its files"
+  },
+  {
+    "command": [
+      "computers",
       "exec"
     ],
     "operationId": "execHeldComputer",
@@ -1266,7 +1310,14 @@ export const COMMANDS = [
     "path": "/computers/held",
     "pathParams": [],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "Only the computers whose start gave this name."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -1274,7 +1325,38 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The computers held for you now"
+    "summary": "The computers held for you now, and those let go in the last day"
+  },
+  {
+    "command": [
+      "computers",
+      "port"
+    ],
+    "operationId": "openHeldComputerPort",
+    "method": "POST",
+    "path": "/computers/held/{id}/ports",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "port",
+        "type": "integer",
+        "required": true,
+        "description": "The port a program on the computer listens on."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Open a port of a held computer through its provider's tunnel"
   },
   {
     "command": [
@@ -1334,6 +1416,12 @@ export const COMMANDS = [
         "description": ""
       },
       {
+        "name": "live",
+        "type": "boolean",
+        "required": false,
+        "description": "Read current vendor capacity where supported. This reserves nothing."
+      },
+      {
         "name": "gpu_type",
         "type": "string",
         "required": false,
@@ -1362,6 +1450,12 @@ export const COMMANDS = [
         "type": "number",
         "required": false,
         "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
+      },
+      {
+        "name": "volumes",
+        "type": "string",
+        "required": false,
+        "description": "`true`: only providers that mount named volumes (a start's `needs.volumes`) are picked, every other skipped saying so."
       }
     ],
     "headers": [],
@@ -1372,6 +1466,55 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "push"
+    ],
+    "operationId": "pushHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/push",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "to",
+        "type": "string",
+        "required": true,
+        "description": "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing. It is cleaned (`.` parts, repeated and trailing slashes dropped), so `/app`, `/app/` and `/app/.` are one folder, and the answer's `to` is the cleaned path; one that cleans to `/` is refused."
+      },
+      {
+        "name": "ignore",
+        "type": "string",
+        "required": false,
+        "description": "Patterns of names to leave out, comma-separated (`node_modules,*.pyc`), up to 100; the parameter may be repeated too."
+      },
+      {
+        "name": "force",
+        "type": "string",
+        "enum": [
+          "true",
+          "false"
+        ],
+        "required": false,
+        "description": "`true`: push even when files_hash is the last push's."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/x-tar",
+      "application/gzip",
+      "application/octet-stream"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Push a folder of files onto a held computer"
   },
   {
     "command": [
@@ -1459,6 +1602,12 @@ export const COMMANDS = [
         "type": "boolean",
         "required": false,
         "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character."
       }
     ],
     "hasBody": true,
@@ -1469,6 +1618,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
+      "computers",
+      "volumes"
+    ],
+    "operationId": "listComputerVolumes",
+    "method": "GET",
+    "path": "/computers/volumes",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The named volumes computers here mounted"
   },
   {
     "command": [
@@ -2111,6 +2280,30 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "rm"
+    ],
+    "operationId": "deleteWorkspaceDiskFile",
+    "method": "DELETE",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete one file under desk/ or an agent's folder"
   },
   {
     "command": [
@@ -3061,7 +3254,7 @@ export const COMMANDS = [
         "name": "q",
         "type": "string",
         "required": false,
-        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
+        "description": "Search text, as fal's catalog searches it (a name, a vendor, a family); on the gateway, the operator's ids too."
       },
       {
         "name": "category",
@@ -3083,13 +3276,13 @@ export const COMMANDS = [
           "video-to-text"
         ],
         "required": false,
-        "description": "One category of fal's catalog (a server's own fal key alone)."
+        "description": "One category of fal's catalog."
       },
       {
         "name": "cursor",
         "type": "string",
         "required": false,
-        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
+        "description": "A later page of fal's catalog: an answer's `next_cursor`."
       }
     ],
     "headers": [],
@@ -3621,6 +3814,51 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "rollouts",
+      "list"
+    ],
+    "operationId": "listRollouts",
+    "method": "GET",
+    "path": "/rollouts",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: opaque."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many runs (1 to 500, default 500)."
+      },
+      {
+        "name": "agent",
+        "type": "string",
+        "required": false,
+        "description": "Only this agent's pane runs."
+      },
+      {
+        "name": "since",
+        "type": "string",
+        "required": false,
+        "description": "Only the runs started at or after this time, and the ones still going."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the pane runs whose session files can be read"
+  },
+  {
+    "command": [
       "runs",
       "archive"
     ],
@@ -3787,6 +4025,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends",
+        "type": "string",
+        "required": false,
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends-Note",
+        "type": "string",
+        "required": false,
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [
@@ -3820,6 +4070,21 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
+      },
+      {
+        "name": "github",
+        "type": "string",
+        "enum": [
+          "operator"
+        ],
+        "required": false,
+        "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token."
+      },
+      {
         "name": "cap_pricing",
         "type": "string",
         "enum": [
@@ -3832,7 +4097,7 @@ export const COMMANDS = [
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
       },
       {
         "name": "raises",
@@ -3898,7 +4163,13 @@ export const COMMANDS = [
           "agy"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). A start joins the agent's live pane of the name it asks (`pane_name`; none, its newest live pane): of its CLI it answers that run (`existing`), and of the other CLI it is 409 `agent_not_runnable`. An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget."
+      },
+      {
+        "name": "pane_name",
+        "type": "string",
+        "required": false,
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way."
       }
     ],
     "hasBody": true,
@@ -4356,6 +4627,23 @@ export const COMMANDS = [
         "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
       },
       {
+        "name": "follow_up_after",
+        "type": "string",
+        "required": false,
+        "description": "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn."
+      },
+      {
+        "name": "expect_mode",
+        "type": "string",
+        "enum": [
+          "steer",
+          "answer",
+          "follow_up"
+        ],
+        "required": false,
+        "description": "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run). A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value."
+      },
+      {
         "name": "said",
         "type": "string",
         "required": false,
@@ -4431,7 +4719,7 @@ export const COMMANDS = [
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422)."
+        "description": "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted."
       },
       {
         "name": "max_cost_usd",
@@ -4529,6 +4817,41 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "rollouts"
+    ],
+    "operationId": "listRunRollouts",
+    "method": "GET",
+    "path": "/runs/{run_id}/rollouts",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: pieces after it."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many pieces (1 to 500, default 500)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece"
+  },
+  {
+    "command": [
+      "runs",
       "start"
     ],
     "operationId": "createRun",
@@ -4560,6 +4883,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends",
+        "type": "string",
+        "required": false,
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends-Note",
+        "type": "string",
+        "required": false,
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [
@@ -4587,10 +4922,25 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
+      },
+      {
         "name": "revision",
         "type": "string",
         "required": false,
         "description": "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started."
+      },
+      {
+        "name": "github",
+        "type": "string",
+        "enum": [
+          "operator"
+        ],
+        "required": false,
+        "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token."
       },
       {
         "name": "cap_pricing",
@@ -4605,7 +4955,7 @@ export const COMMANDS = [
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
       },
       {
         "name": "raises",
@@ -4671,7 +5021,13 @@ export const COMMANDS = [
           "agy"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). A start joins the agent's live pane of the name it asks (`pane_name`; none, its newest live pane): of its CLI it answers that run (`existing`), and of the other CLI it is 409 `agent_not_runnable`. An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget."
+      },
+      {
+        "name": "pane_name",
+        "type": "string",
+        "required": false,
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way."
       }
     ],
     "hasBody": true,

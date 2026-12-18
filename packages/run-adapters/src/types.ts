@@ -33,6 +33,38 @@ export interface ToolImage {
 export const HOST_RESULT_MAX_CHARS = 120_000;
 
 /**
+ * How long a harness's end waits for the host calls still running in it once they were told to stop (their signal
+ * aborted): a stop, an interrupt, a close. A paid call told to stop may read back what its provider charged before it
+ * settles (monid reads a stopped run for up to 15 s), so an end that let it go sooner would leave it unbooked. A call
+ * still running past this is let go. No wait at all when no call is running.
+ */
+export const HOST_CALL_STOP_MS = 20_000;
+
+/** What a host call told to stop is answered with once it ignored the stop for HOST_CALL_STOP_MS (letGoAfter). */
+export const LET_GO_TEXT = `let go: it did not stop within ${HOST_CALL_STOP_MS / 1000} s of the stop, so it may or may not have taken effect`;
+
+/**
+ * `work`'s own outcome, or `letGo` once `signal` has been aborted for `ms` (HOST_CALL_STOP_MS): a host call told to stop
+ * that ignores it is answered here and let go, and its own outcome, if it ever comes, goes nowhere. With no abort it
+ * waits for `work` as long as that takes, so only a stop bounds it.
+ */
+export function letGoAfter<T>(signal: AbortSignal, work: Promise<T>, letGo: T, ms: number = HOST_CALL_STOP_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
+      timer = setTimeout(() => resolve(letGo), ms);
+    };
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", start);
+    };
+    work.then((value) => (done(), resolve(value)), (error: unknown) => (done(), reject(error)));
+    if (signal.aborted) start();
+    else signal.addEventListener("abort", start, { once: true });
+  });
+}
+
+/**
  * The error a turn ends with when its provider stopped the answer on its content filter (Anthropic's `refusal` stop, an
  * OpenAI answer `incomplete` for `content_filter`): a harness's model proxy reads the stop in the answer it passes
  * (`ProviderPolicy.filtered`) and the harness halts the turn with this text at once, so its CLI never asks for the refused
@@ -245,8 +277,8 @@ export interface ModelRequest {
    *  spent; given back on a lost claim, never booked as cut (its holder's charges book the money, each its own step).
    *  `pending`: a step that may settle after its call returns (a fal job its submit left running, settled by a later
    *  answer that names it): judged by the cap's rule like any paid step, held while open and never waited on (no request
-   *  waits for it: only a later call settles it), and one still open when an earlier process left it is booked at its
-   *  hold (runner.ts bookCut, PENDING_AT_HOLD), never at an unknown price.
+   *  waits for it: only a later call settles it). On recovery the hold is booked as the price unless
+   *  `pendingEstimate` is set. An estimate counts against the cap while its charge stays unknown.
    *  `ref`: the one booking it names (a browser charge's session and time): a second admit of the same ref is not booked.
    *  `under`: the key of the model session whose tool call it runs in (the CLI's session): a request of that session
    *  still in flight may be the one that asked for the call, unbooked until the call returns (Claude Code books its
@@ -257,8 +289,11 @@ export interface ModelRequest {
    *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
    *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
-   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold.
+   *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
+   *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
+   *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
+  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -297,6 +332,10 @@ export interface ModelRequest {
 
 /** What a paid request cost, once it completed. */
 export interface ModelUsage {
+  /** Only a paid step answered at unknown cost can carry a later charge. */
+  awaitingCharge?: import("./reported-charge.js").AwaitingCharge;
+  /** Record any amount the provider stated above the admission hold. */
+  trackOverage?: true;
   input: number;
   output: number;
   cacheRead?: number;
@@ -603,9 +642,10 @@ export interface AdapterFacts {
   readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
-  /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no
-   *  `codemode` of its own beside it, on every session its adapter's `ownCodemode` does not answer false for (Codex's
-   *  runs its code mode on some models only). Absent: the host's codemode is offered. */
+  /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host's `codemode`
+   *  beside it runs Python alone (the harness's own runs the JavaScript), on every session its adapter's `ownCodemode`
+   *  does not answer false for (Codex's runs its code mode on some models only). Absent: the host's codemode is offered
+   *  in both languages. */
   readonly ownCodemode?: true;
   /** It defers a run's MCP tools behind a tool search of its own (Claude Code's ToolSearch), so the host offers no
    *  `tools_search` or `tools_call` beside it. Absent: the host's are offered when a run's catalog tools are deferred. */
@@ -619,6 +659,10 @@ export interface AdapterFacts {
    *  only that fetch reaches (one the host's route translates onto its wire: an Ollama model on Messages or Responses) is
    *  its to run. Absent: the host offers it no such model, names none as its default, and refuses one a run names. */
   readonly forwardsRoute?: true;
+  /** Whether `error`, the words a turn of it failed in (a host may name the harness before them), are its own refusal of an input too long for the context window
+   *  it allows the run's model, before any request is sent: the host ends such a run at a limit of its own, never at
+   *  its harness's error. Absent: no failure of it is read as one. */
+  readonly refusedForItsWindow?: (error: string) => boolean;
   /** The model as the harness names it (Anthropic's id has no dot). */
   normalizeModel(model: { provider: string; modelId: string }): { provider: string; modelId: string };
   /** How it is installed and pinned: the line that installs it into a project, the package it pins, and the codes its
@@ -668,7 +712,7 @@ export interface AgentAdapter {
   open(spec: SessionSpec, io: SessionIO): Promise<AdapterSession>;
   /** Whether it runs this session's scripts itself, for a harness whose facts say it has a code mode of its own
    *  (AdapterFacts.ownCodemode) that runs on some models only (Codex's: a model its catalog marks code-mode only). True:
-   *  the host offers no codemode of its own beside it; false: the host does, as on every harness with none. The same
+   *  the host's codemode beside it runs Python alone; false: it runs both languages, as on every harness with none. The same
    *  answer for the same spec at every claim, as a harness whose tools are fixed at start keeps them. Absent: the facts
    *  decide alone. */
   ownCodemode?(spec: SessionSpec): boolean;

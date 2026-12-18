@@ -5,7 +5,7 @@
 //   owner     the owner running this server: its settings, keys, connections and the console's own reads
 //   machine   another program's protocol: the source connector, the SDK's and CLI learning's run reports, computers'
 //             drivers, webhooks a sender signs, OAuth and GitHub returns, the health and liveness probes
-//   operator  whoever runs a hosted deployment; no operation of this server's document is one
+//   operator  whoever runs a hosted deployment: its backend's own calls with the server's token (a fal job's price)
 // The clients and the CLI are generated for customer and owner operations, and for the machine operations they had
 // before the audiences were stamped (scripts/clients/resources.json machineKept), until a breaking release drops them.
 
@@ -16,16 +16,16 @@ const CUSTOMER = [
   "applyTemplate", "archiveAgent", "archiveRun", "bindSourceTool", "callMcp", "callRunComputer", "cancelRun",
   "connectNative", "createAgent", "createFile", "createInlineRun", "createQuote", "createRun",
   "createRunComputerViewer", "createSuggestedAgent", "createTrigger", "deleteAgent", "deleteAgentArchil",
-  "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger",
+  "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger", "deleteWorkspaceDiskFile",
   "discardSuggestion", "disconnectNative", "discoverNative", "ensureWorkspaceDisk", "fireTrigger", "forgetSignIn", "getAgent",
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
   "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
-  "getRunLearningDiff", "getRunTrace", "getRunUsage", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
+  "getRunLearningDiff", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
-  "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
+  "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
   "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
   "readRunFile", "readWorkspaceDiskFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
@@ -34,7 +34,8 @@ const CUSTOMER = [
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
   // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
-  "callHeldComputer", "execHeldComputer", "getHeldComputer", "getHeldComputerExec", "listComputerProviders", "listHeldComputers",
+  "callHeldComputer", "deleteComputerVolume", "execHeldComputer", "getHeldComputer", "getHeldComputerExec",
+  "listComputerProviders", "listComputerVolumes", "listHeldComputers", "openHeldComputerPort", "pushHeldComputer",
   "releaseHeldComputer", "startHeldComputer",
 ];
 
@@ -67,11 +68,20 @@ const MACHINE = [
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];
 
+const OPERATOR = [
+  "getLiveRunUsage",
+  // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
+  "quoteFalJob", "createMediaRun",
+  // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.
+  "answerScript", "startScript", "stopScript",
+];
+
 /** Each operation's audience, by operationId. */
 export const AUDIENCE: Readonly<Record<string, Audience>> = Object.freeze(Object.fromEntries([
   ...CUSTOMER.map((id) => [id, "customer"] as const),
   ...OWNER.map((id) => [id, "owner"] as const),
   ...MACHINE.map((id) => [id, "machine"] as const),
+  ...OPERATOR.map((id) => [id, "operator"] as const),
 ]));
 
 /** An operation's audience: the table's, and machine for each pushed source's hook (receiveHook_<source>), which its

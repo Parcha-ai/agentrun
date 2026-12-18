@@ -2,7 +2,7 @@
 // its tool policy (#2153). Each @ts-expect-error below fails the typecheck if the call it marks compiles.
 import { learnedWorkflowTool, type LearnedWorkflowRun } from "../src/learned-workflow.js";
 
-const given = { workflows: [], granted: [], env: {}, work: "/nonexistent", models: {} as LearnedWorkflowRun["models"], modelOf: () => undefined };
+const given = { workflows: [], granted: [], env: {}, redact: (s: string) => s, work: "/nonexistent", models: {} as LearnedWorkflowRun["models"], modelOf: () => undefined };
 
 // @ts-expect-error a run with no policy and no denyFrom
 learnedWorkflowTool({ ...given });

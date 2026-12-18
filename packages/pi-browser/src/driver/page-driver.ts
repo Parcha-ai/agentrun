@@ -21,7 +21,9 @@ const UPLOAD_MS = 60_000;
 const NEW_DOCUMENT_MS = 15_000;
 
 /** Where an element is, in CSS pixels from the viewport's corner, once it is scrolled into view: how many the selector matches, and
- *  the box of the one that does. */
+ *  the box of the one that does. No page size: Stagehand's clip is captured within the viewport (it asks for no capture beyond
+ *  it), so this driver takes no tile of a full page (ScreenshotOptions.pageClip), and a full page over the budget is shrunk
+ *  as captureWithinBudget shrinks it. */
 const locateCode = (selector: string | null): string => `const viewport = await page.evaluate("({ width: innerWidth, height: innerHeight })");
 ${selector === null ? "return { viewport };" : `const element = page.locator(${JSON.stringify(selector)});
 const matches = await element.count();

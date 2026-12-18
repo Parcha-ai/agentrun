@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultPlaceOf, runsWhere, sandboxReason } from "./agentForm";
-import { newAgentPlace, placeLabel, placeOf, placesOf } from "./place";
+import { newAgentPlace, placeLabel, placeOf, placesOf, runPlaceWords } from "./place";
 import recorded from "../fixtures/capabilities.json";
 
 // The place shapes are the server's (definition.place, Run.place, capabilities.places); the console names no box itself.
@@ -12,6 +12,16 @@ describe("places", () => {
     expect(placeOf({ mode: "runner" })).toEqual({ mode: "runner" });
     expect(placeOf({ mode: "sandbox", box: "docker" })).toEqual({ mode: "sandbox", box: "docker" });
     for (const v of [undefined, null, "runner", { mode: "sandbox" }, { mode: "cloud" }]) expect(placeOf(v)).toBeUndefined();
+  });
+
+  // A box id that starts with a vowel takes "an": a run's header once read "in a archil box".
+  it("names a box with its article, on a run's header and an agent's page", () => {
+    expect(runPlaceWords({ mode: "sandbox", box: "archil" })).toBe("in an archil box");
+    expect(runPlaceWords({ mode: "sandbox", box: "e2b" })).toBe("in an e2b box");
+    expect(runPlaceWords({ mode: "sandbox", box: "docker" })).toBe("in a docker box");
+    expect(runPlaceWords({ mode: "runner" })).toBe("on the server");
+    expect(placeLabel({ mode: "sandbox", box: "archil" })).toBe("In an archil box");
+    expect(placeLabel({ mode: "sandbox", box: "daytona" })).toBe("In a daytona box");
   });
 
   it("reads capabilities' places, each box with its availability and the server's reason as given", () => {
@@ -43,7 +53,8 @@ describe("places", () => {
     const none = placesOf({ places: { ...PLACES, default_place: null, default_reason: "name a box" } });
     expect(defaultPlaceOf(false, ["read", "bash"], none)).toBeNull();
     expect(defaultPlaceOf(false, ["read"], none)).toEqual({ mode: "runner" });
-    expect(defaultPlaceOf(false, ["bash", "browser"], none)).toEqual({ mode: "runner" });
+    // The browser runs beside a box: with a shell tool it has none to run in either, as the server refuses it.
+    expect(defaultPlaceOf(false, ["bash", "browser"], none)).toBeNull();
     expect(defaultPlaceOf(true, ["bash"], none)).toEqual({ mode: "runner" });
     const agentic = (definition: Record<string, unknown>) => ({ kind: "agentic" as const, definition: { version: 1, name: "a", instructions: "", skills: [], tools: ["write", "bash"], ...definition } }) as never;
     expect(runsWhere(agentic({}), none)).toEqual({ place: null, byDefault: true });

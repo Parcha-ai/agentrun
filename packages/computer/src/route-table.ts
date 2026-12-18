@@ -16,6 +16,11 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
 	{ provider: "boxd", kind: "sandbox", measuredFrom: "us", measuredAt: "2026-12-05T18:46:44Z", bootMs: 1440, rttMs: 10.3, conformancePassedAt: "2026-12-05T19:31:28Z" },
 	{ provider: "browserbase", kind: "browser", measuredFrom: "us", measuredAt: "2026-12-05T16:33:54Z", bootMs: 1299, rttMs: 356, conformancePassedAt: "2026-12-05T16:33:54Z" },
 	{ provider: "daytona", kind: "sandbox", measuredFrom: "us", measuredAt: "2026-12-05T16:12:47Z", bootMs: 912, rttMs: 40.6, conformancePassedAt: "2026-12-05T17:51:14Z" },
+	// Daytona's sized snapshots, each its exact type: bootMs is the median of 10 serial TTI computers (conformance --tti),
+	// with no round trip measured; usdPerHour is the snapshot's vCPUs, memory and disk past 5 GiB at daytona.io/pricing's rates.
+	{ provider: "daytona", kind: "sandbox", setting: { type: "daytona-small", image: "daytona-small" }, measuredFrom: "us", measuredAt: "2026-12-13T11:24:27Z", bootMs: 1751, usdPerHour: 0.0666, conformancePassedAt: "2026-12-13T11:16:45Z" },
+	{ provider: "daytona", kind: "sandbox", setting: { type: "daytona-medium", image: "daytona-medium" }, measuredFrom: "us", measuredAt: "2026-12-13T11:25:25Z", bootMs: 966, usdPerHour: 0.165924, conformancePassedAt: "2026-12-13T11:16:47Z" },
+	{ provider: "daytona", kind: "sandbox", setting: { type: "daytona-large", image: "daytona-large" }, measuredFrom: "us", measuredAt: "2026-12-13T11:26:26Z", bootMs: 1844, usdPerHour: 0.33174, conformancePassedAt: "2026-12-13T11:16:49Z" },
 	{ provider: "e2b", kind: "desktop", measuredFrom: "us", measuredAt: "2026-12-05T16:17:02Z", bootMs: 3109, rttMs: 88.1, conformancePassedAt: "2026-12-05T16:17:02Z" },
 	{ provider: "fly", kind: "sandbox", measuredFrom: "render", measuredAt: "2026-12-05T16:58:21Z", bootMs: 9866, usdPerHour: 0.05724, conformancePassedAt: "2026-12-05T16:58:21Z" },
 	{ provider: "freestyle", kind: "sandbox", measuredFrom: "render", measuredAt: "2026-12-05T19:27:49Z", bootMs: 629, rttMs: 97.4, conformancePassedAt: "2026-12-05T19:27:49Z" },

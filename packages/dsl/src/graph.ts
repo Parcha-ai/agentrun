@@ -37,6 +37,11 @@ export type GraphEdgeKind = "next" | "branch" | "route" | "item" | "child";
 export type GraphEdge = { from: string; to: string; kind: GraphEdgeKind };
 export type WorkflowGraph = { nodes: GraphNode[]; edges: GraphEdge[] };
 
+const GRAPH_TERMINAL = ["completed", "failed", "cancelled", "stopped", "escalated"] as const;
+/** A workflow graph is finished once its status is terminal or the host has recorded its end. */
+export const graphFinished = (status: string, endedAt: string | null | undefined = null): boolean =>
+  endedAt != null || (GRAPH_TERMINAL as readonly string[]).includes(status);
+
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const pointer = (part: string): string => part.replace(/~/g, "~0").replace(/\//g, "~1");

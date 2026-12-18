@@ -286,6 +286,16 @@ describe("markdown links", () => {
     const div = links("[a](https://example.com/a) and <a href=\"http://example.com/b\">b</a>");
     expect([...div.querySelectorAll("a")].map((a) => [a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("rel")])).toEqual([["https://example.com/a", "_blank", "noopener noreferrer"], ["http://example.com/b", "_blank", "noopener noreferrer"]]);
   });
+  // Catches a remote image read as the run file its path shares: drawn from the run's file, or dropped as the main artifact.
+  it("leaves a remote image as it is when a run file has the same path", () => {
+    const files = { paths: ["images/chart.png"], url: (path: string) => `/runs/r/files/${path}`, shown: "images/chart.png" };
+    for (const src of ["https://cdn.example/images/chart.png", "HTTP://cdn.example/images/chart.png"]) {
+      const div = document.createElement("div");
+      // The local embed is the main artifact (shown above the report) and is left out; the remote one stays.
+      div.innerHTML = markdown(`![chart](${src}) and ![local](images/chart.png)`, files);
+      expect([...div.querySelectorAll("img")].map((img) => [img.getAttribute("src"), img.hasAttribute("data-run-embed")])).toEqual([[src, false]]);
+    }
+  });
   it("keeps no image whose source runs script, beside one that loads", () => {
     const div = links("![ok](https://example.com/i.png) ![x](javascript:alert(1)) <img src=\"javascript:alert(1)\" alt=\"y\">");
     const srcs = [...div.querySelectorAll("img")].map((i) => i.getAttribute("src"));

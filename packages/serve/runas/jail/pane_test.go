@@ -22,7 +22,7 @@ import (
 func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self, true)
+			ins, err := paneFilter(a, self, netHeld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,6 +140,30 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	}
 }
 
+func TestPaneAssignedUID(t *testing.T) {
+	p, _, code := parsePane([]string{"--parent", "7", "--pane-uid", "1001", "--listen", "2", "--", "/bin/cli"}, io.Discard)
+	if code != 0 || p.paneUID != 1001 || p.listens != 2 {
+		t.Fatalf("pane policy %+v, code %d", p, code)
+	}
+	runner := [3]int{1000, 1000, 1000}
+	pane := [3]int{1001, 1001, 1001}
+	for _, abi := range []int{4, 6} {
+		if _, err := signalGate(abi, pane, runner, p.paneUID); err != nil {
+			t.Errorf("ABI %d, assigned user: %v", abi, err)
+		}
+		for _, c := range []struct{ ids, caller [3]int }{
+			{[3]int{1002, 1002, 1002}, runner},
+			{[3]int{1001, 1001, 1002}, runner},
+			{pane, pane},
+			{pane, [3]int{1000, 1000, 1001}},
+		} {
+			if _, err := signalGate(abi, c.ids, c.caller, p.paneUID); err == nil {
+				t.Errorf("ABI %d accepted %+v for uid %d", abi, c, p.paneUID)
+			}
+		}
+	}
+}
+
 func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
 	pane, runner := [3]int{1001, 1001, 1001}, [3]int{1000, 1000, 1000}
 	for _, c := range []struct {
@@ -156,7 +180,7 @@ func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
 		{4, [3]int{1001, 1001, 1000}, runner, ""},
 		{6, pane, [3]int{1000, 1000, 1001}, "B:"},
 	} {
-		tier, err := signalGate(c.abi, c.uids, c.caller)
+		tier, err := signalGate(c.abi, c.uids, c.caller, 0)
 		if c.tier == "" {
 			if err == nil || !strings.Contains(err.Error(), "Landlock ABI 6") {
 				t.Errorf("ABI %d, uids %v, caller %v: %q, %v; want refused", c.abi, c.uids, c.caller, tier, err)
@@ -189,7 +213,7 @@ func TestAPaneRefusesAKeptDescriptorNotOpenBeforeItsGate(t *testing.T) {
 func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
 	under := rowsState{seccomp: 2, noNewPrivs: 1, uids: [3]int{1001, 1001, 1001}, gids: [3]int{1001, 1001, 1001},
 		deathSignal: int(syscall.SIGKILL), readRoot: syscall.EACCES}
-	if err := childRefused(under); err != nil {
+	if err := childRefused(under, false); err != nil {
 		t.Errorf("under Docker's filter and the jail's layers: %v", err)
 	}
 	for name, change := range map[string]func(*rowsState){
@@ -202,7 +226,7 @@ func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
 	} {
 		s := under
 		change(&s)
-		if childRefused(s) == nil {
+		if childRefused(s, false) == nil {
 			t.Errorf("%s: went on", name)
 		}
 	}
@@ -301,10 +325,16 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"--parent", "1", "--keep-env", "A=1", "--", "/bin/true"}, exitRefused, "not a variable's name"},
 		{[]string{"--parent", "1", "--keep-fd", "2", "--", "/bin/true"}, exitRefused, "stdio is kept anyway"},
 		{[]string{"--parent", "1", "--fsize", "0", "--", "/bin/true"}, exitRefused, "--fsize 0"},
+		{[]string{"--parent", "1", "--pane-uid", "0", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "4294967295", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "1001", "--pane-uid", "1002", "--", "/bin/true"}, exitRefused, "one nonzero uid"},
+		{[]string{"--parent", "1", "--pane-uid", "1001", "--network-only", "--", "/bin/true"}, exitRefused, "requires a tiered pane"},
 		{[]string{"--parent", "01", "--", "/bin/true"}, exitRefused, "is not a decimal"},
 		{[]string{"--parent", "1", "--nope", "1", "--", "/bin/true"}, exitUsage, "usage"},
 		{[]string{"--parent", "1"}, exitUsage, "usage"},
 		{[]string{"--parent", "1", "--"}, exitUsage, "usage"},
+		{[]string{"--parent", "1", "--network-only", "--read", "/r", "--", "/bin/true"}, exitRefused, "--network-only confines no file"},
+		{[]string{"--network-only", "--parent", "1", "--write", "/w", "--", "/bin/true"}, exitRefused, "--network-only confines no file"},
 	} {
 		var stderr bytes.Buffer
 		_, _, code := parsePane(c.args, &stderr)
@@ -316,8 +346,12 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 	if code != 0 || p.parent != 7 || fmt.Sprint(p.reads, p.writes, p.connect, p.keepEnv, p.keepFds, p.cpu) != "[/r] [/w] [4000] [K] [3] 60" || fmt.Sprint(program) != "[/bin/cli -x]" {
 		t.Errorf("%+v %q %d", p, program, code)
 	}
-	if p.fsize != paneFsize || p.files != paneFiles || p.memory != paneMemory || p.threads != paneThreads {
+	if p.fsize != paneFsize || p.files != paneFiles || p.memory != paneMemory || p.threads != paneThreads || p.networkOnly {
 		t.Errorf("defaults: %+v", p)
+	}
+	p, program, code = parsePane([]string{"--parent", "7", "--network-only", "--connect", "4000", "--", "/bin/cli"}, io.Discard)
+	if code != 0 || !p.networkOnly || fmt.Sprint(p.connect, program) != "[4000] [/bin/cli]" {
+		t.Errorf("--network-only: %+v %q %d", p, program, code)
 	}
 }
 
@@ -499,7 +533,11 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 // 3, its TCP sockets held to loopback or the port rule alone.
 func paneLayersHelper(args []string) int {
 	runtime.LockOSThread()
-	jail, scratch, held, rows := args[0], args[1], args[3] == "held", args[4:]
+	jail, scratch, rows := args[0], args[1], args[4:]
+	net := netHeld
+	if args[3] != "held" {
+		net = netPortRule
+	}
 	port, _ := strconv.Atoi(args[2])
 	// The descriptors this test process was started with (the go command's, the runner's) close at the exec, as the
 	// jail's own layer does.
@@ -527,7 +565,7 @@ func paneLayersHelper(args []string) int {
 		return 3
 	}
 	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		[]uintptr{0, 1, 2, uintptr(null)}, held, os.Stderr)
+		[]uintptr{0, 1, 2, uintptr(null)}, net, nil, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3
@@ -702,11 +740,66 @@ const runnerUID = 1000
 // its own, the metadata service and an outside :53, docker.sock, TIOCSTI, CLONE_PARENT), every need met, and the gate
 // says tier A.
 func TestPrivilegedPaneRowsUnderItsOwnUid(t *testing.T) {
+	ownUIDRows(t, false)
+}
+
+func TestPrivilegedPaneListenersUnderItsOwnUid(t *testing.T) {
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	ownUIDRows(t, true)
+}
+
+// A missing file rule after the listener setup must stop the pane before its program starts.
+func TestPrivilegedPaneListenersRequireFileRules(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	missing := filepath.Join(s.scratch, "missing")
+	marker := filepath.Join(s.scratch, "started")
+	cmd := asPane(jail, "pane", "--parent", caller, "--listen", "2", "--read", missing,
+		"--read", "/usr", "--write", s.scratch, "--", "/usr/bin/touch", marker)
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "landlock: "+missing) {
+		t.Fatalf("expected the missing read rule to stop the launch, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected launch marker: %v", err)
+	}
+}
+
+func TestPrivilegedPaneRowsRequireAssignedUID(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	marker := filepath.Join(s.scratch, "started")
+	cmd := asPane(jail, "pane", "--parent", caller, "--pane-uid", strconv.Itoa(paneUID+1),
+		"--read", "/usr", "--write", s.scratch, "--", "/usr/bin/touch", marker)
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "assigned user") {
+		t.Fatalf("expected an account refusal, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected launch marker: %v", err)
+	}
+}
+
+func ownUIDRows(t *testing.T, listening bool) {
+	t.Helper()
 	s, jail := privilegedPaneScene(t)
 	// Its uid's alone: a terminal it makes is its own, so it opens the other end.
 	s.ptyPeer = true
-	cmd := asPane(jail, append([]string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
-		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", jail}, s.rowArgs()...)...)
+	args := []string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
+		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3"}
+	rows := s.rowArgs()
+	if listening {
+		args = append(args, "--pane-uid", strconv.Itoa(paneUID), "--listen", "2")
+		rows = append(rows, "--listens", "2")
+	}
+	cmd := asPane(jail, append(append(args, "--", jail), rows...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	null, err := os.Open(os.DevNull)
 	if err != nil {

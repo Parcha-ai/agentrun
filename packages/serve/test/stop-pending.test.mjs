@@ -84,7 +84,7 @@ for (const harness of ["pi", "codex"]) {
     // A stop is a wait the run stands at, never its end: no run.ended for it, and the next server tells it no more. One
     // message per webhook-id (a try the closing server never saw answered is tried again under the same id).
     const told = () => [...new Map(hook.got.map((r) => [r.headers["webhook-id"], JSON.parse(r.body)])).values()].filter((b) => b.data.run_id === runId).map((b) => [b.type, b.data.status, b.data.pending?.kind ?? null]);
-    await first.close();
+    await first.stop();
     const again = await serve(t, { ...GATE, data: first.data, openSetup: false });
     await sleep(2_000);
     assert.deepEqual(told(), [["run.needs_input", "input_required", "approval"], ["run.needs_input", "input_required", "stopped"]], `${harness}: told once each, across a restart`);

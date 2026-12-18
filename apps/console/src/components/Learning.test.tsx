@@ -873,8 +873,7 @@ describe("what the next run is given", () => {
     expect(t.card("stopped-flow")!.textContent).not.toContain("Serving");
     expect(t.host.querySelector('section[aria-label="What the next run is given"]')!.textContent).toContain("Workflows: check-refunds (serving), stopped-flow (stopped)");
     act(() => root?.unmount()); document.body.innerHTML = "";
-    // Review on #3179: a revision being checked while an older one still serves: the older one keeps the runs, and the
-    // agent takes them only when none serves.
+    // A revision keeps serving while its successor is checked. The agent serves only when no revision does.
     const checking = flow("checking", { name: "checking-flow", file: "workflows/checking-flow/workflow.json", readme: "workflows/checking-flow/README.md" });
     const t2 = await open(agent(true), { learning: async () => view({ workflows: [checking] }) });
     const chip = [...t2.card("checking-flow")!.querySelectorAll("[title]")].find((one) => one.textContent === "Checking")!;

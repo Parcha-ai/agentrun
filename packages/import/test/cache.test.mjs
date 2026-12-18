@@ -162,7 +162,9 @@ test("a session read without its chain is told apart from one with: chain is abs
 });
 
 const ctx = (i, model = "gpt-fixture") => ({ type: "turn_context", timestamp: at(i), payload: { model, effort: "high", cwd: "/work/fixture" } });
-const tokens = (input, cached, total, i) => ({ type: "event_msg", timestamp: at(i), payload: { type: "token_count", info: { last_token_usage: openaiUsage(input, cached, 10), total_token_usage: { total_tokens: total } } } });
+// With the rate limits Codex reads with each request, as it writes them: two requests made apart differ in them though
+// their counts are alike, so two subagents' alike requests are not taken for a copy of one (codex.ts sharedKey).
+const tokens = (input, cached, total, i) => ({ type: "event_msg", timestamp: at(i), payload: { type: "token_count", info: { last_token_usage: openaiUsage(input, cached, 10), total_token_usage: { total_tokens: total } }, rate_limits: { primary: { used_percent: i, window_minutes: 300 } } } });
 
 test("a Codex session: a compacted record, a turn_context's new model, and a drop with neither", async (t) => {
   const home = await tempHome(t);

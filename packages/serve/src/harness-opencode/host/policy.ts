@@ -16,7 +16,7 @@
 // `input_tokens`; they are booked apart. The watch reads each `function_call` item of an answer before OpenCode has it:
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
 import type { IncomingHttpHeaders } from "node:http";
-import { lastObjectOf, ProxyRefusal, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesContentBytes, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix OpenCode gives the adapter's MCP tools: the server is `hands`. */
 export const TOOL_PREFIX = "hands_";
@@ -50,10 +50,8 @@ export interface OpenCodePolicyOptions {
   maxOutputTokens?: number;
   /** Told of each function call an answer carries, before OpenCode has that part of the answer. */
   onCall?: (call: WatchedCall) => void;
-  /** OpenCode's working directory for the drive (`opened`, once laid) and the folder the model is told of in its place
-   *  (`shown`, the host's working directory, which the session's tools take as the run's folder): the system prompt's
-   *  `<env>` lines (opencode/src/session/system.ts:76-84) name `shown`, and say no repository, as before the drive had
-   *  a folder of its own. */
+  /** The drive uses its own project directory. The environment shown to the model names the
+   * host's working directory, where the session's tools operate, and reports no repository. */
   directory?: { opened: () => string | undefined; shown: string };
 }
 
@@ -216,77 +214,11 @@ function watchCalls(onCall: (call: WatchedCall) => void): { chunk(text: string):
   };
 }
 
-/** The tokens a request keeps for its answer when a spend cap limits its output. */
-export const ANSWER_TOKENS_LEAST = 1024;
-/** What a reasoning request at each effort is allowed for its reasoning beside its answer, when its output is limited:
- *  OpenAI's reasoning shares `max_output_tokens` and takes no budget, so a limit under its reasoning comes back
- *  incomplete with no answer. The figures are codex's (pi-ai's thinking budgets by level, xhigh at high's). */
-export const REASONING_TOKENS_ALLOWED: Readonly<Record<string, number>> = Object.freeze({ minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 16384 });
+export { ANSWER_TOKENS_LEAST, REASONING_TOKENS_ALLOWED, limitResponsesOutput, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesReasoningBytes, responsesReasoningHidden } from "@parcha/agentrun-kernel/host";
 
-/** The output tokens a Responses body asks for at most: its `max_output_tokens`, as `apply` clamped it. */
-export function responsesOutputAsked(body: Record<string, unknown>): number | undefined {
-  const asked = body.max_output_tokens;
-  return typeof asked === "number" && Number.isSafeInteger(asked) && asked > 0 ? asked : undefined;
-}
-
-/** The least output a Responses body may be limited to and still answer: 1,024 tokens, plus its reasoning effort's
- *  allowance when it reasons. */
+/** OpenCode budgets the whole effort allowance for each request. */
 export function responsesOutputLeast(body: Record<string, unknown>): number {
-  const effort = responsesEffort(body);
-  return ANSWER_TOKENS_LEAST + (effort === undefined ? 0 : (REASONING_TOKENS_ALLOWED[effort] ?? 0));
-}
-
-/** The reasoning effort a Responses body asks its model at (`reasoning.effort`), when it names one. */
-export function responsesEffort(body: Record<string, unknown>): string | undefined {
-  return isPlain(body.reasoning) && typeof body.reasoning.effort === "string" && body.reasoning.effort.length > 0 ? body.reasoning.effort : undefined;
-}
-
-// What a stopped request counts, read as codex's policy reads it (run-adapters-codex host/policy.ts, the same Responses
-// API): the reasoning its body lets it bill unseen, and the reasoning and the content each streamed event carries.
-
-/** The reasoning tokens a Responses request may bill that its stream never shows (only a summary of its reasoning
- *  streams): its effort's budget; none at effort `none`; and with no effort the body says (the model then reasons at its
- *  own default, or not at all), its output limit, `fallback` when the body names none: the conservative side. An
- *  estimate, as the efforts' budgets are not limits the provider keeps: a stopped request counts the part of it that
- *  did not stream (less `responsesReasoningBytes` of what it sent), never past its hold. */
-export function responsesReasoningHidden(body: Record<string, unknown>, fallback: number): number {
-  const effort = isPlain(body.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined;
-  if (effort === "none") return 0;
-  const budget = effort === undefined ? undefined : REASONING_TOKENS_ALLOWED[effort];
-  return budget ?? responsesOutputAsked(body) ?? fallback;
-}
-
-/** The Responses stream's events whose deltas are reasoning: its summary, and its reasoning text where a model sends it. */
-const REASONING_DELTAS: ReadonlySet<string> = new Set(["response.reasoning_summary_text.delta", "response.reasoning_text.delta"]);
-
-/** The bytes of reasoning one Responses stream event carries: a reasoning delta's text, UTF-8; 0 for answer text, a
- *  function call's arguments and every other event. */
-export function responsesReasoningBytes(event: string): number {
-  const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
-  const parsed = JSON.parse(data) as { type?: unknown; delta?: unknown };
-  return typeof parsed.type === "string" && REASONING_DELTAS.has(parsed.type) && typeof parsed.delta === "string" ? Buffer.byteLength(parsed.delta, "utf8") : 0;
-}
-
-/** The Responses stream's events whose deltas are content: answer text, reasoning, and a tool call's input. */
-const CONTENT_DELTAS: ReadonlySet<string> = new Set([
-  "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
-  "response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
-]);
-
-/** The bytes of content one Responses stream event carries: a content delta's text, UTF-8, never the framing around it
- *  (its sequence number, item id, indexes, logprobs, obfuscation); 0 for every other event. */
-export function responsesContentBytes(event: string): number {
-  const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
-  const parsed = JSON.parse(data) as { type?: unknown; delta?: unknown };
-  return typeof parsed.type === "string" && CONTENT_DELTAS.has(parsed.type) && typeof parsed.delta === "string" ? Buffer.byteLength(parsed.delta, "utf8") : 0;
-}
-
-/** A Responses body with its output limited to `max` tokens, reasoning included: never raised, and never longer. */
-export function limitResponsesOutput(body: Record<string, unknown>, max: number): Record<string, unknown> {
-  const asked = responsesOutputAsked(body);
-  return { ...body, max_output_tokens: asked === undefined ? max : Math.min(asked, max) };
+  return responsesOutputLeastFor(body);
 }
 
 export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
@@ -296,10 +228,7 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
     id: "opencode",
     routes: OPENCODE_RESPONSES_ROUTES,
     // The spend cap's wrap-up note, as on Codex's route (the Responses API): one developer message after OpenCode's input.
-    addNote(body, text) {
-      const input = Array.isArray(body.input) ? body.input : [];
-      return { ...body, input: [...input, { type: "message", role: "developer", content: [{ type: "input_text", text }] }] };
-    },
+    addNote: addResponsesNote,
     keyOf(headers: IncomingHttpHeaders) {
       const auth = String(headers.authorization ?? "");
       return auth.startsWith("Bearer ") ? auth.slice(7) : "";

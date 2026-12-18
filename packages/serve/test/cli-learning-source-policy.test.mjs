@@ -239,7 +239,7 @@ test('missing actual main-request policy is explicitly incomplete even when a ba
 });
 
 test('literal credential-extraction regex instructions retain complete native policy without exposing a credential', async t => {
-  const { redactSecrets } = await import('../dist/learn/secrets.js');
+  const { redactSecrets } = await import('../dist/redact/secrets.js');
   const f=await fixture(t,'claude-code');
   const scheme='https';
   const command=String.raw`export GH_TOKEN=$(sed -n 's|${scheme}://x-access-token:\([^@]*\)@github.com|\1|p' ~/.git-credentials | head -1)`;

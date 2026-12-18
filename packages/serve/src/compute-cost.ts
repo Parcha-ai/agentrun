@@ -31,10 +31,12 @@
 // Time no claim holds (a computer kept
 // past its claim for a follow-up, one deleted after its run ended, one whose delete failed) is booked by none: it is on the
 // usage read (`unheld_quantity`) and in no cap.
-import { PROVIDERS } from "@parcha/agentrun-computer";
+import { DESCRIPTORS, PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import { COMPUTE_TOOL } from "./cap.js";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
+import type { ComputerIntervals, OwedPrice } from "./store/store.js";
 
 /** Each computer step that is owed, by name: booked and held past the cap's rule (kernel/cap port.ts), for money its
  *  provider is owed once the computer is made. The one place this file sets owed (owed-pin.test.mjs pins the list and
@@ -133,10 +135,86 @@ export function pricedOf(provider: string, figures: ComputeFigures, env: NodeJS.
 
 /** How long a stretch is: what the claim holds ahead, and how often it books what ran. */
 export const COMPUTE_STRETCH_S = 300;
-/** The tool a computer's time names on the run's ledger (GET /runs/{run_id}/usage reads its bookings as compute lines). */
-export const COMPUTE_TOOL = "compute";
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
+
+/** The computer and time window in bookStretch's ref, shared by the bookings of every resource in that stretch. */
+export function computeStretchOf(ref: string, tag: string): { key: string; computer: string; from: number; to: number } | undefined {
+  const window = /@(\d+)-(\d+)$/.exec(ref);
+  if (!window || !ref.startsWith("compute:")) return undefined;
+  const suffix = `:${tag}`;
+  const subject = ref.slice(0, window.index);
+  if (!subject.endsWith(suffix)) return undefined;
+  const from = Number(window[1]);
+  const to = Number(window[2]);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return undefined;
+  const computer = subject.slice(0, -suffix.length);
+  return { key: computer + window[0], computer, from, to };
+}
+
+/** One stretch of a computer's time, `ms` from `from` on the runner's clock, booked on `paid`: one owed step per priced
+ *  resource, each named by its computer, its resource and the stretch (its ref), so a stretch is booked once on the run's
+ *  ledger whichever claim books it (a ref the run's ledger holds already opens no step). True when every step landed or
+ *  was the run's already; each refused one is said on `log` (compute_spend_unbooked). */
+async function bookStretch(paid: PaidBooking, provider: string, providerId: string, priced: readonly Priced[], from: number, ms: number, log: (line: string) => void, runId?: string): Promise<boolean> {
+  const landed = await Promise.all(priced.map(async (resource) => {
+    const usd = resource.usdPerSecond * (ms / 1000);
+    const tag = computeTag(resource);
+    const stepped = await paidStep(paid, undefined, { name: `${provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${provider}:${providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
+    if (!("refused" in stepped)) return true;
+    log(logLine("compute_spend_unbooked", { ...(runId ? { run: runId } : {}), said: `${ms / 1000} s of ${provider} ${providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
+    return false;
+  }));
+  return !landed.includes(false);
+}
+
+/** What the store keeps owed of a run's computers' time (store ComputerIntervals: owe, owedForRun, paidOwed). */
+export type OwedIntervals = Pick<ComputerIntervals, "owedForRun" | "paidOwed">;
+
+/** A priced resource as an owed stretch keeps it: its unit's figure a second and its rate, nothing read again later. */
+const owedPriceOf = (one: Priced): OwedPrice => ({ resource: one.resource, gpuType: one.gpuType, perSecond: one.perSecond ?? 0, rate: one.rate });
+/** An owed stretch's resources priced as the claim that held it priced them. */
+const pricedFromOwed = (owed: readonly OwedPrice[]): Priced[] => owed.map((one) => ({ resource: one.resource, gpuType: one.gpuType, perSecond: one.perSecond, rate: one.rate, usdPerSecond: one.rate * one.perSecond }));
+
+/**
+ * The time run `runId`'s computers are owed (a claim held it and its ledger refused it: compute-cost book, the claim
+ * having lost the run), booked on `ledger` by this claim, once its cap can judge: each stretch as the claim that held it
+ * named and priced it (bookStretch, its refs, its stored prices), so what of it the run's ledger already holds opens no
+ * step, and the rest is booked
+ * owed (its provider is owed it: no cap refuses it). A stretch every step of which landed goes from the store, its time
+ * added to its computer's booked time; one refused again stays owed for the run's next claim. Never throws: a failure is
+ * said on `log`. `wait` false: a cap that can't judge yet books nothing now.
+ */
+export async function bookOwed(options: { readonly ledger: ComputeLedger; readonly intervals?: OwedIntervals; readonly runId: string; readonly log?: (line: string) => void; readonly wait?: boolean }): Promise<void> {
+  const { ledger, intervals, runId, wait = true } = options;
+  const log = options.log ?? ((line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`));
+  const paid = ledger.paid;
+  // A store that keeps no owed time (an older test's) owes none.
+  if (!paid || typeof intervals?.owedForRun !== "function") return;
+  try {
+    // A cap that can't judge yet (the run's spec still built) is waited for, unless told not to (`wait`: a claim's settle,
+    // which a spec never built would hold up for good).
+    if (ledger.judges?.() === false) {
+      if (!wait || !ledger.judged) return;
+      await ledger.judged();
+    }
+    for (const stretch of await intervals.owedForRun(runId)) {
+      const ms = stretch.to - stretch.from;
+      // At the prices the claim that held it booked it at, never this runner's settings: a price set since, or one this
+      // runner lacks, changes nothing of time already run. Prices that can't be read leave the stretch owed, said.
+      if (stretch.priced === null) {
+        log(logLine("compute_owed_unbooked", { run: runId, said: `${ms / 1000} s of ${stretch.provider} ${stretch.providerId}'s time an earlier claim held stays owed: its prices could not be read` }));
+        continue;
+      }
+      if (!(await bookStretch(paid, stretch.provider, stretch.providerId, pricedFromOwed(stretch.priced), stretch.from, ms, log, runId))) continue;
+      if (await intervals.paidOwed(stretch.provider, stretch.providerId, stretch.from)) {
+        log(logLine("compute_owed_booked", { run: runId, said: `${ms / 1000} s of ${stretch.provider} ${stretch.providerId}'s time an earlier claim held was booked on the run's ledger` }));
+      }
+    }
+  } catch (error) {
+    log(logLine("compute_owed_unbooked", { run: runId, said: `the time the run's computers are owed was not booked (${String((error as Error)?.message ?? error).slice(0, 200)})` }));
+  }
+}
 
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
@@ -166,19 +244,28 @@ export interface ComputeMeter {
   before(provider: string, figures: ComputeFigures): Promise<Hold | undefined>;
   /** The claim holds computer `providerId` of `provider` from now, with `figures` (its provider's where it said them):
    *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. */
-  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void;
+  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void | Promise<void>;
   /** The claim lets the computer go (its delete answered ok, or its run's park kept it): the time since its last
    *  booking booked, its hold let go. Once; one the meter never started is nothing. */
   stop(provider: string, providerId: string): Promise<void>;
   /** Every computer it holds let go as `stop` does (the claim's release). */
   stopAll(): Promise<void>;
+  /** The run is ending: no stretch is booked or held again by a timer, each computer's time since its last booking left
+   *  for its `stop` to book in one stretch (owed, so no cap refuses it). A refusal of a next stretch would pause the run,
+   *  and a run that is ending is never paused (the end's settle comes after its project capture: runner/final-sync.ts). */
+  ending(): void;
 }
 
 export type ComputeMeterOptions = {
   readonly env: NodeJS.ProcessEnv;
   readonly ledger: ComputeLedger;
+  /** Claim custody is continuous across ledger ticks and ends before any park gap. */
+  readonly custody?: (provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]) => Promise<boolean | void>;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
+  /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
+   *  computer, for the run's next claim to book at those prices). */
+  readonly owed?: (provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]) => Promise<void>;
   readonly now?: () => number;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
@@ -226,30 +313,25 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
    *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { provider: string; providerId: string; priced: Priced[]; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+  type Held = { custody?: boolean; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
+  /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
+  let endingNow = false;
 
-  /** The time `one` ran since its last booking, up to `to`, booked on the ledger: one owed step per priced resource, each
-   *  named by its computer, resource and time (ref), so it is booked once; then its interval's booked time, once every
-   *  step of it landed. A step the ledger refused (a run's spec never built, a ledger that can't be written) is said on
-   *  the log, and its time stays the run's unheld time. */
+  /** The time `one` ran since its last booking, up to `to`, booked on the ledger (bookStretch); then its interval's booked
+   *  time, once every step of it landed. A stretch the ledger refused (the claim lost the run, a run's spec never built, a
+   *  ledger that can't be written) is said on the log and kept owed on its computer (`owed`), for the run's next claim to
+   *  book (bookOwed). */
   const book = async (one: Held, to: number): Promise<void> => {
     const from = one.from;
     const ms = Math.max(0, Math.floor(to - from));
     one.from = from + ms;
     if (ms === 0 || one.priced.length === 0) return;
     const paid = ledger.paid;
-    if (paid) {
-      const landed = await Promise.all(one.priced.map(async (resource) => {
-        const usd = resource.usdPerSecond * (ms / 1000);
-        const tag = computeTag(resource);
-        const stepped = await paidStep(paid, undefined, { name: `${one.provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: one.provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${one.provider}:${one.providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
-        if (!("refused" in stepped)) return true;
-        log(logLine("compute_spend_unbooked", { ...(options.runId ? { run: options.runId } : {}), said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
-        return false;
-      }));
-      if (landed.includes(false)) return;
+    if (paid && !(await bookStretch(paid, one.provider, one.providerId, one.priced, from, ms, log, options.runId))) {
+      await options.owed?.(one.provider, one.providerId, from, from + ms, one.priced.map(owedPriceOf)).catch(() => undefined);
+      return;
     }
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
   };
@@ -266,7 +348,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
+    if (endingNow) return;
     const next = await holdOf(one.provider, stretchUsd(one.priced), basisOf(one.provider, one.priced));
+    // The end began while the ledger answered: a hold given then is let go, and a refusal pauses nothing.
+    if (endingNow) {
+      if ("hold" in next) await next.hold.drop();
+      return;
+    }
     if ("hold" in next) {
       if (one.stopped) await next.hold.drop();
       else one.hold = next.hold;
@@ -289,8 +377,18 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // Let go while the run's spec is built (its cap can't judge yet): its time is booked once the cap can, the ledger's
       // steps waiting for it, and never waited for here, where the build may be what lets it go (a computer deleted
       // because the build failed). A spec never built books none: book says so on the log.
-      if (judging()) await book(one, now());
-      else void book(one, now());
+      const to = now();
+      // Only a recorded start needs a stop. An evidence failure cannot
+      // cancel money already owed or prevent release of the advance hold.
+      if (one.custody) {
+        try {
+          await options.custody?.(provider, providerId, one.since, to, one.custodyPrices);
+        } catch (error) {
+          log(`Could not close custody for ${provider} ${providerId}: ${String(error)}`);
+        }
+      }
+      if (judging()) await book(one, to);
+      else void book(one, to);
       const last = one.hold;
       one.hold = undefined;
       await last?.drop();
@@ -319,7 +417,14 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         void ahead?.drop();
         return;
       }
-      const one: Held = { provider, providerId, priced, from: now(), hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
+      const since = now();
+      // Keep the rate as evidence only. Without a disk size there is no quantity to reserve or book.
+      const custodyPrices = priced.map(owedPriceOf);
+      if (figures.diskGb === null && DESCRIPTORS.some(d => d.id === provider && "billableDisk" in d && d.billableDisk)) {
+        const rate = computeRate(provider, "disk", null, env);
+        if (rate !== null) custodyPrices.push({ resource: "disk", gpuType: null, perSecond: 0, rate });
+      }
+      const one: Held = { provider, providerId, priced, custodyPrices, since, from: since, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
       held.set(k, one);
       // Its first stretch held at what it was made with (owed: it is made, so never refused), then the hold taken before
       // its create let go. The stretch's ticks wait for it, so a tick never drops a hold this has not set yet. Made
@@ -341,10 +446,17 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         cancel();
         one.cancel = () => {};
       };
+      if (endingNow) one.cancel();
+      return options.custody?.(provider, providerId, since, undefined, custodyPrices)
+        .then(recorded => { one.custody = recorded !== false; });
     },
     stop,
     async stopAll() {
       await Promise.all([...held.values()].map((one) => stop(one.provider, one.providerId)));
+    },
+    ending() {
+      endingNow = true;
+      for (const one of held.values()) one.cancel();
     },
   };
 }
@@ -373,10 +485,15 @@ export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
     },
     start(provider, providerId, figures, ahead) {
       const held = ahead ? parts.get(ahead) : undefined;
-      own.start(provider, providerId, figures, held?.own);
-      run.start(provider, providerId, figures, held?.run);
+      const mine = own.start(provider, providerId, figures, held?.own);
+      const theirs = run.start(provider, providerId, figures, held?.run);
+      if (mine || theirs) return Promise.all([mine, theirs]).then(() => {});
     },
     stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
     stopAll: async () => void (await Promise.all([own.stopAll(), run.stopAll()])),
+    ending: () => {
+      own.ending();
+      run.ending();
+    },
   };
 }

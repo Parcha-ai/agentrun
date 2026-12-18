@@ -2,8 +2,8 @@
 // succeeds inside it, through this package's own provider layer (create, connect, exec.run), deleted after. It runs as
 // cases of the conformance runner, so a provider the runner can make gets it with nothing more: its module's settings,
 // the run's label, the deletes, the sweep and the list that shows nothing is left. The definition, the statistics and
-// the score are ComputeSDK's sandbox benchmark's (github.com/computesdk/benchmarks, benchmarks/sandbox/tti.bench.ts,
-// scoring.ts and src/util/stats.ts), so a provider's number reads next to their board's.
+// the score follow the ComputeSDK sandbox benchmark (https://github.com/computesdk/benchmarks).
+// The conformance runner reports the provider's time to its first successful command.
 import type { ComputerProvider } from "../provider.js";
 import { runConformance } from "./runner.js";
 import type { Case, CaseContext, ComputerDaemon, ComputerNote, ConformanceOptions, ConformanceReport } from "./types.js";

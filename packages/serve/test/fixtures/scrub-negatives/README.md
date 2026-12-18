@@ -64,7 +64,7 @@ Decisions this corpus encodes:
 
 - A variable reference is never a secret: `$TOKEN`, `${GITHUB_TOKEN}`, `${{ secrets.NPM_TOKEN }}`,
   `process.env.API_KEY`, `os.environ["X"]`, also after a label (`PGPASSWORD=$PGPASSWORD`, `sshpass -p "$SSHPASS"`,
-  `Authorization: Bearer $OPENAI_API_KEY`, `_authToken=${NPM_TOKEN}`, `?api_key=${SERPAPI_API_KEY}`).
+  `Authorization: Bearer $OPENAI_API_KEY`, `_authToken=${NPM_TOKEN}`, or a query credential whose value is a variable reference).
 - A placeholder that cannot be a value stays: `<your-api-key>`, `<token>`, `YOUR_API_KEY`, `REPLACE_ME`, `sk-...`,
   `sk-xxxx`, `sk-proj-...`, `xoxb-...`.
 - A label with no value stays: `mysql -p` (prompts), `--password-stdin`, `-e POSTGRES_PASSWORD`.

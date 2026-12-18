@@ -208,7 +208,7 @@ for (const harness of Object.keys(HARNESSES)) {
     assert.equal(usage.length, 1, `one usage row: ${JSON.stringify(timeline.map((one) => one.kind))}`);
     assert.equal(eight(usage[0].usage.usd), eight(model + FEE), `the usage row's cost: ${JSON.stringify(usage[0])}`);
     assert.equal(usage[0].usage.requests, turns.length, "its requests are the booked ones");
-    assert.match(usage[0].summary, new RegExp(`over ${turns.length} model requests? and 1 paid tool call$`));
+    assert.match(usage[0].summary, new RegExp(`over ${turns.length} model requests? and 1 metered tool call$`));
     // The run's row (what /v2/stats sums) and its view: priced the same, never $0 or unknown.
     assert.equal(eight(row.costUsd ?? -1), eight(model + FEE), `the run row's cost: ${row.costUsd}`);
     assert.equal(eight(view?.cost?.usd ?? -1), eight(model + FEE), `the view's cost: ${JSON.stringify(view?.cost)}`);

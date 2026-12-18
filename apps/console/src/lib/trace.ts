@@ -316,8 +316,9 @@ export function costSplit(spans: readonly TraceSpan[]): { parts: { name: string;
 /** A computer resource in words, a GPU by its type. */
 const RESOURCE_WORDS = { vcpu: "vCPU", memory: "memory", gpu: "GPU", disk: "disk" } as const;
 
-/** A usage line's name: its model; the vendor that charged for a tool; the provider of browser time; or the provider and
- *  resource of computer time. */
+/** A usage line's name: its model; the vendor that charged for a tool; the provider of browser time; the provider and
+ *  resource of computer time; or, on a meter a newer server sends that this console does not know, its provider and the
+ *  meter's own name. */
 export function lineName(line: UsageLine): string {
   if (line.meter === "tokens") return line.model ?? "A model with no name";
   if (line.meter === "tools") return `${line.charged_by ?? "An unnamed vendor"} · tools`;
@@ -325,7 +326,19 @@ export function lineName(line: UsageLine): string {
     const resource = line.resource === "gpu" && line.gpu_type ? `${line.gpu_type} GPU` : RESOURCE_WORDS[line.resource ?? "vcpu"];
     return `${line.provider ?? "An unnamed provider"} · ${resource}`;
   }
-  return `${line.provider ?? "An unnamed provider"} · browser time`;
+  if (line.meter === "browser_time") return `${line.provider ?? "An unnamed provider"} · browser time`;
+  return `${line.provider ?? line.charged_by ?? "An unnamed provider"} · ${String(line.meter).replace(/_/g, " ")}`;
+}
+
+/** A usage line's kind in words, as the cost table says it under its name: a meter this console does not know by its
+ *  own name. */
+export function meterWords(line: Pick<UsageLine, "meter" | "provider">): string {
+  if (line.meter === "tokens") return `Tokens${line.provider ? ` · sent to ${line.provider}` : ""}`;
+  if (line.meter === "tools") return "Tool charges";
+  if (line.meter === "compute_time") return "Computer time";
+  if (line.meter === "browser_time") return "Browser time";
+  const words = String(line.meter).replace(/_/g, " ");
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
 }
 
 /** A cost from the run's booking in words, never $0 for what is not known: "$0.0120", "at most $0.0120" (a bound),
@@ -348,7 +361,9 @@ const UNITS = {
  *  was not measured. A month of disk is a small figure for a run, so it keeps more places. */
 export function quantityWords(line: Pick<UsageLine, "quantity" | "unit">, quantity: number | null = line.quantity): string | null {
   if (quantity === null) return null;
-  const [one, many] = UNITS[line.unit];
+  // A unit a newer server sends that this console does not know: by its own name, never a throw that hides the table.
+  const unit = String(line.unit).replace(/_/g, " ");
+  const [one, many] = (UNITS as Partial<typeof UNITS>)[line.unit] ?? [unit, unit];
   return `${quantity.toLocaleString("en-US", { maximumFractionDigits: line.unit === "gb_month" ? 6 : 1 })} ${quantity === 1 ? one : many}`;
 }
 

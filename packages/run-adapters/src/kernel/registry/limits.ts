@@ -1,5 +1,3 @@
-// The host tools' limits, moved from serve (coding-tools.ts, background.ts) unchanged: the kernel's registry holds every
-// model-visible host tool's words and limits, and serve reads them from here once the cutover wires it.
 
 /** bash's timeout, in seconds: the default when a call names none, and the most a call gets where the hands allow it
  *  (Claude Code's own 120 s and 600 s). A command that needs longer is a background process (bash_background). The

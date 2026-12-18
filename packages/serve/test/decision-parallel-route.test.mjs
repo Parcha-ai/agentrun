@@ -26,7 +26,7 @@ const flow = {
 
 test("parallel's route: Parallel's own key first, else OpenRouter's parallel/decisions-fast, else unavailable naming both", () => {
   const offer = (env) => decisionsOf(env).find((p) => p.id === "parallel");
-  assert.deepEqual(offer({ PARALLEL_API_KEY: "p".repeat(20) }), { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS });
+  assert.deepEqual(offer({ PARALLEL_API_KEY: "p".repeat(20) }), { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS, closed: true });
   const routed = offer({ OPENROUTER_API_KEY: "o".repeat(20) });
   assert.deepEqual([routed.available, routed.route], [true, "openrouter"]);
   assert.match(routed.note ?? "", /parallel\/decisions-fast/, routed.note);

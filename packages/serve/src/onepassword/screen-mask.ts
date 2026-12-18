@@ -15,7 +15,7 @@
 // colour a value, wrap it, or indent its next line. So a stream mask looks for values in the characters a person sees:
 // escape sequences, other control characters, line breaks and the spaces that start a line are passed over, never
 // masked, and never break a match.
-import { MIN_SECRET } from "../learn/secrets.js";
+import { MIN_SECRET } from "../redact/secrets.js";
 
 /** The forms a value is written in, each as `encode` gives it: as is, and inside a JSON string. */
 const formsOf = (values: readonly string[], encode: (form: string) => string): string[] =>

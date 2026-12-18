@@ -35,7 +35,7 @@ async function cutOffExec() {
   const next = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
   const ties = [{ callId: 'exec-1', exec: EXEC, since }, { callId: 'exec-2', exec: EXEC, since }];
   const journal = { append() {}, flush: async () => {}, read: async (stream) => (stream === NESTED_STREAM ? ties.map((data) => ({ data })) : []) };
-  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
   const items = [{ type: 'custom_tool_call_output', call_id: EXEC, output: '' }];
   await mode.recoverItems(items, [{ callId: EXEC, name: 'exec', type: 'custom_tool_call' }], [], since);
   return { state: next.state(), output: items[0].output };
@@ -71,7 +71,7 @@ async function parkedExec(call, lines = []) {
   const next = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
   const ties = [{ callId: 'exec-1', exec: EXEC, since }];
   const journal = { append() {}, flush: async () => {}, read: async (stream) => (stream === NESTED_STREAM ? ties.map((data) => ({ data })) : []) };
-  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
   const items = [{ type: 'custom_tool_call_output', call_id: EXEC, output: '' }];
   await mode.recoverItems(items, [{ callId: EXEC, name: 'exec', type: 'custom_tool_call' }], [], since);
   return items[0].output;
@@ -109,7 +109,7 @@ test("a resumed script that repeats a completed computer call gets the JSON the 
   const ties = [{ callId: 'exec-1', exec: EXEC, since }];
   const journal = { append() {}, flush: async () => {}, read: async (stream) => (stream === NESTED_STREAM ? ties.map((data) => ({ data })) : []) };
   const bridge = { get: (name) => (name === 'computer_act' ? { name, replay: 'never' } : undefined), take: () => undefined };
-  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
   await mode.recoverItems([{ type: 'custom_tool_call_output', call_id: EXEC, output: '' }], [{ callId: EXEC, name: 'exec', type: 'custom_tool_call' }], [], since);
   // The resume of the interrupted turn arms the completed never calls the log holds.
   await mode.resumeTurn({ turn: { since }, pending: [] }, []).catch(() => {});
@@ -168,7 +168,7 @@ async function gateParkedExec(gate, repair = 'note', { nests = false, loose = fa
   const asked = [];
   const bridge = toolBridge(next, [codexTool(host)], { live: false, gate: async (call) => (asked.push(call.callId), gate(call)) });
   const injected = [];
-  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async (_method, params) => { injected.push(...params.items); } }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async (_method, params) => { injected.push(...params.items); } }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
   if (repair === 'ended') {
     // No recovery note: the turn was ended (settled), and its rollout still holds the exec unanswered.
     const line = JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: 'tools.mcp_fake__add({a:2,b:3})', call_id: EXEC } });
@@ -184,7 +184,7 @@ async function gateParkedExec(gate, repair = 'note', { nests = false, loose = fa
     const again = async () => {
       const later = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
       const laterBridge = toolBridge(later, [codexTool(host)], { live: false, gate: async (call) => (asked.push(call.callId), gate(call)) });
-      const laterMode = codeMode({ ctx: later, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: laterBridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+      const laterMode = codeMode({ ctx: later, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: laterBridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
       const laterItems = [{ type: 'function_call_output', call_id: wait.callId, output: '' }];
       await laterMode.recoverItems(laterItems, [wait], [], since, true);
       return laterItems;
@@ -201,7 +201,7 @@ async function gateParkedExec(gate, repair = 'note', { nests = false, loose = fa
     const later = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
     const ends = [];
     const ownCalls = { opened: async () => {}, nestedIn() {}, ended: async (exec, output, failed) => void ends.push({ exec, failed, ...(full ? { output } : {}) }) };
-    codeMode({ ctx: later, machine: {}, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+    codeMode({ ctx: later, machine: {}, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
     await pause(10);
     return ends;
   };
@@ -302,7 +302,7 @@ async function yieldedExecEnd(gate, resume = true) {
   const shown = [];
   const ownCalls = { opened: async () => {}, nestedIn() {}, ended: async (exec, output, failed) => void (ends.push({ exec, failed }), shown.push(output)) };
   const hostSaid = [];
-  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0, hostFailed: (text) => hostSaid.push(text) });
   const wait = { callId: 'call_wait_1', name: 'wait', type: 'function_call', arguments: JSON.stringify({ cell_id: '1' }) };
   const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
   const before = [
@@ -330,7 +330,7 @@ async function cutExecThenHeaderless() {
   const journal = { append() {}, flush: async () => {}, read: async () => [] };
   let listen;
   const hostSaid = [];
-  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0, hostFailed: (text) => hostSaid.push(text) });
   const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
   const cut = line({ type: 'custom_tool_call', name: 'exec', input: 'await tools.mcp_fake__add({a:2,b:3})', call_id: EXEC });
   listen(cut);
@@ -445,7 +445,7 @@ async function twoCrashes(at) {
     let listen;
     const ownCalls = { opened: async () => {}, nestedIn() {}, ended: async (exec, _output, failed) => void ends.push({ exec, failed }) };
     const bridge = toolBridge(ctx, [codexTool(host)], { live: false, gate: deny });
-    const mode = codeMode({ ctx, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+    const mode = codeMode({ ctx, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines, rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
     return { mode, ends, listen: (l) => listen(l) };
   };
   // The resume: the gate refuses the call, and the recovery records the exec's outcome before its output is injected.
@@ -498,7 +498,7 @@ test("a nested call's tie keeps the call itself (Codex's name for its tool, its 
   const appended = [];
   const journal = { append: (stream, data) => appended.push([stream, data]), flush: async () => {}, read: async () => [] };
   const bridge = { get: (name) => (name === 'mcp_fake__add' ? { name, replay: 'safe' } : undefined), take: () => undefined };
-  const mode = codeMode({ ctx: drive, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const mode = codeMode({ ctx: drive, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0 });
   let seen;
   await mode.request(async () => { seen = appended.length; return { contentItems: [], success: true }; })({ method: 'item/tool/call', params: { callId: 'exec-00000000-0000-0000-0000-000000000001', tool: 'mcp_fake__add', arguments: { a: 2, b: 3 } } });
   const ties = appended.filter(([stream]) => stream === NESTED_STREAM).map(([, data]) => data);

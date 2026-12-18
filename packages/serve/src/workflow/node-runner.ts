@@ -57,6 +57,7 @@ export type NodeRecord = Pick<RecordContract, "contracts" | "checks"> & {
 };
 
 export type NodeHost = {
+  readonly operatorSystem?: string | undefined;
   /** The agent a node's conversation runs with: its model, thinking level, working directory and the host's own
    *  extensions and tools. The runner adds its extension and `submit` where the host did not place them. The node's
    *  own thinking level outranks the host's; when neither names one, the node thinks at medium (never at the level its
@@ -123,11 +124,6 @@ const clipped = (words: string): string => {
  *  to where its conversations live (`taskScope`, `hostScope`). */
 export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
   extension: Extension;
-  /** The extension a conversation an older build opened still selects, under that build's name for it: the system
-   *  text that build kept as the `task` section, and this runner's `submit`. Each of its requests and calls waits for
-   *  the runner to reach the node, which then moves the conversation to `extension`. Install one for each node an
-   *  older build left unfinished, before the Harness resumes. */
-  legacy(entry: { extension: string; system: string | null }): Extension;
   on(scope: NodeScope, context: Context): { runNode(params: RecoveryNodeParams): Promise<unknown>; closeStepSession(sessionId: string): Promise<void> };
 } {
   const maxAttempts = host.maxAttempts ?? DELIVERY_ATTEMPTS;
@@ -154,12 +150,10 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
     return () => { if (attached.get(Number(id)) === value) attached.delete(Number(id)); };
   };
 
-  /** The contract of a `submit` call: a call cut after its record was committed is answered from the record and
-   *  waits for nobody; any other waits for the runner. Only a conversation of an older build's node may be reached
-   *  with no configuration document yet. */
-  const contractOf = (legacy: boolean): RecordToolOptions["contract"] => async (api, context) => {
+  /** A `submit` cut after its record was committed answers from that record. A new submit waits for the node's runner. */
+  const contract: RecordToolOptions["contract"] = async (api, context) => {
     if ((await api.snapshot(RecordDoc, api.conversationId, context))?.record != null) return { schema: {} };
-    if (!legacy && !(await api.snapshot(NodeDoc, api.conversationId, context))?.schema) throw new Error("submit was called in a conversation that is no workflow node");
+    if (!(await api.snapshot(NodeDoc, api.conversationId, context))?.schema) throw new Error("submit was called in a conversation that is no workflow node");
     return (await reached(api.conversationId, context)).contract;
   };
   /** Each request presents `submit` as the node's own record's tool. */
@@ -176,7 +170,7 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
     label: async (api, context) => (await api.snapshot(NodeDoc, api.conversationId, context))?.label || undefined,
     spend: async (id, context) => (await reached(id, context)).commit((tx) => spendNudge(tx, id), context),
   });
-  const tool = recordTool({ ...host.submit, contract: contractOf(false) });
+  const tool = recordTool({ ...host.submit, contract });
   const extension = defineExtension({
     name: options.name ?? "agentrun-nodes",
     tools: [tool],
@@ -197,12 +191,6 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
 
   return {
     extension,
-    legacy: (entry) => defineExtension({
-      name: entry.extension,
-      tools: [recordTool({ ...host.submit, contract: contractOf(true) })],
-      sections: entry.system === null ? [] : [section("task", () => entry.system ?? undefined, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest: async (request, api, context) => { await reached(api.conversationId, context); return present(request, api, context); } }), nudge],
-    }),
     on: (scope, base) => ({
       closeStepSession: (sessionId) => closeNodeAttempt(scope, sessionId, base),
       runNode: async (params) => {
@@ -218,7 +206,7 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
         const label = record.label ?? `the ${node.label} record`;
         const offered = (listed<ToolRegistration>(agent.tools) ? agent.tools : listed<Extension>(agent.extensions) ? agent.extensions.flatMap((selected) => selected.tools ?? []) : [])
           .map((offer) => offer.name).filter((name) => name !== SUBMIT_TOOL);
-        const system = [...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
+        const system = [host.operatorSystem, ...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
         const input = inputOf(node.user);
         const reviewers: Reviewer[] = [
           ...(host.verify ? [(candidate: unknown, at: { round: boolean }) => host.verify!(candidate, node, at)] : []),

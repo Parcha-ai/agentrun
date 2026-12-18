@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+In a learned workflow, a call node on an MCP tool whose listing in the run's pin says `readOnlyHint` (and not `destructiveHint`) is now a read to the workflow engine. When a sibling's failure or a stop cuts it mid-flight, it is abandoned, and the run's failure no longer counts it as an uncertain sibling effect to reconcile. A read cut at its deadline is a timeout that a node's `retry: { on: ["timeout"] }` runs again under a key of its own; the cut attempt's late answer is never what the run or a later rerun answers with (a rerun waits out the same deadline and goes on from the retry's record). A tool listed with no `readOnlyHint`, or with `destructiveHint`, is still a write: one that answers as its deadline cuts it keeps that answer and is never sent again on a retry, since it may have landed. Only the pinned listing counts: the one the run's revision was saved with, from the server the operator connected. A server that starts saying `readOnlyHint` later, or anything the workflow document says, changes nothing. Workflow revisions are unchanged: their call nodes run built-in tools only.

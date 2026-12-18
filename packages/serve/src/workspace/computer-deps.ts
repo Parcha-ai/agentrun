@@ -23,6 +23,7 @@ import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
+import { archilRegionsEnabled } from "../archil-settings.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
@@ -30,14 +31,16 @@ import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
+import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
-import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
+import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { claimNetwork } from "../computer-network.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -261,14 +264,7 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  if (vendorNetworkOnly(run.networks)) return "open";
-  if (kind === "browser" && boxAllow !== "none" && run.networks?.includes("open") && run.networks.includes("allow")) return set ? { allow: [...boxAllow] } : "open";
-  // A desktop's browser is a browser: under the default list it is "open" where its provider makes open (public internet
-  // only, through the egress proxy). The operator's or the launch's list and none apply to it as they are, below.
-  if (kind === "desktop" && !set && boxAllow !== "none" && run.networks?.includes("open")) return "open";
-  const allowed: ComputerSpec["network"] = boxAllow === "none" ? "none" : { allow: [...boxAllow] };
-  const form = allowed === "none" ? "none" : "allow";
-  return run.networks && !run.networks.includes(form) && run.networks.includes("none") ? "none" : allowed;
+  return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box
@@ -306,7 +302,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
       : replaced.refused
         ? ` ${computerRefusedWords(kind)}`
         : replaced.lapsed
-          ? ` ${computerLapsedWords(kind)}`
+          ? ` ${keptExpiredWords(kind)}`
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
@@ -343,7 +339,7 @@ export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { read
 /** What the run's model is told, once in its run, when its computer reaches less than the internet (ClaimComputer.reach),
  *  labelled as the server's (SERVER_NOTE_LABEL), so it never spends its steps retrying what is refused there: with
  *  "none", that nothing on it reaches the internet; with a list, the hosts it reaches, on ports 80 and 443 alone (the
- *  egress proxy's rule, hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
+ *  egress proxy's rule in packages/computer/src/hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
  *  server's own) are not held to it. */
 export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | "desktop" | "phone"; readonly reach: Reach }): string => {
   const after = `Don't retry what fails for that; say in your answer what needed it. Tools of yours that don't run on the ${kind} aren't affected.`;
@@ -351,17 +347,21 @@ export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | 
   return `${SERVER_NOTE_LABEL}this ${kind} reaches only these hosts on the internet, on ports 80 and 443: ${reach.allow.join(", ")}. Anything else from it is refused. ${after}`;
 };
 
-/** The claim's computer as the runner's specs call it: what the run's launch lets the computer reach (its box_allow),
- *  read from the launch row when the store has one and the claim does not say, then computerForClaim. */
+/** The claim's computer as the runner's specs call it: whose run it is read from the store (this server's id, serverIdOf,
+ *  and the run row's start: ClaimIdentity), what the run's launch lets the computer reach (its box_allow) read from the
+ *  launch row when the claim does not say, then computerForClaim. A run whose row is gone has no computer. */
 export const claimComputer = async (
-  launch: ClaimLaunch,
-  store: Parameters<typeof computerForClaim>[1] & { readonly runs?: Pick<Store["runs"], "launch"> },
+  launch: Omit<ClaimLaunch, "server" | "startedAt">,
+  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> => {
-  if (launch.boxAllow !== undefined || !store.runs) return computerForClaim(launch, store, deps);
+  const row = await store.runs.get(launch.runId);
+  if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
+  const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
+  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? launch : { ...launch, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
@@ -437,10 +437,16 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     spec: computerSpecOf(env),
     check: { readBackOf },
     keyOf: keyReader(store, sealKey, env),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        // The original faux table has no settings. A regional box needs the disk's account.
+        ...(archilRegionsEnabled(env) ? { settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings } } : {}),
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),

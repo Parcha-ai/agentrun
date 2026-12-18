@@ -6,7 +6,8 @@
 // shows its stored cost. These reads carry no secret text; the server's view layer cuts what it serves (an error, a review,
 // the rows) by the run's handed sign-ins.
 import type { Context } from "@earendil-works/chord/context";
-import { type ImportedFrom, type RunLabels, type RunRow, type Store, stoppedByPerson } from "../store/store.js";
+import { decodeRunLife } from "../store/run-life.js";
+import type { ImportedFrom, RunLabels, RunRow, Store } from "../store/store.js";
 import { type SpendJournal, spendOverStore, spendReads } from "./cap.js";
 import { type CostBasis, storedBasisOf } from "../runner/metrics.js";
 
@@ -46,18 +47,20 @@ const isoOf = (ms: number): string => new Date(ms).toISOString();
  *  stopped (`kind`: its revision's), whose turn ended and never the run, as main's stop leaves one (runs.ts statusOf: a
  *  stopped run is input_required and idle). A cancel, a workflow's stop and an imported run's read 'stopped'. */
 export function runReadState(run: RunRow, kind: RevisionKind): RunReadState {
-  return stateOf(run, kind);
-}
-function stateOf(run: RunRow, kind: RevisionKind): RunReadState {
-  switch (run.state) {
+  const life = decodeRunLife(run, kind);
+  switch (life.tag) {
     case "ended":
-      return run.outcome === "escalated" ? "escalated" : "completed";
-    case "stopped":
-      return stoppedByPerson(run, kind) ? "running" : "stopped";
+      return life.row.outcome === "escalated" ? "escalated" : "completed";
+    case "cancelled":
+      return "stopped";
     case "failed":
       return "failed";
-    default:
-      return "running"; // queued | running | parked
+    case "queued":
+    case "ready":
+    case "running":
+    case "parked":
+    case "idle":
+      return "running";
   }
 }
 
@@ -73,9 +76,8 @@ export function costOfRun(run: Pick<RunRow, "costUsd" | "metrics">): number | nu
 
 /** A run row as the server serves it, with its agent's archive time (for the coalesce), its revision's kind, and its cost
  *  (the booked-so-far spend for a run not ended, else costOfRun). */
-function viewOf(run: RunRow, agentArchivedAt: number | null, kind: RevisionKind, cost: number | null, basis: CostBasis | undefined): RunRowView {
+function viewOf(run: RunRow, agentArchivedAt: number | null, kind: RevisionKind, state: RunReadState, cost: number | null, basis: CostBasis | undefined): RunRowView {
   const archivedAt = run.archivedAt ?? agentArchivedAt;
-  const state = stateOf(run, kind);
   // A run that reads running has no end to show: a person's stop keeps its time and words in the store, for its reopen
   // to clear, and the run is not over.
   const over = state !== "running";
@@ -107,8 +109,10 @@ function joins(store: Store, context: Context, journal?: SpendJournal) {
       // A run that has not ended shows what it has spent so far over the journal (spentOverStore: never the hold of a step
       // still running), since cost_usd is written only at the end; an ended run shows its stored cost (costOfRun), its
       // basis as its end stored it (an imported run's catalog estimate reads as an estimate: storedBasisOf).
-      const spend = runReadState(run, kinds.get(run.revisionId)!) === "running" ? await spendOverStore(store, run.id, context, journal) : { usd: costOfRun(run), basis: undefined };
-      return viewOf(run, agentArchived.get(run.agentId)!, kinds.get(run.revisionId)!, spend.usd, spend.basis);
+      const kind = kinds.get(run.revisionId)!;
+      const state = runReadState(run, kind);
+      const spend = state === "running" ? await spendOverStore(store, run.id, context, journal) : { usd: costOfRun(run), basis: undefined };
+      return viewOf(run, agentArchived.get(run.agentId)!, kind, state, spend.usd, spend.basis);
     },
   };
 }
@@ -157,7 +161,7 @@ export async function runKindAndState(store: Store, runId: string): Promise<{ ki
   const run = await store.runs.get(runId);
   if (!run) return undefined;
   const kind = ((await store.agents.revision(run.revisionId))?.kind as RevisionKind) ?? "agentic";
-  return { kind, state: stateOf(run, kind) };
+  return { kind, state: runReadState(run, kind) };
 }
 
 /** The run started under origin `key`, with the fingerprint recorded then (as the old runOfOrigin answered it); undefined

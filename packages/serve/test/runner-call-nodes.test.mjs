@@ -11,19 +11,20 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { responsesEndpoint } from "./support.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
-const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
+const { callHoldOf, LLM_FRAMING_BYTES, routeProviderOf, workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { callNodeAskText, deniedText } = await import("../dist/refusal-words.js");
 const { TOOL_SETTINGS_KEY } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
-const { paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
+const { paidHoldsOf, paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 /** The run's timeline rows that speak of a paid tool's charge: its Tool cost rows and its Not metered ones. */
@@ -55,8 +56,8 @@ const llmCalls = (...words) => ({
 });
 
 const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
-const said = (model, text, output = 10) => sse([
-  { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+const said = (model, text, output = 10, input = 1) => sse([
+  { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: input, output_tokens: 1 } } },
   { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
   { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
   { type: "content_block_stop", index: 0 },
@@ -78,7 +79,7 @@ function wordsOrigin(words, output = 10) {
 
 /** run-1, a workflow run of `workflow` (its revision granting `tools`, with `toolSettings`), on a runner whose models go
  *  to `fetch`; its row once it leaves running. */
-async function runOn(t, { workflow, tools = ["llm"], toolSettings, fetch, capUsd = 100, plane, env, during, serverToolSettings, runnerStore = (store) => store }) {
+async function runOn(t, { workflow, operatorSystem, providerOf: route, tools = ["llm"], toolSettings, fetch, capUsd = 100, plane, env, during, serverToolSettings, runnerStore = (store) => store }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-call-nodes-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -91,12 +92,12 @@ async function runOn(t, { workflow, tools = ["llm"], toolSettings, fetch, capUsd
   });
   if (serverToolSettings) await server.settings.put(TOOL_SETTINGS_KEY, serverToolSettings);
   await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow, tools, ...(toolSettings ? { toolSettings } : {}) } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: capUsd, ...(plane ? { plane } : {}) } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: capUsd, operator_system: operatorSystem, ...(plane ? { plane } : {}) } });
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"n"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch,
   });
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf, ...(env ? { env } : {}) })), name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf: route ?? providerOf, ...(env ? { env } : {}) })), name: "runner-a", ...TIMING });
   const from = Date.now();
   let acted = false;
   for (;;) {
@@ -203,6 +204,49 @@ const boundedCall = (word, maxTokens) => ({
   root: { node: "call", label: "call-0", via: "tool", tool: "llm", args: { prompt: `${word}: say ok.`, maxTokens }, out: "Llm", as: "c0", deadline_s: 120 },
 });
 
+const particleGateway = (endpoint) => routeProviderOf({
+  AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`,
+  AGENT_MODEL: "particle-1", AGENT_MODEL_PRICE: "0,1",
+});
+
+test("only raised Particle routes get the tool limit as their default llm hold", () => {
+  const hold = (id, outputCeiling) => callHoldOf("llm", { prompt: "ok" }, {}, () => ({
+    id, outputCeiling, price: { input: 0, output: 1 },
+  }));
+  for (const id of ["particle-1", "particle/particle-1", "agent-model/particle-1"]) {
+    assert.equal(hold(id, 1_048_576).usd, 0.064, id);
+  }
+  assert.equal(hold("particle-1", 48_000).usd, 0.048);
+  assert.equal(hold("particle-ai/particle-1", 131_072).usd, 0.131072);
+  assert.equal(hold("other-model", 128_000).usd, 0.128);
+});
+
+test("a $0.20 Particle workflow holds and asks for the llm tool's 64k maximum when maxTokens is omitted", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: llmCalls("CALL-ONE"), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(endpoint.bodies.map((body) => [body.model, body.max_output_tokens]), [["particle-1", 64_000]]);
+  const holds = await row.paidRequests();
+  assert.deepEqual(holds.map((hold) => hold.heldUsd), [0.064], JSON.stringify(holds));
+  assert.equal(eight(row.costUsd), eight(10 / 1e6));
+});
+
+test("a Particle workflow holds and sends the smaller explicit llm maxTokens", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: boundedCall("CALL-ONE", 4_000), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "ended");
+  assert.deepEqual(endpoint.bodies.map((body) => body.max_output_tokens), [4_000]);
+  assert.deepEqual((await row.paidRequests()).map((hold) => hold.heldUsd), [0.004]);
+});
+
+test("a Particle workflow still refuses an explicit maxTokens above the llm tool's 64k maximum", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: boundedCall("CALL-ONE", 64_001), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok((await row.journalText()).includes("llm: maxTokens is an integer from 1 to 64000"));
+  assert.equal(endpoint.bodies.length, 0);
+});
+
 test("a paid web_search call node on Parallel: its search sent once, and booked once on the run's ledger at Parallel's fee", async (t) => {
   globalThis.fauxParallelSearches = 0;
   const workflow = {
@@ -252,6 +296,28 @@ test("a call charged exactly its hold is never failed by the net: an llm answer 
   assert.equal(eight(row.costUsd), eight(PER_ANSWER));
 });
 
+test("a paid llm answer survives the hold check with the exact operator and call system bytes", async (t) => {
+  const operatorSystem = "Café. ".repeat(1_000);
+  const workflow = llmCalls("ONE", "TWO");
+  const [first, second] = workflow.root.steps;
+  first.args.system = "Be brief.";
+  first.args.maxTokens = second.args.maxTokens = 10;
+  const capModel = { ...PRICED, price: { input: 1, output: 1 } };
+  const providerOf = () => ({
+    modelId: capModel.id, api: capModel.api, origin: "https://faux.invalid", credential: () => "faux",
+    policy: anthropicPolicy({ model: capModel.id, tools: [] }), capModel,
+    price: (_model, usage) => (usage.input + usage.output) / 1e6,
+    fetch: async () => said(capModel.id, "ok", 10, 3_000),
+  });
+  const row = await runOn(t, { workflow, operatorSystem, providerOf });
+  assert.equal(row.state, "ended", row.summary);
+  assert.equal(eight(row.costUsd), 2 * 3_010 / 1e6);
+  const held = (step, system) => (Buffer.byteLength(step.args.prompt) + Buffer.byteLength(system) + LLM_FRAMING_BYTES + 10) / 1e6;
+  assert.deepEqual((await row.paidRequests()).map((call) => call.heldUsd), [
+    held(first, `${operatorSystem}\n\n${first.args.system}`), held(second, operatorSystem),
+  ]);
+});
+
 test("the net: an llm call whose answer costs more than its hold fails in the cap's words", async (t) => {
   // maxTokens 10 held; the provider bills 20 output tokens, above its own bound.
   const origin = wordsOrigin(["CALL-ONE"], 20);
@@ -260,7 +326,7 @@ test("the net: an llm call whose answer costs more than its hold fails in the ca
   assert.match(await row.journalText(), /its answer cost \$[\d.]+, above the \$[\d.]+ it held before it ran/, "the call's failure in the cap's words");
 });
 
-test("a call node's hold is taken only once the driver has admitted its effect: a runner that dies at the write of its hold never leaves a hold the next claim counts beside running the call again", async (t) => {
+test("an llm call node's hold a runner died holding, nothing sent under it, is given back by the next claim: the call sent again once, the run costs its one answer", async (t) => {
   // The stores' clock is real time plus `skew`, so the dead runner's claim is run out by moving it, never by waiting.
   let skew = 0;
   const now = () => Date.now() + skew;
@@ -319,16 +385,20 @@ test("a call node's hold is taken only once the driver has admitted its effect: 
     if (Date.now() - from > 30_000) assert.fail(`the run never left running: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
     await sleep(20);
   }
-  const holds = await paidRequestsOf(server);
-  // A's hold kept before the admission was counted cut by B beside B's own hold and its sent request: $0.002 for one
-  // $0.001 call. Held only inside the admission, A's hold is the admitted effect's: B never runs it again (the driver
-  // refuses an admitted effect it cannot know), and the run counts that one hold.
-  assert.equal(holds.length, 1, `one hold, never a dead runner's beside a second: ${JSON.stringify(holds.map((hold) => hold.model))}`);
-  // The call counted once, at its one hold: the booking's (the cap counts it there). The admitted effect's outcome is
-  // unknown and a paid call cut with no answer has no figure of its own (runner.ts bookCut: its hold is its fee as
-  // admitted, never a bound on what its provider charged), so the run's cost is unknown: never its hold read as spend.
-  assert.equal(eight(holds[0].heldUsd), eight(PER_ANSWER), `the call counted once, at its hold: ${JSON.stringify(holds)}`);
+  const holds = await paidHoldsOf(server);
+  // A's hold and B's, each the call's reserve before its model request: B's handed over to its request, A's given back by
+  // B's claim (nothing went under it: an llm call's request is written and flushed after its hold is given back). Never
+  // A's booked cut at its hold beside B's request: $0.002 counted for one $0.001 call.
+  assert.equal(holds.length, 2, `A's hold and B's: ${JSON.stringify(holds.map((hold) => hold.model))}`);
+  // What the one request sent is charged: before, A's hold was booked cut at its full amount beside B's request, two
+  // charges for one request and the run's cost unknown. Now each hold is given back at $0 (B's by B, handed to its
+  // request; A's by B's claim) and the request is the one charge.
+  const counted = holds.filter((hold) => hold.ended?.givenBack !== true);
+  assert.equal(counted.length + origin.counts["CALL-ONE"], 1, `one charge for the one request, never a dead runner's hold beside it: ${JSON.stringify(holds)}`);
+  assert.deepEqual(holds.map((hold) => hold.ended?.usd), [0, 0], `both holds given back at $0: ${JSON.stringify(holds)}`);
   const cost = { state: row.state, costUsd: row.costUsd, costAtMostUsd: row.costAtMostUsd, summary: row.summary };
-  assert.deepEqual([row.costUsd, row.costAtMostUsd], [null, null], `a hold is never read as the run's cost: ${JSON.stringify(cost)}`);
-  assert.ok(origin.counts["CALL-ONE"] <= 1, `sent at most once: ${JSON.stringify(origin.counts)}`);
+  assert.equal(row.state, "ended", `the read sent again completes the run: ${JSON.stringify(cost)}`);
+  assert.deepEqual(origin.counts, { "CALL-ONE": 1 }, "sent once, by runner B");
+  assert.equal(eight(row.costUsd), eight(PER_ANSWER), `the run costs its one answer, A's hold given back: ${JSON.stringify(cost)}`);
+  for (const hold of holds) assert.equal(hold.reserve, true, `an llm call's hold is a reserve its request takes over: ${JSON.stringify(hold)}`);
 });

@@ -2,6 +2,7 @@
 // whom (provider, model, questions, images), and the problems the console can see before the server checks it. The
 // server's check on save is the one that counts; these are hints shown while typing.
 
+import { format, workflowLabels } from "../labels";
 import { workflowGraph } from "@dsl/graph";
 import { drawnNodeCount, nodesWord } from "./wfGraph";
 
@@ -16,7 +17,7 @@ export type Parsed = { ok: true; value: Json; spans: Map<string, Span> } | { ok:
 const seg = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 
 /** JSON.parse with each value's span by its JSON Pointer, and a syntax error's offset. */
-export function parseWithSpans(text: string): Parsed {
+export function parseWithSpans(text: string, words = workflowLabels): Parsed {
   const spans = new Map<string, Span>();
   let i = 0;
   const fail = (message: string): never => { throw Object.assign(new Error(message), { offset: i }); };
@@ -26,12 +27,12 @@ export function parseWithSpans(text: string): Parsed {
     i++;
     while (i < text.length && text[i] !== '"') {
       if (text[i] === "\\") i++;
-      else if (text.charCodeAt(i) < 0x20) fail("a string cannot hold a raw line break or control character");
+      else if (text.charCodeAt(i) < 0x20) fail(words.controlChar);
       i++;
     }
-    if (i >= text.length) { i = from; fail("this string is not closed"); }
+    if (i >= text.length) { i = from; fail(words.unclosed); }
     i++;
-    try { return JSON.parse(text.slice(from, i)) as string; } catch { i = from; return fail("this string has a bad escape"); }
+    try { return JSON.parse(text.slice(from, i)) as string; } catch { i = from; return fail(words.badEscape); }
   };
   const value = (path: string): Json => {
     ws();
@@ -45,16 +46,16 @@ export function parseWithSpans(text: string): Parsed {
       if (text[i] === "}") i++;
       else for (;;) {
         ws();
-        if (text[i] !== '"') fail(text[i] === "}" ? "a trailing comma before }" : "expected a key in double quotes");
+        if (text[i] !== '"') fail(text[i] === "}" ? words.objectComma : words.quotedKey);
         const k = str();
         ws();
-        if (text[i] !== ":") fail("expected : after the key");
+        if (text[i] !== ":") fail(words.keyColon);
         i++;
         o[k] = value(`${path}/${seg(k)}`);
         ws();
         if (text[i] === ",") { i++; continue; }
         if (text[i] === "}") { i++; break; }
-        fail("expected , or } after the value");
+        fail(words.afterProperty);
       }
       out = o;
     } else if (c === "[") {
@@ -65,15 +66,15 @@ export function parseWithSpans(text: string): Parsed {
       else for (;;) {
         a.push(value(`${path}/${a.length}`));
         ws();
-        if (text[i] === ",") { i++; ws(); if (text[i] === "]") fail("a trailing comma before ]"); continue; }
+        if (text[i] === ",") { i++; ws(); if (text[i] === "]") fail(words.arrayComma); continue; }
         if (text[i] === "]") { i++; break; }
-        fail("expected , or ] after the value");
+        fail(words.afterElement);
       }
       out = a;
     } else if (c === '"') out = str();
     else {
       const m = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(i, i + 400));
-      if (!m) fail(i >= text.length ? "the text ends before the value" : "expected a value");
+      if (!m) fail(i >= text.length ? words.earlyEnd : words.needValue);
       i += m![0].length;
       out = JSON.parse(m![0]) as Json;
     }
@@ -83,7 +84,7 @@ export function parseWithSpans(text: string): Parsed {
   try {
     const v = value("");
     ws();
-    if (i < text.length) fail("text after the end of the JSON");
+    if (i < text.length) fail(words.extraText);
     return { ok: true, value: v, spans };
   } catch (e) {
     return { ok: false, error: { message: (e as Error).message, offset: (e as { offset?: number }).offset ?? 0 } };
@@ -142,7 +143,7 @@ function questionsOf(schema: unknown): Question[] {
 
 /** A node's meta from the graph node when it carries it (the engine adds provider, model, questions, images), else from
  *  the workflow JSON at its path. */
-export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<string, unknown>): NodeMeta {
+export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<string, unknown>, words = workflowLabels): NodeMeta {
   const n = at(workflow, path);
   if (!isObj(n)) return { decision: false };
   const kind = n.node;
@@ -158,7 +159,7 @@ export function nodeMeta(workflow: unknown, path: string, graphNode?: Record<str
   if (Array.isArray(g.questions)) questions = (g.questions as { id: string; type: string; instructions?: string; options?: string[] }[])
     .map((q) => ({ id: q.id, type: q.type === "choice" || q.type === "score" ? q.type : "noul", text: q.instructions || q.id, ...(q.options ? { options: q.options } : {}) }));
   else if (kind === "judge" || kind === "sift") questions = typeof n.out === "string" ? questionsOf(schemas[n.out]) : [];
-  else if (kind === "pick") questions = [{ id: "pick", type: "choice", text: typeof n.instructions === "string" ? n.instructions : "Pick one" }];
+  else if (kind === "pick") questions = [{ id: "pick", type: "choice", text: typeof n.instructions === "string" ? n.instructions : words.chooseOne }];
   else if (kind === "route") questions = [{ id: "branch", type: "choice", text: typeof n.instructions === "string" ? n.instructions : "Which branch?", options: isObj(n.branches) ? Object.keys(n.branches) : [] }];
   const images = Array.isArray(g.images) ? (g.images as unknown[]).map(String) : isObj(n.images) ? Object.keys(n.images) : [];
   const unsure = isObj(n.unsure) && typeof n.unsure.branch === "string" && typeof n.unsure.gte === "number" ? { branch: n.unsure.branch, gte: n.unsure.gte } : undefined;
@@ -171,44 +172,44 @@ const KINDS = new Set(["chain", "code", "agent", "decide", "extract", "report", 
 
 /** The problems visible in the document alone: a node of no known kind, a missing field a kind needs, a schema a judge
  *  names that is not there, an image token the model would never see, an OpenRouter node with no model. */
-export function lintWorkflow(doc: unknown): Issue[] {
+export function lintWorkflow(doc: unknown, words = workflowLabels): Issue[] {
   const out: Issue[] = [];
   const err = (path: string, message: string) => out.push({ path, message, severity: "error" });
   const warn = (path: string, message: string) => out.push({ path, message, severity: "warning" });
-  if (!isObj(doc)) { err("", "the workflow is a JSON object"); return out; }
-  if (doc.v !== 2) err("/v", 'the workflow format is "v": 2');
-  if (typeof doc.name !== "string" || !doc.name) err("/name", "the workflow needs a name");
+  if (!isObj(doc)) { err("", words.docObject); return out; }
+  if (doc.v !== 2) err("/v", words.docVersion);
+  if (typeof doc.name !== "string" || !doc.name) err("/name", words.docName);
   const schemas = isObj(doc.schemas) ? doc.schemas : {};
-  if (isObj(doc.input) && typeof doc.input.schemaId === "string" && !schemas[doc.input.schemaId]) err("/input/schemaId", `no schema "${doc.input.schemaId}" in schemas`);
-  if (!isObj(doc.output)) err("", 'the workflow needs an output: { "schemaId": ..., "path": ... }');
-  else if (typeof doc.output.schemaId === "string" && !schemas[doc.output.schemaId]) err("/output/schemaId", `no schema "${doc.output.schemaId}" in schemas`);
+  if (isObj(doc.input) && typeof doc.input.schemaId === "string" && !schemas[doc.input.schemaId]) err("/input/schemaId", format(words.absentSchema, { id: doc.input.schemaId }));
+  if (!isObj(doc.output)) err("", words.docOutput);
+  else if (typeof doc.output.schemaId === "string" && !schemas[doc.output.schemaId]) err("/output/schemaId", format(words.absentSchema, { id: doc.output.schemaId }));
   // The labels of the workflow being walked: a child workflow's are its own, since a run names its steps
   // `<child>/<step>`.
   let labels = new Map<string, string>();
   const visit = (n: unknown, p: string): void => {
-    if (!isObj(n)) { err(p, "expected a node (an object with a \"node\" kind)"); return; }
+    if (!isObj(n)) { err(p, words.docNode); return; }
     const kind = n.node;
-    if (typeof kind !== "string" || !KINDS.has(kind)) { err(`${p}/node`, typeof kind === "string" ? `"${kind}" is not a node kind` : "a node names its kind in \"node\""); return; }
+    if (typeof kind !== "string" || !KINDS.has(kind)) { err(`${p}/node`, typeof kind === "string" ? format(words.badKind, { kind }) : words.needKind); return; }
     if (kind !== "chain") {
-      if (typeof n.label !== "string" || !n.label) err(p, `a ${kind} node needs a label`);
-      else if (labels.has(n.label)) warn(`${p}/label`, `the label "${n.label}" is also used at ${labels.get(n.label)}; receipts name nodes by label`);
+      if (typeof n.label !== "string" || !n.label) err(p, format(words.missingNodeName, { kind }));
+      else if (labels.has(n.label)) warn(`${p}/label`, format(words.reusedName, { name: n.label, path: labels.get(n.label)! }));
       else labels.set(n.label, p);
     }
-    const need = (field: string, what: string) => { if (n[field] === undefined) err(p, `a ${kind} node needs ${field} (${what})`); };
-    const schema = (field: string) => { if (typeof n[field] === "string" && !schemas[n[field] as string]) err(`${p}/${field}`, `no schema "${n[field]}" in schemas`); };
+    const need = (field: string, what: string) => { if (n[field] === undefined) err(p, format(words.missingField, { kind, field, what })); };
+    const schema = (field: string) => { if (typeof n[field] === "string" && !schemas[n[field] as string]) err(`${p}/${field}`, format(words.absentSchema, { id: n[field] as string })); };
     switch (kind) {
       case "chain":
-        if (!Array.isArray(n.steps) || !n.steps.length) err(p, "a chain needs steps");
+        if (!Array.isArray(n.steps) || !n.steps.length) err(p, words.needSteps);
         else n.steps.forEach((s, k) => visit(s, `${p}/steps/${k}`));
         break;
       case "parallel":
-        if (!Array.isArray(n.branches) || !n.branches.length) err(p, "a parallel node needs branches");
+        if (!Array.isArray(n.branches) || !n.branches.length) err(p, words.needBranches);
         else n.branches.forEach((s, k) => visit(s, `${p}/branches/${k}`));
         break;
-      case "map": need("itemsPath", "where the items are"); need("as", "where the results go"); visit(n.body, `${p}/body`); break;
-      case "loop": need("until", "when it stops"); need("maxIters", "a bound"); visit(n.body, `${p}/body`); break;
+      case "map": need("itemsPath", words.itemsSource); need("as", words.resultsTarget); visit(n.body, `${p}/body`); break;
+      case "loop": need("until", words.stopCondition); need("maxIters", words.iterationLimit); visit(n.body, `${p}/body`); break;
       case "workflow": {
-        if (!isObj(n.workflow)) { err(p, "a workflow node embeds its workflow"); break; }
+        if (!isObj(n.workflow)) { err(p, words.needWorkflow); break; }
         const outer = labels;
         labels = new Map();
         visit(n.workflow.root, `${p}/workflow/root`);
@@ -216,34 +217,34 @@ export function lintWorkflow(doc: unknown): Issue[] {
         break;
       }
       case "call":
-        need("via", "tool, executor or shell");
-        if (n.via === "tool") need("tool", "the tool's name");
+        need("via", words.callMethods);
+        if (n.via === "tool") need("tool", words.toolNameHint);
         break;
-      case "code": if (typeof n.code !== "string") err(p, "a code node needs code"); break;
-      case "escalate": need("when", "the predicate that fires it"); need("kind", "the review it asks for"); break;
-      case "judge": case "sift": need("out", "the questions' schema"); schema("out"); need("as", "where the answers go"); break;
-      case "pick": need("itemsPath", "the options' list"); need("as", "where the pick goes"); break;
+      case "code": if (typeof n.code !== "string") err(p, words.needCode); break;
+      case "escalate": need("when", words.reviewWhen); need("kind", words.reviewKind); break;
+      case "judge": case "sift": need("out", words.questionSchema); schema("out"); need("as", words.answersTarget); break;
+      case "pick": need("itemsPath", words.optionSource); need("as", words.pickTarget); break;
       case "agent": case "decide": case "extract": schema("out"); break;
     }
     if (kind === "route") {
-      if (!isObj(n.branches) || !Object.keys(n.branches).length) err(p, "a route needs branches");
+      if (!isObj(n.branches) || !Object.keys(n.branches).length) err(p, words.needRoutes);
       else for (const [name, b] of Object.entries(n.branches)) {
-        if (!isObj(b)) err(`${p}/branches/${seg(name)}`, `branch "${name}" is an object with a body`);
+        if (!isObj(b)) err(`${p}/branches/${seg(name)}`, format(words.branchBody, { name }));
         else visit(b.body, `${p}/branches/${seg(name)}/body`);
       }
-      if (typeof n.valuePath !== "string" && n.instructions === undefined) err(p, "a route asks by instructions (and state), or reads a valuePath");
-      if (isObj(n.unsure) && isObj(n.branches) && typeof n.unsure.branch === "string" && !(n.unsure.branch in n.branches)) err(`${p}/unsure/branch`, `the unsure branch "${n.unsure.branch}" is not one of the branches`);
+      if (typeof n.valuePath !== "string" && n.instructions === undefined) err(p, words.needRouteInput);
+      if (isObj(n.unsure) && isObj(n.branches) && typeof n.unsure.branch === "string" && !(n.unsure.branch in n.branches)) err(`${p}/unsure/branch`, format(words.absentBranch, { name: n.unsure.branch }));
     }
     if (DECISION_KINDS.has(kind) && !(kind === "route" && typeof n.valuePath === "string")) {
-      if (n.provider !== undefined && !(PROVIDERS as readonly unknown[]).includes(n.provider)) warn(`${p}/provider`, `provider "${String(n.provider)}" is not one of ${PROVIDERS.join(", ")}`);
-      if (n.provider === "openrouter" && typeof n.model !== "string") err(p, "an openrouter decision names its model (e.g. perplexity/pplx-decider-v1.2)");
+      if (n.provider !== undefined && !(PROVIDERS as readonly unknown[]).includes(n.provider)) warn(`${p}/provider`, format(words.badProvider, { name: String(n.provider), list: PROVIDERS.join(", ") }));
+      if (n.provider === "openrouter" && typeof n.model !== "string") err(p, words.needModel);
       if (isObj(n.images)) {
         const seen = JSON.stringify(n.state ?? {}) + JSON.stringify(n.instructions ?? "") + (typeof n.out === "string" ? JSON.stringify(schemas[n.out] ?? {}) : "");
-        for (const token of Object.keys(n.images)) if (!seen.includes(token)) err(`${p}/images/${seg(token)}`, `the image token "${token}" must appear in the state or a question, or the model never sees it`);
+        for (const token of Object.keys(n.images)) if (!seen.includes(token)) err(`${p}/images/${seg(token)}`, format(words.unusedImage, { token }));
       }
     }
   };
-  if (doc.root === undefined) err("", "the workflow needs a root node");
+  if (doc.root === undefined) err("", words.needRoot);
   else visit(doc.root, "/root");
   return out;
 }

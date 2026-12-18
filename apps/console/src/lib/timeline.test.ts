@@ -159,3 +159,41 @@ describe("steps, each fold with its own call", () => {
     ]);
   });
 });
+
+// A media job's call and its result both carry the job's admission time, and no completion time is recorded: its step
+// keeps the call's `media_job` (its meter included) and says no duration. Its charge stays its own row, the one usage.
+describe("steps, a media job", () => {
+  const r = (seq: number, kind: TimelineRow["kind"], summary: string, at: string, over: Partial<TimelineRow> = {}): TimelineRow =>
+    ({ created_at: "2026-10-28T19:33:16.118Z", agent_label: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, id: `r${seq}`, seq, kind, summary, text: null, timestamp: `2026-11-03T16:41:${at}Z`, tool_name: null, ...over });
+  const completed: TimelineRow["media_job"] = { index: 1, model: "demo/edit", status: "completed", outputs: 1, meter: "metered", runner_metered_usd: 0.1 };
+  const refused: TimelineRow["media_job"] = { index: 2, model: "demo/gone", status: "refused", reason: "model_unserved", meter: "none" };
+  // A host in front that bills the run itself sends the figure null.
+  const hosted: TimelineRow["media_job"] = { index: 3, model: "demo/edit", status: "completed", outputs: 2, meter: "metered", runner_metered_usd: null };
+  const rows = [
+    r(1, "tool_use", "Media job on demo/edit", "01.000", { tool_name: "media.run", tool_use_id: "media-a", media_job: completed }),
+    r(2, "phase", "Paid fal", "01.000", { tool_name: "fal", tool_use_id: "media-a", usage: { usd: 0.1 } as TimelineRow["usage"] }),
+    r(3, "tool_result", "Media job on demo/edit", "01.000", { tool_name: "media.run", tool_use_id: "media-a", tool_status: "success", tool_result_preview: "Completed with 1 output file." }),
+    r(4, "tool_use", "Media job on demo/gone", "05.000", { tool_name: "media.run", tool_use_id: "media-b", media_job: refused }),
+    r(5, "tool_result", "Media job on demo/gone", "05.000", { tool_name: "media.run", tool_use_id: "media-b", tool_status: "failed", refused: true, tool_result_preview: "Refused." }),
+    r(6, "tool_use", "Media job on demo/edit", "06.000", { tool_name: "media.run", tool_use_id: "media-c", media_job: hosted }),
+    r(7, "tool_result", "Media job on demo/edit", "06.000", { tool_name: "media.run", tool_use_id: "media-c", tool_status: "success" }),
+    r(8, "tool_use", "Read notes.md", "07.000", { tool_name: "read", tool_use_id: "t" }),
+    r(9, "tool_result", "Read notes.md: ok", "07.012", { tool_name: "read", tool_use_id: "t", tool_status: "success" }),
+  ];
+  it("keeps each job's media_job and says no duration, while an ordinary tool keeps its own", () => {
+    const s = steps(rows);
+    expect(s.map((x) => [x.row.kind, x.row.tool_name, x.row.tool_use_id])).toEqual([
+      ["tool_result", "media.run", "media-a"], ["phase", "fal", "media-a"], ["tool_result", "media.run", "media-b"],
+      ["tool_result", "media.run", "media-c"], ["tool_result", "read", "t"],
+    ]);
+    expect(s.map((x) => x.row.media_job)).toEqual([completed, undefined, refused, hosted, undefined]);
+    expect(s.map((x) => "ms" in x)).toEqual([false, false, false, false, true]);
+    expect(s[4]!.ms).toBe(12);
+    expect(s[0]!.detail).toBe("Completed with 1 output file.");
+    expect(s[2]!.row.refused).toBe(true);
+  });
+  it("leaves the charge row the one usage: the job's step carries none", () => {
+    const s = steps(rows);
+    expect(s.filter((x) => x.row.usage).map((x) => x.row.id)).toEqual(["r2"]);
+  });
+});

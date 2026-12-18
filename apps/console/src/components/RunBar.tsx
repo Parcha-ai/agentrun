@@ -11,7 +11,7 @@ import { capWords } from "@/components/NeedsYou";
 import type { Agent } from "@/lib/agentForm";
 import { type Client, ClientError, type FieldIssue } from "@/lib/client";
 import { runAgentPrompt } from "@/lib/codingAgentPrompts";
-import { agentInputOf, clearsContentIssue, contentIssueOf, type FieldSpec, fieldIssueWords, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues } from "@/lib/inputForm";
+import { agentInputOf, clearsContentIssue, contentIssueOf, type FieldSpec, fieldIssueWords, fieldLabel, fieldOfIssue, fieldValid, runStartText, fieldValues } from "@/lib/inputForm";
 import { exampleHint, exampleInput, keeper, startBody, submitStart } from "@/lib/runStart";
 import { type ParameterText, paramHelp } from "@/lib/templatePackages";
 import { sendUpload, type Upload } from "@/lib/uploads";
@@ -43,7 +43,7 @@ export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, play
   const json = workflow || shape?.kind === "json";
   const example = useMemo(() => (workflow ? exampleInput(agent.definition.workflow) : shape?.kind === "json" ? shape.example : null), [workflow, agent.definition.workflow, shape]);
   const [text, setText] = useState(example?.text ?? "");
-  const [values, setValues] = useState<ParameterText>(() => (form ? fieldStartText(form) : {}));
+  const [values, setValues] = useState<ParameterText>(() => (form ? runStartText(form) : {}));
   const [effort, setEffort] = useState("");
   const [cap, setCap] = useState("");
   const [problem, setProblem] = useState<Problem | null>(null);

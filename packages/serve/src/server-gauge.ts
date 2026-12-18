@@ -3,11 +3,14 @@
 // node's own monitor: 0 on an idle loop), its heap and resident
 // memory (MiB), the work under way (loop-doing.ts), and the read-aheads that went wrong over the interval (read-ahead.ts
 // readAheadFallbacks: read_ahead_missed, a read its list did not make, so the view was built again holding a transaction
-// open while it renders; read_ahead_failed, a read-ahead the store failed, tried once more). A loop held for seconds holds every request and every store
+// open while it renders; read_ahead_failed, a read-ahead the store failed, tried once more), and with load shedding on
+// (load-shed.ts) the reads in flight (reads_in_flight) and the reads refused over the interval, by why (shed_loop_behind,
+// shed_server_busy, shed_caller_busy). A loop held for seconds holds every request and every store
 // transaction open across it, which Postgres ends as idle; the gauge shows that pressure before a stall, and the stall's own
 // line (server.ts, server_loop_stall) names the work that held it.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "./print.js";
+import type { ShedReason } from "./load-shed.js";
 import { type ReadAheadFallback, readAheadFallbacks } from "./read-ahead.js";
 
 /** How often the gauge line is said (ms). */
@@ -31,6 +34,8 @@ export interface ServerGauge {
   readonly inFlight: number;
   /** Builds made again inside a snapshot over the interval, by why. */
   readonly readAhead: Readonly<Record<ReadAheadFallback, number>>;
+  /** With load shedding on: the reads in flight now, and those refused over the interval, by why. */
+  readonly shed?: { readonly reads: number; readonly refused: Readonly<Record<ShedReason, number>> };
 }
 
 /** The gauge line. */
@@ -45,15 +50,17 @@ export const serverGaugeLine = (gauge: ServerGauge): string =>
     in_flight: gauge.inFlight,
     read_ahead_missed: gauge.readAhead.missed,
     read_ahead_failed: gauge.readAhead.failed,
+    ...(gauge.shed ? { reads_in_flight: gauge.shed.reads, shed_loop_behind: gauge.shed.refused.loop_behind, shed_server_busy: gauge.shed.refused.server_busy, shed_caller_busy: gauge.shed.refused.caller_busy } : {}),
   });
 
 /** Says the gauge line through `write` every `everyMs` (its timer never holds the process up) until stop(). `inFlight`: the
  *  work under way (loop-doing.ts). The monitor's histogram counts in ns and is reset at each line; with no sample yet, its
  *  figures are 0. The figures said are the delay alone (loopDelayMs). */
-export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY_MS, fallbacks = () => readAheadFallbacks }: { write: (line: string) => void; inFlight: () => number; everyMs?: number; fallbacks?: () => Readonly<Record<ReadAheadFallback, number>> }): { stop(): void } {
+export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY_MS, fallbacks = () => readAheadFallbacks, shed }: { write: (line: string) => void; inFlight: () => number; everyMs?: number; fallbacks?: () => Readonly<Record<ReadAheadFallback, number>>; shed?: () => { reads: number; refused: Readonly<Record<ShedReason, number>> } }): { stop(): void } {
   const monitor = monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
   monitor.enable();
   let since = { ...fallbacks() };
+  let shedSince = shed?.().refused;
   const ms = loopDelayMs;
   const timer = setInterval(() => {
     try {
@@ -62,6 +69,9 @@ export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY
       const now = { ...fallbacks() };
       const readAhead = { missed: now.missed - since.missed, failed: now.failed - since.failed };
       since = now;
+      const shedNow = shed?.();
+      const shedLine = shedNow && shedSince ? { reads: shedNow.reads, refused: { loop_behind: shedNow.refused.loop_behind - shedSince.loop_behind, server_busy: shedNow.refused.server_busy - shedSince.server_busy, caller_busy: shedNow.refused.caller_busy - shedSince.caller_busy } } : undefined;
+      shedSince = shedNow?.refused;
       write(serverGaugeLine({
         p50Ms: sampled ? ms(monitor.percentile(50)) : 0,
         p99Ms: sampled ? ms(monitor.percentile(99)) : 0,
@@ -71,6 +81,7 @@ export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY
         rssBytes: memory.rss,
         inFlight: inFlight(),
         readAhead,
+        ...(shedLine ? { shed: shedLine } : {}),
       }));
     } catch {
       // A gauge it could not read or write never stops the server.

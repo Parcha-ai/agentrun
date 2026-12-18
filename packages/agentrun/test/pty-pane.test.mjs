@@ -146,6 +146,45 @@ test("a viewer let go (the socket closed under it) attaches again to its own ter
   sockets = [];
 });
 
+test("a terminal the session does not have (the pane restarted on another runner) attaches the pane's latest, even where a hop between lost the close's code", async (t) => {
+  const h = await host(t, (ask) => `echo "who=${ask.resume ?? "first"}"; exec cat`);
+  // The pane's latest terminal, as the restarted runner made it.
+  const other = terminal();
+  const latest = runPtyPane({ url: urlOf(h), token: h.token, terminal: other, hello: { pty: "new" }, WebSocketImpl: WebSocket });
+  await other.sees("who=first");
+  // A hop between (a proxy that dropped the close frame) delivers the host's 4404 as an abnormal close.
+  const hellos = [];
+  class Lossy extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      const send = this.send.bind(this);
+      this.send = (data) => (typeof data === "string" && data.includes('"hello"') && hellos.push(JSON.parse(data).pty), send(data));
+      this.addEventListener("close", () => undefined);
+    }
+    set onclose(handler) {
+      super.onclose = (event) => handler?.({ code: event.code === 4404 ? 1006 : event.code, reason: "" });
+    }
+    get onclose() {
+      return super.onclose;
+    }
+  }
+  const term = terminal();
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, hello: { pty: "t1-gone" }, WebSocketImpl: Lossy, waitUp: async () => undefined });
+  // Both panes are left whatever happens below (a timeout or a failed assert), or their attach loops would outlive the test.
+  t.after(async () => {
+    for (const x of [term, other]) {
+      try {
+        x.type(String.fromCharCode(ESCAPE));
+      } catch {}
+    }
+    await Promise.race([Promise.allSettled([running, latest]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+  });
+  await until(() => term.written.includes("who=first"), "the pane's latest terminal's screen", 10_000);
+  assert.deepEqual(hellos.slice(0, 2), ["t1-gone", "last"], `asked for the missing terminal once, then the pane's latest: ${hellos.join(", ")}`);
+  assert.match(term.written, /no terminal t1-gone in this session/);
+  assert.equal(h.terminals().length, 1, "no terminal started for it: the latest is the one");
+});
+
 test("the CLI's end ends this with its code; a run's end ends it too; a refused token fails through waitUp", async (t) => {
   const h = await host(t, "read line; exit 5");
   const term = terminal();

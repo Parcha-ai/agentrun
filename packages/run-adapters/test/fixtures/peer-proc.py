@@ -105,16 +105,17 @@ for raw in sys.stdin:
                 os.execv("/bin/sleep", ["sleep", "120"])
             say("CHILD %d" % pid)
         elif cmd == "exec-keep":
-            # exec-keep <ms>: a child that execs at once into a program that keeps the socket (made inheritable, as fd 9),
-            # then lets go of it <ms> later and keeps running: another program's code with the pin's connection.
-            # exec-keep keep: the program keeps it until it is killed (one process, so a kill of the child ends it).
+            # exec-keep keep: a child that execs at once into a program that keeps the socket (made inheritable, as fd 9)
+            # until it is killed: another program's code with the pin's connection. One process that forks nothing, so
+            # the holders are exactly the pin and this child, and a kill of the child ends it. (A shell here would fork
+            # and its fork would hold fd 9 for a moment: a third holder a walk can read.)
+            if args != ["keep"]:
+                raise ValueError("exec-keep takes keep")
             pid = os.fork()
             if pid == 0:
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 os.dup2(sock.fileno(), 9)
-                if args[0] == "keep":
-                    os.execv("/bin/sleep", ["sleep", "120"])
-                os.execv("/bin/sh", ["sh", "-c", "sleep %s 9>&-; exec sleep 120 9>&-" % (int(args[0]) / 1000)])
+                os.execv("/bin/sleep", ["sleep", "120"])
             say("CHILD %d" % pid)
         elif cmd == "exec-keep-cloexec":
             # exec-keep-cloexec <ms|keep>: as exec-keep, but the program it execs marks the kept socket close-on-exec again

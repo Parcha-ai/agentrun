@@ -10,8 +10,10 @@ export type GuardOptions = {
   /** Asked with each redirect's target after the guard passes it and before it is dialled; a throw ends the fetch. */
   beforeRedirect?: (url: string) => void | Promise<void>;
 };
-/** The answer that ended the redirects; `body` only for a 2xx text answer, `cut` when only its first bytes were read. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
+/** The answer that ended the redirects; `body` only for a 2xx text answer, `cut` when only its first bytes were read,
+ *  `reset` when its host reset the connection before closing it and nothing else said where the body ends (it may end
+ *  early). */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true; reset?: true };
 /** The guarded fetch. With `cut`, a body past `maxBytes` is answered as its first bytes; a guard that predates `cut`
  *  refuses it instead. */
 export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number; cut?: boolean }) => Promise<PublicAnswer>;
@@ -28,3 +30,16 @@ export type Guard = { fetch: PublicFetch; check: PublicCheck; html?: HtmlReader 
 
 /** Whether `error` is the guard's refusal of a non-public address or a non-http(s) scheme, or a redirect to one. */
 export const isRefused = (error: unknown): boolean => (error as { failure?: { code?: unknown } } | null | undefined)?.failure?.code === "refused";
+
+/** What the guard's refusal of a body that is not text says of it: the type it was served as, and whether it is a PDF. */
+export type NotText = { contentType: string; pdf: boolean };
+/** The not-text fact `error` carries when it is the guard's refusal of a body that is not text (pi-browser's
+ *  NotTextError's `notText`), read from that typed fact and never from the words; undefined for any other error, a
+ *  refusal without the fact included. */
+export function notTextOf(error: unknown): NotText | undefined {
+  if (!isRefused(error)) return undefined;
+  const fact = (error as { notText?: unknown }).notText;
+  if (fact === null || typeof fact !== "object") return undefined;
+  const { contentType, pdf } = fact as { contentType?: unknown; pdf?: unknown };
+  return typeof contentType === "string" && typeof pdf === "boolean" ? { contentType, pdf } : undefined;
+}

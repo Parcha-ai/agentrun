@@ -15,7 +15,7 @@ import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
+import { archilWorkspace, computerForClaim, serverIdOf } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -63,7 +63,8 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   // The recorder refuses the create, as Modal refuses one, so the run's first tool call gets no computer: what was asked
   // is the point. The run reads serve's words; the recorder's are on the runner log line.
   const lines = [];
-  const answer = await computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "modal" } }, store, {
+  const server = await serverIdOf(store);
+  const answer = await computerForClaim({ runId: RUN, epoch: 1, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal" } }, store, {
     mode: 2, kinds: KINDS, sealKey,
     providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
     spec: computerSpecOf({}),
@@ -72,7 +73,7 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   assert.equal(sdk.created.length, 0, "the claim asked for no sandbox: it starts at the run's first tool call that uses it");
   await assert.rejects(
     bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()),
-    (error) => error.message === "Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
+    (error) => error.message === "computer_unavailable: Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
   );
   assert.equal(lines.filter((line) => /refused by the test's recorder/.test(line)).length, 1, "the recorder's words on one runner log line");
   assert.ok(lines.every((line) => !line.includes(TOKEN)), "no mount token on the log");

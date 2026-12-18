@@ -19,9 +19,26 @@ export const DECISION_KEY = "decision:";
 
 const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.code, forGood: error.forGood, ...(error.figures ? { figures: error.figures } : {}) });
 
+/** A single cumulative reading at admission. Earlier turns still draw on
+ * an explicit run limit. The guard belongs to the current user turn only. */
+export interface TurnBudget {
+  readonly guardUsd: number;
+  readonly spentUsd: number;
+  readonly heldUsd: number;
+  readonly earlierUsd: number;
+  readonly earlierHeldUsd: number;
+  /** Last contiguous booking and its cumulative rated micros in the pinned journal. */
+  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number }>>;
+  /** Only exposures from the active logical turn, by journal request identity. */
+  readonly heldByFlight?: Readonly<Record<string, number>>;
+}
+
 export interface BeforeRequestOptions {
+  readonly turn?: TurnBudget;
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
+  /** While learning, the host can fund spend beyond the user's run cap. */
+  learningCeilingUsd?(capUsd: number): number;
   /** A model as the cap prices it, by its id and the route its request came by (ModelRequest.route; absent, the
    *  session's own): one id two routes price apart is priced as its route books it. Undefined: a model with no price here. */
   modelOf(id: string, route?: string): CapModel | undefined;
@@ -130,10 +147,25 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
   };
 }
 
+export function admissionLimit(options: Pick<BeforeRequestOptions, "capUsd" | "learningCeilingUsd">, turn?: TurnBudget) {
+  const explicit = options.capUsd();
+  if (turn && (![turn.guardUsd, turn.spentUsd, turn.heldUsd, turn.earlierUsd, turn.earlierHeldUsd].every(isFigure) ||
+      turn.guardUsd <= 0 || (explicit !== undefined && (!isFigure(explicit) || explicit > turn.guardUsd)))) {
+    throw new Error("Invalid turn budget.");
+  }
+  if (explicit === undefined) return { capUsd: turn?.guardUsd, guard: !!turn };
+  // Validate the user's cap first. Only the host's learning phase can
+  // raise the admission ceiling, still counting prior turns and holds.
+  const capUsd = options.learningCeilingUsd ? options.learningCeilingUsd(explicit) : explicit;
+  if (options.learningCeilingUsd && (!isFigure(capUsd) || capUsd < explicit)) throw new Error("Invalid learning ceiling.");
+  return { capUsd, guard: false };
+}
+
 /** The host's beforeRequest for a CLI harness's session: the runner's spend and holds, judged by the one rule. */
 export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
   return (request) => {
-    const capUsd = options.capUsd();
+    const turn = options.turn;
+    const { capUsd, guard } = admissionLimit(options, turn);
     if (capUsd === undefined) return undefined;
     // `owed`: money already owed at the provider: booked and held, never asked of the rule; only for charges incurred
     // outside a call (a browser session's release, the time a person used). It counts in the run's spend and holds like
@@ -153,6 +185,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
     // On a run with rates, at its provider's rate.
     let inFlight = 0;
+    let overlap = 0;
     const flights: { chargedBy?: string; figure: number }[] = [];
     for (const flight of request.inFlight) {
       if (absorbed(flight.chargedBy)) continue;
@@ -160,6 +193,11 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       const figure = rateOf ? held * rateOf(flight.chargedBy) : held;
       inFlight += figure;
+      if (turn?.heldByFlight && flight.usageId && Object.hasOwn(turn.heldByFlight, flight.usageId)) {
+        const covered = turn.heldByFlight[flight.usageId];
+        if (!isFigure(covered)) throw new Error("Invalid flight bound.");
+        overlap += Math.min(figure, covered);
+      }
       flights.push({ ...(flight.chargedBy === undefined ? {} : { chargedBy: flight.chargedBy }), figure });
     }
     // The run's spend and holds: the runner's (its model requests) and the host's (its priced tools).
@@ -170,9 +208,31 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
     const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
-    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
+    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
     const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
-    const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    let heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    if (turn && spentUsd !== null && heldUsd !== null) {
+      // Earlier spend can include unrelated charges. Only the same session's
+      // contiguous prefix proves overlap. This leaves later requests and
+      // increases in that prefix fully charged until the next observation.
+      const proof = turn.journalThrough;
+      const prefixes = new Map<string, number>();
+      if (proof && request.journal) for (const { key, turn: n, usd, by } of request.journal) {
+        if (!Object.hasOwn(proof, key) || absorbed(by)) continue;
+        const { through, rated } = proof[key]!;
+        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0) throw new Error("Invalid journal prefix.");
+        if (n > 0 && n <= through) prefixes.set(key, (prefixes.get(key) ?? 0) + usd);
+      }
+      let included = 0;
+      for (const [key, current] of prefixes) included += Math.min(current, proof![key]!.rated / 1e6);
+      const measured = turn.spentUsd + (guard ? 0 : turn.earlierUsd);
+      spentUsd = measured + Math.max(0, spentUsd - included);
+      // Equal figures do not prove two holds identify the same request.
+      heldUsd += Math.max(0, turn.heldUsd - overlap) + (guard ? 0 : turn.earlierHeldUsd);
+      // A missing price alone need not stop a model. It cannot restore room
+      // that known spend or outstanding holds have already exhausted.
+      if (!request.paid && asked.model.price === null && (request.feeUsd ?? 0) === 0 && spentUsd + heldUsd < capUsd) return undefined;
+    }
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
@@ -256,11 +316,17 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           const more = input === undefined ? undefined : priced({ ...sized, inputTokens: input + tokens });
           return now?.asked !== undefined && more?.asked !== undefined ? raiseFrom - now.cost(now.asked) + more.cost(more.asked) : undefined;
         };
+        // Any spend clamp can cut the answer, even above the no-usage booking ceiling.
+        const base = baseOf(sized.model);
         const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
-        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead) => judged.stoppedUsd(streamed, read) / modelRate };
-        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}) };
+        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };
+        // What it is booked at if it ends with no usage reported: its input and at most the base ceiling's output, never
+        // past its hold (noUsageOf). Absent: its hold, as ever.
+        const noUsage = base === undefined ? undefined : noUsageOf(sized, judged.outputTokensMax, base);
+        const noUsageUsd = noUsage === undefined ? undefined : Math.min(provided.holdUsd, modelRate === undefined ? noUsage : noUsage / modelRate);
+        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}), ...(noUsageUsd !== undefined && noUsageUsd < provided.holdUsd ? { noUsageUsd } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
         if (error instanceof CapRefused) return refusalOf(error);
@@ -288,6 +354,22 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     }
     return judge(request.inputTokensMax);
   };
+}
+
+/** A model's base ceiling (CapModel.baseCeiling) where it is a whole number of tokens below its ceiling; else undefined. */
+const baseOf = (model: CapModel): number | undefined => {
+  const base = model.baseCeiling;
+  return typeof base === "number" && Number.isSafeInteger(base) && base > 0 && (model.outputCeiling === null || base < model.outputCeiling) ? base : undefined;
+};
+
+/** What `sized` (sent with `sent` output tokens, else what it asks) costs at its input worst case and at most `base` output
+ *  tokens, in the host's dollars as the rule prices it (priced: its rate, its tier): the figure a request that reports no
+ *  usage is booked at. Undefined when it cannot be priced (it is booked at its hold). */
+function noUsageOf(sized: ModelCapRequest, sent: number | undefined, base: number): number | undefined {
+  const p = priced(sized);
+  if (!p) return undefined;
+  const output = sent ?? p.asked;
+  return p.cost(output === undefined ? base : Math.min(output, base));
 }
 
 /** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model

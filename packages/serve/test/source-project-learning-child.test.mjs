@@ -30,14 +30,20 @@ async function until(read, what) {
 
 for (const auditAsks of [false, true]) test(`moved project generates, checks and promotes a workflow in isolated processes, then ${auditAsks ? 'ends an approval-blocked audit without blocking the next run' : 'serves and audits it without publishing auxiliary edits'}`, { timeout: 180_000 }, async t => {
   const fixture = await mkdtemp(join(tmpdir(), 'source-learning-child-')); t.after(() => rm(fixture, { recursive: true, force: true }));
-  const model = join(fixture, 'model.mjs'), calls = join(fixture, 'calls.jsonl'), askAudit = join(fixture, 'ask-audit');
+  // `hold`: while it is there, every workflow node's request waits. The check of the draft the second run writes starts
+  // at that run's end, beside the third run; held, its replays cannot finish and the draft cannot be promoted before the
+  // third run ends, so the third run is the agent's whatever the timing. Without it, a check that finished first had the
+  // third run served by the promoted workflow.
+  const model = join(fixture, 'model.mjs'), calls = join(fixture, 'calls.jsonl'), askAudit = join(fixture, 'ask-audit'), hold = join(fixture, 'hold');
+  await writeFile(hold, 'Replays wait for the third run.');
   await writeFile(model, `import { appendFileSync, existsSync } from 'node:fs';
 import { askedForCompile } from ${JSON.stringify(new URL('../dist/learn/compile.js', import.meta.url).href)};
 const textOf = m => typeof m?.content === 'string' ? m.content : (m?.content ?? []).map(c => c.type === 'text' ? c.text : '').join('');
-export default function reply(context, faux) {
+export default async function reply(context, faux) {
   const user = context.messages.findLast(m => m.role === 'user'), last = context.messages.at(-1);
   const submit = [...(context.tools ?? []), ...context.messages.flatMap(m => m.toolsAdded ?? [])].find(tool => tool.name === 'submit');
   const node = !!submit;
+  while (node && existsSync(${JSON.stringify(hold)})) await new Promise(resolve => setTimeout(resolve, 25));
   appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ pid: process.pid, compile: !!askedForCompile(textOf(user)), node, auditAsk: existsSync(${JSON.stringify(askAudit)}), last: last?.role, result: last?.role === 'toolResult' ? textOf(last) : undefined, tools: context.messages.flatMap(m => m.toolsAdded ?? []).map(t => t.name) }) + '\\n');
   if (node && context.messages.some(m => m.role === 'toolResult' && m.toolName === 'submit')) return faux.message('Submitted.');
   if (node) return faux.message(faux.toolCall('submit', submit.parameters?.properties?.value ? { value: { answer: 42 } } : { answer: 42 }), { stopReason: 'toolUse' });
@@ -47,7 +53,9 @@ export default function reply(context, faux) {
   return faux.message(JSON.stringify({ answer: 42 }));
 }
 `);
-  const logs = [], s = await serve(t, { faux: model, ...(auditAsks ? { accounts: true, openSetup: true } : {}), childRuns: { log: line => logs.push(line) } });
+  // Room for the two held replays and the third run at once (and one more), whatever AGENTRUN_MAX_RUNS says: on fewer
+  // places a held replay could take the third run's and wait on it.
+  const logs = [], s = await serve(t, { faux: model, maxRuns: 4, ...(auditAsks ? { accounts: true, openSetup: true } : {}), childRuns: { log: line => logs.push(line) } });
   let mcp;
   if (auditAsks) {
     mcp = await startFakeMcp(); t.after(() => mcp.close());
@@ -80,6 +88,7 @@ export default function reply(context, faux) {
   assert.equal(proposal?.proposal?.compiled?.attempts?.some(one => one.ok), true, JSON.stringify({ proposal, logs }));
   const third = await start('What is two times twenty-one?');
   assert.equal(third.metrics?.path, 'agent');
+  await rm(hold);
   const replays = await until(async () => {
     const out = [];
     for (const row of await s.store.runs.list({ agentId })) if ((await s.store.runs.launch(row.id)).body.replay) out.push(row);

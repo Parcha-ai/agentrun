@@ -10,6 +10,10 @@ import { after, test } from 'node:test';
 import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
 import { localMachine } from '../dist/host/machine.js';
 
+// Requests here come from this test's own process, never Codex's app-server: the peer check (PEER_CHECK_ENV), which
+// enforces by default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-stall-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 const route = { routes: CODEX_ROUTES, models: { model: 'luna-test' }, credential: () => 'provider-secret', target: 'https://provider.invalid' };

@@ -33,7 +33,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { browserHandBack, handBackTarget } = await import("../dist/browser-commands.js");
 const { readLiveViewers } = await import("../dist/browser-live.js");
@@ -77,7 +77,12 @@ function browserProvider(url, record) {
     version: "0",
     capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
     check: () => [],
-    list: async () => ({ ok: true, value: [] }),
+    // A replacement runner must recover the provider's assignment, as a real provider can.
+    async list(filter) {
+      const labels = record.created.at(-1);
+      const active = labels && !record.released.length && Object.entries(filter).every(([key, value]) => labels[key] === value);
+      return { ok: true, value: active ? [{ ref: { id: "bb-1", name: "bb-1" }, labels, state: "running", network: "open" }] : [] };
+    },
     async create(spec) {
       record.created.push(spec.labels);
       return { ok: true, value: { id: "bb-1", name: "bb-1" } };
@@ -134,7 +139,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const requests = [];
   const script = [{ call: "snapshot" }, { call: "run", args: { actions: [{ op: "click", id: "0-11" }] } }, { call: "run", args: { actions: [{ op: "fill", id: "0-10", value: "Bern" }, { op: "click", id: "0-11" }] } }, { say: "done" }];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
-  const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
+  const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
   const runner = startRunner({
     store: opened.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
@@ -203,7 +208,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const prior = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
   process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = handed;
   t.after(() => (prior === undefined ? delete process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED : (process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = prior)));
-  const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim, computerDeps: computerDepsOver(cdpUrl, record) };
+  const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: computerDepsOver(cdpUrl, record) };
   const start = (name, timing = {}) => {
     const runner = startRunner({
       store: opened.store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
@@ -277,7 +282,7 @@ const whileRunning = (server, check) => async () => {
 const mouseOf = (page) => page.calls.filter((call) => call.method === "Input.dispatchMouseEvent").map((call) => call.params.type);
 const CLICK = ["mouseMoved", "mousePressed", "mouseReleased"];
 
-test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent, pdf_pages and llm are still pi's, refused in words on each", { timeout: 30_000 }, async () => {
+test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent is still pi's and pdf_pages and llm are call-only, each refused in words on each", { timeout: 30_000 }, async () => {
   const { harnessTable } = await import("../dist/harness-table.js");
   const { adapterBinds } = await import("../dist/tool-list.js");
   const adapters = Object.entries(harnessTable({})).filter(([, entry]) => entry.facts).map(([id]) => id);
@@ -294,7 +299,7 @@ test("the adapter harnesses driven here are every one the table has: the browser
       assert.equal(adapterBinds(tool), false, `${tool} is no tool a CLI harness binds`);
       const refused = await blockersOf(env, { kind: "agentic", instructions: "Work.", harness, tools: [tool], model: named }, {}, {});
       // subagent is an agent's to name, refused as pi's; pdf_pages and llm run only in a workflow's nodes, no agent's tool.
-      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} is not a tool here: grant one of`;
+      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`;
       assert.ok(refused.some((one) => one.field === "definition.tools[0]" && one.message.startsWith(words)), `${tool} is refused on ${harness} in words: ${JSON.stringify(refused)}`);
     }
   }
@@ -469,10 +474,9 @@ const CRASH_LEASE = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 500 };
 // and could run the call again on resume, but a CLI harness's call runs in no task, and its memo is the call's own. So a
 // run on a CLI harness whose runner dies with a browser call in flight, resumed on another runner, has that call ended
 // interrupted ("may or may not have taken effect") when the record opens again, never sends it to the browser again, and
-// the model goes on from that answer. The session the cut call drove is not lost: the next claim's reconcile takes it back (connected
-// again, never created again), and it is released once, when the run ends.
+// the model goes on from that answer. The replacement runner sweeps the previous claim's browser once and never reconnects to it.
 for (const harness of CLI) {
-  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the session is taken back, not made again, and released once at the run's end`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the previous claim is swept once and its session is not reopened`, { timeout: 120_000 }, async (t) => {
     const page = await fakeAxPage();
     t.after(() => page.close());
     const relay = await holdingRelay(page.url);
@@ -493,7 +497,7 @@ for (const harness of CLI) {
     await until(whileRunning(claim.opened.server, () => cut), "the click is in flight on the first runner");
     first.kill();
     const connected = record.connects;
-    assert.deepEqual(record.released, [], "the first runner's crash releases no session: the run resumes on it");
+    assert.deepEqual(record.released, [], "the first runner leaves the session for the next claim to sweep");
     claim.start("runner-b", CRASH_LEASE);
     const { row, timeline, lists } = await claim.rested(page);
 
@@ -509,10 +513,10 @@ for (const harness of CLI) {
     assert.deepEqual(mouseOf(page), ["mouseMoved", "mousePressed"], "the cut click is never sent to the browser again");
     const starts = (await runEntries(claim.opened.server, RUN, ctx)).filter((entry) => entry.kind === JOURNAL.callStart).map((entry) => [entry.data.tool, entry.data.replaySafe]);
     assert.deepEqual(starts, [["snapshot", false], ["run", false]], "each browser call starts on the record as never replay-safe: its intent is written before it acts, and a resume never runs it again");
-    assert.equal(record.created.length, 1, "the next claim takes the session back: none is made again");
-    assert.ok(record.connects > connected, `the next claim connects to it again: ${record.connects}`);
+    assert.equal(record.created.length, 1, "no new session is made for the interrupted call");
+    assert.equal(record.connects, connected, "the replacement claim never connects to the session it swept");
     await until(() => record.released.length > 0, "the session is released");
-    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once, at the run's end");
+    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once");
   });
 }
 

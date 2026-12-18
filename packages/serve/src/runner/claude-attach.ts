@@ -24,7 +24,8 @@
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, under claude-agent's policy
 // with the tools above, and the one beta its terminal UI adds), admitted and booked by the pane's booking (`hooks`):
 // Claude Code holds no provider credential, only the proxy's key.
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_CLI } from "../attach-clis.js";
@@ -71,6 +72,22 @@ export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
  *  stream ends with no usage is booked at up to that hold: the CLI's own bound (128000 for a model that thinks) let one Esc
  *  spend nearly all a capped run had left. */
 export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
+
+/** What the cap bounds the input of a pane's first turn request at (its bytes: no count on a route that is not
+ *  Anthropic's own), beside the person's words and what the pane appends to Claude Code's system prompt (claudeTold): its
+ *  own system prompt, its built-in tools (CLAUDE_PANE_BUILTINS), the tools of the pane's two MCP servers that every pane
+ *  has (the session's file server's read, write and edit; the run's web_search and web_fetch), the context it wraps the
+ *  words in, and the provider's tool prompt. Measured on the pinned CLI (2.1.286) as 45,340 for a working directory of
+ *  50 characters, a pane's being longer, and kept about 1% under that (the date and the system it names differ by
+ *  machine): a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
+ *  measure). */
+export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_900;
+
+/** The title request Claude Code sends beside a first prompt, on the session's model (its small fast model is the
+ *  route's): the input the cap bounds it at beside the person's words (measured on the pinned CLI as 4,022, kept a
+ *  little under it). Its least output is its policy's for a request with no thinking. The turn's request waits for it
+ *  to settle when the cap cannot hold both, so what it spends is spent before the turn's request is judged. */
+export const CLAUDE_PANE_TITLE = { baseInputBytes: 3_900 } as const;
 
 /** The output bound a pane's Claude Code is started with: CLAUDE_CODE_MAX_OUTPUT_TOKENS
  *  as the server's environment sets it where it is a whole number below the pane's own, else the pane's. */
@@ -152,11 +169,14 @@ const CLAUDE_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
 /** What the pane's jail lets Claude Code reach: its install, the system's programs and libraries, node, the shell
  *  prefix's program (claudeBinOf) and its script's folder (pane-sh.js); its home and its working directory to write; the
  *  pane's MCP server's port. */
-export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
+export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp" | "paneSlot">): PtyPaneJailed {
+  // On Debian bash reads this file before starting the shell bridge.
+  const shellRead = opts.paneSlot ? [] : [dirname(PANE_SH)];
+  if (opts.paneSlot && lstatSync("/etc/bash.bashrc", { throwIfNoEntry: false })?.isFile()) shellRead.push("/etc/bash.bashrc");
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
-    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
+    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), ...shellRead, claudeBinOf(opts.dir)],
     // Bun, under it, aborts at its start without its own /proc/self/maps (glibc's stack bounds), statm and cgroup.
     proc: "Claude Code reads its own /proc/self at its start",
     write: [opts.home, opts.cwd],
@@ -174,9 +194,24 @@ export function linkScript(cwd: string): string {
   return `{ [ -e ${shellWord(cwd)} ] || { mkdir -p ${shellWord(dirname(cwd))} && ln -s ${BOX_CWD} ${shellWord(cwd)}; }; } >/dev/null 2>&1; `;
 }
 
+/** An Anthropic model under another name: OpenRouter's "anthropic/claude-opus-5.5", or a dot for the minor version. */
+const ANTHROPIC_MODEL_NAME = /^(?:anthropic\/)?(claude-[a-z]+-\d+(?:\.\d+)?)$/;
+
+/** Claude Code's own id for `model`, mapped to it (its `modelOverrides` setting), when the pane's route names it otherwise.
+ *  The pinned CLI matches the id it is given against its own ids: "anthropic/claude-opus-5.5" stops at "claude-opus-5" (the
+ *  dot), so it shows Opus 5 and runs Opus 5's defaults (effort high, where 5.5's is medium). Mapped, it takes the model for
+ *  its own id and still sends the route's id, which the route prices and translates by. */
+export function claudeModelOverrides(model: string | undefined): Record<string, string> | undefined {
+  const named = model === undefined ? null : ANTHROPIC_MODEL_NAME.exec(model);
+  if (!named || model === undefined) return undefined;
+  const own = named[1]!.replaceAll(".", "-");
+  return own === model ? undefined : { [own]: model };
+}
+
 /** Claude Code's settings and state in its home: onboarding done, the working directory trusted, Bash and the pane's MCP
- *  tools allowed (each runs in the sandbox, or on the server), and nothing that would update or report. */
-export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[]): Promise<void> {
+ *  tools allowed (each runs in the sandbox, or on the server), the model it is given known by its own id, and nothing that
+ *  would update or report. */
+export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[], model?: string): Promise<void> {
   await mkdir(join(home, ".claude"), { recursive: true, mode: 0o700 });
   const state = {
     hasCompletedOnboarding: true,
@@ -197,7 +232,8 @@ export async function claudeHomeFiles(home: string, cwd: string, mcpNames: reado
     projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } },
   };
   await writeFile(join(home, ".claude.json"), JSON.stringify(state, null, 2), { mode: 0o600 });
-  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, includeCoAuthoredBy: false };
+  const overrides = claudeModelOverrides(model);
+  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, includeCoAuthoredBy: false, ...(overrides ? { modelOverrides: overrides } : {}) };
   await writeFile(join(home, ".claude", "settings.json"), JSON.stringify(settings, null, 2), { mode: 0o600 });
 }
 
@@ -240,7 +276,10 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
   if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The shell prefix's folder ${bin} is beneath one the CLI may write.`);
   await mkdir(bin, { recursive: true, mode: 0o755 });
   const prefix = join(bin, "pane-sh");
-  await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
+  // As for agy, a standalone module needs no access to parent package manifests.
+  const bridgeModule = opts.paneSlot ? join(bin, "pane-sh.mjs") : PANE_SH;
+  if (opts.paneSlot) await copyFile(PANE_SH, bridgeModule);
+  await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(bridgeModule)} "$@"\n`, { mode: 0o755 });
   const link = linkScript(opts.cwd);
   const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
   return startPtyPane({
@@ -255,7 +294,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
-      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)]);
+      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)], opts.route.model);
       const conversations = join(opts.home, claudeProjectFolder(opts.cwd));
       await mkdir(conversations, { recursive: true, mode: 0o700 });
       // The MCP config, the servers' tokens in it: a file of the private folder (0700), readable by this user alone.
@@ -271,6 +310,8 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         SHELL: "/bin/bash",
         // The sandbox's /tmp too: Claude Code writes a command's working directory to a file of its TMPDIR, in the command.
         TMPDIR: "/tmp",
+        // Claude's own scratch files stay in its writable home. Commands still use the sandbox's /tmp.
+        ...(opts.paneSlot ? { CLAUDE_CODE_TMPDIR: opts.home } : {}),
         ANTHROPIC_BASE_URL: proxy.url,
         ANTHROPIC_AUTH_TOKEN: proxy.key,
         ANTHROPIC_MODEL: opts.route.model,

@@ -169,3 +169,178 @@ test("two posts to one channel at once, on two connections, then settles that tr
   assert.equal(await store.channels.get("msg_c"), undefined);
   assert.deepEqual((await store.channels.attempts(CHANNEL, 10)).map((a) => a.postId), ["msg_d"], "the channel keeps its newest try");
 });
+
+test("a conflicting outcome under the same token cannot requeue a sent post or alter its audit", async (t) => {
+  const { channels } = await opened(t);
+  const id = "one";
+  const options = { claim: "try-a" };
+  const sent = { state: "sent", attempts: 1 };
+  const delivered = tried(id, 2_000, { tryId: options.claim, statusCode: 200, error: null });
+  await channels.post(post(id));
+  assert.ok(await channels.claim(id, 2_000, 60_000, options.claim));
+  assert.equal(await channels.settle(id, sent, delivered, options), true);
+  assert.equal(await channels.settle(id, sent, delivered, options), true, "the resettler still gets its acknowledgement");
+  const settled = await channels.get(id);
+
+  const retry = { state: "queued", attempts: 1, nextAt: 9_000, reason: "answered 500" };
+  const failed = tried(id, 2_000, { tryId: options.claim, retryAt: 9_000 });
+  assert.equal(await channels.settle(id, retry, failed, options), false, "a conflicting outcome is refused");
+  assert.deepEqual(await channels.get(id), settled);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), [delivered], "the original audit row is the only entry");
+  assert.equal(await channels.claim(id, 9_000, 60_000, "try-b"), undefined);
+});
+
+test("only a claim can put a post in sending with a lease", async (t) => {
+  const { channels } = await opened(t);
+  await channels.post(post("queued"));
+  await channels.post(post("held"));
+  const held = await channels.claim("held", 2_000, 60_000, "old");
+  const queued = await channels.get("queued");
+  const uncustodied = { state: "sending" };
+  const unfenced = await channels.settle("queued", uncustodied);
+  const fenced = await channels.settle("held", uncustodied, undefined, { claim: "old" });
+
+  assert.deepEqual([unfenced, fenced], [false, false], "neither kind of settle can write sending");
+  assert.deepEqual(await channels.get("queued"), queued);
+  assert.deepEqual(await channels.get("held"), held);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), []);
+  assert.ok(await channels.claim("queued", 2_000, 60_000, "new"));
+  assert.equal(await channels.claim("held", 62_000, 60_000, "new"), undefined);
+  assert.ok(await channels.claim("held", 62_001, 60_000, "new"));
+});
+
+test("outbox states and their events", async (t) => {
+  const { channels } = await opened(t);
+  const states = ["queued", "sending", "sent", "dropped"];
+  const row = [
+    ["queued", null, null, 0, 1_000, null],
+    ["sending", "old", 62_000, 0, 1_000, null],
+    ["sent", "old", null, 1, 1_000, null],
+    ["dropped", "old", null, 1, 1_000, "answered 500"],
+  ];
+  const claimed = ["sending", "new", 62_000, 0, 1_000, null];
+  const retry = { state: "queued", attempts: 1, nextAt: 9_000, reason: "answered 500" };
+  const sent = { state: "sent" };
+  const heldRetry = ["queued", "old", null, 1, 9_000, "answered 500"];
+  const failure = ["dropped", null, null, 0, 1_000, "removed"];
+  const shape = (post) => [post.state, post.claim, post.claimedUntil, post.attempts, post.nextAt, post.reason];
+  const events = [
+    ["duplicate enqueue", (id, channel) => channels.post(post(id, { channel, body: "{}" })),
+      [[false, row[0]], [false, row[1]], [false, row[2]], [false, row[3]]]],
+    ["claim", async (id) => !!(await channels.claim(id, 2_000, 60_000, "new")),
+      [[true, claimed], [false, row[1]], [false, row[2]], [false, row[3]]]],
+    ["settle a retry", (id) => channels.settle(id, retry, undefined, { claim: "old" }),
+      [[false, row[0]], [true, heldRetry], [false, row[2]], [false, row[3]]]],
+    ["settle sent", (id) => channels.settle(id, { ...sent, attempts: 1 }, undefined, { claim: "old" }),
+      [[false, row[0]], [true, row[2]], [true, row[2]], [false, row[3]]]],
+    ["settle dropped", (id) => channels.settle(id, { state: "dropped", attempts: 1, reason: "answered 500" }, undefined, { claim: "old" }),
+      [[false, row[0]], [true, row[3]], [false, row[2]], [true, row[3]]]],
+    ["manual success", (id) => channels.settle(id, sent),
+      [[true, ["sent", null, null, 0, 1_000, null]], [true, ["sent", null, null, 0, 1_000, null]],
+        [true, ["sent", null, null, 1, 1_000, null]], [true, ["sent", null, null, 1, 1_000, null]]]],
+    ["failed redelivery", (id) => channels.settle(id, undefined, tried(id, 2_001, { redelivery: true })),
+      [[false, row[0]], [false, row[1]], [false, row[2]], [false, row[3]]]],
+    ["reset", (_id, channel) => channels.release(channel),
+      [[0, row[0]], [1, row[0]], [0, row[2]], [0, row[3]]]],
+    ["drop the channel", (_id, channel) => channels.dropAll(channel, "removed"),
+      [[1, failure], [1, failure], [0, row[2]], [0, row[3]]]],
+  ];
+
+  for (const [event, act, expected] of events) {
+    for (const [i, state] of states.entries()) {
+      await t.test(`${state}: ${event}`, async () => {
+        const channel = event + " " + state;
+        const id = channel;
+        const initial = post(id, { channel });
+        await channels.post(initial);
+        if (i > 0) await channels.claim(id, 2_000, 60_000, "old");
+        if (i > 1) {
+          // The same token can be a receipt for distinct posts in this table, which settles without an attempt.
+          await channels.settle(id, { state, attempts: 1, reason: row[i][5] }, undefined, { claim: "old" });
+        }
+
+        const [result, next] = expected[i];
+        assert.equal(await act(id, channel), result);
+        const current = await channels.get(id);
+        assert.deepEqual(shape(current), next);
+        assert.equal(current.body, initial.body);
+        if (event === "failed redelivery") {
+          const [latest] = await channels.attempts(channel, 10);
+          assert.deepEqual(latest, tried(id, 2_001, { redelivery: true }));
+        }
+      });
+    }
+  }
+});
+
+test("concurrent conflicting settlements leave exactly one outcome and one audit row", async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const other = (await storeOn(t, { file, clock, role: "runner" })).store.channels;
+  const channels = store.channels;
+  const id = "racing";
+  const options = { claim: "race" };
+  const outcomes = [{ state: "sent", attempts: 1 }, { state: "queued", attempts: 1, reason: "answered 500", nextAt: 9_000 }];
+  const audits = [
+    tried(id, 2_000, { tryId: "race", statusCode: 200, error: null }),
+    tried(id, 2_000, { tryId: "race", retryAt: 9_000 }),
+  ];
+  await channels.post(post(id));
+  await channels.claim(id, 2_000, 60_000, "race");
+  const settled = await Promise.all([channels.settle(id, outcomes[0], audits[0], options), other.settle(id, outcomes[1], audits[1], options)]);
+  assert.equal(settled.filter(Boolean).length, 1);
+  const winner = settled.indexOf(true);
+  const loser = 1 - winner;
+  assert.equal((await channels.get(id)).state, outcomes[winner].state);
+  assert.equal(await other.settle(id, outcomes[winner], audits[winner], options), true);
+  assert.equal(await channels.settle(id, outcomes[winner], { ...audits[winner], latencyMs: 4 }, options), false);
+  assert.equal(await channels.settle(id, outcomes[winner], { ...audits[winner], tryId: "extra" }, options), false);
+  assert.equal(await channels.settle(id, outcomes[loser], audits[loser], options), false);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), [audits[winner]]);
+});
+
+test("a lease takeover races a settle and a manual delivery races a retry on separate connections", async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const other = (await storeOn(t, { file, clock, role: "runner" })).store.channels;
+  const channels = store.channels;
+  const sent = { state: "sent", attempts: 1 };
+  await channels.post(post("expired"));
+  await channels.claim("expired", 2_000, 60_000, "expiring");
+  const [taken, finished] = await Promise.all([
+    other.claim("expired", 62_001, 60_000, "new"),
+    channels.settle("expired", sent, tried("expired", 62_001, { tryId: "expiring", statusCode: 200, error: null }), { claim: "expiring" }),
+  ]);
+  const expired = await channels.get("expired");
+  assert.equal(!!taken, !finished);
+  assert.deepEqual([expired.state, expired.claim, expired.claimedUntil], taken ? ["sending", "new", 122_001] : ["sent", "expiring", null]);
+
+  await channels.post(post("manual"));
+  await channels.claim("manual", 2_000, 60_000, "automatic");
+  const retry = { state: "queued", attempts: 1, nextAt: 9_000, reason: "answered 500" };
+  const [manual, retried] = await Promise.all([
+    other.settle("manual", { state: "sent" }, tried("manual", 2_001, { tryId: "manual", statusCode: 200, error: null, redelivery: true })),
+    channels.settle("manual", retry, tried("manual", 2_000, { tryId: "automatic", retryAt: 9_000 }), { claim: "automatic" }),
+  ]);
+  assert.equal(manual, true);
+  const delivered = await channels.get("manual");
+  assert.deepEqual([delivered.state, delivered.claim, delivered.claimedUntil, delivered.attempts], ["sent", null, null, retried ? 1 : 0]);
+  const audits = (await channels.attempts(CHANNEL, 10)).filter((audit) => audit.postId === "manual");
+  assert.deepEqual(audits.map((audit) => [audit.tryId, audit.retryAt]),
+    retried ? [["manual", null], ["automatic", 9_000]] : [["automatic", null], ["manual", null]]);
+});
+
+test("a queued outcome still acknowledges its replay after the bounded audit has pruned its attempt", async (t) => {
+  const { channels } = await opened(t);
+  const id = "pruned";
+  const options = { claim: "retry", kept: 0 };
+  const retry = { state: "queued", attempts: 1, nextAt: 9_000, reason: "answered 500" };
+  const audit = tried(id, 2_000, { tryId: "retry", retryAt: 9_000 });
+  await channels.post(post(id));
+  await channels.claim(id, 2_000, 60_000, "retry");
+  assert.equal(await channels.settle(id, retry, audit, options), true);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), []);
+  assert.equal(await channels.settle(id, retry, audit, options), true);
+  assert.equal(await channels.settle(id, { ...retry, nextAt: 9_001 }, audit, options), false);
+  assert.equal((await channels.get(id)).nextAt, 9_000);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), []);
+  assert.equal(await channels.settle("missing", retry, undefined, options), false);
+});

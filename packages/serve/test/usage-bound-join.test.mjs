@@ -65,7 +65,7 @@ async function workflowRun(t, { decisionUsd, ended = false, costUsd = null, cost
   const rows = await runTimeline(store, "run-1", ctx, { settled: ended, ended });
   const usage = withDecisions(rows, [receipt(decisionUsd)], undefined, { ended }).findLast((row) => row.kind === "usage");
   // Its graph (GET /runs/{id}/graph), once ended: no receipt is stored here, so its totals are its model nodes' part alone.
-  const facts = { kind: "workflow", status: ended ? "completed" : "running", agentId: "agent-1", revision: "rev-1", createdAt: new Date(T0).toISOString(), endedAt: ended ? new Date(T0 + 10).toISOString() : null, unshown: false };
+  const facts = { kind: "workflow", status: ended ? "completed" : "running", pause: { requested: "none", applied: "running" }, agentId: "agent-1", revision: "rev-1", createdAt: new Date(T0).toISOString(), endedAt: ended ? new Date(T0 + 10).toISOString() : null, unshown: false };
   const graph = ended ? await runGraphView(store, "run-1", { env: {}, runWorkspace: async () => null, runFacts: async () => facts, withheld: async () => false, cutValues: async () => ({ values: [] }), context: ctx }) : undefined;
   return { cost: view.cost, usage, graph };
 }

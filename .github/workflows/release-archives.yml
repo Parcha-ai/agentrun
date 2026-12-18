@@ -31,12 +31,13 @@ jobs:
     # (.github/actions/release-archives, stage pack), and keeps .release/ as release-archives-<tree>. What runs here is the
     # lockfile's (the build tools, installed with --ignore-scripts) and nothing resolved fresh from the registry: the clean consumer
     # installs, which do resolve from it, are release-smoke's, a job of its own that starts once these are kept, so nothing it runs is
-    # on the runner that made the bytes npm gets. No OIDC token is held here either: release-sign signs what this job kept. release.yml's verify job waits for all three jobs
-    # and takes the archives only when their tree is the tag's, the artifact is the one this job kept (by id, made before it ended,
-    # each file signed by release-sign), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
-    # since the last release has a fragment, the cut that releases it alone first is packed and kept too (release-cut.mjs --alone), and
-    # when that is another tree (two or more have, or a commit after the one that has changed a Python project with no fragment), the
-    # cut that releases them together first (release-cut.mjs --after).
+    # on the runner that made the bytes npm gets. No OIDC token is held here either: release-sign signs what this job kept.
+    # release.yml's verify job waits for the cut whose tree is the tag's and takes the archives only when the artifact is the one
+    # its pack job kept (by id, made before it ended, each file signed by its sign job), and the smoke passed on them
+    # (scripts/release-prebuilt.mjs); a tag with another tree builds its own. The two other cuts, after the commits before this one
+    # since the last release were released alone or together first, are release-archives-alone's and release-archives-after's, which
+    # run beside this one: each cut is packed, signed and smoked by jobs of its own, so the first cut, the tag's in most releases, is
+    # smoked as soon as it is packed (in one job, the first cut waited 6 to 7 minutes for the other two: beta.551, beta.552).
     # A commit with no fragment to release is not cut. Not a required check: a failure here costs a release the time to build, and
     # stops no merge. On a GitHub-hosted runner, as release.yml's verify job is, set up as it is (npm and the repository's pnpm from
     # npm, no dependency cache), since its archives are the ones npm gets.
@@ -48,19 +49,15 @@ jobs:
       actions: read
     outputs:
       date: ${{ steps.date.outputs.date }}
-      # The release both cuts are on, which release-smoke cuts them on again: one tagged since would give them other trees.
+      # The release the first cut is on, which the smoke cuts on again: one tagged since would give the cut another tree.
       previous: ${{ steps.cut.outputs.previous }}
-      # The commit release-cut.yml was cutting, whose release the cuts are on before it is tagged on GitHub; release-smoke tags it again.
+      # The commit release-cut.yml was cutting, whose release the cuts are on before it is tagged on GitHub; the smoke tags it again.
       running: ${{ steps.running.outputs.running }}
       # The day that run started, which its cut dates the release with, though it tags after midnight.
       running-date: ${{ steps.running.outputs.running-date }}
       tree: ${{ steps.cut.outputs.tree }}
-      alone-tree: ${{ steps.alone.outputs.tree }}
-      after-tree: ${{ steps.after.outputs.tree }}
-      # The artifacts' ids, which release-sign and release-smoke download: by name it would take the newest of that name.
+      # The artifact's id, which the sign and smoke jobs download: by name they would take the newest of that name.
       archives-id: ${{ steps.keep.outputs.artifact-id }}
-      alone-archives-id: ${{ steps.keep-alone.outputs.artifact-id }}
-      after-archives-id: ${{ steps.keep-after.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -71,7 +68,7 @@ jobs:
         with:
           node-version: '24.22.3'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
-      # The day both cuts are dated, which release-smoke cuts them on again.
+      # The day the cuts are dated, which the smoke cuts them on again.
       - name: The day of the cuts
         id: date
         run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
@@ -116,10 +113,60 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
-      # release-cut.yml cuts each push, and a pushed commit whose cut run had not started when the next push came is folded into that
-      # push's release, as are the commits of one push. So the commits before this one since the last release are released with it
-      # (the cut above) or alone, depending on when they were pushed: when one of them has a fragment, the cut that releases each of
-      # them alone first is packed too, from a clean checkout, and kept under its own tree's name.
+
+  release-archives-alone:
+    # release-cut.yml cuts each push, and a pushed commit whose cut run had not started when the next push came is folded into that
+    # push's release, as are the commits of one push. So the commits before this one since the last release are released with it
+    # (release-archives' cut) or alone, depending on when they were pushed: when one of them has a fragment, this job packs the cut
+    # that releases each of them alone first (release-cut.mjs --alone, after the first cut, whose tag it deletes), from a clean
+    # checkout, and keeps it as release-archives-alone-<tree>. As release-archives in all else, beside it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To read release-cut.yml's run in progress (release-cut.mjs --running-cut), and nothing else.
+      actions: read
+    outputs:
+      date: ${{ steps.date.outputs.date }}
+      # The release the first cut is on, which the smoke cuts on again: one tagged since would give the cut another tree.
+      previous: ${{ steps.cut.outputs.previous }}
+      # The commit release-cut.yml was cutting, whose release the cuts are on before it is tagged on GitHub; the smoke tags it again.
+      running: ${{ steps.running.outputs.running }}
+      # The day that run started, which its cut dates the release with, though it tags after midnight.
+      running-date: ${{ steps.running.outputs.running-date }}
+      tree: ${{ steps.alone.outputs.tree }}
+      # The artifact's id, which the sign and smoke jobs download: by name they would take the newest of that name.
+      archives-id: ${{ steps.keep.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Every tag, for the previous release and the version; main, for which of them are off it; the history, for the fold.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # The day the cuts are dated, which the smoke cuts them on again.
+      - name: The day of the cuts
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # release-cut.yml tags a release on GitHub only once every release before it has started its uploads, minutes after its run
+      # started, and the cuts here read the tags: with a cut run in progress, its commit's release is tagged here first, so the cuts
+      # are on it as they will be on GitHub (beta.228, 230, 234, 235 and 237 were cut on the release before and built their archives).
+      # A read that fails, or a wrong guess, costs the release a build, as before.
+      - name: The commit release-cut.yml is cutting now, if any
+        id: running
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-cut.mjs --running-cut >> "$GITHUB_OUTPUT"
+      - name: Cut this commit as release-cut.yml will, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ steps.date.outputs.date }}
+          RUNNING: ${{ steps.running.outputs.running }}
+          RUNNING_DATE: ${{ steps.running.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" >> "$GITHUB_OUTPUT"
       - name: Cut it again after each commit before it was released alone, tagged in this checkout only
         id: alone
         if: steps.cut.outputs.skip != 'true'
@@ -142,12 +189,12 @@ jobs:
         with:
           version: ${{ steps.alone.outputs.tag }}
           stage: pack
-      - name: Keep those archives for the release too
-        id: keep-alone
+      - name: Keep the archives for the release
+        id: keep
         if: steps.alone.outputs.tag != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-archives-${{ steps.alone.outputs.tree }}
+          name: release-archives-alone-${{ steps.alone.outputs.tree }}
           # All of it but the source export's unpacked copy: nothing reads it after the export, which keeps its tarball beside it.
           path: |
             .release
@@ -156,10 +203,60 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
-      # Or the commits before it were on main, or pushed together, before its own push, and were released together first (beta.177): when
-      # that is a tree of its own (two or more of them have a fragment, or one has and a commit after it moved a Python project's version
-      # with none), that cut is packed too, on the release the first cut is on (the tags the alone cut made are
-      # deleted here first, --previous), from a clean checkout, and kept under its own tree's name.
+
+  release-archives-after:
+    # Or the commits before it were on main, or pushed together, before its own push, and were released together first (beta.177):
+    # when that is a tree of its own (two or more of them have a fragment, or one has and a commit after it moved a Python project's
+    # version with none), this job packs that cut too (release-cut.mjs --after, on the release the first cut is on: the tags made
+    # since are deleted here first, --previous), from a clean checkout, and keeps it as release-archives-after-<tree>. As
+    # release-archives in all else, beside it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To read release-cut.yml's run in progress (release-cut.mjs --running-cut), and nothing else.
+      actions: read
+    outputs:
+      date: ${{ steps.date.outputs.date }}
+      # The release the first cut is on, which the smoke cuts on again: one tagged since would give the cut another tree.
+      previous: ${{ steps.cut.outputs.previous }}
+      # The commit release-cut.yml was cutting, whose release the cuts are on before it is tagged on GitHub; the smoke tags it again.
+      running: ${{ steps.running.outputs.running }}
+      # The day that run started, which its cut dates the release with, though it tags after midnight.
+      running-date: ${{ steps.running.outputs.running-date }}
+      tree: ${{ steps.after.outputs.tree }}
+      # The artifact's id, which the sign and smoke jobs download: by name they would take the newest of that name.
+      archives-id: ${{ steps.keep.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Every tag, for the previous release and the version; main, for which of them are off it; the history, for the fold.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # The day the cuts are dated, which the smoke cuts them on again.
+      - name: The day of the cuts
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # release-cut.yml tags a release on GitHub only once every release before it has started its uploads, minutes after its run
+      # started, and the cuts here read the tags: with a cut run in progress, its commit's release is tagged here first, so the cuts
+      # are on it as they will be on GitHub (beta.228, 230, 234, 235 and 237 were cut on the release before and built their archives).
+      # A read that fails, or a wrong guess, costs the release a build, as before.
+      - name: The commit release-cut.yml is cutting now, if any
+        id: running
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-cut.mjs --running-cut >> "$GITHUB_OUTPUT"
+      - name: Cut this commit as release-cut.yml will, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ steps.date.outputs.date }}
+          RUNNING: ${{ steps.running.outputs.running }}
+          RUNNING_DATE: ${{ steps.running.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" >> "$GITHUB_OUTPUT"
       - name: Cut it again after the commits before it were released together, tagged in this checkout only
         id: after
         if: steps.cut.outputs.skip != 'true'
@@ -167,25 +264,25 @@ jobs:
           CUT_DATE: ${{ steps.date.outputs.date }}
           PREVIOUS: ${{ steps.cut.outputs.previous }}
         run: node scripts/release-cut.mjs --local --after --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
-      - name: Check out the third cut in a clean tree
+      - name: Check out that cut in a clean tree
         if: steps.after.outputs.tag != ''
         env:
           RELEASE_TAG: ${{ steps.after.outputs.tag }}
         run: |
           git checkout -q --force --detach "$RELEASE_TAG"
           git clean -ffdxq
-      - name: Build, check and pack the third cut's archives
+      - name: Build, check and pack that cut's archives
         if: steps.after.outputs.tag != ''
         uses: ./.github/actions/release-archives
         with:
           version: ${{ steps.after.outputs.tag }}
           stage: pack
-      - name: Keep the third cut's archives for the release too
-        id: keep-after
+      - name: Keep the archives for the release
+        id: keep
         if: steps.after.outputs.tag != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-archives-${{ steps.after.outputs.tree }}
+          name: release-archives-after-${{ steps.after.outputs.tree }}
           # All of it but the source export's unpacked copy: nothing reads it after the export, which keeps its tarball beside it.
           path: |
             .release
@@ -196,10 +293,11 @@ jobs:
           overwrite: true
 
   release-sign:
-    # Signs what release-archives kept, each cut's archives, packed.json and tree, with an attestation of this workflow: release.yml
-    # takes no archive it did not sign (scripts/release-prebuilt.mjs). The only job that holds an OIDC token, and it runs nothing of
-    # the repository's or the registry's: no checkout, no setup, no run step, two pinned actions. It downloads the artifacts by the
-    # ids release-archives kept them under, so an upload over one after that job ended is another artifact, and nothing is signed.
+    # Signs what release-archives kept: the first cut's archives, packed.json and tree, with an attestation of this workflow. release.yml
+    # takes no archive a sign job did not sign (scripts/release-prebuilt.mjs). The sign jobs alone hold an OIDC token, and each runs
+    # nothing of the repository's or the registry's: no checkout, no setup, no run step, two pinned actions. It downloads the
+    # artifact by the id its pack job kept it under, so an upload over it after that job ended is another artifact, and nothing is
+    # signed.
     needs: release-archives
     if: needs.release-archives.outputs.tree != ''
     runs-on: ubuntu-latest
@@ -220,35 +318,63 @@ jobs:
             archives/packages/*.tgz
             archives/packed.json
             archives/tree
-      - if: needs.release-archives.outputs.alone-tree != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+
+  release-sign-alone:
+    # Signs what release-archives-alone kept: the alone cut's archives, packed.json and tree, with an attestation of this workflow. release.yml
+    # takes no archive a sign job did not sign (scripts/release-prebuilt.mjs). The sign jobs alone hold an OIDC token, and each runs
+    # nothing of the repository's or the registry's: no checkout, no setup, no run step, two pinned actions. It downloads the
+    # artifact by the id its pack job kept it under, so an upload over it after that job ended is another artifact, and nothing is
+    # signed.
+    needs: release-archives-alone
+    if: needs.release-archives-alone.outputs.tree != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.release-archives.outputs.alone-archives-id }}
+          artifact-ids: ${{ needs.release-archives-alone.outputs.archives-id }}
           merge-multiple: true
-          path: alone-archives
-      - if: needs.release-archives.outputs.alone-tree != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          path: archives
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            alone-archives/packages/*.tgz
-            alone-archives/packed.json
-            alone-archives/tree
-      - if: needs.release-archives.outputs.after-tree != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+            archives/packages/*.tgz
+            archives/packed.json
+            archives/tree
+
+  release-sign-after:
+    # Signs what release-archives-after kept: the after cut's archives, packed.json and tree, with an attestation of this workflow. release.yml
+    # takes no archive a sign job did not sign (scripts/release-prebuilt.mjs). The sign jobs alone hold an OIDC token, and each runs
+    # nothing of the repository's or the registry's: no checkout, no setup, no run step, two pinned actions. It downloads the
+    # artifact by the id its pack job kept it under, so an upload over it after that job ended is another artifact, and nothing is
+    # signed.
+    needs: release-archives-after
+    if: needs.release-archives-after.outputs.tree != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.release-archives.outputs.after-archives-id }}
+          artifact-ids: ${{ needs.release-archives-after.outputs.archives-id }}
           merge-multiple: true
-          path: after-archives
-      - if: needs.release-archives.outputs.after-tree != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          path: archives
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            after-archives/packages/*.tgz
-            after-archives/packed.json
-            after-archives/tree
+            archives/packages/*.tgz
+            archives/packed.json
+            archives/tree
 
   release-smoke:
-    # The rest of the verification of release-archives' archives: each cut's clean consumer installs, smoke, type checks and audit
+    # The rest of the verification of release-archives' archives: the clean consumer installs, smoke, type checks and audit
     # (verify:packages --packed) and verify:source, which install from the registry, in a job of its own once those archives are
     # kept. It cuts the commit again as release-archives did (the same day, so the same tree, which it checks), takes that cut's
     # archives from release-archives-<tree> as they are, builds nothing, and keeps the receipts alone as release-receipt-<tree>:
@@ -270,9 +396,9 @@ jobs:
         with:
           node-version: '24.22.3'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
-      # On the day and on the release release-archives cut it on: the release of the commit release-cut.yml was cutting then is tagged
+      # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
       # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
-      # between the two jobs leaves both cuts as they were packed, and the release takes the one whose tree is its tag's.
+      # between the two jobs leaves the cut as it was packed.
       - name: Cut this commit again as release-archives did, tagged in this checkout only
         id: cut
         env:
@@ -313,43 +439,68 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
+
+  release-smoke-alone:
+    # release-smoke, for release-archives-alone's cut: cut again as that job cut it, smoked, and its receipts kept as
+    # release-receipt-alone-<tree>. On release-smoke's runner.
+    needs: release-archives-alone
+    if: needs.release-archives-alone.outputs.tree != ''
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
+      # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
+      # between the two jobs leaves the cut as it was packed.
+      - name: Cut this commit again as release-archives-alone did, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ needs.release-archives-alone.outputs.date }}
+          PREVIOUS: ${{ needs.release-archives-alone.outputs.previous }}
+          RUNNING: ${{ needs.release-archives-alone.outputs.running }}
+          RUNNING_DATE: ${{ needs.release-archives-alone.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
       - name: Cut it again after each commit before it was released alone, tagged in this checkout only
         id: alone
-        if: needs.release-archives.outputs.alone-tree != ''
         env:
           RELEASE_TAG: ${{ steps.cut.outputs.tag }}
-          CUT_DATE: ${{ needs.release-archives.outputs.date }}
-          PREVIOUS: ${{ needs.release-archives.outputs.previous }}
+          CUT_DATE: ${{ needs.release-archives-alone.outputs.date }}
+          PREVIOUS: ${{ needs.release-archives-alone.outputs.previous }}
         run: |
           git tag -d "$RELEASE_TAG" > /dev/null
           node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
-      - name: Check out that cut in a clean tree, the tree release-archives packed
-        if: needs.release-archives.outputs.alone-tree != ''
+      - name: Check out that cut in a clean tree, the tree release-archives-alone packed
         env:
           RELEASE_TAG: ${{ steps.alone.outputs.tag }}
-          PACKED_TREE: ${{ needs.release-archives.outputs.alone-tree }}
+          PACKED_TREE: ${{ needs.release-archives-alone.outputs.tree }}
         run: |
           git checkout -q --force --detach "$RELEASE_TAG"
           git clean -ffdxq
           test "$(git rev-parse 'HEAD^{tree}')" = "$PACKED_TREE"
-      - name: Take that cut's archives as release-archives kept them
-        if: needs.release-archives.outputs.alone-tree != ''
+      - name: Take the cut's archives as release-archives-alone kept them
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.release-archives.outputs.alone-archives-id }}
+          artifact-ids: ${{ needs.release-archives-alone.outputs.archives-id }}
           merge-multiple: true
           path: .release
-      - name: Install and smoke that cut's archives
-        if: needs.release-archives.outputs.alone-tree != ''
+      - name: Install and smoke the cut's archives
         uses: ./.github/actions/release-archives
         with:
           version: ${{ steps.alone.outputs.tag }}
           stage: smoke
-      - name: Keep those receipts for the release too
-        if: needs.release-archives.outputs.alone-tree != ''
+      - name: Keep the receipts for the release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-receipt-${{ needs.release-archives.outputs.alone-tree }}
+          name: release-receipt-alone-${{ needs.release-archives-alone.outputs.tree }}
           path: |
             .release/verification.json
             .release/npm-audit.json
@@ -360,40 +511,65 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
+
+  release-smoke-after:
+    # release-smoke, for release-archives-after's cut: cut again as that job cut it, smoked, and its receipts kept as
+    # release-receipt-after-<tree>. On release-smoke's runner.
+    needs: release-archives-after
+    if: needs.release-archives-after.outputs.tree != ''
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # On the day and on the release its pack job cut it on: the release of the commit release-cut.yml was cutting then is tagged
+      # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
+      # between the two jobs leaves the cut as it was packed.
+      - name: Cut this commit again as release-archives-after did, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ needs.release-archives-after.outputs.date }}
+          PREVIOUS: ${{ needs.release-archives-after.outputs.previous }}
+          RUNNING: ${{ needs.release-archives-after.outputs.running }}
+          RUNNING_DATE: ${{ needs.release-archives-after.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
       - name: Cut it again after the commits before it were released together, tagged in this checkout only
         id: after
-        if: needs.release-archives.outputs.after-tree != ''
         env:
-          CUT_DATE: ${{ needs.release-archives.outputs.date }}
-          PREVIOUS: ${{ needs.release-archives.outputs.previous }}
+          CUT_DATE: ${{ needs.release-archives-after.outputs.date }}
+          PREVIOUS: ${{ needs.release-archives-after.outputs.previous }}
         run: node scripts/release-cut.mjs --local --after --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
-      - name: Check out the third cut in a clean tree, the tree release-archives packed
-        if: needs.release-archives.outputs.after-tree != ''
+      - name: Check out that cut in a clean tree, the tree release-archives-after packed
         env:
           RELEASE_TAG: ${{ steps.after.outputs.tag }}
-          PACKED_TREE: ${{ needs.release-archives.outputs.after-tree }}
+          PACKED_TREE: ${{ needs.release-archives-after.outputs.tree }}
         run: |
           git checkout -q --force --detach "$RELEASE_TAG"
           git clean -ffdxq
           test "$(git rev-parse 'HEAD^{tree}')" = "$PACKED_TREE"
-      - name: Take the third cut's archives as release-archives kept them
-        if: needs.release-archives.outputs.after-tree != ''
+      - name: Take the cut's archives as release-archives-after kept them
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.release-archives.outputs.after-archives-id }}
+          artifact-ids: ${{ needs.release-archives-after.outputs.archives-id }}
           merge-multiple: true
           path: .release
-      - name: Install and smoke the third cut's archives
-        if: needs.release-archives.outputs.after-tree != ''
+      - name: Install and smoke the cut's archives
         uses: ./.github/actions/release-archives
         with:
           version: ${{ steps.after.outputs.tag }}
           stage: smoke
-      - name: Keep the third cut's receipts for the release too
-        if: needs.release-archives.outputs.after-tree != ''
+      - name: Keep the receipts for the release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-receipt-${{ needs.release-archives.outputs.after-tree }}
+          name: release-receipt-after-${{ needs.release-archives-after.outputs.tree }}
           path: |
             .release/verification.json
             .release/npm-audit.json

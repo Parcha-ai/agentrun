@@ -1,0 +1,44 @@
+#!/bin/sh
+# op (the dev box image's): the 1Password CLI, installed for the user who runs it on that user's first call. The image
+# does not carry the binary itself, because 1Password's terms give no right to redistribute it. The first call
+# downloads the pinned release from 1Password's own download host over https, checks it against the SHA-256 pinned
+# here, and unpacks it into a folder of the user's, $HOME/.local/share/agentrun-op/v<version>. Every call after that
+# runs it from there, and this script runs it with the arguments given. A download whose sum is not the pinned one is
+# removed and nothing runs. It needs egress to cache.agilebits.com on that first call. It holds no account and no token:
+# signing in is op's own business, with whatever the run gives it.
+set -eu
+
+# The release, pinned for each architecture: the sums of 1Password's zips, whose op is signed by its code-signing key
+# (primary fingerprint 3FEF 9748 469A DBE1 5DA7 CA80 AC2D 6274 2012 EA22). A sum that reads TODO-pin stops the first
+# call, saying so. There is no other download: a mismatch runs nothing.
+OP_VERSION=2.43.0
+OP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
+OP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
+
+say() { echo "op (agentrun dev image): $*" >&2; }
+
+case "$(uname -m)" in
+x86_64 | amd64) arch=amd64; sum=$OP_SHA256_AMD64 ;;
+aarch64 | arm64) arch=arm64; sum=$OP_SHA256_ARM64 ;;
+*) say "no 1Password CLI download for $(uname -m)"; exit 1 ;;
+esac
+case "$OP_VERSION:$sum" in *TODO-pin*) say "the 1Password CLI's version and sha256 are not pinned in this image yet, so nothing is downloaded"; exit 1 ;; esac
+
+dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"
+if [ ! -x "$dir/op" ]; then
+	command -v curl >/dev/null && command -v unzip >/dev/null || { say "curl and unzip are needed for the first call"; exit 1; }
+	part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+	trap 'rm -rf "$part"' EXIT
+	url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
+	say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
+	curl -fsSL --proto =https -o "$part/op.zip" "$url" || { say "the download failed: this computer needs egress to cache.agilebits.com (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"; exit 1; }
+	got=$(sha256sum "$part/op.zip" | cut -c1-64)
+	[ "$got" = "$sum" ] || { say "the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
+	unzip -q -o "$part/op.zip" op -d "$part/unpacked" || { say "the download holds no op"; exit 1; }
+	mkdir -p "$dir"
+	chmod 0755 "$part/unpacked/op"
+	mv -f "$part/unpacked/op" "$dir/op"
+	rm -rf "$part"
+	trap - EXIT
+fi
+exec "$dir/op" "$@"

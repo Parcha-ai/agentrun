@@ -16,8 +16,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
+import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
-import { KEEP_MS, readKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
+import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -28,6 +30,11 @@ import { memoryIntervals } from "./memory-intervals.mjs";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start. */
+const SERVER = "0123456789ab";
+const STARTED = 1_764_547_200_000;
+const CLAIM = `${SERVER}:${STARTED}:run-1#3`;
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
@@ -88,7 +95,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, image, pins = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -105,12 +112,16 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
+  // The image pins the store holds before the claim (image-builds.ts), by key.
+  for (const [key, pin] of Object.entries(pins)) await store.settings.put(key, pin);
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
+  // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
+  // build of a spec, which answers img-<n>.
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
-    await writeKept(store.settings, "run-1", { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, folder: "archil" });
+    await store.settings.put(keptKeyOf("run-1"), { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, started: STARTED, folder: "archil" });
   }
   const provider = {
     id: "fake",
@@ -119,9 +130,16 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     check: () => [],
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     list: async () => ({ ok: true, value: [] }),
+    buildRefusal: () => undefined,
+    async buildImage(spec) {
+      record.built.push(spec);
+      return { ok: true, value: `img-${record.built.length}` };
+    },
+    hasImage: async (image) => ({ ok: true, value: !record.gone.has(image) }),
     async create(spec, context) {
       record.requests.push(context.requestId);
       await record.gate;
+      if (record.gone.has(spec.image)) return { ok: false, error: { code: "invalid", message: `Snapshot ${spec.image} not found` } };
       if (record.refuse > 0) {
         record.refuse -= 1;
         return { ok: false, error: record.refusal };
@@ -186,7 +204,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   }
   const workspace = new Proxy(local, { get: (target, key) => (key in own ? own[key] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
-  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "sandbox", provider: vendor } }, store, {
+  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, server: SERVER, startedAt: STARTED, computer: { kind: "sandbox", provider: vendor, ...(image === undefined ? {} : { image }) } }, store, {
     mode: 2,
     kinds: KINDS,
     sealKey,
@@ -202,7 +220,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     onConnected: (said) => void record.said.push(["ready", said.kind]),
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
-    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+    launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
     ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
@@ -229,7 +247,7 @@ test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one
   assert.equal(record.created.length, 1, "nothing made on the cut call itself");
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the next call ran on the new sandbox");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"], "its own request under the claim: a retry finds it, never a second");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`], "its own request under the claim: a retry finds it, never a second");
   assert.deepEqual(record.created[1].labels, record.created[0].labels, "the claim's labels, its epoch among them");
   assert.notEqual(record.created[1].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the lost one's mount credential removed");
@@ -258,6 +276,38 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   assert.equal(meta.length, 1, "sync.json written once at the release, read through c2");
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]], "the new one let go at the run's end");
 });
+
+for (const [where, noExec] of [["where the disk runs commands", undefined], ["in a region with no serverless exec", "gcp-us-central1"]]) {
+  test(`an Archil-mounted sandbox's park ${where}, whose listing of the folder's modes and links takes longer than a synced folder's final-sync bound, still keeps it: that listing has its own bound, not FINAL_SYNC_MS`, async (t) => {
+    const disk = new FakeArchilDisk();
+    const { record, answer, store } = await claim({ archil: disk, ...(noExec ? { noExec } : {}) });
+    const LISTING_MS = FINAL_SYNC_MS + 1_000;
+    // Each listing of the folder through the sandbox answers LISTING_MS late.
+    record.fail = (id, method) => (method === "files.list" ? new Promise((resolve) => setTimeout(() => resolve(undefined), LISTING_MS)) : undefined);
+    const turns = async (n) => {
+      for (let turn = 0; turn < n; turn++) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const listings = () => record.calls.filter((method) => method === "files.list").length;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let parked;
+    try {
+      void answer.park("approval").then((kept) => (parked = { kept }));
+      for (let turn = 0; turn < 200 && listings() === 0; turn++) await turns(1);
+      assert.equal(listings(), 1, "the park lists the folder through the sandbox");
+      t.mock.timers.tick(FINAL_SYNC_MS);
+      await turns(20);
+      assert.equal(parked, undefined, "still listing past a synced folder's final-sync bound");
+      t.mock.timers.tick(LISTING_MS - FINAL_SYNC_MS);
+      for (let turn = 0; turn < 400 && parked === undefined; turn++) await turns(1);
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.deepEqual(parked, { kept: true }, "kept once its listing answered");
+    assert.equal(listings(), 1, "one listing, none started again by a release");
+    assert.equal((await readKept(store.settings, "run-1"))?.folder, "archil");
+    assert.deepEqual(record.released, [], "the sandbox stays");
+  });
+}
 
 /** The folder of a claim (`root`, the local stand-in for the Archil folder) given a script, a private folder and a link. */
 function modesAndLinks(root) {
@@ -308,6 +358,22 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
   const puts = disk.calls.slice(before).filter((call) => call.op === "putObject" && call.key.startsWith(`${SYNCED}/`)).map((call) => call.key);
   assert.deepEqual(puts, [`${SYNCED}/out.txt`], "the one file the exec wrote: the folder pushed into c2 is not put back");
+  await answer.release();
+});
+
+test("a sandbox whose stale image pin its start healed, then lost: the new one starts from the rebuilt image, never the gone one", async () => {
+  const disk = new FakeArchilDisk();
+  const spec = { from: "python:3.12-slim", build: ["pip install requests"] };
+  const pins = { [imageKey("daytona", spec)]: { id: "img-gone", account: accountOf("daytona", { DAYTONA_API_KEY: "fake-test-key" }) } };
+  const { record, answer, inCall } = await claim({ synced: disk, image: spec, pins, lazy: true, keys: { DAYTONA_API_KEY: "fake-test-key" } });
+  record.gone.add("img-gone");
+  assert.equal((await inCall(...STAT)).ok, true, `made at the first call: ${record.lines.join("\n")}`);
+  assert.deepEqual([record.built.length, record.created.map((one) => one.image)], [1, ["img-1"]], "the gone pin built again once, started from");
+  record.lose = (id, method) => id === "c1" && method === "files.stat";
+  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
+  assert.deepEqual(record.created.map((one) => one.image), ["img-1", "img-1"], "the new one from the rebuilt image");
+  assert.equal(record.built.length, 1, "built once");
   await answer.release();
 });
 
@@ -366,7 +432,7 @@ test("confirmed deletion cuts both calls and replaces the sandbox once under eit
     assert.deepEqual(record.released, [], "the next tool call owns the replacement");
     record.attachOf = undefined;
     assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
-    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+    assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
     assert.deepEqual(record.released, [["c1", "delete"]]);
     assert.deepEqual(await intervalsOf(store), [["c1", true], ["c2", false]]);
     await answer.release();
@@ -388,7 +454,7 @@ test("a lost transport probes the provider and ordinary not_found never marks a 
     assert.deepEqual(await inCall(...STAT), failure);
     assert.deepEqual(await inCall(...STAT), failure, "neither reply authorizes a replacement");
     assert.deepEqual(probes, code === "gone" ? ["c1", "c1"] : []);
-    assert.deepEqual(record.requests, ["run-1#3"]);
+    assert.deepEqual(record.requests, [CLAIM]);
     assert.deepEqual(record.released, []);
     assert.deepEqual(await intervalsOf(store), [["c1", false]]);
     await answer.release();
@@ -449,7 +515,7 @@ test("a start that fails answers its words and counts for nothing: the next call
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1", "run-1#3#lost-1", "run-1#3#lost-1"], "each try under the same request");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`, `${CLAIM}#lost-1`, `${CLAIM}#lost-1`], "each try under the same request");
   assert.deepEqual(record.released, [["c1", "delete"]], "the lost one let go once");
   assert.deepEqual(paused, []);
   await answer.release();
@@ -512,8 +578,8 @@ test("a sandbox taken back from the run's park and then lost is started again un
   record.lose = (id) => id === "c0";
   assert.deepEqual(await inCall(...STAT), LOST("c0"));
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
-  assert.deepEqual(record.requests, ["run-1#3#lost-1"], "this claim's request");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "this claim's labels, not the park's");
+  assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
   assert.equal(record.created[0].image, "agentrun/computer:prepared");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the inherited credential removed");
@@ -577,11 +643,11 @@ test("the first call inside a tool call makes it once, as a start at the claim d
     return both;
   });
   assert.deepEqual(answers.map((one) => one.ok), [true, true], JSON.stringify(answers));
-  assert.deepEqual(record.requests, ["run-1#3"], "one create, the claim's own request");
+  assert.deepEqual(record.requests, [CLAIM], "one create, the claim's own request");
   assert.deepEqual(record.said, [["tool_use"], ["starting", "sandbox"], ["ready", "sandbox"], ["tool_result"]], "the Timeline's lines between the call's tool_use and its tool_result");
   assert.equal(record.minted, 1, "the run's mount minted for it");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "the claim's labels");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "the claim's labels");
   assert.deepEqual(record.made, ["sandbox"], "told to the run's journal once");
   assert.equal(answer.computer.computer.id, "c1");
   assert.equal(await answer.computer.lazy.made(), true);
@@ -609,7 +675,7 @@ test("a sandbox made at its first call and then lost is started again as any is:
   record.lose = (id, method) => id === "c1" && method === "files.stat";
   assert.deepEqual(await inCall(...STAT), LOST("c1"));
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
   assert.deepEqual(record.created[1].labels, record.created[0].labels);
   assert.notEqual(record.created[1].mount, undefined, "the run's folder mounted in the new one");
   assert.deepEqual([record.minted, record.revoked], [2, 1], "the lost one's credential removed, a new one minted");
@@ -627,7 +693,7 @@ test("a first start that fails ends the run in the start's words, at the call th
   assert.match(refused.error.message, /Modal couldn't be reached/, refused.error.message);
   assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
   assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1", "run-1#3#retry-2"], "a provider not reached (a 503) is tried twice more, each a new request");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#retry-1`, `${CLAIM}#retry-2`], "a provider not reached (a 503) is tried twice more, each a new request");
   assert.deepEqual(await intervalsOf(store), []);
   assert.equal(record.revoked, 1, "the mount credential minted for it removed");
   await answer.release();
@@ -727,9 +793,9 @@ const NO_ANSWER = { code: "gone", message: "the daemon's stream failed: the conn
 
 test("a first synced sandbox that stops answering while the folder is pushed into it, its stream lost or its call past its bound, is let go and a second made under a request of its own, which serves the call", async () => {
   for (const error of [NO_ANSWER, { code: "timeout", message: "tar.push.write did not answer within 60 s" }]) {
-    const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }) } });
+    const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }), workspace: async () => null } });
     assert.equal(stat.ok, true, JSON.stringify(stat));
-    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#push-2"], error.code);
+    assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#push-2`], error.code);
     assert.deepEqual(record.released, [["c1", "delete"]]);
     assert.deepEqual(paused, []);
     assert.deepEqual((await intervalsOf(store)).map(([id, ended]) => [id, ended]).sort(), [["c1", true], ["c2", false]]);
@@ -741,8 +807,8 @@ test("no second sandbox is made for a first one not proven let go, a claim that 
   const stopped = new AbortController();
   for (const [what, error, options] of [
     ["the delete failed", NO_ANSWER, { releaseFails: true }],
-    ["another claim has the run", NO_ANSWER, { runs: { get: async () => ({ epoch: 4 }) } }],
-    ["the run's row can't be read", NO_ANSWER, { runs: { get: async () => { throw new Error("the store is down"); } } }],
+    ["another claim has the run", NO_ANSWER, { runs: { get: async () => ({ epoch: 4 }), workspace: async () => null } }],
+    ["the run's row can't be read", NO_ANSWER, { runs: { get: async () => { throw new Error("the store is down"); }, workspace: async () => { throw new Error("the store is down"); } } }],
     ["the claim's signal fired", NO_ANSWER, { signal: stopped.signal, before: () => stopped.abort() }],
     ["the push was refused", { code: "refused", message: "the tripwire failed" }, {}],
     ["the push was cut", { code: "aborted", message: "aborted" }, {}],
@@ -751,7 +817,7 @@ test("no second sandbox is made for a first one not proven let go, a claim that 
   ]) {
     const { record, answer, stat, paused } = await firstPush(error, options);
     assert.equal(stat.ok, false, what);
-    assert.deepEqual(record.requests, ["run-1#3"], what);
+    assert.deepEqual(record.requests, [CLAIM], what);
     assert.equal(record.released[0]?.[0], "c1", what);
     assert.equal(paused.length, 1, `${what}: the run stopped`);
     await answer.release().catch(() => {});

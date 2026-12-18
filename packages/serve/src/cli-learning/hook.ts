@@ -1,7 +1,7 @@
 import { mkdir, readdir, realpath, unlink } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { NativeInstructionSnapshot } from '../native/instructions.js';
-import { redactSecrets } from '../learn/secrets.js';
+import { redactSecrets } from '../redact/secrets.js';
 import { runnerSecrets } from '../runner/redact.js';
 import { captureSourcePolicy, CLI_POLICY_BYTES, CLAUDE_SNAPSHOT_PENDING, CLAUDE_IMPORTS_PENDING } from './policy.js';
 import { boundCaptureText, captureTranscriptCursor, collectPromptEvidence, normalizeHookInput, type CliHookInput, type DialogueMessage, type TranscriptCursor } from './evidence.js';

@@ -19,7 +19,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer, serverIdOf } = await import("../dist/workspace/index.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
@@ -86,7 +86,7 @@ async function failedRun(t, refusal) {
   stores.push(store);
   const requests = [];
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ call: "write", args: { path: "notes.txt", content: "x" } }, { say: "done" }], requests) };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   const onEvent = (event) => event.type === "released" && ends.push(event.end);
   runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   const row = await until(async () => {
@@ -95,12 +95,14 @@ async function failedRun(t, refusal) {
   }, "the run is released failed");
   const timeline = await runTimeline(server, RUN, ctx);
   const served = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
-  return { row, timeline, served, logged, creates: vendor.creates, requests };
+  // A claim's create request is its server's, its run's start and its run's, then its epoch (claimRequestId).
+  const whose = `${await serverIdOf(server)}:${row.startedAt}:${RUN}`;
+  return { row, timeline, served, logged, creates: vendor.creates, requests, whose, lastStart: await server.settings.get("computer.last_start.docker") };
 }
 
 test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "limit", message: VENDOR });
-  assert.deepEqual(run.creates, [`${RUN}#1`], "one create, never sent again by the claim");
+  assert.deepEqual(run.creates, [`${run.whose}#1`], "one create, never sent again by the claim");
   assert.equal(run.requests.length, 1, "the model's first request alone: the run ended at the call that needed the sandbox");
   assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");
@@ -111,14 +113,60 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
   }
   const line = run.logged.find((one) => one.includes(RUN) && one.includes(VENDOR));
   assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+  // The provider list's last start (provider-last-start.ts): failed, in the server's capacity words, never the vendor's.
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: OURS, class: "capacity" }, JSON.stringify(run.lastStart));
 });
 
-test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
-  const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
-  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
-  assert.equal(run.served.error.retryable, false);
-  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: Docker couldn't be reached\. Try again, or pick another place in Settings\.$/);
+// A start whose provider failed past its tries once ended the run run_failed, its stop carried as the cap's refusal for
+// good (paid-calls.ts stopRun). It is a computer that could not be had: computer_unavailable, retryable, reason
+// unreached, and never the cap's end, which a caller (Grep) settles as a cap stop. Here the provider's own server answered
+// a 500 on each try: class down, so tried again, and said as answered rather than not reached.
+test("a create whose provider answered its server's error past its tries fails the run computer_unavailable, retryable, reason unreached, in words that say it answered, never as the cap's stop; the provider's words on the server's log alone", { timeout: 120_000 }, async (t) => {
+  const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting", status: 500 });
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker answered with an error on its side. Try again, or pick another place in Settings.", retryable: true, details: { reason: "unreached" } }, JSON.stringify(run.served.error));
+  assert.equal(run.served.status, "failed");
+  assert.notEqual(run.served.error.code, "spend_cap_reached");
+  assert.equal(run.served.error.limit, undefined, "no cap limit named");
+  assert.equal(run.served.stopped_for ?? null, null, "not stopped for its budget");
+  const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(run.served.error.message)));
+  assert.ok(rows.length > 0, `a Timeline row says why in the run's error's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary]))}`);
+  const refused = run.timeline.filter((row) => String(row.summary ?? "").startsWith("Not sent: "));
+  assert.deepEqual(refused.map((row) => row.summary), [], "the stop refuses no model request in the cap's words");
   assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker answered with an error on its side. Try again, or pick another place in Settings.", class: "down" }, JSON.stringify(run.lastStart));
+});
+
+// A computer its provider would not start for any other reason (a key refused, a setting it rejects) is a computer that
+// could not be had too, never the run's own failure: computer_unavailable, reason start_refused, not retryable (the same
+// start fails the same way until its owner changes something). A caller (Grep) reads the reason to say so in its words.
+test("a create that fails for any other reason fails the run computer_unavailable, reason start_refused, not retryable, in serve's words for its class; the provider's on the server's log alone", { timeout: 120_000 }, async (t) => {
+  const run = await failedRun(t, { code: "denied", vendor: "docker", message: "Docker answered 401: the key was refused" });
+  assert.equal(run.served.error.code, "computer_unavailable", JSON.stringify(run.served.error));
+  assert.deepEqual(run.served.error.details, { reason: "start_refused" });
+  assert.equal(run.served.error.retryable, false);
+  assert.equal(run.served.status, "failed");
+  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: /);
+  const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(run.served.error.message)));
+  assert.ok(rows.length > 0, `a Timeline row says why in the run's error's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary]))}`);
+  assert.doesNotMatch(JSON.stringify(run.timeline), /the key was refused/, "nothing of the provider's words is on the Timeline");
+  assert.doesNotMatch(run.served.error.message, /couldn't be reached/);
+  assert.doesNotMatch(JSON.stringify(run.served), /the key was refused/, "nothing of the provider's words is served");
+  const line = run.logged.find((one) => one.includes(RUN) && one.includes("the key was refused"));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker refused its key. Check the Docker key in Settings.", class: "key" }, JSON.stringify(run.lastStart));
+});
+
+// A create Groundbox's (or any provider's) rate limit kept refusing past the waits its calls had (ComputerError.rateLimited):
+// the provider's side, never its capacity nor a refused start, so a caller tells it apart by its reason, rate_limited,
+// retryable since the window resets in seconds.
+test("a create its provider's rate limit kept refusing past the waits fails the run computer_unavailable, retryable, reason rate_limited, never capacity or start_refused; the vendor's words on the server's log alone", { timeout: 120_000 }, async (t) => {
+  const vendor = "POST /v1/sandboxes answered 429 rate_limited: Too many requests for this API key; still refused after 4 tries and 96 s of waits for its rate limit";
+  const run = await failedRun(t, { code: "limit", message: vendor, status: 429, rateLimited: true });
+  const words = "Docker could not start a sandbox computer: the computer provider kept rate-limiting this server's calls; try again shortly.";
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: words, retryable: true, details: { reason: "rate_limited", provider: "docker", status: 429 } }, JSON.stringify(run.served.error));
+  assert.doesNotMatch(JSON.stringify(run.served), /Too many requests|POST \/v1/, "nothing of the vendor's words is served");
+  assert.ok(run.logged.some((one) => one.includes(RUN) && one.includes(vendor)), `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words, class: "rate_limited" }, JSON.stringify(run.lastStart));
 });

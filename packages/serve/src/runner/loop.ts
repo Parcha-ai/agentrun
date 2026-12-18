@@ -17,7 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { KINDS } from "./journal-kinds.js";
+import { type CallStartData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
 import type { Staged } from "../store/store.js";
@@ -36,8 +36,25 @@ export const approvalOf = (command: Command): string | undefined => {
 export const quiet: KernelHooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
 /** How long a loop waits for pi to close a Session it no longer writes through. */
 export const CLOSE_MS = 2_000;
+
+/** The session has started closing or interrupting. The caller clears
+ *  the timer as soon as either side of the race finishes. */
+export function closeRace(closing: Promise<unknown>) {
+  let timer: NodeJS.Timeout | undefined;
+  const race = Promise.race([closing, new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
+  return { race, clear() { clearTimeout(timer); } };
+}
+
 /** How long a person's stop waits for the turn to settle, by default. */
 export const STOP_SETTLE_MS = 30_000;
+
+/** Bound the stop or question cut already underway. Its caller clears the timer as soon as the race settles. */
+export function settleRace(settling: Promise<boolean>, settleMs: number) {
+  let timer!: NodeJS.Timeout;
+  const race = Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
+  return { race, timer };
+}
+
 /** How long a park waits, by default, for the calls already running beside the parked one to end before it seals: as long
  *  as a stop gives a turn to settle, the loop's one bound for calls already under way. Past it, what still runs is cut. */
 export const PARK_SIBLINGS_MS = 30_000;
@@ -50,12 +67,23 @@ export const END_SIBLINGS_MS = PARK_SIBLINGS_MS;
 export const CUT_STEP_MS = 2_000;
 /** The most the end's patch (the run's cost and metrics, read from its journal and the store) may take before the end is
  *  written without them. Those reads queue behind every other run's on a busy store (eight runs ending at once took over
- *  2 s), and an end written without them leaves the run's cost and path unknown for good: so it waits as long as a
- *  stalled store, never a busy one, would hold it. Past it, the end says both are unknown (END_PATCH_UNKNOWN). */
+ *  2 s), and every reader of the stored cost holds a run whose end went on without them: so it waits as long as a stalled
+ *  store, never a busy one, would hold it. Past it, the end says both are unknown (END_PATCH_UNKNOWN), and its runner
+ *  reads them again after the end (END_REPAIR_DELAYS_MS, end-repair.ts). */
 export const END_PATCH_MS = 30_000;
 /** What an end whose patch was late or failed writes: its cost and metrics unknown (null), never left as an earlier end
- *  of the run stored them, never read as a run that cost $0 by the agent's own path. */
+ *  of the run stored them, never read as a run that cost $0 by the agent's own path. Unknown until its runner's repair
+ *  writes them (end-repair.ts), never $0 meanwhile. */
 export const END_PATCH_UNKNOWN = { costUsd: null, metrics: null } as const;
+/** The pauses before each read again of an end's cost and metrics that its end wrote unknown (EndRepair), from the end on:
+ *  a store that stalled past END_PATCH_MS answers again within seconds or minutes. Each read is bounded by END_PATCH_MS.
+ *  After the last, the repair gives up and says so (the run read's `cost.repair` `gave_up`, and a server log line). */
+export const END_REPAIR_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000, 120_000, 300_000, 600_000];
+/** How long an end's repair runs at most: its pauses, and after each a try of two bounded steps (its reads, made side by
+ *  side under one bound, then its write and its mark). One deadline for the whole repair (end-repair.ts): no read or
+ *  write of it is waited for past this, however its steps went. A repair still `pending` past it (its runner gone without
+ *  a restart) reads `gave_up` (store-view.ts). */
+export const endRepairMs = (delays: readonly number[] = END_REPAIR_DELAYS_MS): number => delays.reduce((sum, ms) => sum + ms + 2 * END_PATCH_MS, 0);
 /** What a loop's bound is armed on: the timer half of the runner's clock (RunnerOptions.clock). Every runner arms the real
  *  one (REAL_TIMER); a test's fires when its case says, so a stalled read is let go on an event, never after a real wait. */
 export interface BoundTimer {
@@ -294,12 +322,77 @@ export function cutLast(entries: readonly EntryRecord[]): string | undefined {
 /** The text of the answer the run would end on (cutLast's newest model answer: the root's last pi.assistant, its text
  *  blocks joined as the Timeline joins them, or a CLI record's last model message), "" when it said none: what the output
  *  contract's retry checks against the agent's output schema (adapter-loop.ts). */
-export function lastAnswerText(entries: readonly EntryRecord[]): string {
+export function lastAnswerText(entries: readonly { kind: string; data?: unknown }[]): string {
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
   if (last?.kind === KINDS.message) return String((last.data as { text?: unknown }).text ?? "");
   const content = (last as { model?: { content?: unknown }[] } | undefined)?.model?.[0]?.content;
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n") : "";
+}
+
+/** A call that runs inside another call (its start names the harness's own call it is in, or its id a host tool's that
+ *  nests calls, `<callId>/<key>`, or a workflow callback its learned_workflow call): the model made the call it is in. */
+const inAnother = (data: CallStartData | undefined): boolean => data?.parent !== undefined || data?.parentCallId !== undefined || String(data?.callId ?? "").includes("/");
+
+/** Whether the turn the run would end on ended of the model's own accord with no answer: nothing said after its last
+ *  call. On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
+ *  call, if it made one, had its result, and the model said nothing after it. On a CLI's record (`cli`), the same rule,
+ *  one for every CLI harness: its newest turn (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model
+ *  message with text after its last call's start (KINDS.callStart; a call that runs inside another, its start naming
+ *  that call, counts as the call it is in). A turn that ended any other way (an error, a stop, a cut at the output limit,
+ *  which a CLI turn's end keeps even when the turn said nothing) is not one: its own end says what happened.
+ *
+ *  A CLI's record is in the order its harness wrote it, so the rule needs each harness to write a call's start before the
+ *  text its model said after the call: a host tool's start flushes the text said before it (CliRecord.start); Codex
+ *  writes its provider's web search where the provider ran it; Claude Code's own calls (its WebSearch) are written at
+ *  their start. opencode's text and a host tool's start reach the record by two paths, the start after the tool's gate,
+ *  so their order is timing: one that ever flips writes text said before a call after the call's start, and the turn reads
+ *  as one that answered. It then ends completed, as it did before this rule, never failed with no answer: text said after
+ *  a call cannot be written before the call's start, since the model says it only once the call has its result. Codex's
+ *  code-mode `exec` is written at its first host call, or when the model's next request carries its output, whichever
+ *  comes first: before the answer after it starts, even for a script that calls no host tool. */
+export function saidNothing(entries: readonly EntryRecord[], cli: boolean): boolean {
+  if (cli) {
+    const opened = entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
+    // A turn whose end is not on the record never ran to its end here (a message written and never sent, which the next
+    // claim sends): it said nothing yet, and is not one that ended with nothing.
+    const ended = entries.slice(opened + 1).find((entry) => entry.kind === KINDS.turnEnd);
+    if (opened >= 0 && ended === undefined) return false;
+    // A turn its model's output limit cut (its end keeps the cut) did not end of the model's own accord.
+    if ((ended?.data as TurnRecordData | undefined)?.cut === "length") return false;
+    const turn = entries.slice(opened + 1);
+    const called = turn.findLastIndex((entry) => entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined));
+    return !turn.slice(called + 1).some((entry) => {
+      if (entry.kind !== KINDS.message) return false;
+      const said = entry.data as { role?: unknown; text?: unknown; stopReason?: unknown } | undefined;
+      return said?.role === "model" && (said.stopReason !== undefined || String(said.text ?? "").trim() !== "");
+    });
+  }
+  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string; content?: unknown }[] } | undefined)?.model?.[0];
+  if (message?.stopReason !== "stop") return false;
+  const content = message.content;
+  if (typeof content === "string") return content.trim() === "";
+  return Array.isArray(content) && !content.some((block) => block?.type === "toolCall" || (block?.type === "text" && typeof block.text === "string" && block.text.trim() !== ""));
+}
+
+/** The cut of the turn the run would end on when that turn was cut at an output limit before the model wrote any text (all
+ *  of its output went to thinking, or to a call the cut left unfinished): such a cut is no answer to end on. On pi, its
+ *  newest assistant message stopped at its length (stop reason "length") with no text; on a CLI's record (`cli`), its
+ *  newest turn ended on the record with the cut (TurnRecordData.cut), which its end keeps even when the turn said nothing,
+ *  with the cut's output and the cap whose output limit made it (`cap`), and holds no model message with text. Undefined
+ *  for any other turn. pi's cap cut is read by cutOf from its answer's request, as for a cut answer with text. */
+export function cutBlank(entries: readonly EntryRecord[], cli: boolean): AnswerCut | undefined {
+  if (cli) {
+    const turn = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.turnStart) + 1);
+    const ended = turn.find((entry) => entry.kind === KINDS.turnEnd)?.data as TurnRecordData | undefined;
+    if (ended?.cut !== "length") return undefined;
+    if (turn.some((entry) => entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model" && String((entry.data as { text?: unknown }).text ?? "").trim() !== "")) return undefined;
+    const tokens = ended.outputTokens !== undefined ? { outputTokens: ended.outputTokens } : {};
+    return capCutOf(ended.capCut, tokens) ?? { by: "limit", ...tokens };
+  }
+  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string; usage?: { output?: number } }[] } | undefined)?.model?.[0];
+  if (message?.stopReason !== PI_STOP.length || lastAnswerText(entries).trim() !== "") return undefined;
+  return { by: "limit", ...(message.usage?.output !== undefined ? { outputTokens: message.usage.output } : {}) };
 }
 
 /** A tool result pi wrote for a call it cut off at its restart limit, as its message, if any. */

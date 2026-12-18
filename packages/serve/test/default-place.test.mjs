@@ -144,7 +144,7 @@ test("a first agent with no place whose tools need no shell (none named, or only
   assert.deepEqual([shell.body.definition.place, shell.body.definition.tools], [DOCKER, ["bash"]], "a shell keeps the box");
 });
 
-test("a new agent that names a shell among its tools gets exactly those in the box; one that names the runner, or a tool the box refuses, keeps the runner; a workflow is never given a box", { timeout: 60_000 }, async (t) => {
+test("a new agent that names a shell among its tools gets exactly those in the box; one that names the runner, or only tools that need no shell (the browser among them), keeps the runner; a workflow is never given a box", { timeout: 60_000 }, async (t) => {
   await fakeDocker(t);
   const { api, data } = await serve(t, { faux: PROBE });
   const named = await api("POST", "/agents", agent("named", { tools: ["read", "bash"] }));
@@ -158,7 +158,8 @@ test("a new agent that names a shell among its tools gets exactly those in the b
   const onRunner = await probe(api, "runner", [{ tool: "write", args: { path: "a.txt", content: "a" } }]);
   assert.deepEqual(onRunner.place, RUNNER);
   await follow(api, onRunner.run_id, ["completed"]);
-  // A tool the box refuses (browser, runner-only) keeps a new agent on the runner, as before: it saves, with no place.
+  // Tools that need no shell (read and the browser) keep a new agent on the runner: it saves, with no place. (With bash
+  // too it is given the box, the browser beside it: browser-sandbox-place.test.mjs.)
   const browsing = await api("POST", "/agents", agent("browsing", { tools: ["read", "browser"] }));
   assert.equal(browsing.status, 201, JSON.stringify(browsing.body));
   assert.deepEqual(["place" in browsing.body.definition, browsing.body.definition.tools], [false, ["read", "browser"]]);
@@ -191,7 +192,7 @@ test("with no docker, a new agent that names no place and no tools is refused, i
   await follow(api, run.run_id, ["completed"]);
 });
 
-test("a revision that names no place runs where default_place says, as a new agent would be saved: in the Docker box on a server that now has docker; one with a tool the box refuses, and a workflow, on the runner", { timeout: 90_000, skip: NO_DAEMON }, async (t) => {
+test("a revision that names no place runs where default_place says, as a new agent would be saved: in the Docker box on a server that now has docker; one whose tools need no shell (read and the browser), and a workflow, on the runner", { timeout: 90_000, skip: NO_DAEMON }, async (t) => {
   withEnv(t, { AGENTRUN_BOXES: "none" });
   const data = join(await scratch(t), "agents");
   const first = await startServe({ data, port: 0, faux: PROBE, drainTimeout: "5s" });
@@ -225,7 +226,7 @@ test("a revision that names no place runs where default_place says, as a new age
   // it or what stays on the runner, below.
   const computers = docker.runs().filter((args) => args.includes("agentrun.computer=1")).map((args) => args.find((arg) => arg.startsWith("agentrun.run=")));
   assert.deepEqual(computers, [`agentrun.run=${shell.run_id}`], "one computer, for the run placed in the box");
-  // A tool the box refuses keeps the runner, as at create; a workflow is never given a box.
+  // Tools that need no shell keep the runner, as at create; a workflow is never given a box.
   // (Its run may still be refused for the browser's keys, which this test does not hold: never for its place.)
   const browsing = await api("POST", "/agents/browsing/runs", { input: { content: JSON.stringify({ probe: [] }) } });
   if (browsing.status === 202) assert.deepEqual(browsing.body.place, RUNNER);
@@ -252,7 +253,7 @@ test("a revision with no place and bash, saved while docker was there, is refuse
   const edited = await boxed("PUT", "/agents/shell/definition", { definition: { instructions: "Probe.", tools: ["bash"] } });
   assert.equal(edited.status, 200, JSON.stringify(edited.body));
   assert.equal("place" in edited.body.definition, false);
-  // The browser keeps the runner, docker or not: a revision with a tool the box refuses never resolves to it.
+  // Read and the browser keep the runner, docker or not: a revision whose tools need no shell never resolves to the box.
   const browsing = await boxed("POST", "/agents/browsing/runs", { input: { content: JSON.stringify({ probe: [] }) } });
   if (browsing.status === 202) assert.deepEqual(browsing.body.place, RUNNER);
   else refusedNotForPlace(browsing);

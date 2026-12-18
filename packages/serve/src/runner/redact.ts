@@ -6,13 +6,14 @@
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
+import { heldNeedles, MIN_SECRET, valueMatcher } from "../redact/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
+import { ROLLOUT } from "./pane-rollout.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
  *  cuts, for the live ticker alone (live-ticker.ts), which must cut what is not whole text (a value still streaming, whose
@@ -405,6 +406,8 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** How many values it holds (`hold`): a count, never a value, for the runner's stall line (runner/main.ts). */
+  heldCount(): number;
   /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
    *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
    *  heldValues: a function's answer, never a field, and the function is not enumerable. */
@@ -424,20 +427,28 @@ export function mustHold(redact: HeldRedact | undefined, where: string): HeldRed
 export function heldRedactor(base: Redact): HeldRedact {
   if (isHeld(base)) return base;
   const held = new Set<string>();
+  /** `held` as one array, made again only when `hold` adds a value it did not hold: redactedAnswer's needles are derived
+   *  once per array (redact/secrets.ts derivedOf), so a new array per text derived every held value's forms again for
+   *  every text, and a run's end, cutting each of its records, held the runner's loop for seconds. */
+  let heldList: readonly string[] = [];
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
     const once = base(text);
-    return once && held.size ? redactedAnswer(once, [...held]) : once;
+    return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
   const offered = new Set<string>();
   cut.hold = (values) => {
+    let grew = false;
     for (const value of values) {
       if (!cuttable(value)) continue;
       offered.add(value);
+      if (held.has(value)) continue;
       held.add(value);
+      grew = true;
     }
+    if (grew) heldList = [...held];
   };
   cut.carry = (runId, values) => {
     cut.hold(values);
@@ -453,6 +464,7 @@ export function heldRedactor(base: Redact): HeldRedact {
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
+  cut.heldCount = () => held.size;
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
@@ -532,6 +544,87 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
   return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapPieces(one, text)]));
 }
 
+/** A pane's mirrored piece of its CLI's session file (pane-rollout.ts ROLLOUT): its text is whole lines of JSONL. */
+const isRollout = (one: unknown): one is { kind: string; data: { text: string } } => {
+  if (one === null || typeof one !== "object" || (one as { kind?: unknown }).kind !== ROLLOUT) return false;
+  return typeof (one as { data?: { text?: unknown } }).data?.text === "string";
+};
+
+/** `value` with each rollout piece's text put through `text` (its data copied); every other part as it is. */
+function mapRollouts(value: unknown, text: (piece: string) => string): unknown {
+  if (isRollout(value)) return { ...value, data: { ...value.data, text: text(value.data.text) } };
+  if (Array.isArray(value)) return value.map((one) => mapRollouts(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapRollouts(one, text)]));
+}
+
+/** A rollout piece's text cut with `cut` line by line (rolloutLineCut), so every line stays and every JSON line still
+ *  parses: the session file a later claim restores from the journal (pane-loop.ts restoreThreads) is one its CLI can
+ *  resume. Cut whole, a text the carried cut answers as "[redacted]" (a value in a form only its decoding finds, or
+ *  decodings past its read budget) lost its lines and its newline, and the next piece's first line was glued onto it. */
+function rolloutCut(text: string, cut: Redact): string {
+  return text
+    .split("\n")
+    .map((line) => (line ? rolloutLineCut(line, cut) : line))
+    .join("\n");
+}
+
+/** The shortest string of a JSON line rolloutLineCut cuts as a piece of a carried value: one a value was split into
+ *  across a record's strings (`["abcd", "efgh", "ijkl"]`), which no string holds whole. */
+const LINE_PIECE_MIN = 4;
+
+/** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as a
+ *  record is (cutDeep: each string, each key and each number, a number by its value too) and read as one text, as the
+ *  piece was: a line neither changes anything in is kept byte for byte. Otherwise its cut record is written, with each
+ *  string still left that is a piece of a carried value (as written or percent-encoded, LINE_PIECE_MIN characters or
+ *  more) cut too, so a value split across a record's strings goes; and that line is read as one text again. Should the
+ *  read still find a carried value, every string of the cut record is put as "[redacted]" (its keys as cutDeep cut them,
+ *  its shape kept), read again, and failing that the line is the JSON string "[redacted]": every line holds none of a
+ *  carried value and still parses. */
+function rolloutLineCut(line: string, cut: Redact): string {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return cut(line);
+  }
+  const deep = cutDeep(record, cut, true);
+  if (JSON.stringify(deep) === JSON.stringify(record) && cut(line) === line) return line;
+  const values = cut.heldValues?.() ?? [];
+  const forms = values.flatMap((value) => [value, encodeURIComponent(value)]);
+  const piece = (text: string) => text.length >= LINE_PIECE_MIN && forms.some((form) => form.includes(text));
+  const pieces = JSON.stringify(mapStrings(deep, (text) => (piece(text) ? "[redacted]" : text)));
+  if (holdsNone(pieces, values)) return pieces;
+  const blank = JSON.stringify(mapStrings(deep, () => "[redacted]"));
+  return holdsNone(blank, values) ? blank : JSON.stringify("[redacted]");
+}
+
+/** Whether `text` holds none of `values` in any form requestCut finds (cutOf: in place, whole, or in its decodings),
+ *  read without a redactor: a text made from a cut is never one the cut is asked for (run-cut-pool.ts cutOffLoop asks
+ *  for the texts of the write alone, the same whatever its redactors answer). With no values known, none is held. */
+function holdsNone(text: string, values: readonly string[]): boolean {
+  if (!values.length) return true;
+  const needles = heldNeedles(values);
+  return cutOf(text, values, valueMatcher(values), binaryMinOf(shortestForm(needles)), READ_BUDGET) === text;
+}
+
+const parses = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** `value` with each string in it (never a key) put through `text`; every other part as it is. */
+function mapStrings(value: unknown, text: (one: string) => string): unknown {
+  if (typeof value === "string") return text(value);
+  if (Array.isArray(value)) return value.map((one) => mapStrings(one, text));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapStrings(one, text)]));
+}
+
 /** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
  *  too, except that the pieces of each blob in it (a native journal's record over its inline limit, all its pieces in
  *  one commit) are cut as the one record they hold, never piece by piece: their text joined, read as the JSON it is, cut
@@ -541,6 +634,20 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
  *  in the same number of pieces, which no longer join to the name (the read then fails in words that say so) and hold no
  *  carried value. A blob whose pieces are not all in the commit, or whose text is not JSON, is cut piece by piece. */
 export function cutCarriedWrites<T>(given: T, cut: Redact): T {
+  // Each rollout piece is cut line by line (rolloutCut), then left out of the cut below (put as "", which every cut
+  // keeps) and put back in the same order: cut again as one text, it could still be answered whole.
+  const rollouts: string[] = [];
+  const outside = mapRollouts(given, (text) => {
+    rollouts.push(rolloutCut(text, cut));
+    return "";
+  }) as T;
+  if (!rollouts.length) return blobCut(given, cut);
+  let at = 0;
+  return mapRollouts(blobCut(outside, cut), () => rollouts[at++]!) as T;
+}
+
+/** cutCarriedWrites of a commit whose rollout pieces are already cut: its blobs read whole, the rest cut deep. */
+function blobCut<T>(given: T, cut: Redact): T {
   const groups = new Map<string, Map<number, string>>();
   mapPieces(given, (piece) => {
     const layout = `${piece.hash}/${piece.count}`;
@@ -743,17 +850,28 @@ export const SHAPE_REACH = 8_192;
  *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
- *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
-export function headCut(cut: Redact, text: string, keep: number): string {
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. `bytes`: the
+ *  whole line's size when `text` is only its head (a line read in part, output-lines.ts): its note says that size, and
+ *  it always has one. */
+export function headCut(cut: Redact, text: string, keep: number, bytes?: number): string {
   const values = cut.heldValues?.();
-  if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
+  if (values === undefined) return text.length <= keep && bytes === undefined ? cut(text) : leftOutNote(bytes ?? bytesOf(text));
   const widest = widestForm(values);
-  if (text.length <= keep + widest) return cut(text);
+  if (text.length <= keep + widest && bytes === undefined) return cut(text);
   const read = text.slice(0, keep + Math.max(widest, SHAPE_REACH));
   const out = cut(read);
   const shift = read.length - out.length + 2 * (out.split("[redacted]").length - 1);
   let shown = Math.max(0, Math.min(out.length, keep - shift));
   // Never half of a character written as a surrogate pair.
   if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
-  return `${out.slice(0, shown)}${leftOutNote(bytesOf(text))}`;
+  return `${out.slice(0, shown)}${leftOutNote(bytes ?? bytesOf(text))}`;
+}
+
+/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
+ *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
+ *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
+ *  before: a cut finds a held value as the run wrote it, and a value holding a character JSON leaves raw (U+2028, DEL,
+ *  C1) is not found once escaped, so the whole line would be redacted. */
+export function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
 }

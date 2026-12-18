@@ -28,7 +28,14 @@
  * `commandExecution`, an approval request that blocks, then a login shell,
  * `item/completed` with its output);
  * `patch <path> <content>` is a built-in `apply_patch` (a `fileChange` item
- * and its approval); a `[Recovery]` message is acknowledged; anything else
+ * and its approval); `silent` ends the turn with nothing said; `idle [after <tool>] [deaf]` stops mid-turn (after the
+ * tool's call and output, with `after`) with nothing out and nothing more said, until `turn/interrupt` (never, `deaf`);
+ * `idle dropped <tool>` does so after the tool's answer, which it drops: no output line and no `item/completed`;
+ * `idle ran ...` runs a command first (a `commandExecution` item started and completed); `left open` starts a command
+ * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
+ * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
+ * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
+ * a `[Recovery]` message is acknowledged; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
  * without it. `FAKE_CODEX_TYPE_MS` slows its typing, `FAKE_CODEX_THINK_MS` its
  * model call after a tool returns and before an echo; `FAKE_CODEX_LOG`
@@ -45,7 +52,8 @@
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
  * output (under Codex's "Script completed" header, each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
- * answers an exec itself when its code-mode host is off or could not be started. An answer that ends
+ * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
+ * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ...").
  *
@@ -79,6 +87,8 @@
  *   `turn/start` is answered, as Codex does (it answers first);
  * - `FAKE_CODEX_LAG=1` writes a call's `function_call` line only after the
  *   drive answered it (Codex's rollout writer is asynchronous);
+ *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
+ *   drive's answer or not (a rollout writer behind a slow disk);
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -317,7 +327,7 @@ async function modelTurn(turnId) {
       continue;
     }
     if (execs.length) {
-      for (const exec of execs) await runScript(turnId, exec);
+      for (const exec of execs) if ((await runScript(turnId, exec)) === INTERRUPTED) return INTERRUPTED;
       continue;
     }
     piece('');
@@ -344,6 +354,11 @@ async function runScript(turnId, exec) {
   // An `{ answer }` entry: once its calls are answered, the exec's output is that text alone, as Codex's own answer is when
   // it could not hand the script to its code-mode host ("code-mode host is disabled", "failed to spawn code-mode host …").
   const answered = script.find((entry) => typeof entry?.answer === 'string')?.answer;
+  // A `{ hang: true }` entry: the exec is never answered, as a code-mode host gone quiet leaves it, until the turn is interrupted.
+  if (script.some((entry) => entry?.hang === true)) {
+    while (!active?.interrupted) await sleep(20);
+    return INTERRUPTED;
+  }
   script = script.filter((entry) => typeof entry?.throw !== 'string' && typeof entry?.answer !== 'string');
   const outcomes = await Promise.allSettled(script.map(async ({ tool, args }) => {
     const callId = `exec-${randomUUID()}`;
@@ -406,6 +421,9 @@ async function runTurn(turnId, clientId, text) {
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
   const lag = process.env.FAKE_CODEX_LAG === '1';
+  const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
+  /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
+  const lineOf = (callLine) => (lagMs > 0 ? void setTimeout(callLine, lagMs) : callLine());
   if (trimmed === 'die') {
     await sleep(thinkMs);
     process.kill(process.pid, 'SIGKILL');
@@ -448,7 +466,7 @@ async function runTurn(turnId, clientId, text) {
     const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const cmd = shell ? shell[1] : `apply_patch <<'PATCH'\n*** Add File: ${patch[1]}\n+${patch[2]}\n*** End Patch\nPATCH`;
     const callLine = () => write('response_item', { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd, login: true }), call_id: callId });
-    if (!lag) callLine();
+    if (!lag) lineOf(callLine);
     const item = shell
       ? { type: 'commandExecution', id: callId, command: `/bin/bash -lc '${cmd}'`, cwd: thread.cwd, status: 'inProgress', commandActions: [{ type: 'unknown', command: cmd }] }
       : { type: 'fileChange', id: callId, changes: [{ path: join(thread.cwd, patch[1]), kind: { type: 'add' }, diff: patch[2] }], status: 'inProgress' };
@@ -512,6 +530,85 @@ async function runTurn(turnId, clientId, text) {
     last = `${shell ? 'shell' : 'apply_patch'} ${done.status}: ${output.slice(0, 200)}`;
     await sleep(thinkMs);
     await say(turnId, last);
+  } else if (/^search\s+/.test(trimmed)) {
+    // The provider's own web search, as Codex reports one: a `webSearch` item that starts with no query yet and completes
+    // with its action, and a `web_search_call` in the rollout. Nothing runs here: the provider searched. `--before <text>`
+    // says that line first, in the same response; `--and <query>` searches again after the words that follow the first;
+    // `--silent` says nothing after the last search. Pinned Codex 0.172.0 sends these items in the provider's order
+    // (test/fixtures/codex-web-search-order.json).
+    const [, first, before, second, silent] = /^search\s+(.+?)(?:\s+--before\s+(.+?))?(?:\s+--and\s+(.+?))?(\s+--silent)?$/.exec(trimmed);
+    const search = (query) => {
+      const id = `ws_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+      notify('item/started', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query: '', action: null } });
+      write('response_item', { type: 'web_search_call', id, status: 'completed', action: { type: 'search', query } });
+      notify('item/completed', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query, action: { type: 'search', query, queries: [query] } } });
+    };
+    if (before) await say(turnId, before);
+    search(first);
+    last = before ?? '';
+    if (second) {
+      last = `Searched for ${first}.`;
+      await say(turnId, last);
+      search(second);
+    }
+    if (!silent) {
+      last = `Searched for ${second ?? first}.`;
+      await say(turnId, last);
+    }
+  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
+    // Codex stopped mid-turn: it says a word (and with `after <tool>` calls the tool and writes its output first, the
+    // result in hand), then makes no request, sends no notification and writes no line. On `turn/interrupt` it ends the
+    // turn interrupted, unless `deaf`: then it never ends it. `dropped <tool>`: the tool's answer is lost on the way, as
+    // Codex drops a message it cannot read, so its call's item is never completed.
+    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
+    await say(turnId, 'Working on it.');
+    if (ran) {
+      // `ran`: a command ran to its end first (its item started and completed), before anything else.
+      const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'true', cwd: thread.cwd, status: 'inProgress' };
+      notify('item/started', { threadId: thread.id, turnId, item });
+      notify('item/completed', { threadId: thread.id, turnId, item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: '' } });
+    }
+    if (tool) {
+      const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+      write('response_item', { type: 'function_call', name: tool, arguments: '{}', call_id: callId });
+      notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
+      const result = await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
+      if (how === 'after') {
+        write('response_item', { type: 'function_call_output', call_id: callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
+        notify('item/completed', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool, status: result.success ? 'completed' : 'failed' } });
+      }
+    }
+    const deaf = /\sdeaf$/.test(trimmed);
+    while (deaf || !active?.interrupted) await sleep(20);
+    write('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' });
+    active = undefined;
+    notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'interrupted', error: null, items: [] } });
+    return;
+  } else if (trimmed === 'busy lines' || trimmed === 'busy item') {
+    // Codex at work, and saying nothing about it: writing its rollout (`lines`), or with a command open (`item`), until
+    // the test lets it finish (the file FAKE_CODEX_RELEASE names). Then it ends the turn.
+    await say(turnId, 'Working on it.');
+    const id = `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+    const item = { type: 'commandExecution', id, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
+    if (trimmed === 'busy item') notify('item/started', { threadId: thread.id, turnId, item });
+    while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) {
+      if (trimmed === 'busy lines') write('event_msg', { type: 'background_event', message: 'still working' });
+      await sleep(50);
+    }
+    if (trimmed === 'busy item') notify('item/completed', { threadId: thread.id, turnId, item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: '' } });
+    last = 'Done.';
+    await say(turnId, last);
+  } else if (trimmed === 'left open') {
+    // A turn that ends with a command's item started and never completed: its end never reached the harness.
+    const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
+    notify('item/started', { threadId: thread.id, turnId, item });
+    while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) await sleep(50);
+    last = 'Done.';
+    await say(turnId, last);
+  } else if (trimmed === 'silent') {
+    // A turn whose model answers nothing: its one request (with a remote model) is made, and nothing it says is shown.
+    if (process.env.FAKE_CODEX_MODEL === 'remote') await stream(trimmed, () => {});
+    last = '';
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);
@@ -527,7 +624,7 @@ async function runTurn(turnId, clientId, text) {
       await say(turnId, `Calling ${tool}.`);
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       const callLine = () => write('response_item', { type: 'function_call', name: tool, arguments: JSON.stringify(args), call_id: callId });
-      if (!lag) callLine();
+      if (!lag) lineOf(callLine);
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
       const params = { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: args };
       // `twice`: the same call asked again at once, as a redelivery does; both are answered, and the tool answers one.
@@ -610,6 +707,8 @@ async function handle(m) {
     }
     case 'turn/start': {
       if (!thread || p.threadId !== thread.id) return fail(-32600, 'unknown thread');
+      // As Codex does with a message it cannot read (a lone surrogate's escape): nothing answered, nothing said.
+      if (process.env.FAKE_CODEX_DEAF_START === '1') return;
       const turnId = randomUUID();
       const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
       active = { id: turnId, steers: [] };

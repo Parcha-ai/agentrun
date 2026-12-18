@@ -24,7 +24,7 @@ const PRICE_ENV = priceEnvOf("browserbase");
  *  taking `readS`, on a `provider` browser at `price`, under `cap` (none: no cap), booked on its one ledger `paid`.
  *  `seen(at, spent, held)` runs at every moment the run can spend, with the ledger's figures: inside each call, before
  *  each model turn and after the release (its ledger steps all written). */
-async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, readS = 3, thinkS = 20, cap, idleS = 180, end = "close", setup = () => {}, pump = false, options = {}, lastTurn = () => {}, after = async () => {}, cutRelease = false, seen = () => {}, bind = () => {} }) {
+async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, readS = 3, thinkS = 20, cap, idleS = 180, end = "close", setup = () => {}, pump = false, options = {}, lastTurn = () => {}, after = async () => {}, cutRelease = false, seen = () => {}, bind = () => {}, ledger = {} }) {
   t.mock.timers.enable({ apis: ["Date"], now: T0 });
   const [{ BACKGROUND_CONTEXT: ctx }, { createModels }, faux, durable, { createBrowserExtension }, { FakeBackend, fakeDriver, fixturePage }] = await Promise.all([
     import("@earendil-works/chord/context"), import("@earendil-works/pi-ai/models"), import("@earendil-works/pi-ai/providers/faux"),
@@ -48,7 +48,7 @@ async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, re
   const logged = [];
   const log = (line) => { logged.push(line); process.stderr.write(`agentrun-serve: ${line}\n`); };
   // A refusal's release, waited for here so its charge is billed at the moment of the refusal.
-  const spend = browserSpend(provider, price, idleS, async (conversation, context) => { releases.push(conversation.id); await browser.release(conversation, "close", context); await browser.drain(harness, context); }, log, { paid });
+  const spend = browserSpend(provider, price, idleS, async (conversation, context) => { releases.push(conversation.id); await browser.release(conversation, "close", context); await browser.drain(harness, context); }, log, { paid, ...ledger });
   const browser = createBrowserExtension({ ...options,
     provider: () => (cutRelease ? cutting : backend.provider), driver: fakeDriver(backend), evidence: { file: async () => null },
     prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge,
@@ -158,6 +158,18 @@ test("capped: what the run spent plus what it holds never passes the cap; the ca
   assert.equal(total(booked), 0.002);
   assert.ok(Math.abs(spent - 0.002) < 1e-12 && spent <= cap, `the run's ledger booked ${spent}`);
   assert.equal(paid.heldUsd(), 0, "every hold is let go once the release is booked");
+});
+
+test("capped under raises never: the browser call the cap has no room for answers the agent in words that name no raise, and the run keeps it as a paid call it went on without (Ledger.refused); nothing pauses", async (t) => {
+  const told = [];
+  const paused = [];
+  const ledger = { raises: "never", refused: async (refusal) => void told.push(refusal), pause: async (refusal) => void paused.push(refusal) };
+  const { results } = await run(t, { reads: 4, cap: 0.028, ledger });
+  const refusal = results.find((text) => text.includes("spend_cap_reached"));
+  assert.match(refusal, /this run's budget will not be raised: go on without this browser call\./, refusal);
+  assert.equal(told.length, 1, JSON.stringify(told));
+  assert.deepEqual({ ...told[0], call: typeof told[0].call }, { call: "string", provider: "browserbase", allowance: null });
+  assert.deepEqual(paused, [], "nothing paused");
 });
 
 test("capped, a session pi-browser releases itself once the run stops calling: its release's charge is booked from the reserve held for it", async (t) => {
@@ -795,18 +807,163 @@ test("capped with room, a new session's reserve is held, and nothing is said or 
 
 /** A browser call through `spend`'s cap that opens a new session: its first charge (3 s at Browserbase) is committed under
  *  the call, and `inside()` runs once that charge is seen, while the call still holds. The call's result. */
-async function callOpening(spend, inside = () => {}) {
+async function callOpening(spend, inside = () => {}, callId = "c1", tag = "ar-new") {
   let listener;
   spend.watch({ observeCommits: (observer) => ((listener = (publication) => observer.advance(publication)), { detach: () => {} }) });
   const tool = spend.capped({ name: "snapshot", execute: async () => {
     const entries = [];
-    await spend.onCharge({ conversationId: 1, tag: "ar-new", provider: "browserbase", at: new Date(Date.now()).toISOString(), seconds: 3, usd: 3 * 0.12 / 3600, final: false, state: "priced" }, { appendEntry: async (_, entry) => void entries.push(entry) }, { callId: "c1" });
+    await spend.onCharge({ conversationId: 1, tag, provider: "browserbase", at: new Date(Date.now()).toISOString(), seconds: 3, usd: 3 * 0.12 / 3600, final: false, state: "priced" }, { appendEntry: async (_, entry) => void entries.push(entry) }, { callId });
     listener({ seq: 1, changes: entries.map((value) => ({ type: "entry", value })) });
     await inside();
     return { content: [{ type: "text", text: "seen" }] };
   } });
-  return tool.execute({}, { conversationId: 1, callId: "c1", commit: async () => undefined }, undefined);
+  return tool.execute({}, { conversationId: 1, callId, commit: async () => undefined }, undefined);
 }
+
+const ownerTime = spend => spend.personTime("taking over the browser", 900, { pauses: false });
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+async function takeDuringRead(t, cap) {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(cap);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  const order = [], paused = [], logs = [];
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, line => logs.push(line),
+    { paid, pause: async refusal => void paused.push(refusal) });
+  const admit = paid.admit.bind(paid);
+  paid.admit = async request => {
+    if (request.name !== "taking over the browser") return admit(request);
+    try {
+      const result = await admit(request);
+      order.push("held");
+      return result;
+    } catch (error) {
+      order.push(error.code);
+      throw error;
+    }
+  };
+  const settle = paid.settle.bind(paid);
+  paid.settle = async (id, usd, options) => {
+    const result = await settle(id, usd, options);
+    if (options?.givenBack) order.push("given back");
+    return result;
+  };
+  let person;
+  const call = callOpening(spend, async () => {
+    await nextTurn();
+    // Hold the take inside the real admission, before it reads the call's hold.
+    // Let the tool finish. A settle can land while that read is outstanding.
+    const keys = paid.store.keys.bind(paid.store);
+    t.mock.method(paid.store, "keys", async () => {
+      reading.resolve();
+      await resume.promise;
+      order.push("read");
+      return keys();
+    }, { times: 1 });
+    person = ownerTime(spend);
+    await reading.promise;
+  });
+  await reading.promise;
+  await nextTurn();
+  resume.resolve();
+  assert.deepEqual(await call, { content: [{ type: "text", text: "seen" }] });
+  return { take: await person, order, logs, paused, paid };
+}
+
+test("take-over during the ledger read cannot take the room between a call and its reserve", async t => {
+  const { take, order, logs, paused, paid } = await takeDuringRead(t, 0.035);
+  assert.equal(take.refused, "spend_cap_reached: Not sent: this run has spent less than a cent and holds $0.01 for steps still running, of its $0.035 cap, and the next step, taking over the browser, could cost up to $0.03 (browserbase's session time at $0.12 an hour for the 15 minutes it may last). Raise the cap to at least $0.04 to continue.");
+  assert.deepEqual(order, ["read", "spend_cap_reached", "given back", "spend_cap_reached"]);
+  assert.deepEqual([logs, paused], [[], []]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over refused beside a returning call fits beside its reserve and is held exactly once", async t => {
+  // A $0.03 take fits beside the $0.009 reserve but not beside the $0.018 call.
+  const { take, order, logs, paused, paid } = await takeDuringRead(t, 0.045);
+  assert.deepEqual(order, ["read", "spend_cap_reached", "given back", "held"]);
+  assert.deepEqual([logs, paused], [[], []]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  await take.drop();
+  assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over waits for a second call that starts returning while the first reserve is pending", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.045);
+  const admit = paid.admit.bind(paid);
+  const reserves = new Map(["first", "second"].map(tag => [tag, { asked: Promise.withResolvers(), go: Promise.withResolvers() }]));
+  const order = [], paused = [];
+  paid.admit = async request => {
+    if (request.name === "this browser session's reserve") {
+      const gate = reserves.get(request.tag);
+      gate.asked.resolve();
+      await gate.go.promise;
+      order.push(request.tag);
+    } else if (request.name === "taking over the browser") order.push("take");
+    return admit(request);
+  };
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined,
+    { paid, pause: async refusal => void paused.push(refusal) });
+  const first = callOpening(spend, undefined, "c1", "first");
+  await reserves.get("first").asked.promise;
+  const person = ownerTime(spend);
+  const second = callOpening(spend, undefined, "c2", "second");
+  await reserves.get("second").asked.promise;
+  reserves.get("first").go.resolve();
+  await first;
+  await nextTurn();
+  reserves.get("second").go.resolve();
+  await second;
+  assert.match((await person).refused ?? "", /^spend_cap_reached:/);
+  assert.deepEqual(order, ["first", "second", "take"]);
+  assert.deepEqual(paused, []);
+  assert.ok(Math.abs(paid.heldUsd() - 0.018) < 1e-9);
+});
+
+test("take-over asks the ledger in the same turn as the last return check", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.05);
+  const admit = paid.admit.bind(paid);
+  const order = [];
+  paid.admit = request => {
+    if (request.name === "taking over the browser") order.push("asked");
+    return admit(request);
+  };
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let person;
+  await callOpening(spend, () => {
+    // A tool can start returning at the next microtask. The ledger must already
+    // have the take by then, so the call keeps its hold through that check.
+    person = ownerTime(spend);
+    order.push("tool finished");
+  });
+  const take = await person;
+  assert.deepEqual(order, ["asked", "tool finished"]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  await take.drop();
+  assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over during a running browser call is judged beside the call without waiting for it to finish", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.045);
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  const running = Promise.withResolvers(), finish = Promise.withResolvers();
+  const call = callOpening(spend, async () => {
+    await nextTurn();
+    running.resolve();
+    await finish.promise;
+  });
+  await running.promise;
+  try {
+    const take = await heldWrites().landUntil(ownerTime(spend));
+    assert.match(take.refused, /holds \$0\.02 .*Raise the cap to at least \$0\.05/);
+  } finally {
+    finish.resolve();
+    await call;
+  }
+});
 
 test("capped, a call that fits with its two stretches opens a new session: its reserve is held in the room the call kept for it, never refused, and nothing pauses", async (t) => {
   // A $0.025 cap: the call holds two stretches ($0.018), one for its own time and one for the reserve of a session it
@@ -1010,6 +1167,7 @@ test("a call that opens a session and then throws rejects with its own error, on
   const returned = inner.heldUsd();
   assert.equal(opened.length, 1, JSON.stringify(opened));
   assert.equal(opened[0].kind, BROWSER_SESSION_OPEN);
+  assert.equal(opened[0].data.opened_at, T0, "a new claim can measure an open session before its first charge");
   assert.ok(Math.abs(opened[0].data.held_usd - 0.018) < 1e-9, `the session opened under the call's two stretches: ${JSON.stringify(opened[0])}`);
   const { givenBack, asked } = giveBackThenReserve(events);
   assert.ok(givenBack >= 0 && givenBack < asked, `the reserve is asked once the call's hold is given back: ${JSON.stringify(events)}`);
@@ -1372,7 +1530,7 @@ function assertFolded(rows, booked) {
 test("through the API: an uncapped run's browser minutes are its cost, folded into its browser calls' rows on its timeline, and /usage's browser_time meter in seconds and dollars", { timeout: 120_000 }, async (t) => {
   withEnv(t, KEYS, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "FAUX_BROWSER_PROVIDER"]);
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-browse-many.mjs", import.meta.url).pathname, fauxBrowser: new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname });
-  assert.deepEqual((await api("GET", "/capabilities")).body.features.usage.meters, ["tokens", "tools", "browser_time", "learning"]);
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.usage.meters, ["tokens", "tools", "browser_time", "compute_time", "learning"]);
   assert.equal((await api("POST", "/agents", agent("browse", { tools: ["browser"] }))).status, 201);
   const started = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page 3 times." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -1521,7 +1679,7 @@ test("through the API: a browser call counts once among the run's paid tool call
   withEnv(t, KEYS, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "FAUX_BROWSER_PROVIDER"]);
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-browse-many.mjs", import.meta.url).pathname, fauxBrowser: new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname });
   assert.equal((await api("POST", "/agents", agent("browse", { tools: ["browser"] }))).status, 201);
-  for (const [times, said] of [[1, "1 paid tool call"], [2, "2 paid tool calls"]]) {
+  for (const [times, said] of [[1, "1 metered tool call"], [2, "2 metered tool calls"]]) {
     const started = await api("POST", "/agents/browse/runs", { input: { content: `Browse the example page ${times} times.` } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const { rows } = await follow(api, started.body.run_id, ["completed"], { deadlineMs: Infinity });
@@ -1553,7 +1711,7 @@ test("a run that mixes browser and monid charges, as serve books them, reads fro
     answer([{ type: "text", text: "Done." }], 7), browser(0.0016, "b2", true),
   ], { settled: true });
   assert.equal(costOf(rows), 0.0448, "$0.04 of requests and $0.0048 of charges");
-  assert.equal(rows.at(-1).summary, "Cost so far: $0.0448 over 4 model requests and 3 paid tool calls", "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
+  assert.equal(rows.at(-1).summary, "Cost so far: $0.0448 over 4 model requests and 3 metered tool calls", "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
   assert.equal(pico(toolCostOf(rows)), 0.0048);
   assert.equal(pico(toolCostOf(rows, "browser")), 0.0018, "the browser's rows: /usage's browser_time");
   assert.equal(pico(toolCostOf(rows, "browser", true)), 0.003, "every other tool's: /usage's tools");
@@ -1642,4 +1800,94 @@ test("the next claim's open charges an owed browser its own sweep of older sessi
   assert.ok(charges["unheld:bb-swept"].seconds >= charges["unheld:bb-gone"].seconds + 299, JSON.stringify(charges));
   assert.deepEqual(asked, ["bb-gone"], "the vendor is asked only about the one the sweep did not release");
   assert.deepEqual((await kinds()).filter(([kind]) => kind === "said"), [["said", ["bb-swept"]], ["said", ["bb-gone"]]]);
+});
+
+for (const when of ["before", "already checking room during", "during", "after"]) test("take-over " + when + " renewal of a kept session's reserve respects the cap", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
+  const paid = await toolLedger(0.1);
+  await paid.spend(0.02);
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let publish, take;
+  spend.watch({ observeCommits(observer) { publish = entry => observer.advance({ seq: 1, changes: [{ type: "entry", value: entry }] }); return { detach() {} }; } });
+  await spend.reopened({ snapshot: async token => token === DOCS.Inventory
+    ? { rows: { k: { tag: "kept", conversationId: 1 } } }
+    : { sessions: [{ tag: "kept", spent: { chargedThrough: new Date(T0).toISOString() } }] } }, DOCS);
+  await spend.ledgerIdle();
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  const ask = () => spend.personTime("taking over the browser", 1350, { pauses: false });
+  const settle = paid.settle.bind(paid);
+  paid.settle = async (id, usd, options) => {
+    const result = await settle(id, usd, options);
+    if (when === "during" && options?.givenBack && !take) take = ask();
+    return result;
+  };
+  if (when === "before") take = ask();
+  else {
+    const resume = Promise.withResolvers();
+    if (when === "already checking room during") {
+      const entered = Promise.withResolvers();
+      const keys = paid.store.keys.bind(paid.store);
+      t.mock.method(paid.store, "keys", async () => {
+        entered.resolve();
+        await resume.promise;
+        return keys();
+      }, { times: 1 });
+      take = ask();
+      await entered.promise;
+    }
+    t.mock.timers.tick(3000);
+    await spend.onCharge({ conversationId: 1, tag: "kept", provider: "browserbase", at: new Date(Date.now()).toISOString(),
+      seconds: 903, usd: 0.0301, final: false, state: "priced" }, { appendEntry: async (_, entry) => publish(entry) });
+    await nextTurn();
+    resume.resolve();
+    await spend.ledgerIdle();
+    if (when === "after") take = ask();
+  }
+  const answer = await take;
+  await spend.ledgerIdle();
+  const amounts = when === "before" ? "$0.02 and holds $0.04" : "$0.05 and holds $0.01";
+  assert.equal(answer.refused, "spend_cap_reached: Not sent: this run has spent " + amounts +
+    " for steps still running, of its $0.10 cap, and the next step, taking over the browser, could cost up to $0.045 " +
+    "(browserbase's session time at $0.12 an hour for the 23 minutes it may last). Raise the cap to at least $0.11 to continue.");
+  assert.ok(paid.spentUsd() + paid.heldUsd() <= 0.1);
+  if (when !== "before") assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over waits for a session committed while the same call's first reserve is pending", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.045);
+  const admit = paid.admit.bind(paid);
+  const order = [];
+  const gates = [0, 1].map(() => ({ asked: Promise.withResolvers(), release: Promise.withResolvers() }));
+  paid.admit = async request => {
+    if (request.name === "this browser session's reserve") {
+      const gate = gates[Number(request.tag)];
+      gate.asked.resolve();
+      await gate.release.promise;
+      order.push(request.tag);
+    } else if (request.name === "taking over the browser") order.push("take");
+    return admit(request);
+  };
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let publish;
+  spend.watch({ observeCommits(observer) { publish = p => observer.advance(p); return { detach() {} }; } });
+  const charge = async i => {
+    const entries = [];
+    await spend.onCharge({ conversationId: 1, tag: String(i), provider: "browserbase", at: new Date(T0).toISOString(),
+      seconds: 3, usd: 0.0001, final: false, state: "priced" }, { appendEntry: async (_, e) => void entries.push(e) }, { callId: "c1" });
+    publish({ seq: i + 1, changes: entries.map(value => ({ type: "entry", value })) });
+  };
+  const tool = spend.capped({ name: "snapshot", execute: async () => { await charge(0); return { content: [] }; } });
+  const call = tool.execute({}, { conversationId: 1, callId: "c1", commit: async () => {} });
+  await gates[0].asked.promise;
+  const take = ownerTime(spend);
+  await charge(1);
+  await gates[1].asked.promise;
+  gates[0].release.resolve();
+  await nextTurn();
+  gates[1].release.resolve();
+  await call;
+  assert.match((await take).refused ?? "", /^spend_cap_reached:/);
+  assert.deepEqual(order, ["0", "1", "take"]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.018) < 1e-9);
 });

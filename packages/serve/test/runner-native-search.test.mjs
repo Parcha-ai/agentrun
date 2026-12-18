@@ -69,7 +69,8 @@ const until = async (done, what, ms = 60_000) => {
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 110 };
 const sse = (n, items, searches) => [
   { type: "response.created", response: { id: `resp_${n}`, object: "response", status: "in_progress" } },
-  ...items.flatMap((item, i) => [{ type: "response.output_item.added", output_index: i, item: { ...item, status: "in_progress" } }, { type: "response.output_item.done", output_index: i, item }]),
+  // A message's text streams as the provider's own does (its delta before the item is done): Codex says what it reads there.
+  ...items.flatMap((item, i) => [{ type: "response.output_item.added", output_index: i, item: { ...item, status: "in_progress" } }, ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []), { type: "response.output_item.done", output_index: i, item }]),
   { type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: items, usage, tool_usage: { web_search: { num_requests: searches } } } },
 ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 const search = (n) => ({ type: "web_search_call", id: `ws_${n}`, status: "completed", action: { type: "search", query: `agentrun ${n}` } });
@@ -203,7 +204,8 @@ test("a CLI run whose web_search is picked native gets its harness's own search 
   withEnv(t, { ANTHROPIC_API_KEY: fake("anthropic"), AGENT_MODEL: "anthropic/claude-sonnet-5-5", OPENAI_API_KEY: fake("openai"), AGENTRUN_TEST_FAUX_HARNESS_OPENED: opened }, ["AGENT_MODEL_BASE_URL", "OPENROUTER_API_KEY", "ANTHROPIC_BASE_URL", "PARALLEL_API_KEY"]);
   const { api } = await serve(t, { faux: undefined, harnessTable: fauxTable(harness) });
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "native" } })).status, 200);
-  for (const [id, model] of [["claude-agent", "anthropic/claude-sonnet-5-5"], ["codex", "openai/gpt-6.1-terra"]]) {
+  // Codex on a model it offers its own search on (Codex 0.174 runs gpt-6.1-terra in code mode, which has none).
+  for (const [id, model] of [["claude-agent", "anthropic/claude-sonnet-5-5"], ["codex", "openai/gpt-5.5"]]) {
     assert.equal((await api("POST", "/agents", agent(`own-${id}`, { harness: id, model, tools: ["web_search"] }))).status, 201);
     const started = await api("POST", `/agents/own-${id}/runs`, { input: { content: "hi" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));

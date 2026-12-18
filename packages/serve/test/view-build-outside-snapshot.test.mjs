@@ -3,6 +3,7 @@
 // render. These pin what that keeps and what it promises:
 // - the oracle: over a corpus of runs, the view built outside the snapshot is byte-equal to the view built inside one
 //   (the old path, reads and build in one snapshot, as readAheadTest.inside builds it), and no read the build makes was missed;
+// - the same oracle for an answer kept in memory (kept-answers.ts);
 // - no transaction is open while any of a view's timelines renders;
 // - one render of the run's timeline in the common case, two when a structured answer or a cut final answer asks for the
 //   run whole (the two share one Whole), and one journal read;
@@ -18,6 +19,7 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 const { viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { timelineRenders, Whole, WholeRefused } = await import("../dist/store-reads/journal.js");
+const { KeptAnswers } = await import("../dist/kept-answers.js");
 const { timelineOf, timelineOfYielding, TIMELINE_YIELD_EVERY } = await import("../dist/timeline/index.js");
 
 const context = BACKGROUND_CONTEXT;
@@ -320,6 +322,27 @@ for (const name of Object.keys(CORPUS)) {
           assert.ok(now.some((row) => row.trigger?.name === "Hook relay"), "the trigger a marker named, named as it is now");
         }
       });
+    }
+  });
+}
+
+for (const name of Object.keys(CORPUS)) {
+  test(`the kept answer's oracle (${name}): the view and the rows served from memory are byte-equal to the ones built again, and no build ran for them`, async (t) => {
+    const held = name === "long-held" ? [KEY] : [];
+    const store = await corpusRun(t, name);
+    const kept = new KeptAnswers({ store, serverSecrets: () => held }, (sources) => sources);
+    for (const [key, build] of [
+      ["view", (from) => viewOverStore(from.store, "run-1", { ...depsOf(held), serverSecrets: from.serverSecrets })],
+      ["rows", (from) => servedTimelineRows({ ...timelineDeps(held), serverSecrets: from.serverSecrets }, from.store, "run-1", context, false)],
+      ["whole rows", (from) => servedTimelineRows({ ...timelineDeps(held), serverSecrets: from.serverSecrets }, from.store, "run-1", context, true)],
+    ]) {
+      let builds = 0;
+      const read = () => kept.read("run-1", key, async (from) => (builds++, { body: await build(from), final: true }));
+      const first = String(await read());
+      const second = String(await read());
+      assert.equal(builds, 1, `${key}: the second read is the kept one`);
+      assert.equal(second, first);
+      assert.equal(second, JSON.stringify(await build({ store, serverSecrets: () => held })), `${key}: as built with nothing kept`);
     }
   });
 }
@@ -747,4 +770,76 @@ test("a run read again unchanged: its view and its Timeline's rows are byte-equa
       assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
     });
   }
+});
+
+test("overlapping views borrow only a matching frozen journal and keep their own snapshot", async () => {
+  let head = 1, opens = 0, snapshots = 0;
+  const store = {
+    snapshot: async (read) => {
+      const at = head;
+      const command = ++snapshots;
+      return read({
+        runs: { timelineActivity: async () => [at, "running", 1, "runner", null] },
+        commands: async () => [command],
+        readJournal: () => {
+          opens++;
+          return { scanEntries: async () => [at], close: async () => {} };
+        },
+      });
+    },
+  };
+  const read = async (s) => [await s.readJournal("r").scanEntries(), await s.commands("r")];
+  const view = (build = read, since = 0) => outsideSnapshot(store, read, build, assert.fail, { runId: "r", since });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const first = view(async (s) => {
+    started.resolve();
+    await gate.promise;
+    return read(s);
+  });
+  await started.promise;
+  try {
+    const answers = await Promise.all(Array.from({ length: 9 }, () => view()));
+    assert.equal(opens, 1);
+    assert.deepEqual(answers, Array.from({ length: 9 }, (_, i) => [[1], [i + 2]]));
+    await view(read, 1);
+    assert.equal(opens, 2, "forgotten between reads");
+    head++;
+    assert.deepEqual(await view(), [[2], [12]]);
+    assert.equal(opens, 3, "commit after the first snapshot");
+    await assert.rejects(view(() => { throw new Error("broken build"); }), /broken build/);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await first, [[1], [1]]);
+  await view();
+  assert.equal(opens, 5, "no journal retained after the build");
+});
+
+test("a follower that catches a missing journal scan retries only its own build", async () => {
+  const store = {
+    snapshot: (read) => read({
+      runs: { timelineActivity: async () => [1, "running", 1, null, null] },
+      readJournal: () => ({ scanEntries: async (n) => [n], close: async () => {} }),
+    }),
+  };
+  const options = { runId: "r", since: 0 };
+  const ahead = (s) => s.readJournal("r").scanEntries(1);
+  const gate = Promise.withResolvers();
+  const leader = outsideSnapshot(store, ahead, async (s) => {
+    await gate.promise;
+    return ahead(s);
+  }, assert.fail, options);
+  const misses = [];
+  try {
+    const result = await outsideSnapshot(store, ahead, async (s) => {
+      try { return await s.readJournal("r").scanEntries(2); }
+      catch { return []; }
+    }, (...args) => misses.push(args), options);
+    assert.deepEqual(result, [2]);
+    assert.deepEqual(misses, [["readJournal.scanEntries", "missed"]]);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await leader, [1]);
 });

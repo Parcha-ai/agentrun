@@ -25,6 +25,12 @@ const OTHER_SERVER = "fedcba987654";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity). A browser session carries its server and its run's
+ *  start beside the run's labels, as every computer of the claim does. */
+const WHOSE = { server: "0123456789ab", startedAt: 1_764_547_200_000 };
+/** The labels a session of the run `runId` at `epoch` carries, of `whose` server and start. */
+const sessionLabels = (runId, epoch, whose = WHOSE) => ({ "agentrun.run": runId, "agentrun.epoch": String(epoch), "agentrun.run.server": whose.server, "agentrun.run.start": String(whose.startedAt) });
+
 /** A browser provider in the computer module's shape: each create a session under its labels, its connect handing over
  *  `url` as its CDP target (as Browserbase's, Kernel's and the local Chrome's do) or `gone` once it has ended. */
 function browserProvider(id, url, record) {
@@ -82,7 +88,7 @@ for (const [provider, keys, url] of [
     const providers = { [provider]: () => browserProvider(provider, url, record) };
     const spec = () => ({ image: "browser", lifetimeMs: 600_000, network: "open" });
 
-    const answer = await computerForClaim({ runId: "run-1", epoch: 2, computer: { kind: "browser", provider } }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 2 } });
+    const answer = await computerForClaim({ runId: "run-1", epoch: 2, ...WHOSE, computer: { kind: "browser", provider } }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 2 } });
     assert.equal(answer.computer?.kind, "browser");
     assert.deepEqual(record.created, [], "the claim makes no session");
     const sessions = claimBrowserProvider(answer.computer.browser);
@@ -94,9 +100,7 @@ for (const [provider, keys, url] of [
     const session = (tag, maxLifetimeS) => ({ tag, maxLifetimeS, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1288, height: 711 }, metadata: {} });
     const first = await sessions.create(session("ar-run-1-1", 120), new AbortController().signal);
     assert.deepEqual(first, { id: `${provider}-1`, tag: "ar-run-1-1" });
-    const tags = { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": "ar-run-1-1" };
-    const marker = provider === "local-chrome" ? {} : { "agentrun.run.server": SERVER };
-    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { ...tags, ...marker }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
+    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { ...sessionLabels("run-1", 2), "agentrun.session": "ar-run-1-1" }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
     assert.deepEqual(await sessions.findByTag("ar-run-1-1"), [first], "a create whose answer was lost is found by its tag");
     const atStart = record.connects;
     const target = await sessions.attach(first);
@@ -114,15 +118,16 @@ for (const [provider, keys, url] of [
     assert.equal(record.created[1].lifetimeMs, 600_000, "never past the computer's own lifetime");
     const sweptIds = [];
     if (provider !== "local-chrome") {
+      const tag = "ar-run-1-1";
       record.created.push(
-        { id: "here", labels: { ...tags, "agentrun.run.server": SERVER } },
-        { id: "legacy", labels: tags },
-        { id: "elsewhere", labels: { ...tags, "agentrun.run.server": OTHER_SERVER } },
+        { id: "here", labels: { ...sessionLabels("run-1", 2), "agentrun.session": tag } },
+        { id: "legacy", labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": tag } },
+        { id: "elsewhere", labels: { ...sessionLabels("run-1", 2, { ...WHOSE, server: OTHER_SERVER }), "agentrun.session": tag } },
       );
-      assert.deepEqual((await sessions.findByTag("ar-run-1-1")).map(({ id }) => id), ["here", "legacy"]);
+      assert.deepEqual((await sessions.findByTag(tag)).map(({ id }) => id), ["here"]);
       const swept = await answer.computer.browser.releaseUnheld(() => ({ ids: new Set([second.id]), tags: new Set() }));
       sweptIds.push(...swept.released.map(({ id }) => id));
-      assert.deepEqual(sweptIds, ["here", "legacy"]);
+      assert.deepEqual(sweptIds, ["here"]);
     }
     await answer.release();
     await answer.release();
@@ -143,7 +148,7 @@ test("a browser computer's live view rides the session the browser tool opened: 
   const url = "ws://127.0.0.1:9222/devtools/browser/abc";
   const record = { created: [], released: [], connects: 0 };
   const viewers = [];
-  const answer = await computerForClaim({ runId: "run-1", epoch: 2, computer: { kind: "browser", provider: "local-chrome" } }, store, {
+  const answer = await computerForClaim({ runId: "run-1", epoch: 2, ...WHOSE, computer: { kind: "browser", provider: "local-chrome" } }, store, {
     mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { "local-chrome": () => browserProvider("local-chrome", url, record) },
     spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 2 },
     // The desktop's and phone's viewer (computer-live.ts): never for a browser, whose view is the browser tool's own.
@@ -167,7 +172,7 @@ test("a browser computer's live view rides the session the browser tool opened: 
   assert.deepEqual(record.released, [["local-chrome-1", "delete"]], "and that one session is let go once");
 });
 
-test("a browser computer's claim releases the run's sessions of a lower epoch first and hands each one it released, with when its sweep answered, to the browser tool (sweptOlder), so an owed one is charged to then", async () => {
+test("a browser computer's claim releases this server's run's sessions of a lower epoch first and hands each one it released, with when its sweep answered, to the browser tool (sweptOlder), so an owed one is charged to then; another server's session of the run id, and one of this server's earlier run of the id, are left", async () => {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-claim-browser-swept-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -177,9 +182,20 @@ test("a browser computer's claim releases the run's sessions of a lower epoch fi
     sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
   };
-  // An earlier claim's session (epoch 1) its runner never let go, and another run's, which is never touched.
-  const record = { created: [{ id: "left-1", labels: { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.session": "ar-run-1-1" } }, { id: "other-1", labels: { "agentrun.run": "run-2", "agentrun.epoch": "1" } }], released: [], connects: 0 };
-  const claim = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "browser", provider: "local-chrome" } }, store, {
+  // An earlier claim's session (epoch 1) its runner never let go, and another run's, which is never touched; and of the
+  // same run id at epoch 1, another server's run's session and this server's earlier run's (removed and made again),
+  // which are not this claim's to end either.
+  const record = {
+    created: [
+      { id: "left-1", labels: { ...sessionLabels("run-1", 1), "agentrun.session": "ar-run-1-1" } },
+      { id: "other-1", labels: sessionLabels("run-2", 1) },
+      { id: "foreign-1", labels: { ...sessionLabels("run-1", 1, { ...WHOSE, server: "ba9876543210" }), "agentrun.session": "ar-run-1-1" } },
+      { id: "earlier-1", labels: { ...sessionLabels("run-1", 1, { ...WHOSE, startedAt: WHOSE.startedAt - 3_600_000 }), "agentrun.session": "ar-run-1-1" } },
+    ],
+    released: [],
+    connects: 0,
+  };
+  const claim = (epoch) => computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: { kind: "browser", provider: "local-chrome" } }, store, {
     mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { "local-chrome": () => browserProvider("local-chrome", "ws://127.0.0.1:9222/devtools/browser/abc", record) },
     spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch },
   });
@@ -196,3 +212,125 @@ test("a browser computer's claim releases the run's sessions of a lower epoch fi
   await next.release();
 });
 
+test("a browser claim accepts only its active assignments, including recovery from a provider listing", async () => {
+  const { claimBrowser } = await import("../dist/workspace/computer-for-claim.js");
+  const labels = sessionLabels("own", 2);
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("kernel", "wss://browser.test/local", record);
+  const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels }, SERVER);
+  const { browser } = target;
+  const mine = await browser.open("current", 30);
+  assert.equal(await browser.url(mine), "wss://browser.test/local");
+  const saved = (id, scope) => ({ id, labels: { ...scope, "agentrun.session": "saved" } });
+  record.created.push(saved("recover", labels), saved("other", sessionLabels("other", 2)), saved("prior", sessionLabels("own", 1)));
+  const list = provider.list;
+  provider.list = () => list({});
+  assert.deepEqual(await browser.find("saved"), ["recover"]);
+  assert.equal(await browser.running("recover"), true);
+  for (const id of ["other", "prior", "absent"]) {
+    assert.equal(await browser.running(id), false);
+    await assert.rejects(browser.url(id), { code: "not_found" });
+    await browser.close(id);
+  }
+  assert.equal(record.connects, 1);
+  assert.deepEqual(record.released, []);
+  await browser.close(mine);
+  await assert.rejects(browser.url(mine), { code: "not_found" });
+  await target.release();
+  await assert.rejects(browser.open("late", 30), { code: "not_found" });
+  await assert.rejects(browser.url("recover"), { code: "not_found" });
+  assert.equal(record.connects, 1);
+});
+
+test("a release during connect discards the pending browser address", async () => {
+  const { claimBrowser } = await import("../dist/workspace/computer-for-claim.js");
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("kernel", "wss://browser.test/local", record);
+  const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels: sessionLabels("own", 2) }, SERVER);
+  const id = await target.browser.open("current", 30);
+  const start = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const connect = provider.connect;
+  provider.connect = async ref => { const result = await connect(ref); start.resolve(); await finish.promise; return result; };
+  const pending = target.browser.url(id);
+  await start.promise;
+  await target.release();
+  finish.resolve();
+  await assert.rejects(pending, { code: "not_found" });
+});
+
+test("a saved release records final usage after the provider drops the session from its live list", async (t) => {
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { createRegistry, defineDoc, Harness } = await import("@earendil-works/pi-durable");
+  const { sessionEnds, browserSessionsOf } = await import("../dist/browser-sessions.js");
+  const { agentWithRevision, storeOn } = await import("./store-helpers.mjs");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { store, dir, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Browse." }, title: "t", place: { mode: "runner" }, harness: "pi" }) });
+  const first = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const inventory = defineDoc({ kind: "browser.inventory", version: 1, scope: "session", initial: () => ({ rows: {} }), checkpointWhen: () => false });
+  const harness = await Harness.open(store.journal(first), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    const { id } = await harness.root(ctx);
+    await harness.commit(async (tx) => {
+      const { rows } = await tx.doc(inventory);
+      rows.saved = { tag: "saved", conversationId: id, provider: "browserbase", resourceId: "ended", state: "releasing" };
+      rows.other = { tag: "other", conversationId: id, provider: "kernel", resourceId: "different", state: "releasing" };
+    }, ctx);
+  } finally {
+    await harness.close(ctx);
+  }
+  clock.now += 61_000;
+  const next = await store.claim("run-1", "runner-b", { leaseMs: 60_000 });
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("browserbase", "wss://browser.test/local", record);
+  const caps = provider.capabilities();
+  provider.capabilities = () => ({ ...caps, kind: "browser", browser: { timeout: "wall-clock" } });
+  const reads = [];
+  const startedAt = "2026-01-01T12:00:00.000Z";
+  const endedAt = "2026-01-01T12:01:00.000Z";
+  provider.sessionUsage = async ({ id }) => {
+    reads.push(id);
+    return { ok: true, value: { startedAt, endedAt, proxyBytes: 1234 } };
+  };
+  const sealKey = randomBytes(32);
+  await putSealedKey(store, sealKey, "BROWSERBASE_API_KEY", "fake-key");
+  await putSealedKey(store, sealKey, "BROWSERBASE_PROJECT_ID", "fake-project");
+  const answer = await computerForClaim({ runId: next.runId, epoch: next.epoch, ...WHOSE, computer: { kind: "browser", provider: "browserbase" } }, store, {
+    mode: 1, kinds: KINDS, sealKey, providers: { browserbase: () => provider }, workspace: localWorkspace(dir),
+    spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), check: { readBackOf, epoch: next.epoch },
+  });
+  t.after(() => answer.release());
+  const { browser } = answer.computer;
+  assert.equal(browser.sweptOlder, undefined);
+  assert.equal(await browser.running("ended"), false);
+  await assert.rejects(browser.url("ended"), { code: "not_found" });
+  await browser.close("ended");
+  assert.equal(await browser.usage("different"), undefined);
+  assert.equal(await browser.usage("unknown"), undefined);
+  const { runEntries } = await import("../dist/store-reads/journal.js");
+  const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
+  const plane = planeBrowsersOn({}, {}, { ...WHOSE, runId: next.runId, epoch: next.epoch }, { store, provider: async () => provider });
+  t.after(() => plane.release());
+  const handle = await plane.open("browserbase");
+  const resumed = await Harness.open(store.journal(next), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    await resumed.commit(async (tx) => { delete (await tx.doc(inventory)).rows.saved; }, ctx);
+    const end = sessionEnds({ usage: browser.usage, commit: (change) => resumed.commit(change, ctx) });
+    await end({ tag: "saved", resourceId: "ended", provider: "browserbase", createdAt: startedAt, endedAt, releaseReason: "close" }, 1);
+  } finally {
+    await resumed.close(ctx);
+  }
+  const [line] = browserSessionsOf(await runEntries(store, next.runId, ctx));
+  assert.equal(line.provider_record_status, "read");
+  assert.deepEqual(line.provider_record, { started_at: startedAt, ended_at: endedAt, proxy_bytes: 1234 });
+  assert.deepEqual(reads, ["ended"]);
+  assert.equal((await handle.usage("ended")).proxyBytes, 1234);
+  assert.equal(await handle.usage("different"), undefined);
+  await assert.rejects(handle.url("ended"), /no session of this run/);
+  assert.deepEqual(reads, ["ended", "ended"]);
+  assert.deepEqual(record.released, []);
+  assert.equal(record.connects, 0);
+});

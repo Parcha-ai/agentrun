@@ -33,7 +33,7 @@ import { checkActions } from "./actions.js";
 import { readPng } from "./conformance/png.js";
 import { MACOS_GROUPS, ORGO_MACOS_IMAGE, ORGO_WINDOWS_IMAGE, WINDOWS_GROUPS } from "./descriptors/orgo.js";
 import { httpsBase } from "./hosted/rest.js";
-import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_HASH_LABEL, RUN_LABEL, runHash } from "./labels.js";
+import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_LABEL, RUN_START_LABEL, RUN_SERVER_LABEL } from "./labels.js";
 import { checkMount } from "./mount.js";
 import { ORGO_API_URL, type OrgoRest, orgoRest } from "./orgo-channel.js";
 import { type WorkspaceHolder, workspaceChoices, workspaceHolder } from "./orgo-workspaces.js";
@@ -59,6 +59,8 @@ import {
 	ownerHashOfLabels,
 	ownerReadBack,
 	refProblem,
+	runListing,
+	runPartOf,
 	sameComputer,
 	settleEntry,
 	show,
@@ -79,6 +81,7 @@ import {
 	type InputAction,
 	type InputActionsResult,
 	type Key,
+	MAX_ACTIONS,
 	MAX_CHUNK_BYTES,
 	MAX_LIST_ENTRIES,
 	MAX_OUTPUT_BYTES,
@@ -109,7 +112,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerError, type ComputerErrorCode, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -232,6 +235,8 @@ const READ_CHUNK_BYTES = 256 * 1024;
 const INLINE_WRITE_CHARS = 96 * 1024;
 /** Orgo's scroll takes at most 50 wheel clicks a call. */
 const SCROLL_MAX = 50;
+/** One full batch of ordinary wheel actions, including calls already waiting on this connection. */
+const MAX_SCROLL_CALLS = MAX_ACTIONS;
 const NETWORK = 'an Orgo Windows or macOS computer takes network "open" only: Orgo has no egress control, and no computerd runs in it to hold its programs to loopback';
 
 /** What a name of this provider's making says, as attach reads it. */
@@ -731,7 +736,7 @@ export class OrgoDesktopProvider implements ComputerProvider {
 	/** Deletes a computer create gives up on, and waits until Orgo no longer has it. Never signalled: it outlives an abort. */
 	async #abandon(ref: ComputerRef, error: ComputerError): Promise<Result<never>> {
 		const deleted = await this.#delete(ref);
-		return fail(error.code, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message})`}: ${error.message}`);
+		return failAs({ ...error, vendor: error.vendor ?? "orgo" }, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message})`}: ${error.message}`);
 	}
 
 	/** Every computer of this workspace with the name create gave: for a create whose answer never came. Best effort, in words. */
@@ -960,9 +965,8 @@ export class OrgoDesktopProvider implements ComputerProvider {
 		const { labels } = file.value;
 		if (typeof file.value.name !== "string" || !sameComputer(file.value.name, record.name)) found.push(`name: Orgo's is ${record.name}, the labels file's ${show(file.value.name)}`);
 		if ((parts.owner ?? "") !== ownerHashOfLabels(labels)) found.push(`owner: the name's owner hash ${show(parts.owner)} is not the labels file's owner ${show(labels[OWNER_LABEL])}`);
-		const run = labels[RUN_LABEL];
 		// An agent's own computer is no run's: its name carries no run or epoch, whatever run made it.
-		if (parts.owner === undefined && (parts.run ?? "") !== (typeof run === "string" && run !== "" ? runHash(run) : "")) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(run)}`);
+		if (parts.owner === undefined && (parts.run ?? "") !== runPartOf(labels)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(labels[RUN_LABEL])} (server ${show(labels[RUN_SERVER_LABEL])}, start ${show(labels[RUN_START_LABEL])})`);
 		if (parts.owner === undefined && (parts.epoch ?? "") !== (labels[EPOCH_LABEL] ?? "")) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(labels[EPOCH_LABEL])}`);
 		if (file.value.image !== this.#profile.image) found.push(`image: the labels file says ${show(file.value.image)}, not ${this.#profile.image}`);
 		const deadline = parts.owner === undefined ? new Date(file.value.deadline) : undefined;
@@ -1029,7 +1033,6 @@ export class OrgoDesktopProvider implements ComputerProvider {
 		if (problem) return fail("invalid", problem);
 		const listed = await this.#desktops(signal);
 		if (!listed.ok) return listed;
-		const others = Object.keys(labels).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL);
 		const ours = listed.value.filter((record) => nameParts(record.name) !== undefined && this.#ours(record));
 		// An agent's computers' labels are the ledger's: read once, only when the workspace holds one.
 		const owned = ours.some((record) => nameParts(record.name)?.owner !== undefined) ? await this.#entries() : ok(new Map<string, OrgoLedgerEntry>());
@@ -1047,20 +1050,16 @@ export class OrgoDesktopProvider implements ComputerProvider {
 				continue;
 			}
 			if (labels[OWNER_LABEL] !== undefined || labels[OWNER_SERVER_LABEL] !== undefined) continue;
-			if (labels[RUN_LABEL] !== undefined && parts.run !== runHash(labels[RUN_LABEL])) continue;
-			if (labels[EPOCH_LABEL] !== undefined && parts.epoch !== labels[EPOCH_LABEL]) continue;
-			// The name keeps the run's hash, not the run: listed with no run to match, the hash is given, as the Linux
-			// desktop's list gives it, so a caller (serve's janitor) can still tell whose run a computer is.
-			let read: Record<string, string> = {
-				...(labels[RUN_LABEL] !== undefined ? { [RUN_LABEL]: labels[RUN_LABEL] } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
-				...(parts.epoch !== undefined ? { [EPOCH_LABEL]: parts.epoch } : {}),
-			};
+			// The name proves the run (with its server) and the epoch, as the Linux desktop's list reads them (runListing).
+			const named = runListing(parts, labels);
+			if (named === undefined) continue;
+			let read = named.labels;
 			// The janitor's deadline is the name's, which every name this provider makes carries.
 			const deadline = parts.deadline;
-			if (others.length > 0) {
+			if (named.unproved.length > 0) {
 				if (record.status !== "running") continue;
 				const file = await this.#readLabels(ref, signal);
-				if (!file.ok || !others.every((key) => file.value.labels[key] === labels[key])) continue;
+				if (!file.ok || !named.unproved.every((key) => file.value.labels[key] === labels[key])) continue;
 				read = { ...file.value.labels };
 			}
 			infos.push({ ref, labels: read, deadline, state, network: "open" });
@@ -1289,6 +1288,7 @@ export class OrgoDesktopClient implements ComputerClient {
 	#pressed: { button: Button; at: [number, number] } | undefined;
 	#watching: Promise<unknown> = Promise.resolve();
 	#inputs: Promise<unknown> = Promise.resolve();
+	#scrollCalls = 0;
 	readonly #closing = new AbortController();
 
 	constructor(
@@ -1580,12 +1580,33 @@ export class OrgoDesktopClient implements ComputerClient {
 	}
 
 	/** A batch in its turn: batches run one at a time; a cancel while it waits answers at once with none of it run. */
-	#inTurn(actions: unknown, signal: AbortSignal): Promise<Call> {
+	async #inTurn(actions: unknown, signal: AbortSignal): Promise<Call> {
+		const refused = checkActions(actions, this.profile.groups, { pixelScroll: false });
+		if (refused !== undefined) return ok({ done: 0, failed: refused } satisfies InputActionsResult);
+		// Keep the validated input while the batch waits, including each point of a drag.
+		const list = (actions as InputAction[]).map((action) => {
+			const copy = { ...action };
+			if ("keys" in copy && Array.isArray(copy.keys)) copy.keys = [...copy.keys];
+			if ("at" in copy && Array.isArray(copy.at)) copy.at = [...copy.at];
+			if (copy.type === "drag" || copy.type === "swipe") copy.path = copy.path.map(([x, y]) => [x, y]);
+			return copy;
+		});
+		// Count before #steps expands any action.
+		let calls = 0;
+		for (const [index, action] of list.entries()) {
+			if (action.type !== "scroll") continue;
+			calls += Math.ceil(Math.abs(Math.round(action.dy ?? 0)) / SCROLL_MAX);
+			if (this.#scrollCalls + calls > MAX_SCROLL_CALLS) {
+				const message = `action ${index}: Orgo allows up to ${MAX_SCROLL_CALLS} pending scroll calls per connection, each up to ${SCROLL_MAX} clicks. Wait for earlier input or split the batch.`;
+				return ok({ done: 0, failed: { index, kind: "limit", message } } satisfies InputActionsResult);
+			}
+		}
+		this.#scrollCalls += calls;
 		const waitedOut = (): Call => ok({ done: 0, failed: { index: 0, kind: "aborted", message: "action 0: the batch was aborted while it waited for the batch before it; none of it ran" } } satisfies InputActionsResult);
 		let started = false;
 		const turn = this.#inputs.then((): Promise<Call> | Call => {
 			started = true;
-			return signal.aborted ? waitedOut() : this.#actions(actions, signal);
+			return signal.aborted ? waitedOut() : this.#actions(list, signal);
 		});
 		this.#inputs = turn.catch(() => undefined);
 		return new Promise<Call>((resolve, reject) => {
@@ -1595,6 +1616,9 @@ export class OrgoDesktopClient implements ComputerClient {
 			signal.addEventListener("abort", stop, { once: true });
 			if (signal.aborted) stop();
 			turn.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+		}).finally(() => {
+			// A cancelled waiter returns its capacity without waiting for the batch ahead of it.
+			this.#scrollCalls -= calls;
 		});
 	}
 
@@ -1624,10 +1648,7 @@ export class OrgoDesktopClient implements ComputerClient {
 	 * has done n. A press down is held in the client until its up (#release), across batches as the protocol says, and a
 	 * batch that fails releases it where the pointer is.
 	 */
-	async #actions(actions: unknown, signal: AbortSignal): Promise<Call> {
-		const refused = checkActions(actions, this.profile.groups, { pixelScroll: false });
-		if (refused !== undefined) return ok({ done: 0, failed: refused } satisfies InputActionsResult);
-		const list = actions as InputAction[];
+	async #actions(list: InputAction[], signal: AbortSignal): Promise<Call> {
 		for (const [index, action] of list.entries()) {
 			const steps = this.#steps(action, [0, 0]);
 			if (!Array.isArray(steps) && steps.kind === "unsupported") return ok({ done: 0, failed: { index, kind: steps.kind, message: `action ${index}: ${steps.message}` } } satisfies InputActionsResult);
@@ -1827,7 +1848,7 @@ export class OrgoDesktopClient implements ComputerClient {
 		form.set("desktopId", this.computer);
 		form.set("destPath", folder);
 		const sent = await this.rest.request("POST", "/files/upload", { form, timeoutMs: 120_000, signal });
-		if (!sent.ok) return fail(sent.error.code, `the write's upload to ${folder} failed: ${sent.error.message}`);
+		if (!sent.ok) return failAs({ ...sent.error, vendor: sent.error.vendor ?? "orgo" }, `the write's upload to ${folder} failed: ${sent.error.message}`);
 		return ok(`${folder}\\${name}`);
 	}
 }

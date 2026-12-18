@@ -50,7 +50,7 @@
       {
         "name": "read",
         "summary": "Read a file in the run's work/.",
-        "nodes": false,
+        "nodes": true,
         "calls": false,
         "available": true,
         "harnesses": [
@@ -162,6 +162,7 @@
         "report"
       ],
       "node_tools": [
+        "read",
         "web_fetch",
         "web_search"
       ],
@@ -300,7 +301,8 @@
         "registry.npmjs.org",
         "registry.yarnpkg.com",
         "github.com",
-        "codeload.github.com"
+        "codeload.github.com",
+        "api.github.com"
       ]
     },
     "learning": {

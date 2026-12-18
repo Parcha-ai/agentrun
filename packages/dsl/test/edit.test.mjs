@@ -464,6 +464,19 @@ test('rename carries a key its label writes to every reference in scope, and rep
   assert.deepEqual(validate(renamed.doc).issues ?? [], []);
 });
 
+test('rename carries a key its label writes to a judge\'s choicesFrom', () => {
+  const doc = {
+    v: 2, name: 'refund-desk', schemas: { Any: { type: 'object' }, Asked: { type: 'object' } }, output: { schemaId: 'Any', path: 'picked' },
+    root: { node: 'chain', steps: [
+      { node: 'extract', label: 'plan', state: { note: '{note}' }, instructions: 'List the invoices the note could mean, as one choice question.', out: 'Any' },
+      { node: 'judge', label: 'pickRefund', state: { note: '{note}' }, out: 'Asked', as: 'picked', choicesFrom: '{plan.questions}' },
+    ] },
+  };
+  const renamed = rename(doc, '/root/steps/0', 'draft');
+  assert.equal(at(renamed.doc, '/root/steps/1').choicesFrom, '{draft.questions}');
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1']);
+});
+
 test('rename inside a map body stops at the map, which reads it as resultPath; a node with as changes only its label', () => {
   const inner = rename(keyed, '/root/steps/3/body/steps/0', 'row');
   assert.equal(at(inner.doc, '/root/steps/3').resultPath, 'row');

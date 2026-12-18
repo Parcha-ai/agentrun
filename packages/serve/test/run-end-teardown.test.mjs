@@ -9,9 +9,9 @@
 // (computer-for-claim.ts) and the run's end (run-end-computers.ts) as the runner process composes them, on the real
 // Docker provider. Each claim's create is held at its computer's docker run by a wrapper in front of docker (while the
 // test's hold file is there), and its runner is killed there, as a runner killed mid-create leaves it. Two hosts: the fake
-// Docker (computer/test/fake-docker.mjs), which CI runs, and the real Docker daemon, skipped in words on a host where
-// Docker does not answer or the images are not there (nothing is pulled, no network is made). On the real daemon each
-// end's time from the run's terminal state to its last container gone is said in the log (TEARDOWN_MS lines).
+// Docker (computer/test/fake-docker.mjs), which always runs, and the real daemon, only with AGENTRUN_COMPUTER_LIVE_DOCKER=1.
+// The live cases need a working daemon, local images and the egress bridge. They pull nothing and create no network.
+// On the real daemon TEARDOWN_MS records the time from the run's terminal state to its last container removal.
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -31,14 +31,14 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const run$ = promisify(execFile);
 const SEAL_KEY = Buffer.alloc(32, 7);
 /** A lease short enough that a killed runner's claim runs out within the test, and long enough that a live runner's
  *  renews keep it on a loaded host (at 2 s, a load of 100 let live claims lapse: three in a row fail the run). */
-const TIMING = { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 2_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const TIMING = { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 2_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
@@ -59,14 +59,17 @@ const until = async (done, what, ms = 60_000) => {
   }
 };
 
-/** The docker program on PATH, or undefined. */
+const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
+/** Look for the docker program on PATH only when the live tests were requested. */
 const dockerBin = (() => {
+  if (!LIVE) return undefined;
   const found = spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8" });
   return found.status === 0 ? found.stdout.trim() : undefined;
 })();
 /** Why the real Docker host can't be used here, or false: Docker answers, and the images and the egress bridge are there
  *  (nothing is pulled, and no network is made on a shared host). */
 const NO_DOCKER = (() => {
+  if (!LIVE) return "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker";
   if (dockerBin === undefined) return "no docker command on PATH";
   const ran = (args) => spawnSync(dockerBin, args, { encoding: "utf8", timeout: 15_000 });
   if (ran(["info", "--format", "{{.ServerVersion}}"]).status !== 0) return "Docker does not answer (docker info failed)";
@@ -255,6 +258,42 @@ const renewsCut = (store, cut) =>
     },
   });
 
+/** The final write lands before the renewal reaches the store, but the renewal's reply arrives first. */
+function endReplyAfterRenew(t) {
+  const fenced = Promise.withResolvers();
+  let stored = false;
+  t.after(() => fenced.resolve());
+  return (store) => new Proxy(store, {
+    get(target, key) {
+      if (key === "renewMany") return async (...args) => {
+        const renewed = await target.renewMany(...args);
+        if (stored && renewed.some((result) => result.kind === "fenced")) fenced.resolve();
+        return renewed;
+      };
+      if (key === "journal") return (claim) => {
+        const journal = target.journal(claim);
+        return new Proxy(journal, {
+          get(journal, method) {
+            if (method === "commit") return async (batches, ...args) => {
+              const result = await journal.commit(batches, ...args);
+              if (batches.slice(0, result.stored).some((batch) => batch.some((write) => write.value?.kind === "agentrun.end"))) {
+                stored = true;
+                await fenced.promise;
+                await new Promise(setImmediate);
+              }
+              return result;
+            };
+            const value = Reflect.get(journal, method, journal);
+            return typeof value === "function" ? value.bind(journal) : value;
+          },
+        });
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 async function opened(t, hostOf) {
   const runId = `run-${randomBytes(6).toString("hex")}`;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-teardown-"));
@@ -296,19 +335,20 @@ async function opened(t, hostOf) {
   };
   /** Runner `name`: its model `fetch`, its provider's image step `prepare`, `wrap` over its store, and its run end's
    *  bound on the computers (`endMs`, the default's when undefined). */
-  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store, endMs } = {}) => {
+  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store, endMs, onEvent } = {}) => {
     const own = await openSqliteStore({ dataDir: data, role: "runner" });
     stores.push(own);
     const store = wrap(own);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
     const computerDeps = { kinds: KINDS, providers: { docker: () => provided(host.options, prepare) }, spec: () => ({ image: BASE, lifetimeMs: 600_000, network: { allow: ["example.com"] } }), check: { readBackOf } };
-    const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+    const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const createLoop = createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim));
     const runner = startRunner({
       store, name, ...TIMING, createLoop,
       runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50, ...(endMs === undefined ? {} : { timeoutMs: endMs }) }),
       onEvent: (event) => {
         if (event.type === "ended") ended.push({ status: event.status, at: Date.now(), left: host.left() });
+        onEvent?.(event);
       },
     });
     runners.push(runner);
@@ -371,25 +411,48 @@ for (const { name: hostName, make, skip } of HOSTS) {
   test(`${hostName}: a run failed by the claim after a runner killed mid-create (its image fails) leaves no container`, opts, async (t) => {
     const run = await opened(t, make);
     await run.lose("runner-a");
-    await run.start("runner-b", { fetch: BASHES(), prepare: "fail" });
+    const lost = [];
+    await run.start("runner-b", {
+      fetch: BASHES(),
+      prepare: "fail",
+      wrap: endReplyAfterRenew(t),
+      onEvent: (event) => { if (event.type === "claim-lost") lost.push(event.why); },
+    });
     const end = await run.theEnd();
     assert.equal(end.status, "failed");
+    assert.match(end.summary, /^computer_unavailable: Docker could not start a sandbox computer/);
+    assert.deepEqual(lost, []);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("failed");
   });
 
-  test(`${hostName}: a run failed by the claim after a runner killed mid-create (its start's sweep of that claim's parts failed) leaves no container once its end is said`, opts, async (t) => {
+  test(`${hostName}: a run whose resumed claim's sweep of the killed claim's parts failed once is handed back, and the next claim finishes it with no container left`, opts, async (t) => {
     const run = await opened(t, make);
     await run.lose("runner-a");
-    // The next claim's start lets go of the earlier claims' computers and parts: its sweep fails once, so the claim fails
-    // the run, and the run's end is the one left to remove them.
+    // The next claim's start lets go of the earlier claims' computers and parts before its own: its sweep fails once, a
+    // refused start, so the claim hands the run back and the claim after it sweeps and finishes the turn.
     run.host.front.failSweeps(1);
     await run.start("runner-b", { fetch: DONE() });
     const end = await run.theEnd();
-    assert.equal(end.status, "failed");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.equal(run.host.front.sweepsLeft(), 0, "the claim's sweep failed");
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
-    await run.teardown("failed (its claim's sweep failed)");
+    await run.teardown("completed (its first resumed claim's sweep failed)");
+  });
+
+  test(`${hostName}: a run failed once every resumed claim's sweep of the killed claim's parts failed leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    // Each resumed claim's sweep fails, so each hands the run back, until the refusals pass the turn's budget and the
+    // last claim fails the run: the run's end is the one left to remove them.
+    run.host.front.failSweeps(4);
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "failed");
+    assert.match(end.summary, /^computer_unavailable: /);
+    assert.equal(run.host.front.sweepsLeft(), 0, "every resumed claim's sweep failed");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("failed (its claims' sweeps failed)");
   });
 
   test(`${hostName}: a run cancelled through its loop after a runner killed mid-create leaves no container`, opts, async (t) => {

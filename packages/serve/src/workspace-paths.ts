@@ -8,9 +8,10 @@ import { realOf } from "./workspace/paths.js";
 export { realOf, workspaceRelative } from "./workspace/paths.js";
 
 /** How a run's rows name a file path, a whole path (never a text): one in the run's directory relative to its workspace
- *  (`<run>/work`: `hello.md`, `.`, `../work 2024/a.md`, `..`), and any other path, or one that is not absolute, exactly
- *  as given. Checked against the workspace as serve names it and as the kernel resolves it (a harness's CLI sends the
- *  resolved one: its working directory is `work/`). By `path.relative`, segment by segment, so a sibling whose name
+ *  (`<run>/work`), including paths with spaces, e.g. `../work 2024/a.md`. Relative paths such as `hello.md`, `.` and `..`
+ *  and paths outside the run's directory read exactly as given. Checked against the workspace as serve names it and as
+ *  the kernel resolves it (a harness's CLI sends the resolved one because its working directory is `work/`).
+ *  The check uses `path.relative` segment by segment so a sibling whose name
  *  starts with `work` is never taken for it. Text, such as a tool's error, goes through `workspaceRelative`. */
 export function rowPaths(runDir: string): (path: string) => string {
   if (!isAbsolute(runDir)) return (path) => path;

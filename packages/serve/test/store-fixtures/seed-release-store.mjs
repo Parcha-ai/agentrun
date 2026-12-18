@@ -31,6 +31,9 @@ const native = {
   capabilities: { launch: true, learning: false, workflows: false, approval: "native", usage: true },
 };
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+// Keep the source tool in canonical key order, as the shipped binding writer hashes it.
+const sourceTool = { credentials: [], name: "fixture-mcp", resources: [], selection: { allow: null, deny: [], dialect: "exact" },
+  transport: "http", url: "https://tools.example.test/mcp" };
 const settings = Object.entries({
   "agent.purging.fixture-removed": true,
   "agent.run_learning.agent-fixture.run-completed": { run: "run-completed", at: fixtureTime },
@@ -66,7 +69,8 @@ const settings = Object.entries({
   "server.run_env": { v: 1, names: [] },
   server_id: "fixture-server",
   ["source-sync.checkpoint.native-fixture." + digest("run-native")]: { run_id: "run-native", entry_id: null, attempt_epoch: 1, status: "uncertain" },
-  ["source-sync.tool.native-fixture." + digest("fixture-mcp")]: { requirement: digest("fixture"), server: "fixture-mcp", stamp: fixtureTime },
+  ["source-sync.tool.native-fixture." + digest(JSON.stringify(sourceTool.name))]: { requirement: digest(JSON.stringify(sourceTool)), server: "fixture-mcp",
+    stamp: { url: sourceTool.url, auth: "none", credential: null, sealedHash: null, tools: digest("[]") } },
   "suggestions.item.fixture": { id: "fixture", status: "dismissed" },
   "suggestions.scan.example/fixture": { at: stamp(0), items: [] },
   "tool-key-checks": { v: 1, checks: {}, seals: {} },

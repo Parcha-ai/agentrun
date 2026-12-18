@@ -17,6 +17,7 @@ const FLY_SIZES = {
 
 export const FLY = defineProvider({
 	id: "fly",
+	availability: "machine",
 	label: "Fly Machines",
 	keys: [
 		{ name: "FLY_API_TOKEN", option: "apiToken", required: true },

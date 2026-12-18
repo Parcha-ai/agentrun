@@ -8,7 +8,7 @@ import { BOXD, BOXD_DEFAULT_IMAGE } from "./descriptors/boxd.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
-import { CALL_SLACK_MS, codeOfError, orThrow, pause, race, runChecked, until } from "./hosted/process.js";
+import { CALL_SLACK_MS, codeOfError, orThrow, pause, race, runChecked, until, withStatusOf } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { shellLine } from "./hosted/scripts.js";
@@ -647,7 +647,7 @@ export class BoxdProvider extends HostedProvider {
 		try {
 			return ok(await host.desktopSnapshot(name, () => context.onWait?.("build", name), context.signal));
 		} catch (error) {
-			return failFor(this.id)(codeOfError(host, error), `boxd's desktop snapshot ${name}: ${error instanceof Error ? error.message : String(error)}`);
+			return withStatusOf(failFor(this.id)(codeOfError(host, error), `boxd's desktop snapshot ${name}: ${error instanceof Error ? error.message : String(error)}`), error);
 		}
 	}
 

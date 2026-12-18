@@ -12,7 +12,7 @@
 // checked inside the commit that appends.
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, type Cursor, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
+import { reportedTurns, SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
 import { type Claim, Fenced, type Store } from "../store/store.js";
 import { KINDS, type SessionKeyData } from "./journal-kinds.js";
 import { ClaimLost } from "./runner.js";
@@ -77,7 +77,7 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
     const id = await find(key);
     const out: SessionRecord[] = [];
     if (id) await scan(id, (entry) => out.push({ kind: entry.kind, data: (entry.data ?? null) as SessionRecord["data"] }));
-    return out;
+    return reportedTurns(out);
   };
 
   /** One commit through the run's Harness: refused SessionFenced once the claim's fence refuses it, and for good. */

@@ -4,14 +4,19 @@ import extension from '../extension.js';
 import { beginTurn, learningInstructions, submitTurn, type TurnRecord } from './lifecycle.js';
 import { learningState, pendingEvidence } from './state.js';
 import { withPendingEvidence } from './pending-evidence.js';
+import { moveReceipt, pendingReceipt, type ReceiptMove } from './receipt-state.js';
+
+function writeReceipt(move: ReceiptMove | { kind: 'admit'; row: TurnRecord }): void {
+  learningState.update(state => ({ turns: move.kind === 'admit'
+    ? [...state.turns.filter(row => pendingReceipt(row) && row.source.turnId !== move.row.source.turnId).slice(-7), move.row]
+    : state.turns.map(row => moveReceipt(row, move).row) }));
+}
 
 /** Irrecoverably bounded or conflicting hook evidence belongs to its turn, never every future native task. */
 export function retireInvalidEvidence(): void {
   const pending = pendingEvidence.get();
   if (!pending.invalid) return;
-  learningState.update(state => ({ turns: state.turns.map(record =>
-    !record.submitted && !record.expired && (!pending.turn || pending.turn.id === record.source.turnId)
-      ? { ...record, expired: true } : record) }));
+  writeReceipt({ kind: 'invalidate', turn: pending.turn });
 }
 
 /** Retry pending completion on the next admission in this session. No model/tool call is repeated here.
@@ -19,17 +24,17 @@ export function retireInvalidEvidence(): void {
 export async function reconcile(): Promise<void> {
   retireInvalidEvidence();
   const { sessions } = await import('eve/server');
-  for (const record of learningState.get().turns.filter(row => !row.submitted && !row.expired)) {
+  for (const record of learningState.get().turns.filter(pendingReceipt)) {
     if (record.expiresAt <= Date.now()) {
-      learningState.update(state => ({ turns: state.turns.map(row => row.receipt.run_id === record.receipt.run_id ? { ...row, expired: true } : row) }));
+      writeReceipt({ kind: 'retire', runId: record.receipt.run_id, reason: 'deadline' });
       console.warn(`AgentRun run ${record.receipt.run_id} exceeded its evidence lifetime; self-improvement was skipped.`);
       continue;
     }
     try {
       if (await submitTurn(extension.config, record, withPendingEvidence(sessions.attach(record.source.sessionId), pendingEvidence.get(), record.source.turnId), saved => {
-        learningState.update(state => ({ turns: state.turns.map(row => row.receipt.run_id === saved.receipt.run_id ? { ...saved } : row) }));
+        writeReceipt({ kind: 'checkpoint', saved });
       })) {
-        learningState.update(state => ({ turns: state.turns.map(row => row.receipt.run_id === record.receipt.run_id ? { ...row, submitted: true } : row) }));
+        writeReceipt({ kind: 'accept', runId: record.receipt.run_id });
       }
     } catch (error) {
       if (!(error instanceof AgentRunRefused) || error.code !== 'not_continuable') {
@@ -38,7 +43,7 @@ export async function reconcile(): Promise<void> {
         continue;
       }
       // The server closed/expired this receipt. Do not invent a completion or keep blocking new eve turns.
-      learningState.update(state => ({ turns: state.turns.map(row => row.receipt.run_id === record.receipt.run_id ? { ...row, expired: true } : row) }));
+      writeReceipt({ kind: 'retire', runId: record.receipt.run_id, reason: 'not-continuable' });
       console.warn(`AgentRun run ${record.receipt.run_id} no longer accepts evidence; self-improvement was skipped.`);
     }
   }
@@ -54,7 +59,7 @@ export async function instructionsFor(ctx: DynamicContext): Promise<string> {
     const state = learningState.get();
     const found = state.turns.find(row => row.source.turnId === turn.id);
     if (found) return found;
-    if (state.turns.filter(row => !row.submitted && !row.expired).length >= 8) {
+    if (state.turns.filter(pendingReceipt).length >= 8) {
       console.warn('AgentRun has eight pending receipts; this native turn continues without new learning evidence.');
       return null;
     }
@@ -70,7 +75,7 @@ export async function instructionsFor(ctx: DynamicContext): Promise<string> {
       startIndex: window.startIndex, startedAt: ctx.now.getTime(),
       complete: window.complete && !ctx.session.parent && turn.input.every(part => part.kind === 'text'),
     });
-    learningState.update(current => ({ turns: [...current.turns.filter(item => !item.submitted && !item.expired && item.source.turnId !== row.source.turnId).slice(-7), row] }));
+    writeReceipt({ kind: 'admit', row });
     return row;
   });
   if (!record) return '';

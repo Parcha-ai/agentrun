@@ -52,6 +52,7 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
     deadline = math.inf if limit is None else time.monotonic() + limit
     after = 0
     last: Optional[Run] = None
+    rechecking = False
 
     def late() -> NoReturn:
         nonlocal last
@@ -79,9 +80,17 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
             after, says_ended, every = step
             if says_ended:
                 last = cast(Run, _get_json(send, f"/runs/{run_path}", RUN, deadline))
-                # A message can reopen the run between the two reads: then it is waited for again.
+                # Feedback can start between reads. Long-poll immediately so settlement can wake a short wait.
+                # Back off only if the timeline and run keep disagreeing about settlement.
+                poll = last.get("poll_after_ms", 0)
+                if last.get("status") == "completed" and poll > 0:
+                    if rechecking:
+                        pause(min(poll / 1000, max(0.001, (deadline - time.monotonic()) / 2)))
+                    rechecking = True
+                    continue
                 if ended(last.get("status"), True):
                     return last
+            rechecking = False
             if every is not None:
                 pause(min(every, max(0.001, deadline - time.monotonic())))
     except Late:

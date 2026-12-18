@@ -11,7 +11,7 @@ import { assertArchiveContent, scanSourceContent } from "../../../scripts/releas
 import { planImport, runImport } from "../dist/import.js";
 import { redactedAnswer, redactedCall } from "../dist/key-refusal.js";
 import { unstorable } from "../dist/learn/check.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { Observations } from "../dist/observation/observer.js";
 import { scrub } from "../dist/secret-cut.js";
 import { claudeSession } from "./fixtures/import-sessions.mjs";
@@ -162,14 +162,14 @@ const gateToken = samples.get("github-token").text;
 test("source export flags a supported token in source text", () => {
   const file = "packages/example/src/index.js";
   assert.deepEqual(scanSourceContent(file, gateExample).findings, []);
-  assert.deepEqual(scanSourceContent(file, gateToken).findings.map(({ rule }) => rule), ["github_token"]);
+  assert.deepEqual(scanSourceContent(file, gateToken).findings.map(({ rule }) => rule), ["github-token"]);
 });
 
 test("archive verification rejects a supported token in packed text", () => {
   const file = "package/dist/index.js";
   assert.doesNotThrow(() => assertArchiveContent(gateExample, file));
   assert.throws(() => assertArchiveContent(gateToken, file), {
-    message: /^GitHub token found in .*; content omitted$/,
+    message: /^github-token found in .*; content omitted$/,
   });
 });
 

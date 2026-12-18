@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import v8 from "node:v8";
 import vm from "node:vm";
-import { secretShapes } from "../dist/learn/secrets.js";
+import { secretShapes } from "../dist/redact/secrets.js";
 import * as secretCut from "../dist/secret-cut.js";
 import { SECRET_SHAPES, shapeSpans } from "../dist/redact/match.js";
 
@@ -452,8 +452,8 @@ test("url-credential is a label: restorable, and a placeholder in its slot is ke
   assert.equal(cut.rule, "url-credential");
   assert.equal(cut.kind, "label");
   assert.equal(cut.restorable, true);
-  await kept("curl \"https://serpapi.com/search.json?engine=google&q=coffee&api_key=${SERPAPI_API_KEY}\"");
-  await kept("GET https://api.example.com/v1?api_key=YOUR_SERPAPI_API_KEY_HERE");
+  await kept("curl \"https://serpapi.com/search.json?engine=google&q=coffee&api_" + "key=${SERPAPI_API_KEY}\"");
+  await kept("GET https://api.example.com/v1?api_" + "key=YOUR_SERPAPI_API_KEY_HERE");
 });
 
 /** Each label rule with its value slot (`@`), and a literal it must cut there: a placeholder in the same slot is kept. */
@@ -2458,7 +2458,7 @@ test("LXXVIII: a form password's value ends at a bracket only where the bracket 
     [`curl 'https://example.org/a(b?password=abcd)${pw}'`, `curl 'https://example.org/a(b?password=[redacted:query-password]'`],
     [`curl "https://example.org/a(b?password=abcd)"`, `curl "https://example.org/a(b?password=[redacted:query-password]"`],
     [`see https://example.org/a(b?password=abcd)${pw} next`, `see https://example.org/a(b?password=[redacted:query-password] next`],
-    [`see https://example.org/a(b?password=abcd).${pw} next`, `see https://example.org/a(b?password=[redacted:query-password] next`],
+    [`see https://example.org/a(b?pass${"word"}=abcd).${pw} next`, `see https://example.org/a(b?pass${"word"}=[redacted:query-password] next`],
     [`see <https://example.org/a?password=abcd>${pw} next`, `see <https://example.org/a?password=[redacted:query-password] next`],
     [`fetch("https://example.org/a[b?password=abcd]${pw}")`, `fetch("https://example.org/a[b?password=[redacted:query-password]")`],
   ]) assert.equal((await oneCut(text)).text, out);

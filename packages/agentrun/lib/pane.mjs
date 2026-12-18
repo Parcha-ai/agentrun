@@ -6,6 +6,9 @@
 import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
+import { basename } from "node:path";
+import { fundsLine } from "./follow.mjs";
+import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
@@ -72,6 +75,14 @@ export function agentIdOf(repo, taken) {
   }
 }
 
+/** A pane run's title when --task names none: the TUI's name and where it was started, the GitHub repo of the
+ *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "pi · notes"); "<TUI> session" where
+ *  neither is known. Read from this machine alone: the run's record names it, and its session is never told it. */
+export function paneTitle(label, env, cwd = process.cwd()) {
+  const where = githubRepo(originOf(env)) ?? basename(cwd);
+  return where ? `${label} · ${where}` : `${label} session`;
+}
+
 /** The address of the origin of the checkout this command runs in, or undefined (no checkout, no origin, no git). */
 export function originOf(env) {
   try {
@@ -97,7 +108,9 @@ export async function call(cli, target, io, method, path, value, { signal } = {}
     ...cli.clientOf(target, io),
     refused: (response, bytes) => {
       const answer = parsed(bytes);
-      said = { status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
+      // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
+      const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
+      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
       return 1;
     },
   };
@@ -167,7 +180,10 @@ export async function startPane({ cli, target, io, say, agent, body, missing }) 
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;
-    const next = missing && made.refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+    // A workspace out of credits (402 insufficient_credits): where to add funds, from the refusal.
+    const funds = fundsLine(made.refused, consoleOf(target.base));
+    const extra = missing && made.refused.code === "not_found" ? missing : funds;
+    const next = extra ? `${/[.!?]$/.test(words) ? "" : "."} ${extra}` : "";
     throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
   }
   const runId = made.answer?.run_id;
@@ -251,8 +267,8 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
- *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting) is
- *  waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
+ *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
+ *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
 export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended }) {
   const base = new URL(target.base);
@@ -276,6 +292,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
       read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
     } catch (error) {
       if (!patient) throw error;
+      if (said !== "unreachable") say((said = "unreachable"));
+      continue;
+    }
+    // 502 and 504: the gateway in front of the server could not reach it (a redeploy), as a server it cannot reach.
+    if (patient && (read.refused?.status === 502 || read.refused?.status === 504)) {
       if (said !== "unreachable") say((said = "unreachable"));
       continue;
     }

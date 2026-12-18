@@ -29,6 +29,8 @@ import {
 } from "../dist/index.js";
 import * as computer from "../dist/index.js";
 import { Agent37Provider } from "../dist/agent37.js";
+import { ArchilProvider } from "../dist/archil.js";
+import { fakeArchil, KEY as ARCHIL_KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { MorphProvider } from "../dist/morph.js";
 import { BoxdProvider } from "../dist/boxd.js";
 import { GroundboxProvider } from "../dist/groundbox.js";
@@ -38,6 +40,7 @@ import { InstaboxProvider } from "../dist/instabox.js";
 import { NorthflankProvider } from "../dist/northflank.js";
 import { MaritimeProvider } from "../dist/maritime.js";
 import { FreestyleProvider } from "../dist/freestyle.js";
+import { TensorlakeProvider } from "../dist/tensorlake.js";
 import { keyPair } from "./fake-agent37.mjs";
 import { BrowserbaseProvider } from "../dist/browserbase.js";
 import { E2BProvider } from "../dist/e2b.js";
@@ -113,7 +116,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	for (const id of ["docker", "local-chrome"]) assert.deepEqual(PROVIDERS.filter((one) => one.id === id).map(({ keys, metered }) => [keys, metered]), [[[], false]], id);
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "orgo").keys.find((key) => key.name === "ORGO_WORKSPACE_ID"), { name: "ORGO_WORKSPACE_ID", option: "workspaceId", required: false, picked: true });
 	// What is no key: Modal's app (default the server's own), Docker's image made before the first create on this host, and
-	// the ledgers the server keeps: the phone harness's sessions, and Orgo's agents' computers.
+	// the ledgers the server keeps: the phone harness's sessions, and agents' computers on Orgo and Archil.
 	const extra = Object.fromEntries(PROVIDERS.map(({ id, settings, prepareImage, imageEnv, local, ledger, hostEnv, parked }) => [id, { settings, prepareImage, imageEnv, local, ledger, hostEnv, parked }]));
 	assert.deepEqual(extra.modal.settings, [
 		{ name: "modalApp", option: "app", default: "agentrun" },
@@ -125,7 +128,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	// Daytona's image is the operator's snapshot when the server names one (an Archil mount needs box/Dockerfile's), and
 	// E2B's the operator's template; no other provider declares one.
 	assert.deepEqual(Object.entries(extra).filter(([, one]) => one.imageEnv !== undefined).map(([id, one]) => [id, one.imageEnv]), [["daytona", "AGENTRUN_DAYTONA_SNAPSHOT"], ["e2b", "AGENTRUN_E2B_TEMPLATE"]]);
-	assert.deepEqual(extra["phone-harness"].ledger, { option: "ledger" });
+	assert.deepEqual(extra["phone-harness"].ledger, { option: "ledger", sessionLimitEnv: "PHONE_HARNESS_SESSION_LIMIT" });
 	assert.deepEqual(extra.orgo.ledger, { option: "ledger" });
 	// Local Chrome reads where Chrome is from the server's own environment: the names its findChrome reads, then what
 	// Chrome itself reads (PATH first), which its supervisor and Chrome hold and nothing else.
@@ -156,7 +159,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	// Docker's computers run on this machine's engine; every other provider's are remote.
 	assert.deepEqual(declaring("local"), ["docker"]);
 	assert.equal(extra.docker.local, true);
-	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness"]);
+	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness", "archil"]);
 	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "local-chrome"]);
 	assert.deepEqual(declaring("parked"), ["orgo"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
@@ -168,7 +171,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(PROVIDERS.find((entry) => entry.id === "docker").kinds, ["sandbox", "desktop"]);
 	const mounts = Object.fromEntries(PROVIDERS.map((entry) => [entry.id, entry.mounts]));
 	assert.deepEqual(mounts.docker, ["bind"]);
-	for (const id of ["morph", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle"]) assert.deepEqual(mounts[id], ["sync"], id);
+	for (const id of ["morph", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle", "tensorlake"]) assert.deepEqual(mounts[id], ["sync"], id);
 	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"]) assert.deepEqual(mounts[id], [], id);
 });
 
@@ -207,6 +210,7 @@ test("PROVIDERS' default images: each kind is one of the entry's own, and each v
 		northflank: undefined,
 		// None: its computers start from the snapshot of the box image the operator built in the account.
 		freestyle: undefined,
+		tensorlake: { sandbox: all.TENSORLAKE_IMAGE },
 	};
 	for (const [id, images] of Object.entries(expected)) {
 		assert.deepEqual(PROVIDERS.find((entry) => entry.id === id)?.defaultImage, images, `${id}: its default images are its modules' constants`);
@@ -220,6 +224,7 @@ test("PROVIDERS' default images: each kind is one of the entry's own, and each v
 	assert.equal(all.GROUNDBOX_OWN_IMAGE, "default");
 	assert.equal(all.SPRITES_IMAGE, "default");
 	assert.equal(all.INSTABOX_IMAGE, "minimal");
+	assert.equal(all.TENSORLAKE_IMAGE, "tensorlake/ubuntu-minimal");
 	assert.equal("MODAL_DEFAULT_IMAGE" in all, false, "no Modal default image: its prepareImage() answers the box image");
 	for (const name of ["E2B_BASE_TEMPLATE", "E2B_DESKTOP_TEMPLATE"]) assert.equal(name in all, false, `no ${name}: E2B's prepareImage() answers the box template`);
 });
@@ -316,6 +321,14 @@ test("a kind's images, and the configuration a setting selects: by its image; no
 	assert.equal(configurationOf([windows], undefined, undefined), windows, "else the first");
 });
 
+test("image dev names a configuration on Archil alone: on every other descriptor it selects none, so it is never another provider's first", () => {
+	for (const { id, capabilities, defaultImage } of DESCRIPTORS) {
+		const dev = configurationOf(capabilities, "dev", defaultImage?.sandbox);
+		if (id === "archil") assert.deepEqual([dev?.image, dev?.options], ["dev", { box: "dev" }], id);
+		else assert.equal(dev, undefined, `${id} has no dev configuration`);
+	}
+});
+
 /** The E2B SDK's Sandbox slice, never called: these build a provider only to read what it declares. */
 const E2B_SANDBOX = Object.fromEntries(["create", "connect", "getInfo", "setTimeout", "kill", "list"].map((name) => [name, () => assert.fail(`Sandbox.${name} was called`)]));
 /** boxd's SDK slice: a client whose every machines call fails the test. */
@@ -371,6 +384,9 @@ const BUILT = {
 	northflank: [() => new NorthflankProvider({ token: "fake-test-key", projectId: "my-project", fetch: async () => new Response(null, { status: 500 }), webSocket: () => assert.fail("an exec socket was opened") })],
 	maritime: [() => new MaritimeProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	freestyle: [() => new FreestyleProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
+	tensorlake: [() => new TensorlakeProvider({ apiKey: "fake-test-key", ssh2: AGENT37_SSH2, fetch: async () => new Response(null, { status: 500 }) })],
+	// The box image's sandbox, and the dev box image's (box "dev").
+	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil }), () => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil, box: "dev" })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
 	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),

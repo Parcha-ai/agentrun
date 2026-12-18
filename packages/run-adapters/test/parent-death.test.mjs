@@ -3,14 +3,14 @@
 // SIGKILLed, so it runs no close; its child ignores the end of its stdin, as the pinned Claude Agent CLI does. The
 // process tree is read from /proc, so the behaviour tests run on Linux.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
+import { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV, watchedProcessOf } from '@parcha/agentrun-kernel/host';
 
 const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url));
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
@@ -253,4 +253,80 @@ test('parentWatched throws a RangeError at the call for a grace the shim would r
   for (const termGraceMs of [1, 2_147_483_647]) {
     assert.deepEqual(await run(parentWatched({ command: process.execPath, args: ['-e', 'process.exit(5)'] }, 'shim', { termGraceMs })), { code: 5, err: '' }, `the shim refused a grace of ${termGraceMs} parentWatched passed on`);
   }
+});
+
+test('the process to pin under setpriv is the pid the watch was started as, given back at once: the same number, never a promise, and no /proc read', () => {
+  for (const pid of [1, 4242, 4_194_304, 999_999_999]) assert.equal(watchedProcessOf(pid, 'pdeathsig'), pid);
+});
+
+/** The parent of `pid` and its command line, read from /proc. */
+function processOf(pid) {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  return { ppid: Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]), argv: readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0') };
+}
+
+test("the process to pin under the shim is the shim's child, the command it runs; none for a shim that has ended, or for a process with no child once the wait is over", { skip: !linux && 'needs /proc', timeout: 30_000 }, async (t) => {
+  const run = parentWatched({ command: process.execPath, args: STUBBORN }, 'shim');
+  const shim = spawn(run.command, run.args, { stdio: ['pipe', 'ignore', 'inherit'], detached: true });
+  const ended = new Promise((resolve) => shim.once('exit', resolve));
+  t.after(() => { try { process.kill(-shim.pid, 'SIGKILL'); } catch {} });
+  const pending = watchedProcessOf(shim.pid, 'shim');
+  assert.ok(pending instanceof Promise, 'looked for: the shim forks it');
+  const child = await pending;
+  assert.equal(typeof child, 'number');
+  assert.equal(processOf(child).ppid, shim.pid, "the shim's child");
+  // Found as soon as it shows, maybe before its exec; the same process runs the command once it has exec'd.
+  const deadline = Date.now() + 10_000;
+  while (!processOf(child).argv.includes(STUBBORN[1]) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(processOf(child).argv.slice(1, 3), STUBBORN, 'it runs the command');
+  process.kill(-shim.pid, 'SIGKILL');
+  await ended;
+  assert.equal(await watchedProcessOf(shim.pid, 'shim', 200), undefined, 'a shim that has ended names nothing');
+  const lone = spawn(process.execPath, STUBBORN, { stdio: ['pipe', 'ignore', 'inherit'] });
+  t.after(() => lone.kill('SIGKILL'));
+  const started = Date.now();
+  assert.equal(await watchedProcessOf(lone.pid, 'shim', 300), undefined, 'a process with no child names nothing');
+  assert.ok(Date.now() - started >= 300, 'once the wait is over');
+});
+
+// A Linux host whose kernel keeps no task/<tid>/children list (it needs CONFIG_PROC_CHILDREN) finds the shim's child by
+// reading every process's parent. In a process of its own whose /proc reads of a children list each fail ENOENT, as there.
+const NO_CHILD_LISTS = `
+import fsp from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { spawn } from 'node:child_process';
+let refused = 0;
+const readFile = fsp.readFile;
+fsp.readFile = (path, ...rest) => {
+  if (/^\\/proc\\/\\d+\\/task\\/\\d+\\/children$/.test(String(path))) {
+    refused += 1;
+    return Promise.reject(Object.assign(new Error('ENOENT: no such file or directory, open ' + path), { code: 'ENOENT' }));
+  }
+  return readFile(path, ...rest);
+};
+syncBuiltinESMExports();
+const { parentWatched, watchedProcessOf } = await import('@parcha/agentrun-kernel/host');
+const run = parentWatched({ command: process.execPath, args: JSON.parse(process.env.STUBBORN) }, 'shim');
+const shim = spawn(run.command, run.args, { stdio: ['pipe', 'ignore', 'inherit'], detached: true });
+process.on('exit', () => { try { process.kill(-shim.pid, 'SIGKILL'); } catch {} });
+const child = await watchedProcessOf(shim.pid, 'shim');
+const stat = child === undefined ? '' : readFileSync('/proc/' + child + '/stat', 'utf8');
+const ppid = child === undefined ? undefined : Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+process.stdout.write(JSON.stringify({ shim: shim.pid, child, ppid, refused }));
+process.exit(0);
+`;
+
+test("on a host with no children lists, the process to pin under the shim is still the shim's child, found by every process's parent", { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
+  const out = spawnSync(process.execPath, ['--input-type=module', '-e', NO_CHILD_LISTS], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    encoding: 'utf8',
+    timeout: 25_000,
+    env: { ...process.env, STUBBORN: JSON.stringify(STUBBORN) },
+  });
+  assert.equal(out.status, 0, out.stderr);
+  const { shim, child, ppid, refused } = JSON.parse(out.stdout);
+  assert.ok(refused > 0, 'the children list was read, and failed as on such a host');
+  assert.equal(typeof child, 'number', 'found all the same');
+  assert.equal(ppid, shim, "the shim's child");
 });

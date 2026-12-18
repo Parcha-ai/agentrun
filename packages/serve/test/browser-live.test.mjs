@@ -213,28 +213,31 @@ test("the viewer's token and its file are in no record, row, view, file list, ho
   assert.ok(!filesUnder(w.server.data).some(([, bytes]) => bytes.includes(handed.token)), "nor anything under the data directory");
 });
 
-test("the route says whether a run has a browser at all: off with why when its agent has none or its browser resolves unavailable, none when it has one with no session open", { timeout: 120_000 }, async (t) => {
+test("the route says whether a run has a browser at all: off with why when its agent denies it or its browser resolves unavailable, none when it has one (named or by default) with no session open", { timeout: 120_000 }, async (t) => {
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: join(await scratch(t), "browser.jsonl") }, KEYS);
   const first = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER });
   const own = (server) => ({ ...json, origin: `http://127.0.0.1:${server.port}` });
   const made = await call(first.port, { method: "POST", path: "/v2/setup", headers: own(first), body: { password: PASSWORD } });
   assert.equal(made.status, 201, made.text);
   const browserOfRun = (server, cookie, runId) => call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie } });
-  const ran = async (id, tools, content) => {
-    assert.equal((await first.api("POST", "/agents", { definition: { id, name: id, instructions: "Answer.", tools } })).status, 201);
+  const ran = async (id, tools, content, more = {}) => {
+    assert.equal((await first.api("POST", "/agents", { definition: { id, name: id, instructions: "Answer.", tools, ...more } })).status, 201);
     const started = await first.api("POST", `/agents/${id}/runs`, { input: { content } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     await follow(first.api, started.body.run_id, ["completed"]);
     return started.body.run_id;
   };
+  // The browser is on by default: an agent that names none has it on this keyed server; one that denies it has none.
   const plain = await ran("plain", ["read"], "hi");
+  const denied = await ran("denied", ["read"], "hi", { tool_settings: { browser: { permission: "deny" } } });
   const browsed = await ran("browse", ["browser"], "Browse the example page.");
   const unbrowsed = await ran("browse-not", ["browser"], "hi");
-  assert.deepEqual((await browserOfRun(first, cookieOf(made), plain)).json, { state: "off", hold: "agent", why: "this run's agent has no computer" });
+  assert.deepEqual((await browserOfRun(first, cookieOf(made), denied)).json, { state: "off", hold: "agent", why: "this run's agent has no computer" });
+  assert.deepEqual((await browserOfRun(first, cookieOf(made), plain)).json, { state: "none", kind: "browser", hold: "agent", session: "unopened" }, "a browser by default its agent never opened");
   assert.deepEqual((await browserOfRun(first, cookieOf(made), browsed)).json, { state: "none", kind: "browser", hold: "agent", session: "closed" }, "a browser, its session released with the run");
   assert.deepEqual((await browserOfRun(first, cookieOf(made), unbrowsed)).json, { state: "none", kind: "browser", hold: "agent", session: "unopened" }, "a browser its agent never opened: no browser step in its journal");
   const onBrowser = (server, cookie, runId) => call(server.port, { path: `/v2/runs/${runId}/browser`, headers: { cookie } });
-  assert.deepEqual((await onBrowser(first, cookieOf(made), plain)).json, { state: "off", reason: "this run's agent has no browser tool" }, "the browser's own route, as on the base");
+  assert.deepEqual((await onBrowser(first, cookieOf(made), denied)).json, { state: "off", reason: "this run's agent has no browser tool" }, "the browser's own route, as on the base");
   assert.deepEqual((await onBrowser(first, cookieOf(made), browsed)).json, { state: "none" });
   await first.close();
   // Its browser resolving unavailable at the next start (its vendor's key gone): off, in the plane's words. The run's plane

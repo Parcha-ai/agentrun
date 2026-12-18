@@ -69,12 +69,32 @@ test("metersOverStore reads every meter of a run over its journal, matching the 
   // TOOL_UNMETERED in). The next priced charge never joins it.
   assert.equal(m.notMetered, 1);
   // known: each meter's settled dollars, whatever else is unknown (cap.ts:664-680).
-  assert.deepEqual(m.known, { tokens: 0.02, browser: 0.03, others: 0.05 });
+  // compute: no computer of its, none on its own meter.
+  assert.equal(m.compute, 0);
+  assert.deepEqual(m.known, { tokens: 0.02, browser: 0.03, compute: 0, others: 0.05 });
 });
 
 test("a run with no journal reads as a store that was never there: every figure 0, tokens unknown (cap.ts meterFiguresIn's absent-store return)", async (t) => {
   const { store } = await storeOn(t);
   await claimed(store, { runId: "empty" });
   const m = await metersOverStore(store, "empty", context);
-  assert.deepEqual(m, { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, others: 0, known: { tokens: 0, browser: 0, others: 0 } });
+  assert.deepEqual(m, { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0, known: { tokens: 0, browser: 0, compute: 0, others: 0 } });
+});
+
+test("a purged run whose tombstone kept its meters before computer time had one of its own reads compute 0: its computers' time stays in others, as it read then", async (t) => {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store, { runId: "gone" });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0.1, endedAt: T0 + 9 });
+  const meters = { tools: 0.08, tokens: 0.02, browser: { usd: 0, seconds: 0 }, others: 0.08, known: { tokens: 0.02, browser: 0, others: 0.08 } };
+  await store.runs.purge("gone", { meters, spend: { usd: 0.1 }, learning: null });
+  assert.deepEqual(await metersOverStore(store, "gone", context), { ...meters, compute: 0, known: { ...meters.known, compute: 0 } });
+});
+
+test("a purged run whose tombstone kept an unknown computer time reads it unknown, with its known dollars: never 0", async (t) => {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store, { runId: "gone-unknown" });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: null, endedAt: T0 + 9 });
+  const meters = { tools: null, tokens: 0.02, browser: { usd: 0, seconds: 0 }, compute: null, others: 0, known: { tokens: 0.02, browser: 0, compute: 0.004, others: 0 } };
+  await store.runs.purge("gone-unknown", { meters, spend: { usd: null }, learning: null });
+  assert.deepEqual(await metersOverStore(store, "gone-unknown", context), meters);
 });

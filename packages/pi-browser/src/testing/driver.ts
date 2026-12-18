@@ -8,8 +8,8 @@ export type FakeDriver = {
   /** The page's URL without a `read` row. */
   url(): Promise<string>;
   screenshot(options?: FakeScreenshotOptions): Promise<{ data: string; mimeType: string; width: number; height: number }>;
-  /** Where the viewport is, and for an element (by snapshot ID or CSS selector) how many match and the box of the one that does. */
-  locate(target?: { id?: string; selector?: string }): Promise<{ viewport: { width: number; height: number }; matches?: number; box?: FakeBox | null }>;
+  /** Where the viewport is and how big the whole page is, and for an element (by snapshot ID or CSS selector) how many match and the box of the one that does. */
+  locate(target?: { id?: string; selector?: string }): Promise<{ viewport: { width: number; height: number }; page: { width: number; height: number; scale: number }; matches?: number; box?: FakeBox | null }>;
   page(): Promise<FixturePage>;
   setInputFiles(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
   close(): Promise<void>;

@@ -71,7 +71,29 @@ describe("RunBar, an agent with typed input", () => {
     const m = mount(agent(SCHEMA));
     m.set(m.at("company").querySelector("input")!, "Acme");
     await m.run();
-    expect(m.starts).toEqual([{ input: { company: "Acme" } }]);
+    expect(m.starts).toEqual([{ input: { company: "Acme", limit: 10 } }]);
+  });
+
+  // An agent applied from a template carries its setup's answers as its input's defaults: the form starts at them.
+  it("starts each field at its default, still editable: text, a number and a list a line at a time", async () => {
+    const m = mount(agent({ ...SCHEMA, properties: { ...SCHEMA.properties, company: { type: "string", title: "Company", default: "Acme" }, topics: { type: "array", items: { type: "string" }, default: ["pricing", "hiring"] } } }));
+    expect(m.at("company").querySelector("input")!.value).toBe("Acme");
+    expect(m.at("limit").querySelector("input")!.value).toBe("10");
+    expect(m.at("topics").querySelector("textarea")!.value).toBe("pricing\nhiring");
+    m.set(m.at("company").querySelector("input")!, "Globex");
+    await m.run();
+    expect(m.starts).toEqual([{ input: { company: "Globex", limit: 10, topics: ["pricing", "hiring"] } }]);
+  });
+
+  // A list default its lines can't hold as it is (an entry with a line break, a blank or padded one) is never reshaped:
+  // the field starts empty, its default shown as a hint, as before.
+  it("leaves a list empty when its default would not come back the same from its lines", () => {
+    for (const topics of [["first\nsecond"], ["pricing", ""], [" pricing"]]) {
+      const m = mount(agent({ ...SCHEMA, properties: { ...SCHEMA.properties, topics: { type: "array", items: { type: "string" }, default: topics } } }));
+      expect(m.at("topics").querySelector("textarea")!.value).toBe("");
+      act(() => root?.unmount());
+      document.body.innerHTML = "";
+    }
   });
 
   it("says a refusal's input.company issue at its field, lists one it has no field for, and drops the field's once it is fixed", async () => {

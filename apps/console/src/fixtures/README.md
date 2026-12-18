@@ -19,8 +19,8 @@ runs not yet relaunched) and one 15 seconds later (`run.working.working.*`: the 
 
 `capabilities.json`'s `tools` and `harnesses` are later recordings than the rest of that file (2026-11-03, a server on
 the faux model with no keys): the console reads a tool only as the object serve sends, and a harness's default model only
-from its `default_model`, and the first recording had bare tool names and no `default_model`. Since 2026-12-04 its
-`workflows.node_tools` is web_fetch and web_search, and `tools[].nodes` is false for read, write, edit and browser, as
+from its `default_model`, and the first recording had bare tool names and no `default_model`. Its
+`workflows.node_tools` lists read, web_fetch and web_search, and `tools[].nodes` is false for write, edit and browser, as
 today's server sends them: a workflow's model node takes only the tools the runner binds for it, and `node_tools` is
 the tools whose `nodes` is true (lib/agentForm.test.ts holds the two equal).
 

@@ -383,5 +383,5 @@ test("rest's stream hands back an accepted body as it comes, never cut by the ca
 	body.close();
 	assert.deepEqual((await lines.next()).value, { n: 2 }, "a body read past the call's 200 ms bound is not cut by it");
 	assert.equal((await lines.next()).done, true);
-	assert.deepEqual(await api.stream("POST", api.url("/refused")), { ok: false, error: { code: "invalid", message: "POST /refused: 409 stdin is closed" } });
+	assert.deepEqual(await api.stream("POST", api.url("/refused")), { ok: false, error: { code: "invalid", message: "POST /refused: 409 stdin is closed", status: 409 } });
 });

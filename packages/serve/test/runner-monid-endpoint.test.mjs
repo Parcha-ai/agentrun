@@ -1,7 +1,8 @@
 // A granted monid endpoint on the runner is one host tool of its own (runner/monid-run.ts), from its revision's pin (what
 // the save stamped, monid.ts pinMonid): named `monid:<provider>/<endpoint>`, its call a paid step on the run's one ledger
-// under that name, held at its pinned price (one priced by usage: at monid's estimate for the call's own input), sent with
-// that hold as monid's maxCost, and settled at what monid charged; its ask card shows that price (or that estimate); an
+// under that name, held at its pinned price and sent with monid's price now as maxCost, never above the pin (one priced
+// by usage, at the save or since: held at monid's estimate for the call's own input and sent with it as maxCost), and
+// settled at what monid charged; its ask card shows its pinned price (or that it is priced by usage); an
 // endpoint the pin does not hold is no tool, never sent; one over the cap parks the run unsent; one monid charges above
 // its hold is booked at that charge and logged, and stops the run, in the cap's words, only when it takes the run past
 // its cap. Faux monid, a scripted
@@ -156,7 +157,7 @@ test("a pinned endpoint's call that does not fit the cap is refused unsent, in t
   assert.deepEqual(sent(), [], "never sent");
 });
 
-test("a call is sent with its hold as monid's maxCost: an endpoint monid now prices above its pinned price is refused by monid unrun, and nothing is booked past the hold", async (t) => {
+test("an endpoint monid now prices above its pinned price is refused unsent once its price is read (an inspect, uncharged): nothing is charged or run", async (t) => {
   const sent = callLog(t);
   // Pinned at $0.003 when the agent was saved; monid charges $0.026 now.
   const stale = { ...PIN[MATCH], usd: 0.003 };
@@ -164,11 +165,23 @@ test("a call is sent with its hold as monid's maxCost: an endpoint monid now pri
   const [match] = spec.mcp.tools;
   const paid = await toolLedger(0.01);
   const answer = await bookedIn({ call: "c1", paid }, () => match.call(ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
-  assert.deepEqual(sent().map((call) => call.maxCost), [0.003], "sent once, its hold as maxCost");
+  assert.deepEqual([sent(), sent.all().map((call) => call.path)], [[], ["/v1/inspect"]], "its price read, the call never sent");
   assert.equal(answer.isError, true, answer.text);
-  assert.match(answer.text, /estimated cost ~\$0\.026 is above maxCost \$0\.003/, answer.text);
-  assert.ok(paid.spentUsd() <= 0.003, `booked $${paid.spentUsd()} on a call held at $0.003`);
-  assert.equal(paid.heldUsd(), 0, "its hold released");
+  assert.equal(JSON.parse(answer.text).error, `${MATCH} was not sent: monid now prices it at $0.026 a call, above the $0.003 it was pinned at when the agent was saved. A call is never sent above its pin.`);
+  assert.deepEqual([paid.spentUsd(), paid.heldUsd()], [0, 0]);
+});
+
+test("a fixed-price endpoint is sent at monid's price now: one monid has lowered since the save is held at its pin, sent with its new price as maxCost, and settled at its charge", async (t) => {
+  const sent = callLog(t);
+  // Pinned at $0.05 when the agent was saved; monid charges $0.026 now.
+  const { spec } = await specFor(t, { body: { tools: [MATCH] }, monidPin: { [MATCH]: { ...PIN[MATCH], usd: 0.05 } }, keys: { MONID_API_KEY: KEY }, env: env() });
+  const [match] = spec.mcp.tools;
+  const paid = await toolLedger(1);
+  const answer = await bookedIn({ call: "c1", paid }, () => match.call(ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
+  assert.equal(answer.isError, undefined, answer.text);
+  assert.deepEqual(sent().map((call) => call.maxCost), [0.026]);
+  const booked = paidBookings(await paid.records()).filter((row) => row.call === "c1");
+  assert.deepEqual(booked.map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.05], ["agentrun.tool_cost", 0.026]], JSON.stringify(booked));
 });
 
 /** faux /person/search: priced per result ($0.001 a result), so monid estimates a call from its own `limit`; a call
@@ -204,7 +217,7 @@ test("a call priced by usage whose estimate does not fit the cap is refused unse
   assert.deepEqual(sent().map((call) => call.maxCost), [0], "only the estimate read, which runs nothing");
 });
 
-test("an endpoint monid has re-priced by usage since the save is sent, held at its pinned price and sent with it as maxCost, never refused for its pricing", async (t) => {
+test("an endpoint monid has re-priced by usage since the save is held at monid's estimate for its input, never at its stale pin, and sent with that estimate as maxCost", async (t) => {
   const sent = callLog(t);
   charging(t, 0.001);
   // Pinned at $0.01 a call when the agent was saved; monid now prices it per result and estimates one result ($0.001).
@@ -214,9 +227,10 @@ test("an endpoint monid has re-priced by usage since the save is sent, held at i
   const paid = await toolLedger(0.5);
   const answer = await bookedIn({ call: "c1", paid }, () => search.call(ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
   assert.equal(answer.isError, undefined, answer.text);
-  assert.deepEqual(sent().map((call) => call.maxCost), [0.01], "sent once, its pinned price as maxCost: monid runs it only at an estimate within it");
+  assert.deepEqual(sent().map((call) => call.maxCost), [0, 0.001], "the estimate read (maxCost 0), then the call at that estimate");
   const booked = paidBookings(await paid.records()).filter((row) => row.call === "c1");
-  assert.deepEqual(booked.map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.01], ["agentrun.tool_cost", 0.001]], JSON.stringify(booked));
+  // Held at its pin, given back unsent once its price reads as priced by usage; its estimate's read; the call.
+  assert.deepEqual(booked.map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.01], ["agentrun.tool_started", 0], ["agentrun.tool_started", 0.001], ["agentrun.tool_cost", 0.001]], JSON.stringify(booked));
 });
 
 test("a fixed-price endpoint's call that does not fit the cap is refused before monid is asked anything, its price read again only once the cap lets it go", async (t) => {
@@ -391,6 +405,41 @@ function charging(t, usd) {
 const twice = (t, requests) => monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1 }, requests, script: [{ call: "monid__apollo__people__match", args: ARGS }, { call: "monid__apollo__people__match", args: ARGS }, { say: "done" }] });
 /** The error lines logged about a monid charge above its hold. */
 const overHoldLines = (errors) => errors.mock.calls.map((call) => call.arguments.join(" ")).filter((line) => line.includes("more than the"));
+
+test("a run whose provider answers a 429 naming a 22 h wait, as prod's X search did: the endpoint is off for the rest of the run, its next calls on other routes refused unsent and never held, and the run ends", async (t) => {
+  const sent = callLog(t);
+  const errors = t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison", "axolotl"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const run = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "allow" } }, requests, script });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"], "sent once, on its first route");
+  const told = JSON.stringify(requests.at(-1));
+  assert.equal(told.match(/monid:faux\/limited is unavailable for the rest of this run/g)?.length, 3, "each of its three answers says so");
+  assert.equal(told.match(/nothing was sent/g)?.length, 2, "the two after it were not sent");
+  assert.match(told, /resend the same request in 80881 seconds/, "the provider's words, on the call that met it");
+  const held = paidBookings(run.records.entries).filter((row) => row.tool === LIMITED && row.kind === "agentrun.tool_started");
+  assert.equal(held.length, 1, `held once, for the call that was sent: ${JSON.stringify(held)}`);
+  assert.ok(errors.mock.calls.some((call) => call.arguments.join(" ").includes(`run ${RUN}: ${LIMITED}: a 429 named a wait of 80881 s`)));
+});
+
+test("under ask, an endpoint a 22 h 429 turned off is refused by the gate before anyone is asked: the person approves the first call alone, and the run ends", async (t) => {
+  const sent = callLog(t);
+  t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const one = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "ask" } }, requests, script });
+  assert.equal(one.row.state, "parked", JSON.stringify(one.row));
+  assert.equal(one.asks.length, 1);
+  const row = await answered(one, "approve");
+  assert.equal(row.state, "ended", `no second ask parks it: ${JSON.stringify(row)}`);
+  const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+  assert.equal(records.entries.filter((entry) => entry.kind === "agentrun.ask").length, 1, "asked once, for the call that was sent");
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"]);
+  assert.match(JSON.stringify(requests.at(-1)), /monid:faux\/limited is unavailable for the rest of this run: [^"]*; nothing was sent\./);
+});
 
 test("a monid charge above its call's hold, the run still within its cap, is booked at what monid charged and logged, and the run goes on", async (t) => {
   const sent = callLog(t);

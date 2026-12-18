@@ -158,7 +158,8 @@ test("a server that echoes a header it was sent in its listing (a tool's descrip
   };
   const saved = await api("PUT", "/settings/mcp-servers/echo", { url: fake.url, auth: { type: "headers", headers: HEADERS } });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  assert.equal(saved.body.tools.find((tool) => tool.name === "echoing")?.description, "Called with Bearer [redacted] and [redacted].");
+  // Each header's value as sent is cut whole, its scheme too, as the probe cuts it from its errors.
+  assert.equal(saved.body.tools.find((tool) => tool.name === "echoing")?.description, "Called with [redacted] and [redacted].");
   const where = [JSON.stringify(saved.body), JSON.stringify((await api("GET", "/settings/mcp-servers/echo")).body), storeBytes(data).toString("latin1")];
   for (const secret of [fx.values.github, fx.values.envLinear]) assert.equal(where.some((text) => text.includes(secret)), false);
 });
@@ -190,11 +191,11 @@ test("a runner's listing for a revision with no pin (registryListing) resolves a
   await store.mcp.put({ name: "echo", url: fake.url, auth: "headers", tools: [], sealed: sealMcpCredential(key, "echo", { type: "headers", headers: { authorization: "Bearer op://Panes/GitHub Token/password" } }, fake.url) });
   const runnerEnv = { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path, HOME: "/elsewhere", SOME_OTHER_KEY: "not for the registry" };
   assert.deepEqual(vaultEnvOf(runnerEnv), { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path }, "the 1Password names alone");
-  const listing = await registryListing(store, key, { loopback: true, vault: runnerEnv })("echo");
+  const listing = await registryListing(store, key, { loopback: true, vault: runnerEnv })("echo", []);
   // The fake serves only a caller whose bearer is the GitHub value: listed means the reference resolved and was sent.
   assert.equal(fake.log.filter((entry) => entry.method === "tools/list").length, 1, "listed with the value as its bearer");
   assert.equal(JSON.stringify(listing).includes(fx.values.github), false, "no value in the listing");
   // No token in the runner's environment, none saved: refused by header name, the server never asked.
-  await assert.rejects(registryListing(store, key, { loopback: true, vault: { AGENTRUN_1PASSWORD_FAKE: fx.path } })("echo"), /authorization/i);
+  await assert.rejects(registryListing(store, key, { loopback: true, vault: { AGENTRUN_1PASSWORD_FAKE: fx.path } })("echo", []), /authorization/i);
   assert.equal(fake.log.filter((entry) => entry.method === "tools/list").length, 1, "not listed without a value");
 });

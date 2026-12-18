@@ -111,8 +111,8 @@ async function world(t, { prior = 0, promoted = false } = {}) {
   if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   /** Run `id` on `question` as the server's start makes one that asked to learn with `settings`: handed RUN_KEY, capped at
    *  `capUsd`, its learning start at the agent's newest save with the run's settings on it. */
-  const asked = async (id, question, capUsd, settings) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
-    body: launchOf(question, { learning: { ...startAt((await seedOf(dir, server, "agent-1")).sha), settings }, max_cost_usd: capUsd }),
+  const asked = async (id, question, capUsd, settings, operatorSystem) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
+    body: launchOf(question, { operator_system: operatorSystem, learning: { ...startAt((await seedOf(dir, server, "agent-1")).sha), settings }, max_cost_usd: capUsd }),
     sealed: sealRunLaunch(SEAL_KEY, id, { model: { key: RUN_KEY, origin: new URL(gw.url).origin } }),
   });
   const children = async (field) => {
@@ -174,16 +174,25 @@ test("a run that asked to learn with audit_every 1, on a revision with no learni
   const id = Array.from({ length: 200 }, (_, i) => `served-${i}`).find((one) => !auditDrawn(one, 10));
   const CAP = 1;
   const BOUND = 3;
-  await w.asked(id, "What is six times seven", CAP, { audit_every: 1 });
+  const section = "Use headings.\nKeep names intact.";
+  await w.asked(id, "What is six times seven", CAP, { audit_every: 1 }, section);
   const served = await w.ended(id);
   assert.deepEqual([served.state, served.metrics?.path], ["ended", "workflow"], JSON.stringify(served.metrics));
   const [shadow] = await until(async () => {
     const rows = await w.children("audit");
     return rows.length === 1 && rows;
   }, "the served run's shadow (audit_every 1)");
-  const cap = readLaunchBody((await w.server.runs.launch(shadow.id)).body).maxCostUsd;
+  const { maxCostUsd: cap, operatorSystem } = readLaunchBody((await w.server.runs.launch(shadow.id)).body);
+  assert.equal(operatorSystem, section, "the audit shadow must answer under the served workflow's operator instructions");
   assert.ok(typeof cap === "number" && micro(cap) <= micro(BOUND - served.costUsd), `the shadow capped at what the run's learning bound left: ${cap}`);
   const done = await w.ended(shadow.id);
+  const requests = w.gw.requests.filter((request) => request.method === "POST");
+  const firstSystem = (workflow) => {
+    const system = requests.find(({ body }) => offers(body, "submit") === workflow)?.body.system;
+    return Array.isArray(system) ? system[0]?.text : system;
+  };
+  assert.ok(firstSystem(true)?.startsWith(`${section}\n\n`), "served workflow");
+  assert.ok(firstSystem(false)?.startsWith(`<instructions>\n${section}\n\n`), "audit shadow");
   assert.ok(micro(served.costUsd) + micro(done.costUsd ?? 0) <= micro(BOUND), `the run and its shadow book at most its learning bound: ${served.costUsd} + ${done.costUsd}`);
   assert.ok(micro(served.costUsd) <= micro(CAP), `the job alone books at most its cap: ${served.costUsd}`);
 });

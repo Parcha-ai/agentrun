@@ -1,3 +1,5 @@
+import { settledListStatus } from "./run-life-sql.js";
+
 // The store's one schema, version 11 (design 2.1). Nothing migrates into it: the rewrite replaces the old stores, and a store
 // an older build made is refused as a version this build does not know. The server sets it up once at its start (a
 // store_meta row holds the version); a runner refuses a version it does not know. Version 2 adds the computer ledger;
@@ -58,8 +60,9 @@
 // miss them, so it must not open the store.
 // The server upgrades these in place at its open (listingUpgrade from 11, relayUpgrade from 12, purgeUpgrade from 13,
 // diskUpgrade from 14, ledgerUpgrade from 15, learningRowsUpgrade from 16, splitUpgrade from 17, then effectKeyUpgrade
-// from 18); a runner of this build waits for it.
-export const SCHEMA_VERSION = 19;
+// from 18 and the learning checks from 19). Version 20 requires positive learning versions and valid JSON in
+// non-null workflow writers. A runner of this build waits for the server to install both tables' checks.
+export const SCHEMA_VERSION = 20;
 
 /** One answer per approval of a run: a second approve or deny command naming the same approval is refused
  *  (StoreConstraint), so the first answer a person gives wins from the moment it is written, before the runner takes it
@@ -288,6 +291,39 @@ export const COMPUTER_INTERVALS_ADDED: Readonly<Record<string, string>> = {
 };
 /** A run's computers, read by its run (store.computerIntervals.forRun). */
 export const COMPUTER_INTERVALS_RUN = "CREATE INDEX IF NOT EXISTS computer_intervals_run ON computer_intervals (run_id, started_at)";
+/** Each stretch of a computer's time a claim of its run held and its run's ledger refused to book (the claim lost the run:
+ *  its epoch is no longer the run's), from `from_ms` to `to_ms` on the runner's clock, as the claim's steps named it
+ *  (compute-cost.ts book), with `priced` (JSON: each resource it booked, its figure a second and its rate, as that claim
+ *  priced them): owed, for the run's next claim to book with those refs and those prices (bookOwed), which then deletes it
+ *  and adds its time to the computer's booked_ms. Made at a server open where missing, as COMPUTER_INTERVALS is. */
+export const COMPUTER_OWED = `CREATE TABLE IF NOT EXISTS computer_owed (
+    provider TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL CHECK (to_ms > from_ms),
+    priced TEXT NOT NULL,
+    PRIMARY KEY (provider, provider_id, from_ms)
+  ) STRICT`;
+
+/** A run's machine (resource identifies the incarnation, provider and ref), an agent's one slot (empty resource)
+ *  or a run's mount removal (disk). The revision guards a change to the subject's record. A keeper being taken
+ *  still occupies the run's slot, while an older machine ending can coexist. Cleanup survives a run's purge. */
+export const COMPUTER_LEASES: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS computer_leases (
+    server_id TEXT NOT NULL,
+    subject TEXT NOT NULL CHECK (subject IN ('run', 'agent', 'mount')),
+    owner_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    state TEXT NOT NULL,
+    deadline_ms INTEGER,
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    PRIMARY KEY (server_id, subject, owner_id, resource_id),
+    CHECK ((subject = 'agent') = (resource_id = ''))
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS computer_leases_keeper ON computer_leases (server_id, owner_id)
+    WHERE subject = 'run' AND state IN ('kept', 'taking')`,
+];
 
 /** Each runner's word that it is there (runner/presence.ts), every runner's, beside a server or in a process of its own:
  *  its name, its incarnation (its process since its start, the one its relay's minted tokens and proofs name), why it
@@ -358,10 +394,10 @@ export const HAND_BACKS_KEPT_MS = 24 * 60 * 60_000;
  *  that first writes a lifecycle or note record whose data names another run extends the purge's scrub
  *  (learning-rows.ts forgetRunRecords) in the same PR.
  *  In STORE_DDL, and made at a server open on a store an earlier build of this version made. */
-export const LEARNING_ROWS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS learning_saves (
+export const LEARNING_TABLES = {
+  learning_saves: `(
     agent_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
     id TEXT NOT NULL,
     at INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('init', 'run', 'person', 'purged')),
@@ -370,26 +406,35 @@ export const LEARNING_ROWS: readonly string[] = [
     ${json("change")},
     PRIMARY KEY (agent_id, version)
   ) STRICT`,
-  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
-  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
-  "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
-  `CREATE TABLE IF NOT EXISTS learning_items (
+  learning_items: `(
     agent_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('note', 'workflow', 'label')),
     name TEXT NOT NULL,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
     body TEXT,
     by_run TEXT,
     change TEXT NOT NULL,
     person INTEGER NOT NULL,
     pos INTEGER NOT NULL,
     digest TEXT,
-    writers TEXT,
+    ${json("writers", true)},
     at INTEGER NOT NULL,
     PRIMARY KEY (agent_id, kind, name, version)
   ) STRICT`,
+} as const;
+
+export const LEARNING_INDEXES: readonly string[] = [
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
+  "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
   "CREATE INDEX IF NOT EXISTS learning_items_version ON learning_items (agent_id, version)",
   "CREATE INDEX IF NOT EXISTS learning_items_run ON learning_items (by_run)",
+];
+
+export const LEARNING_ROWS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS learning_saves ${LEARNING_TABLES.learning_saves}`,
+  `CREATE TABLE IF NOT EXISTS learning_items ${LEARNING_TABLES.learning_items}`,
+  ...LEARNING_INDEXES,
   `CREATE TABLE IF NOT EXISTS learning_records (
     agent_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('promotion', 'grade', 'audit', 'lifecycle', 'note')),
@@ -422,13 +467,25 @@ export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
 
-/** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
- *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's newest pane: the run that is its agent's pane (Runs.create `pane`),
+ *  each pane by name in AGENT_NAMED_PANES beside it. A row whose run has ended is stale: the next pane start of the agent takes its place, in the
  *  transaction that makes its run, so no end path keeps it. A table no earlier build reads: in STORE_DDL, and made at a
  *  server open on a store an earlier build of this version made, as AGENT_ATTACHES is. */
 export const AGENT_PANES = `CREATE TABLE IF NOT EXISTS agent_panes (
     agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE
+  ) STRICT`;
+
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's panes by name, each the run that is that pane (Runs.create `pane`).
+ *  AGENT_PANES keeps the agent's newest pane beside it, which an earlier build reads; a live AGENT_PANES row with no row
+ *  here is the agent's pane `main` (Runs.livePanes). A row whose run has ended is stale: the next start of that name takes
+ *  its place. No foreign key, as on Postgres (0050_agent_named_panes.sql): a run's delete drops its row (dropRunContent).
+ *  A table no earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build made. */
+export const AGENT_NAMED_PANES = `CREATE TABLE IF NOT EXISTS agent_named_panes (
+    agent_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    PRIMARY KEY (agent_id, name)
   ) STRICT`;
 
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
@@ -452,6 +509,7 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     claimed_at INTEGER NOT NULL,
     died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
     fault TEXT CHECK (fault IS NULL OR fault = 'store'),
+    version TEXT,
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
 /** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
@@ -468,6 +526,20 @@ export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT 
  *  RUN_ATTEMPTS, and at a server open to a table an earlier build of this version made; a runner of this build waits for
  *  the server that adds it. */
 export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEXT CHECK (fault IS NULL OR fault = 'store')";
+/** The claiming runner's build (its runners row's version, the serve package's) when it claimed; null when it had no row
+ *  saying one, and on every claim before this column. The claim rule reads it on a run its runner handed back for its
+ *  drain (store.ts DRAIN_HAND_BACK_HELD_MS): a runner of the same build, which may be the next one a roll drains, leaves
+ *  the run to a runner of another build that is there. Added as RUN_ATTEMPTS_FAULT is: in RUN_ATTEMPTS, and at a server
+ *  open to a table an earlier build of this version made; a runner of this build waits for the server that adds it. */
+export const RUN_ATTEMPTS_VERSION = "ALTER TABLE run_attempts ADD COLUMN version TEXT";
+
+/** Trusted cumulative usage only. A purge keeps these rows with the run tombstone. */
+export const USAGE_CUTS = `CREATE TABLE IF NOT EXISTS usage_cuts (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  body TEXT NOT NULL CHECK (json_valid(body)),
+  PRIMARY KEY (run_id, sequence)
+) STRICT`;
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the
@@ -611,12 +683,7 @@ export const LISTING_KEYED = 2;
 
 /** A run's status from its row alone, where its row says it (an end that is no person's stop of an agentic run): the status
  *  its view reads (store-view.ts STATUS_OF), in SQL. Null for any other run, whose listing says it once it is built. */
-export const SETTLED_LIST_STATUS = `CASE
-    WHEN state = 'ended' THEN 'completed'
-    WHEN state = 'failed' THEN 'failed'
-    WHEN state = 'stopped' AND (outcome IS NULL OR outcome <> 'stopped' OR imported_from IS NOT NULL
-      OR (SELECT kind FROM revisions WHERE revisions.id = runs.revision_id) <> 'agentic') THEN 'cancelled'
-    ELSE NULL END`;
+export const SETTLED_LIST_STATUS = settledListStatus;
 
 /** The listing's indexes and triggers (RUN_LISTING_COLUMNS), after every table they name. A write to a run's row moves its
  *  mark and sets its list_status from the row (SETTLED_LIST_STATUS: a settled run's status, else none until its listing
@@ -670,6 +737,41 @@ export function listingUpgrade(runColumns: ReadonlySet<string>): readonly string
     "UPDATE store_meta SET schema_version = 12 WHERE singleton = 1",
   ];
 }
+
+export const TOOL_ADMISSION: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS tool_intents (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  PRIMARY KEY (run_id, turn_id, call_id),
+  UNIQUE (run_id, turn_id, group_id, ordinal)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_decisions (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  decision_id TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  decision TEXT,
+  state TEXT NOT NULL,
+  PRIMARY KEY (run_id, turn_id, group_id, generation),
+  UNIQUE (run_id, turn_id, decision_id)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_outcomes (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, turn_id, call_id, sequence),
+  UNIQUE (run_id, turn_id, call_id, record_id)
+)`,
+];
 
 export const STORE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS store_meta (
@@ -1050,9 +1152,14 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS_RUN,
   AGENT_ATTACHES,
   AGENT_PANES,
+  AGENT_NAMED_PANES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
+  COMPUTER_OWED,
+  ...COMPUTER_LEASES,
+  ...TOOL_ADMISSION,
   RUN_ATTEMPTS,
+  USAGE_CUTS,
   LEARNING_LEDGER,
   LEARNING_LEDGER_AGENT,
   LEARNING_LEDGER_BY_HAND,

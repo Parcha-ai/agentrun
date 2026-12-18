@@ -185,7 +185,7 @@ class SessionLabels(unittest.TestCase):
                 queue.session_labels_enabled = True
                 delivered = []
                 def request(_origin, _token, method, path, body=None):
-                    if path.endswith('/capabilities'):
+                    if path.partition('?')[0].endswith('/capabilities'):
                         if mode == 'unavailable':
                             raise OSError('fixture unavailable')
                         return response_payload(json.dumps(self.capabilities(**({'session_labels': True} if mode == 'supported' else {}))), method, path)

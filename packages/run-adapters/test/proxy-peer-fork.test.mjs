@@ -38,8 +38,12 @@ async function checked(t, scenario) {
   let scheduled = false;
   const closeAfterLink = scenario === 'close-after-link';
   const mixed = scenario === 'mixed';
-  const inExec = () => scenario === 'exec-window' && scans === 2;
-  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
+  // clearing: on the first scan the child is in the middle of its exec and the kernel has cleared the close-on-exec mark
+  // of its copy on its way to closing it; the pin's copy at the same number is close-on-exec. clearing-kept: the pin's
+  // copy is not close-on-exec either, so the child's survives its exec.
+  const clearing = () => (scenario === 'clearing' || scenario === 'clearing-kept') && scans === 1;
+  const inExec = () => (scenario === 'exec-window' && scans === 2) || clearing();
+  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed || scenario === 'clearing') && scans > 1) || (scenario === 'exec-window' && scans > 2);
   const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released();
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   // hidden: the pin and the child both hide their files (not dumpable). hidden-host: so do they, and the child is this
@@ -78,7 +82,10 @@ async function checked(t, scenario) {
       if (child && !restarted()) return 'fixture child\0';
       return scenario === 'restarted' && child ? 'fixture restarted\0' : 'fixture parent\0';
     }
-    if (entry === 'fdinfo') return 'flags:\t02000000\n';
+    if (entry === 'fdinfo') {
+      const marked = child ? !clearing() : scenario !== 'clearing-kept';
+      return marked ? 'flags:\t02000002\n' : 'flags:\t02\n';
+    }
     return missing();
   }
   function executable(pid) {
@@ -164,7 +171,7 @@ test('a refused holder records the checks made during the scan', async (t) => {
   const verdict = await checked(t, 'restart-on-rescan');
   assert.deepEqual(verdict.childChecks, [{
     pid: CHILD, start: '200', imageEqual: true, layoutReadable: true, layoutEqual: false,
-    cmdlineBytes: 'fixture parent\0'.length, allCloseOnExec: true, userNs: true, kept: true,
+    cmdlineBytes: 'fixture parent\0'.length, allCloseOnExec: true, pinCloseOnExec: true, userNs: true, kept: true,
   }]);
 });
 
@@ -174,6 +181,20 @@ test('a request can settle while a child finishes starting its program', async (
   assert.equal(verdict.step, 'pinned');
   assert.equal(verdict.rescans, 2);
   assert.equal(verdict.childChecks, undefined);
+});
+
+test("a child in the middle of its exec whose copy of the socket reads as not close-on-exec, the kernel having cleared its mark on its way to closing it, is waited for when the pin's copy is close-on-exec", async (t) => {
+  const verdict = await checked(t, 'clearing');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
+});
+
+test("a child in the middle of its exec whose copy of the socket is not close-on-exec, and neither is the pin's, keeps it across its exec: refused at once", async (t) => {
+  const verdict = await checked(t, 'clearing-kept');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
+  assert.deepEqual(verdict.childChecks, [{
+    pid: CHILD, start: '200', imageEqual: false, layoutReadable: true, layoutEqual: true,
+    cmdlineBytes: 0, allCloseOnExec: false, pinCloseOnExec: false, userNs: true, kept: true,
+  }]);
 });
 
 test('another child keeps its normal settle time after the first child lets go', async (t) => {
@@ -243,6 +264,9 @@ test('a pinned client completes requests while it starts short-lived tools', { s
   // Keep each response in flight until the client has started its tool.
   const launched = Array.from({ length: 20 }, () => Promise.withResolvers());
   let turn = 0;
+  // The proxy's peer lines: a refused request is reported with the check's step, its child checks and its rescans, which
+  // the failure prints, so a refusal on a loaded runner says which branch of the check refused.
+  const verdicts = [];
   const proxy = await startModelProxy({
     policy: {
       id: 'test', routes: [{ method: 'POST', path: '/v1/test' }],
@@ -253,6 +277,7 @@ test('a pinned client completes requests while it starts short-lived tools', { s
     credential: () => 'fixture-provider-key',
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     peers: { mode: 'enforce' },
+    log: (message, detail) => { if (detail?.event === 'model_proxy.peer') verdicts.push(detail); },
     fetch: async () => {
       await launched[turn++].promise;
       return Response.json({ ok: true });
@@ -278,5 +303,6 @@ test('a pinned client completes requests while it starts short-lived tools', { s
   const samples = JSON.parse(out);
   assert.equal(samples.length, 20);
   t.diagnostic(`spawn durations ms: ${JSON.stringify(samples.map(({ ms }) => ms))}`);
-  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]));
+  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]),
+    `peer verdicts: ${JSON.stringify(verdicts)}`);
 });

@@ -15,15 +15,11 @@
 // a new one is refused in "none" record mode) for answering writes from the recording and refusing the rest.
 import { wireName } from "../catalog.js";
 import type { McpPin } from "../mcp-gateway.js";
-import { LLM_TOOL } from "../llm.js";
-import { PDF_PAGES_TOOL } from "../pdf-pages.js";
-import { WEB_FETCH_TOOL } from "../web-fetch.js";
-import { WEB_SEARCH_TOOL } from "../web-search.js";
+import { READ_TOOLS } from "../read-tools.js";
 import { CALL_REFUSED } from "../timeline/timeline.js";
 
-/** The built-in tools a call node may run that read only: they change nothing outside the run (a web page or search read,
- *  a document's pages drawn into the run's own work/, one model completion). Every other built-in is a write. */
-export const READ_TOOLS: readonly string[] = [WEB_FETCH_TOOL, WEB_SEARCH_TOOL, PDF_PAGES_TOOL, LLM_TOOL];
+/** The built-in tools a call node may run that only read (read-tools.ts, the one list the workflow engine's effectOf reads too). */
+export { READ_TOOLS };
 
 /** Why a replayed input is skipped, word for word: what a PromotionRecord's reason and the replay's row say. */
 export const SKIPPED_WRITE = "needs a write the recording doesn't have";
@@ -140,9 +136,10 @@ const recordedValue = (tool: string, recorded: Recorded): { value: unknown } | u
 export type Skipped = { readonly tool: string; readonly step: string; readonly unmarked?: true };
 
 /** A replay's call nodes (learned-workflow.ts runLearned's `run.replay`): `call` runs each by the rules above. `skipped`:
- *  the write that stopped it, once one did; `stop` aborts the workflow's run there. `live`: how many reads ran live. */
+ *  the write that stopped it, once one did; `stop` aborts the workflow's run there. `live`: how many reads ran live.
+ *  `signal`: the attempt's own (its deadline, a sibling's failure); a read cut before it answered is not shared. */
 export interface ReplayCalls {
-  call(node: { readonly label: string; readonly tool: string }, args: unknown, live: () => Promise<unknown>): Promise<unknown>;
+  call(node: { readonly label: string; readonly tool: string }, args: unknown, live: () => Promise<unknown>, signal?: AbortSignal): Promise<unknown>;
   readonly skipped: Skipped | undefined;
   readonly stop: AbortSignal;
   readonly live: number;
@@ -155,11 +152,11 @@ export class ReplaySkipped extends Error {
 
 /** The replay's call nodes over `recorded` (recordedCalls of the graded run), each tool classed by `classOf`. */
 export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (tool: string) => ToolClass): ReplayCalls {
-  const cache = new Map<string, Promise<unknown>>();
+  const cache = new Map<string, { readonly running: Promise<unknown>; readonly signal: AbortSignal | undefined }>();
   const stop = new AbortController();
   let skipped: ReplayCalls["skipped"];
   let live = 0;
-  return {
+  const calls: ReplayCalls = {
     get skipped() {
       return skipped;
     },
@@ -167,7 +164,7 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (t
     get live() {
       return live;
     },
-    async call(node, args, run) {
+    async call(node, args, run, signal): Promise<unknown> {
       const key = callKey(node.tool, args);
       const said = recorded.get(key);
       const kind = classOf(node.tool);
@@ -186,13 +183,34 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (t
       const value = said && !said.isError ? recordedValue(node.tool, said) : undefined;
       if (value) return value.value;
       const known = cache.get(key);
-      if (known) return known;
+      if (known) {
+        // Joined a read another caller started. The moment that caller is cut, this one, not cut, runs it again: it never
+        // waits on the cut read, nor takes its abort or its late answer.
+        const starter = known.signal;
+        if (!starter) return known.running;
+        return new Promise<unknown>((resolve, reject) => {
+          let over = false;
+          const end = () => { over = true; starter.removeEventListener("abort", again); };
+          const again = () => {
+            if (over || signal?.aborted) return;
+            end();
+            resolve(calls.call(node, args, run, signal));
+          };
+          starter.addEventListener("abort", again, { once: true });
+          known.running.then((value) => { if (!over) { end(); resolve(value); } }, (error: unknown) => { if (!over) { end(); reject(error); } });
+        });
+      }
       live += 1;
       const running = run();
-      cache.set(key, running);
-      // A read that failed is not kept: the next call of it runs live again.
-      running.catch(() => cache.delete(key));
+      cache.set(key, { running, signal });
+      // A read that failed is not kept, nor one cut before it answered (a read cut at its deadline is retried while the
+      // cut attempt may still run): the next call of it runs live again, never waiting on the cut attempt.
+      const drop = () => void (cache.get(key)?.running === running && cache.delete(key));
+      signal?.addEventListener("abort", drop, { once: true });
+      if (signal?.aborted) drop();
+      running.then(() => signal?.removeEventListener("abort", drop), () => { signal?.removeEventListener("abort", drop); drop(); });
       return running;
     },
   };
+  return calls;
 }

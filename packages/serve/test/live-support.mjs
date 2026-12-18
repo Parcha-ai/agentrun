@@ -1,7 +1,5 @@
-// What the live view's tests share: a store in a data directory of its own with one queued run, a runner running pi
-// through the adapter (runner/adapter-loop.ts, runner/adapters/pi.ts) whose scripted origin plays a script, and the run's
-// stream from the store (live/stream.ts, watchRun), collected batch by batch.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+// A store with one queued run and a runner whose Pi adapter plays a script (runner/adapter-loop.ts).
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -13,28 +11,7 @@ import { STEADY_LEASE } from "./runner-support.mjs";
 /** The input a B run's loop sends (conformance-pi-adapter's piAdapterSpec) and its request id (runner/loop.ts). */
 export const INPUT = "Follow the script.";
 
-/** The door's stream as it was recorded (the old per-run process's GET /events) for the
- *  script [read, then say "done"] with the suite's read tool: fixtures/door-one-input.json as the run went, and
- *  fixtures/door-denied-call.json with every call denied before its intent. The recordings outlive the door's code. */
 export const SCRIPT = [{ call: "read" }, { say: "done" }];
-export const recorded = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"));
-
-/** What a recording keeps of an event: its type and the fields that say what happened, none that vary run to run. */
-export function envelope(event) {
-  const role = event.message?.role ?? event.entry?.model?.[0]?.role;
-  return {
-    type: event.type,
-    ...(role ? { role } : {}),
-    ...(event.toolName ? { tool: event.toolName } : {}),
-    ...(event.type === "submission" ? { status: event.record?.status } : {}),
-  };
-}
-
-/** A recording's events as shape() says a stream's: the type, and the role for a message event. */
-export const recordedShape = (events) => events.map((event) => (event.role ? `${event.type}:${event.role}` : event.type));
-
-/** A stream's run is over: run_end, and the input's settlement (its second submission event). */
-export const settled = (types) => types.includes("run_end") && types.filter((type) => type === "submission").length >= 2;
 
 export const RUN = "run-1";
 // Every live test runs one runner that is never meant to lose its claim: the sweep's steady lease (runner-support.mjs).
@@ -98,23 +75,4 @@ export async function liveWorld(t) {
     return now.state === state && now.runner === null && now;
   }, `the run ${state} and released`);
   return { dir, server, run, row, ended, tools };
-}
-
-/** Starts `stream` and collects its batches until it closes or `until(events)` holds. */
-export function collect(stream) {
-  const batches = [];
-  stream.start(async (batch) => void batches.push(batch));
-  return {
-    batches,
-    events: () => batches.flat(),
-    types: () => batches.flat().map((event) => event.type),
-  };
-}
-
-/** The events' types with the role of each message event, as `type:role` (message_start:assistant). */
-export function shape(events) {
-  return events.map((event) => {
-    const role = event.message?.role ?? event.entry?.model?.[0]?.role;
-    return role ? `${event.type}:${role}` : event.type;
-  });
 }

@@ -21,9 +21,13 @@ export interface ProviderLedger<E extends LedgerEntry = LedgerEntry> {
   remove(id: string): Promise<void>;
   /** entry put in place of `was` only while the kept entry is still `was` as read, in one statement: whether it was put. */
   swap(was: E, entry: E): Promise<boolean>;
+  /** Consumes the exact row and optionally claims another ID in the same transaction. */
+  consume(was: E, into?: E): Promise<boolean>;
 }
 
 const entryOf = <E extends LedgerEntry>({ sessionId, labels, detail }: ComputerLedgerRow): E => ({ ...detail, id: sessionId, labels: { ...labels } }) as unknown as E;
+
+const stored = ({ id, labels, ...detail }: LedgerEntry) => ({ sessionId: id, labels, detail });
 
 /** `provider`'s ledger over the store's computer ledger. */
 export function storeLedger<E extends LedgerEntry = LedgerEntry>(ledger: ComputerLedger, provider: string): ProviderLedger<E> {
@@ -42,6 +46,7 @@ export function storeLedger<E extends LedgerEntry = LedgerEntry>(ledger: Compute
     },
     list: async () => (await ledger.list(provider)).map((row) => entryOf<E>(row)),
     remove: (id) => ledger.remove(provider, id),
+    consume: (was, into) => ledger.consume(provider, stored(was), into && stored(into)),
     swap: async (was, entry) => {
       const { id: _wasId, labels: wasLabels, ...wasDetail } = was;
       const { id, labels, ...detail } = entry;

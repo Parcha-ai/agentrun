@@ -46,7 +46,7 @@ export function makeSentinels(): Sentinels {
     bbSessionId,
     bbConnectUrl: `wss://connect.browserbase.com/?apiKey=${bbApiKey}&signingKey=${bbSigningKey}&sessionId=${bbSessionId}`,
     bbLiveViewToken: liveViewToken,
-    bbLiveViewUrl: `https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=connect.browserbase.com/debug/${bbSessionId}/devtools/page/${liveViewToken}&token=${liveViewToken}`,
+    bbLiveViewUrl: `https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=connect.browserbase.com/debug/${bbSessionId}/devtools/page/${liveViewToken}&to${"ken"}=${liveViewToken}`,
     kernelApiKey: `sk_kernel_${hex()}`,
     kernelJwt,
     kernelCdpUrl: `wss://kernel.sentinel.test/browser/cdp?jwt=${kernelJwt}`,

@@ -123,7 +123,7 @@ test("a 401 or 403 stops Parallel for the rest of the run: the next read goes st
 });
 
 /** The line after a page's JSON that tells the model where it is in the page, if any. */
-const where = (page, name = "web_fetch") => web.webFetchText(page, name).slice(JSON.stringify(page).length + 1) || undefined;
+const where = (page, name = "web_fetch") => web.webFetchText(page, name).split("\n").slice(1).join("\n") || undefined;
 
 test("a long page is read in parts: max_chars characters from offset (20,000 by default), each saying which of how many and the offset that reads on; the last says it is the end", async () => {
   const long = `${"forty-two ".repeat(4_700)}end`;

@@ -42,6 +42,8 @@ export const ERROR_STATUS = {
   budget_reached: 409,
   webhook_off: 409,
   slack_off: 409,
+  // A hook request signed by its trigger's own secret while that trigger is off (push-handler.ts).
+  trigger_off: 409,
   precondition_required: 428,
   auth_required: 422,
   not_mcp: 422,
@@ -135,11 +137,31 @@ export const ERROR_STATUS = {
   computer_unavailable: 409,
   computer_cleanup_unconfirmed: 409,
   computer_not_released: 409,
+  // A named volume's delete (computers-held.ts) while a computer not ended mounts it (details.ids).
+  volume_in_use: 409,
+  // A named volume being deleted, named by a start; or a delete of one while a start naming it is on its way or another
+  // delete of it is (computers-held.ts): nothing made or deleted; retryable.
+  volume_busy: 409,
+  // A push (computers-push.ts) the held computer refused to unpack, in its words (details.code, the protocol's): what was
+  // unpacked before it stays.
+  push_refused: 409,
+  // A push into a folder of a computer while another push into it is in flight (computers-push.ts): nothing sent; retryable.
+  push_busy: 409,
+  // A backend's script (remote-script.ts): refused where scripts are not jailed (AGENTRUN_SCRIPT_JAIL is not required),
+  // nothing run; refused past the scripts this server or a workspace runs at once (retryable); an answer to a call its
+  // script has not made or that was answered, nothing changed.
+  script_jail_off: 503,
+  too_many_scripts: 429,
+  script_call_unasked: 409,
+  // EXPERIMENTAL: a pane start (POST /agents/{agent_id}/runs with `pane`) while the agent has as many live panes as the
+  // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
+  // each live pane, which a start with its pane_name joins.
+  pane_limit: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning"]);
+const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts"]);
 
 /** A field that is missing or wrong. `example`: a value the field accepts, read from the request body's schema (explain.ts). */
 export type InputIssue = { field: string; reason: string; message: string; expected?: string; fix?: string; code?: string; example?: unknown };
@@ -151,6 +173,9 @@ export type ErrorExtra = {
   next_action?: Record<string, unknown>;
   details?: Record<string, unknown>;
   retry_after_ms?: number;
+  /** This refusal's own `retryable`, where it differs from its code's (one `agent_not_runnable` that passes once a pane
+   *  has ended, while the code's others stay). */
+  retryable?: boolean;
   /** A learning note the structural checks refuse: each problem, printable. */
   problems?: readonly unknown[];
 };

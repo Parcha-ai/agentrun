@@ -14,7 +14,9 @@ import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
+import { stopSignalled } from "../dist/runner/run-death.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
+import { wellFormed } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { serve } from "./support.mjs";
@@ -211,7 +213,7 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("the attach is not served in a workspace, Codex's or pi's: a request that names one, or whose token must, is refused before the run is read", async (t) => {
+test("an unknown Codex or pi pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
@@ -304,6 +306,14 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   failing("not json");
   assert.match(run().stderr, /^npm could not fetch the pinned Codex: no reason given$/m);
   assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
+  // npm ended by a machine's stop's signal: the script exits with its status (143), never npm's failure (5), so the
+  // runner reads the stop (run-death.ts stopSignalled) and hands the pane back while it closes.
+  writeFileSync(join(dir, "bin", "npm"), "#!/bin/sh\nkill -TERM $$\nsleep 5\n", { mode: 0o755 });
+  const stopped = run();
+  assert.equal(stopped.status, 143, stopped.stderr);
+  assert.match(stopped.stderr, /^npm was ended by signal 15$/m);
+  assert.doesNotMatch(stopped.stderr, /npm could not fetch/);
+  assert.equal(stopSignalled(Object.assign(new Error("Codex 0.172.0 on the runner: npm was ended by signal 15"), { cause: { code: stopped.status, signal: null, killed: false } })), true);
 });
 
 test("fetches into one cache at once: one refused never touches another's download, and a package in place is never moved, so a printed path stays good", async (t) => {
@@ -431,7 +441,7 @@ async function standInAppServer(t) {
       else if (message.id !== undefined && message.method !== undefined) say({ id: message.id, result: { echoed: message.method } });
     }
   });
-  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION });
+  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION, wellFormed });
   await upstream.ready;
   t.after(() => upstream.close());
   return { upstream, got, say, end: () => output.end() };
@@ -640,6 +650,18 @@ test("a person's command's record for the model keeps at most RECORD_CHARS of it
   assert.match(text, /Duration: 1\.2340 seconds/);
   assert.match(text, /\[\.\.\. 5 more characters not kept\]/);
   assert.match(userShellRecord("kill", null, 1, ""), /Exit code: none \(ended by a signal\)/);
+  assert.match(userShellRecord("pwd", undefined, 1, "result unavailable"), /Exit code: unknown/);
+});
+
+test("a person's command's record is cut at a whole character: an emoji the cut would split is left out whole, and counted", () => {
+  const emoji = "\u{1F600}";
+  const split = userShellRecord("cat notes.md", 0, 1, `${"a".repeat(RECORD_CHARS - 1)}${emoji}tail`);
+  assert.equal(split.isWellFormed(), true, "no half character, which app-server would refuse with the whole record");
+  assert.match(split, new RegExp(`\\n${"a".repeat(RECORD_CHARS - 1)}\\n\\[\\.\\.\\. 6 more characters not kept\\]`), "the emoji and the rest are counted as not kept");
+  const fits = userShellRecord("cat notes.md", 0, 1, `${"a".repeat(RECORD_CHARS - 2)}${emoji}tail`);
+  assert.match(fits, new RegExp(`${emoji}\\n\\[\\.\\.\\. 4 more characters not kept\\]`), "an emoji that fits whole is kept");
+  const lone = userShellRecord("cat notes.md", 0, 1, `${"a".repeat(RECORD_CHARS - 1)}\ud83dbc`);
+  assert.match(lone, /\[\.\.\. 2 more characters not kept\]/, "half a character already in the output is no pair: the cut stays where it was");
 });
 
 test("the session's config names the model by its own id (a gateway's provider/model route stays the proxy's) and carries the run's effort when it has one", () => {

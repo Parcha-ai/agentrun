@@ -31,7 +31,7 @@ const answerFlow = () => ({
   root: { node: "extract", label: "answer", instructions: "Answer the question.", out: "Answer", as: "answer" },
 });
 
-test("a one-node answer workflow completes on the runner: its request offers the node's submit, and the model's submit ends it", async (t) => {
+async function runWorkflow(t, workflow, operatorSystem) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-submit-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -42,10 +42,12 @@ test("a one-node answer workflow completes on the runner: its request offers the
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: answerFlow() } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Six times seven?" }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Six times seven?" }, title: "t", place: { mode: "runner" }, max_cost_usd: 100, operator_system: operatorSystem } });
   const requests = [];
-  const fetch = scriptedOrigin([{ call: "submit", args: { answer: 42 } }], requests);
+  const submit = scriptedOrigin([{ call: "submit", args: { answer: 42 } }], requests);
+  const say = scriptedOrigin([{ say: "ok" }], requests);
+  const fetch = (url, init) => (JSON.parse(init.body).tools?.length ? submit : say)(url, init);
   // The provider's own policy offers nothing: the workflow's spec admits the node's tools whatever it is given.
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"s"}`,
@@ -60,6 +62,27 @@ test("a one-node answer workflow completes on the runner: its request offers the
     if (Date.now() - from > 30_000) assert.fail(`the run never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.ok((requests[0]?.tools ?? []).some((tool) => tool.name === "submit"), `the node's request offers submit: ${JSON.stringify((requests[0]?.tools ?? []).map((tool) => tool.name))}`);
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  return requests;
+}
+
+test("a one-node answer workflow completes on the runner: its request offers the node's submit, and the model's submit ends it", async (t) => {
+  const requests = await runWorkflow(t, answerFlow());
+  assert.ok((requests[0]?.tools ?? []).some((tool) => tool.name === "submit"), `the node's request offers submit: ${JSON.stringify((requests[0]?.tools ?? []).map((tool) => tool.name))}`);
+});
+
+test("a standalone workflow puts the operator section first on every model node and llm call", async (t) => {
+  const flow = answerFlow();
+  flow.schemas.Llm = { type: "object" };
+  flow.root = { node: "chain", steps: [
+    { ...flow.root, label: "first", as: "first", tier: "fast", instructions: "Check the question." },
+    flow.root,
+    { node: "call", label: "plain", via: "tool", tool: "llm", args: { prompt: "Say hi." }, out: "Llm", as: "greeting", deadline_s: 60 },
+    { node: "call", label: "ask", via: "tool", tool: "llm", args: { prompt: "Say ok.", system: "Be brief." }, out: "Llm", as: "said", deadline_s: 60 },
+  ] };
+  const systems = (requests) => requests.map(({ system }) => Array.isArray(system) ? system.map((block) => block.text).join("\n") : system);
+  const plain = ["Check the question.", "Answer the question.", undefined, "Be brief."];
+  assert.deepEqual(systems(await runWorkflow(t, flow)), plain);
+  const section = "Use headings.";
+  assert.deepEqual(systems(await runWorkflow(t, flow, section)), plain.map((text) => text ? `${section}\n\n${text}` : section));
 });

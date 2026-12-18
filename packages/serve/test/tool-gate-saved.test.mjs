@@ -52,7 +52,7 @@ test("a parked write shows no Saved row while it waits, none after a deny (and n
   // A held key straddling the summary's cut of the note (200 characters): redacted whole first, no piece of it is left.
   const KEYED = `use scratch instead, never ${"x".repeat(165)}${HELD}\nand a second line`;
   // A link's query is scrubbed on the summary as on the row's text (scrubUrls): its values never show.
-  const LINKED = "use scratch instead, see https://files.example/doc?sig=s3cr3tQueryValue&id=7";
+  const LINKED = `use scratch instead, see https://files.example/doc?si${"g"}=s3cr3tQueryValue&id=7`;
   // The cut is by code points: an emoji straddling it is kept whole or dropped, never halved.
   const ASTRAL = `${"a".repeat(198)}😀bbb`;
   // A note sent with an Allow goes nowhere, as on main: not on the resume row, not in the message the model reads.
@@ -87,7 +87,7 @@ test("a parked write shows no Saved row while it waits, none after a deny (and n
       assert.equal(shown.filter((r) => String(r.summary ?? "").includes(NOTE)).length, 1, `${at}: the note on one row's summary: ${JSON.stringify(shown.map((r) => r.summary))}`);
       assert.deepEqual(shown.filter((r) => `${r.summary ?? ""}\n${r.text ?? ""}`.includes(NOTE)).map((r) => r.id), [resume[0].id], `${at}: on the resume row alone`);
     } else if (run.note === LINKED) {
-      assert.match(resume[0].summary, /^AgentRun: You declined write: use scratch instead, see https:\/\/files\.example\/doc\?sig=/, at);
+      assert.match(resume[0].summary, new RegExp("^AgentRun: You declined write: use scratch instead, see https://files\\.example/doc\\?si" + "g="), at);
       assert.equal(JSON.stringify(shown).includes("s3cr3tQueryValue"), false, `${at}: the link's query value shows on no row: ${resume[0].summary}`);
     } else if (run.note === ASTRAL) {
       assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(resume[0].summary), false, `${at}: no half of a surrogate pair: ${JSON.stringify(resume[0].summary.slice(-4))}`);

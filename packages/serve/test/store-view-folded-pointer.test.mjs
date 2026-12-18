@@ -1,6 +1,6 @@
 // The store-backed run view (store-view.ts viewOverStore, which the run list's row is a subset of) cuts a sign-in pointer
 // the run was handed however its answer writes the pointer's hex identifier: uppercased, its dashes dropped, or both
-// (learn/secrets.ts folds a hex run of 16 digits or more). The run is served, its answer cut of it in place.
+// (redact/secrets.ts folds a hex run of 16 digits or more). The run is served, its answer cut of it in place.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";

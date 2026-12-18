@@ -16,6 +16,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import type { RunLaunch } from "../run-launch.js";
 import { pinAnnotations, toolClassOf, toolWord } from "./replay-calls.js";
 import { type CostStop, type PromotionRecord, promotionStartOf, servingOf, type ServingState, servingStateOf } from "./promote.js";
+import { runRevision } from "../default-tools.js";
 
 /** What every shadow run's id starts with: its served run's id follows (shadowRunId). No server-minted id starts so. */
 export const SHADOW_PREFIX = "audit.";
@@ -59,7 +60,9 @@ export interface AuditRow {
 }
 
 /** A shadow audit begun (runner/audit.ts startAudit), written before its shadow run is created: open until a row of
- *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn). */
+ *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn).
+ *  `epoch`: the served run's epoch as the claim whose end drew the audit held it. The run at work at that epoch has not
+ *  committed that end yet; at work at a later one, a follow-up reopened it since. None on a line written before. */
 export interface AuditStarted {
   readonly source: "started";
   readonly run: string;
@@ -68,6 +71,7 @@ export interface AuditStarted {
   readonly digest: string;
   readonly promoted_at: string | null;
   readonly turn?: string;
+  readonly epoch?: number;
   readonly at: string;
 }
 
@@ -127,9 +131,10 @@ export const AUDIT_READ_TOOLS: readonly string[] = ["read", "web_fetch", "web_se
 /** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only:
  *  an MCP tool by its pinned annotations, readOnlyHint (learn/replay-calls.ts toolClassOf), a built-in by
  *  AUDIT_READ_TOOLS; undefined when every one only reads. An agent that can call one is never audited: its shadow, a
- *  second run of the agent on the same input, could do that write again. */
-export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined): string | undefined {
-  const body = revision?.body as { tools?: unknown; computer?: unknown } | undefined;
+ *  second run of the agent on the same input, could do that write again. Given a run's `launch`, the run's own tools:
+ *  its revision's and those its start gave it by default (default-tools.ts runRevision: the browser, a writer). */
+export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined, launch?: { readonly defaultTools?: readonly string[] }): string | undefined {
+  const body = (revision && launch ? runRevision(revision, launch) : revision)?.body as { tools?: unknown; computer?: unknown } | undefined;
   const granted = Array.isArray(body?.tools) ? body.tools.filter((tool): tool is string => typeof tool === "string") : [];
   const annotations = pinAnnotations(revision?.mcpPin as McpPin | null | undefined);
   const reads = (tool: string) => (tool.startsWith("mcp:") ? toolClassOf(tool, annotations) === "read" : AUDIT_READ_TOOLS.includes(tool));
@@ -163,7 +168,7 @@ const isLine = (value: unknown): value is LedgerLine => {
   const cost = (one: unknown) => one === null || (typeof one === "number" && Number.isFinite(one));
   const common = typeof line.run === "string" && typeof line.workflow === "string" && typeof line.digest === "string" && (line.promoted_at === null || typeof line.promoted_at === "string")
     && (line.turn === undefined || typeof line.turn === "string") && typeof line.at === "string";
-  if (line.source === "started") return common && typeof line.shadow_run === "string";
+  if (line.source === "started") return common && typeof line.shadow_run === "string" && (line.epoch === undefined || Number.isSafeInteger(line.epoch));
   return common && (line.shadow_run === null || typeof line.shadow_run === "string") && (line.source === "shadow" || line.source === "grade")
     && (line.agreed === null || typeof line.agreed === "boolean") && cost(line.served_cost) && cost(line.shadow_cost);
 };
@@ -180,7 +185,7 @@ function lineOf(value: unknown): LedgerLine | undefined {
   if (!isLine(value)) return undefined;
   const { run, workflow, digest, promoted_at, at } = value;
   return value.source === "started"
-    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), at }
+    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), ...(value.epoch === undefined ? {} : { epoch: value.epoch }), at }
     : { run, shadow_run: value.shadow_run, workflow, digest, promoted_at, source: value.source, agreed: value.agreed, served_cost: value.served_cost, shadow_cost: value.shadow_cost, ...turnOf(value), ...noVerdictOf(value), at };
 }
 

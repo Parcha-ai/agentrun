@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
-import { JEV_MODEL } from "@parcha/agentrun-web";
 import { decisionsOf, jevRoute } from "../dist/decisions.js";
 import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -23,7 +22,7 @@ const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 const FAUX_SYSTEM_ONE = new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).href;
 const FAUX_CATALOG_IDS = ["~typesafe/jev-latest", "liquid/d1", "perplexity/pplx-decider-v1.2", "cloudflare/clef", "microsoft/microsoft-decision-1"];
 /** The models capabilities lists for jev on TypeSafe's names, and for parallel, one a mode. */
-const JEV_MODELS = ["jev-latest", JEV_MODEL, "jev-preview"];
+const JEV_MODELS = ["jev-latest", "jev-1.16.0", "jev-preview"];
 const PARALLEL_MODELS = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
 const KEYS = ["TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "AGENTRUN_TEST_FAUX_JEV_CALLS", "AGENTRUN_TEST_FAUX_JEV_STATUS", "AGENTRUN_TEST_FAUX_JEV_HANG", "AGENTRUN_TEST_FAUX_JEV_COST", "PARALLEL_API_KEY", "AGENTRUN_TEST_FAUX_PARALLEL_CALLS", "AGENTRUN_TEST_FAUX_JEV_NO_USAGE"];
 const OPENROUTER_GATEWAY = "https://openrouter.ai/api/v1";
@@ -141,7 +140,7 @@ test("capabilities lists the decision providers: jev available where its key is 
   process.env.PARALLEL_API_KEY = PARALLEL_CANARY;
   const parallel = (await (await serve(t)).api("GET", "/capabilities")).body.workflows;
   assert.deepEqual(parallel.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", true], ["openrouter", false]]);
-  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS });
+  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS, closed: true });
   assert.ok(parallel.adapters.includes("runJudge"), "Parallel's key alone runs typed questions");
 });
 
@@ -155,6 +154,13 @@ test("capabilities lists the models a decision node may name: parallel's modes o
   // On the OpenRouter key: jev is ~typesafe/... there, so its TypeSafe names would be refused; parallel's modes are mapped
   // to OpenRouter's own; openrouter's models are the catalog's, which this sync read never asks (see the next tests).
   assert.deepEqual(modelsOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: PARALLEL_MODELS, openrouter: undefined });
+});
+
+test("a provider whose models are the only ones it takes says so (closed): parallel's on either route; jev's and openrouter's are suggestions and say nothing", () => {
+  const closedOf = (env) => Object.fromEntries(decisionsOf(env).map((offer) => [offer.id, offer.closed]));
+  assert.deepEqual(closedOf({}), { jev: undefined, parallel: undefined, openrouter: undefined });
+  assert.deepEqual(closedOf({ TYPESAFE_API_KEY: "t".repeat(20), PARALLEL_API_KEY: "p".repeat(20) }), { jev: undefined, parallel: true, openrouter: undefined });
+  assert.deepEqual(closedOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: true, openrouter: undefined }, "parallel's modes on OpenRouter's route are still the only ones");
 });
 
 test("capabilities lists openrouter's models as OpenRouter's catalog does, read once for the server, and every offer still meets the contract", async (t) => {
@@ -177,6 +183,7 @@ test("capabilities lists openrouter's models as OpenRouter's catalog does, read 
   const openrouter = caps.workflows.decisions.providers[2];
   assert.deepEqual(openrouter.models, FAUX_CATALOG_IDS, JSON.stringify(openrouter));
   assert.deepEqual([openrouter.id, openrouter.available], ["openrouter", true]);
+  assert.equal(openrouter.closed, undefined, "the catalog's models are suggestions: a node may name another");
   assert.equal(await reads(), 1, "one read for the server");
   await api("GET", "/capabilities");
   assert.equal(await reads(), 1, "a later answer reads it again never");
@@ -383,7 +390,7 @@ test("a decision whose cost the provider reports is on its row, and the run's to
   // Its cost line by line: the decision on the model and provider that answered it (its receipt's, the provider's own
   // figure), the model node on the run's model, joining to the run's cost.
   assert.equal(byLine.reason, null);
-  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.14.0", "jev", 1, 0.00003, "reported"]]);
+  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.16.0", "jev", 1, 0.00003, "reported"]]);
   assert.deepEqual(byLine.total, { usd: run.cost.usd });
 });
 

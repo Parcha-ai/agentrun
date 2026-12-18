@@ -9,7 +9,8 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
+import { SignInError, callerAnswer, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
+import { canOpen, launchOpener } from "./service.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { CLOUD_URL, consoleOf, entitlementLine, shareBase, toUrl } from "./target.mjs";
 
@@ -274,13 +275,27 @@ async function shareLogin(given, env, io, cli) {
   return keep(base, token, env, io, cli, SHARE_ENTRY);
 }
 
+/** Opens `url` in this machine's browser as `agentrun open` does, where one opens (not in CI, a display on Linux): true
+ *  once the opener started. */
+const browse = (url, env, platform = process.platform) => canOpen(env, platform) && launchOpener(platform === "darwin" ? "open" : "xdg-open", [url], env);
+
+/** A server's word printed on a line of this CLI's: no control character (nothing it answers moves the terminal), and short. */
+const printable = (text) => text.replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 200);
+
+/** Who a device sign-in's new token signed in as, for its last line: the workspace GET /caller names with the token,
+ *  where the server's capabilities say it serves the route; else, or when its answer names none, the server. */
+async function signedInAs(base, token, capabilities) {
+  const workspace = capabilities?.features?.caller === true ? callerIn(await callerAnswer(base, token))?.workspace : undefined;
+  return workspace ? `${printable(workspace.name)} (${printable(workspace.id)})` : new URL(base).origin;
+}
+
 export const LOGIN = {
   command: ["login"],
   pathParams: [],
   summary: "Sign in to a server, with a device code when it offers one, else a token read from stdin, and keep the token with the server's address in the config file",
-  route: "GET /capabilities, then its device sign-in; else GET /agents?limit=1, to check a token from stdin",
+  route: "GET /capabilities, then its device sign-in and GET /caller where it serves it; else GET /agents?limit=1, to check a token from stdin",
   help: [
-    ["--to URL|cloud", `the server, /v2 added when its address's path holds none; cloud is AgentRun cloud (AGENTRUN_CLOUD_URL, else ${CLOUD_URL}). When its capabilities offer a device sign-in, prints an address and a code to approve there, else reads the token from stdin`],
+    ["--to URL|cloud", `the server, /v2 added when its address's path holds none; cloud is AgentRun cloud (AGENTRUN_CLOUD_URL, else ${CLOUD_URL}). When its capabilities offer a device sign-in, prints an address and a code to approve there, opens it where a browser opens, and on success names the workspace signed in to; else reads the token from stdin`],
     ["--base-url URL", "the server, /v2 added as for --to (default AGENTRUN_BASE_URL); the token from stdin, or on a terminal a device sign-in when the server offers one"],
     ["--share URL", "a share host (agentrun share RUN --to URL publishes there): its token from stdin, checked at URL/r/v2/shares and kept in the config file's own share entry; the server's address and token stay as they are"],
     ["(stdin)", "the token: agentrun login --base-url URL < FILE"],
@@ -300,8 +315,14 @@ export const LOGIN = {
     // The device sign-in for --to, or when stdin is a terminal, which can hold no token.
     if (named || io.stdin.isTTY) {
       try {
-        const offer = deviceOffer(await capabilitiesOf(base), base);
-        if (offer) return keep(base, await deviceSignIn(base, offer, io), env, io, cli);
+        const capabilities = await capabilitiesOf(base);
+        const offer = deviceOffer(capabilities, base);
+        if (offer) {
+          const token = await deviceSignIn(base, offer, io, { open: (url) => browse(url, env) });
+          const code = keep(base, token, env, io, cli);
+          io.stderr.write(`Signed in to ${await signedInAs(base, token, capabilities)}.\n`);
+          return code;
+        }
       } catch (error) {
         if (error instanceof SignInError) throw cli.fail(error.code, error.message);
         throw error;

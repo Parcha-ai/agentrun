@@ -88,10 +88,10 @@ test("gaps, as AgentRun behaves today: a prefix rule has no word boundary, no ru
     // The design drops blank text before anything else.
     blank_text: (await post(baseUrl, open, note("   "))).status,
   };
-  // The design's shadow mode logs a match and wakes no one; a paused trigger refuses the note as a bad signature is.
+  // The design's shadow mode logs a match and wakes no one; a paused trigger refuses the note, signed by its secret, as off.
   assert.equal((await api("PATCH", `/triggers/${wake}`, { enabled: false })).status, 200);
   found.paused_trigger = (await post(baseUrl, wake, note("Arun, this is shadow mode."))).status;
-  assert.deepEqual(found, { prefix_without_boundary: 202, blank_text: 202, paused_trigger: 401 });
+  assert.deepEqual(found, { prefix_without_boundary: 202, blank_text: 202, paused_trigger: 409 });
 });
 
 test("setup.mjs makes the router and its trigger, leaves another agent's trigger of the same name, and run again with nothing changed keeps both", { timeout: 120_000 }, async (t) => {

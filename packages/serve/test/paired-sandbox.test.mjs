@@ -158,14 +158,15 @@ describe("a paired Linux box's synced folder against computerd in a user namespa
     const claim = (disk, epoch) => {
       runs.epoch = epoch;
       const store = {
-        runs: { get: async (id) => ({ id, state: "running", epoch: runs.epoch, runner: "runner-1" }) },
+        // Runs.workspace: the run's own, else its agent's; neither is in one here.
+        runs: { get: async (id) => ({ id, state: "running", epoch: runs.epoch, runner: "runner-1" }), workspace: async () => null },
         agents: { revision: async () => undefined },
         sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
         computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
       };
       const workspace = archilWorkspace(disk, ROOT);
       const deps = { mode: 2, kinds: KINDS, sealKey: randomBytes(32), keyOf: async () => undefined, providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace, attached: { rows: async () => [row], hub } };
-      return { workspace, held: computerForClaim({ runId: "run-1", epoch, computer: SANDBOX }, store, deps) };
+      return { workspace, held: computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: SANDBOX }, store, deps) };
     };
     return { hub, row, claim };
   };

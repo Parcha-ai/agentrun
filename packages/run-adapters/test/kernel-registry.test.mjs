@@ -39,6 +39,48 @@ test("the model-visible tools, by name and in order: main's box list on a comput
   assert.deepEqual(createRegistry({ maxExecS: 600, shell: "computer", executors: injected }).list().map((tool) => tool.name), COMPUTER);
 });
 
+test("grep is a read the host opts into, with or without a shell", () => {
+  for (const [shell, names] of [["none", NONE], ["local", LOCAL], ["computer", COMPUTER]]) {
+    const options = { maxExecS: 600, shell };
+    assert.deepEqual(hostToolDefs(options).map((tool) => tool.name), names);
+    assert.deepEqual(hostToolDefs({ ...options, grep: false }).map((tool) => tool.name), names);
+    const defs = hostToolDefs({ ...options, grep: true });
+    assert.deepEqual(defs.map((tool) => tool.name), [...NONE, "grep", ...names.slice(NONE.length)]);
+    const grep = defs.find((tool) => tool.name === "grep");
+    assert.deepEqual([grep.gateName, grep.settingsKey, grep.replaySafe], ["host:fs/grep", "read", true]);
+    assert.deepEqual(grep.parameters.required, ["pattern"]);
+    assert.equal(grep.parameters.additionalProperties, false);
+    assert.deepEqual(Object.fromEntries(Object.entries(grep.parameters.properties).map(([key, value]) => [key, value.type])),
+      { pattern: "string", path: "string", glob: "string", maxMatches: "integer" });
+    assert.equal(grep.parameters.properties.maxMatches.minimum, 1);
+  }
+});
+
+test("grep gives the hands the regex, path and limits and keeps their answer whole", async () => {
+  const options = { maxExecS: 600, shell: "none", executors: injected };
+  const registry = createRegistry({ ...options, grep: true });
+  const calls = [];
+  const text = "notes/a.md:2:two\n(cut: more lines match than the 1 shown)";
+  const hands = { async grep(...args) { calls.push(args); return text; } };
+  const args = { pattern: "^two", path: "notes", glob: "*.md", maxMatches: 1 };
+  assert.deepEqual(await registry.invoke("grep", args, { hands }), { text });
+  assert.deepEqual(await registry.invoke("grep", { pattern: "two" }, { hands }), { text });
+  assert.match(await errorOf(createRegistry(options).invoke("grep", args, { hands })), /no host tool grep/);
+  assert.deepEqual(calls, [["^two", "notes", { glob: "*.md", maxMatches: 1 }], ["two", ".", {}]]);
+});
+
+test("grep refuses bad arguments before searching, answers a failure and throws on an abort", async () => {
+  const registry = createRegistry({ maxExecS: 600, shell: "none", grep: true, executors: injected });
+  let calls = 0;
+  const hands = { async grep() { calls++; throw new Error("search failed"); } };
+  for (const args of [{}, { pattern: "x", path: false }, { pattern: "x", glob: 1 }, { pattern: "x", maxMatches: 0 }, { pattern: "x", ignoreCase: true }]) {
+    assert.ok(await errorOf(registry.invoke("grep", args, { hands })));
+  }
+  await assert.rejects(registry.invoke("grep", { pattern: "x" }, { hands, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(calls, 0);
+  assert.deepEqual(await registry.invoke("grep", { pattern: "x" }, { hands }), { text: "", error: "search failed" });
+});
+
 test("ruled change: with no computer, bash runs in the run's folder (asked first), and the background tools are not offered", () => {
   assert.deepEqual(hostToolDefs({ maxExecS: 600, shell: "local" }).map((tool) => tool.name), LOCAL);
   assert.equal(defaultPermissionOf("bash", { computer: false }), "ask");

@@ -1,0 +1,343 @@
+{
+ "/twitter.search": {
+  "provider": "anyapi",
+  "endpoint": "/twitter.search",
+  "description": "Search X (Twitter) with full advanced-search syntax (operators like from:, since:, until:, min_faves: work inline in the query) and get structured tweets with text, author, engagement, and cursor pagination. Every call returns one full native page of about 20 tweets; follow nextCursor for more. For a window with clock times use `since_time:` / `until_time:` (epoch seconds), e.g. `since_time:1795168800 until_time:1795172400` for 2026-11-20 10:00 to 11:00 UTC: on `Latest` every post is inside the window, on each page. A time on `until:` is usually dropped on `Latest` (`until:2026-11-20_11:00:00_UTC` stops at 2026-11-20 00:00 UTC), so a window inside one day comes back HTTP 200 with no items though posts exist, and a longer one loses its last day. A date alone (`until:2026-11-20`) is not read as a UTC day and `until:` then includes that day, so posts dated after it come back. `Top` is not ordered by likes, can return posts below a `min_faves:` floor and posts outside the window: use `Latest` when the bounds must hold, or filter each item on `createdUtc` (epoch seconds) and `likeCount`. On every route a post need not contain every word of the query (`product photography listing images` returned 7 of 20 posts with all four words on `lynx` and `badger`): check each item's `text` before counting it as a match; there is no relevance score. A post that shares an X Article (long-form post) carries only the article's link in `text`, `https://x.com/i/article/<id>`, alone or after a line from the poster, and no title or body. The query can match words in the article that are not in `text`, so check such a post with `twitter.article` (pass its `url`), not on `text`.",
+  "method": "POST",
+  "input": {
+   "body": {
+    "x-anyapi-compat-inputs": {
+     "limit": {
+      "ignore": true
+     },
+     "lang": {
+      "template": " lang:{value}",
+      "fold_into": "query",
+      "wrap": true
+     },
+     "requireSinglePage": {
+      "ignore": true
+     },
+     "queryType": {
+      "template": " filter:{value}",
+      "fold_into": "query",
+      "values": {
+       "Photos": "images",
+       "Videos": "videos"
+      },
+      "wrap": true
+     }
+    },
+    "additionalProperties": false,
+    "title": "X / Twitter search input",
+    "type": "object",
+    "properties": {
+     "cursor": {
+      "description": "Opaque pagination cursor from a previous response's nextCursor. Omit for the first page; pass it to fetch the next page …",
+      "type": "string"
+     },
+     "route": {
+      "description": "Upstream source to run on. Omit it to let AnyAPI pick a source and fail over between sources. Paid from your balance, th…",
+      "type": "string",
+      "enum": [
+       "giraffe",
+       "bison",
+       "axolotl",
+       "badger"
+      ]
+     },
+     "query": {
+      "description": "Search query using X (Twitter) advanced-search syntax. IMPORTANT: bare terms are ANDed - a tweet must contain EVERY word…",
+      "type": "string"
+     },
+     "max_cost_usd": {
+      "description": "The most this call may cost, in US dollars (for example 0.005). Left out: the named route's price for the request, or, w…",
+      "type": "number",
+      "exclusiveMinimum": 0
+     },
+     "queryType": {
+      "default": "Latest",
+      "description": "Which posts to return: 'Latest' (newest first, the default), 'Top' (most popular), 'Photos' (newest posts with images), …",
+      "type": "string",
+      "enum": [
+       "Latest",
+       "Top",
+       "Photos",
+       "Videos"
+      ]
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "example": {
+     "query": "openai"
+    }
+   },
+   "bodyType": "json"
+  },
+  "price": {
+   "type": "PER_UNIT_MATRIX",
+   "amount": {
+    "value": 0.00039,
+    "currency": "USD"
+   },
+   "selectors": [
+    {
+     "label": "Route",
+     "key": "route",
+     "in": "body"
+    }
+   ],
+   "variants": [
+    {
+     "when": {
+      "route": "giraffe"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.00039,
+       "currency": "USD"
+      }
+     },
+     "label": "giraffe · 98.6% uptime · 1 s median"
+    },
+    {
+     "when": {
+      "route": "bison"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.00046,
+       "currency": "USD"
+      }
+     },
+     "label": "bison · 90.3% uptime · 1.7 s median"
+    },
+    {
+     "when": {
+      "route": "axolotl"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0007,
+       "currency": "USD"
+      }
+     },
+     "label": "axolotl · 92.6% uptime · 0.9 s median"
+    },
+    {
+     "when": {
+      "route": "badger"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0021,
+       "currency": "USD"
+      }
+     },
+     "label": "badger · 73.1% uptime · 1.1 s median"
+    },
+    {
+     "when": {
+      "route": false
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.00039,
+       "currency": "USD"
+      }
+     },
+     "label": "default · AnyAPI picks the source · listed at giraffe's price; a wallet run pays AnyAPI's charge up to max_cost_usd"
+    }
+   ]
+  }
+ },
+ "/reddit.search": {
+  "provider": "anyapi",
+  "endpoint": "/reddit.search",
+  "description": "Search Reddit posts across all subreddits by query. There is no input to set the page size (no `limit` or `maxItems`): a page holds a fixed number of posts set by the route, 25 on most routes (see `route`), so bound a first pass by pages, not by a count. A page has mixed unrelated posts, repeated text across ids and posts by sellers: filter the items yourself, and narrow the query (or use `reddit.subreddit_posts` for one community). With a `subreddit:` operator, put an OR in parentheses, `subreddit:x (a OR b)`: without them, `subreddit:x a OR b` can return posts from other subreddits.",
+  "method": "POST",
+  "input": {
+   "body": {
+    "additionalProperties": false,
+    "title": "Reddit search input",
+    "type": "object",
+    "properties": {
+     "cursor": {
+      "description": "Opaque pagination cursor from a previous response's nextCursor. Omit for the first page; pass it to fetch the next page …",
+      "type": "string"
+     },
+     "timeframe": {
+      "description": "Time window for results.",
+      "type": "string",
+      "enum": [
+       "hour",
+       "day",
+       "week",
+       "month",
+       "year",
+       "all"
+      ]
+     },
+     "route": {
+      "description": "Upstream source to run on. Omit it to let AnyAPI pick a source and fail over between sources. Paid from your balance, th…",
+      "type": "string",
+      "enum": [
+       "anonymous-giraffe-5e3cbaa1",
+       "tiger",
+       "bison",
+       "octopus",
+       "badger",
+       "anonymous-giraffe"
+      ]
+     },
+     "query": {
+      "description": "Free-text search across all of Reddit. The words are searched exactly as given: Reddit's default spelling correction is …",
+      "type": "string"
+     },
+     "sort": {
+      "description": "Result sort order.",
+      "type": "string",
+      "enum": [
+       "relevance",
+       "hot",
+       "top",
+       "new",
+       "comments"
+      ]
+     },
+     "max_cost_usd": {
+      "description": "The most this call may cost, in US dollars (for example 0.005). Left out: the named route's price for the request, or, w…",
+      "type": "number",
+      "exclusiveMinimum": 0
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "example": {
+     "query": "mechanical keyboard"
+    },
+    "x-aliases": {
+     "q": "query",
+     "time_filter": "timeframe",
+     "time": "timeframe"
+    }
+   },
+   "bodyType": "json"
+  },
+  "price": {
+   "type": "PER_UNIT_MATRIX",
+   "amount": {
+    "value": 0.0003,
+    "currency": "USD"
+   },
+   "selectors": [
+    {
+     "label": "Route",
+     "key": "route",
+     "in": "body"
+    }
+   ],
+   "variants": [
+    {
+     "when": {
+      "route": "anonymous-giraffe-5e3cbaa1"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0003,
+       "currency": "USD"
+      }
+     },
+     "label": "anonymous-giraffe-5e3cbaa1 · 99.7% uptime · 1.2 s median"
+    },
+    {
+     "when": {
+      "route": "tiger"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0003,
+       "currency": "USD"
+      }
+     },
+     "label": "tiger · 98.3% uptime · 1.1 s median"
+    },
+    {
+     "when": {
+      "route": "bison"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.00033,
+       "currency": "USD"
+      }
+     },
+     "label": "bison · 99.5% uptime · 1.1 s median"
+    },
+    {
+     "when": {
+      "route": "octopus"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.00035,
+       "currency": "USD"
+      }
+     },
+     "label": "octopus · 94.1% uptime · 3 s median"
+    },
+    {
+     "when": {
+      "route": "badger"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0008,
+       "currency": "USD"
+      }
+     },
+     "label": "badger · 92.5% uptime · 1.8 s median"
+    },
+    {
+     "when": {
+      "route": "anonymous-giraffe"
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0012,
+       "currency": "USD"
+      }
+     },
+     "label": "anonymous-giraffe · 100% uptime · 0.9 s median"
+    },
+    {
+     "when": {
+      "route": false
+     },
+     "price": {
+      "type": "PER_CALL",
+      "amount": {
+       "value": 0.0003,
+       "currency": "USD"
+      }
+     },
+     "label": "default · AnyAPI picks the source · listed at anonymous-giraffe-5e3cbaa1's price; a wallet run pays AnyAPI's charge up to max_cost_usd"
+    }
+   ]
+  }
+ }
+}

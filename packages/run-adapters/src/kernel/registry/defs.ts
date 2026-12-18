@@ -17,7 +17,7 @@ export type ToolDef = {
   readonly source: "host";
   /** Its name in the kernel's grammar, `source:toolkit/action`. */
   readonly gateName: string;
-  /** The settings key the tool gate reads for it: bash's for the whole shell family. */
+  /** The settings key the tool gate reads for it: read's for grep, bash's for the whole shell family. */
   readonly settingsKey: string;
   readonly description: string;
   readonly parameters: object;
@@ -82,6 +82,13 @@ export function bashTimeoutWords(maxExecS: number, background: boolean): { sente
 const MIB = BACKGROUND_LOG_BYTES / (1024 * 1024);
 const ID_SCHEMA = { type: "string", pattern: "^[1-9][0-9]*$", description: "The process's id, as bash_background answered it (\"1\")." };
 const schema = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", additionalProperties: false, properties, required });
+const GREP_WORDS = "Search the run's folder with a regex. The server answers without running a shell command. Results are capped and may be sampled. Large files are skipped. Each match gives the path, line number and text.";
+const GREP_PARAMETERS = schema({
+  pattern: { type: "string", description: "Regular expression to search for, without lookaround or backreferences." },
+  path: { type: "string", description: "File or folder relative to the run's folder. Omit to search the whole folder." },
+  glob: { type: "string", description: "Match file names with *, ** and ?. A glob with a slash matches paths from the run's folder." },
+  maxMatches: { type: "integer", minimum: 1, description: "Maximum number of matching lines to return." },
+}, ["pattern"]);
 const BACKGROUND_DEFS = [
   {
     name: "bash_background",
@@ -130,22 +137,24 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
   name,
   source: "host",
   gateName: `host:${toolkit}/${name}`,
-  settingsKey: toolkit === "shell" ? "bash" : name,
+  settingsKey: toolkit === "shell" ? "bash" : name === "grep" ? "read" : name,
   description,
   parameters,
   replaySafe,
   ...(toolkit === "shell" ? { shell: { family: "bash" as const, watcher: watcher === true } } : {}),
 });
 
-/** The model-visible host tools of a run, in the order the model sees them: read, write and edit always; bash where
+/** The model-visible host tools of a run, in the order the model sees them: read, write and edit always, grep where
+ *  the host offers server-side search, bash where
  *  the run has a shell, its words bounded by `maxExecS`; and the five background tools on a computer. */
-export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace }): readonly ToolDef[] {
+export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean }): readonly ToolDef[] {
   const { maxExecS, shell } = options;
   const defs: ToolDef[] = [
     host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true),
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
+  if (options.grep) defs.push(host("grep", "fs", GREP_WORDS, GREP_PARAMETERS, true));
   if (shell === "none") return defs;
   const words = bashTimeoutWords(maxExecS, shell === "computer");
   const bashParameters = {

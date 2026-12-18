@@ -1,5 +1,6 @@
 // GET /v2/settings/fal/models: the fal models an agent can pick, priced models alone. A user never sets a model's price:
-// on the model gateway the listing is the operator's price list (AGENT_FAL_PRICES), and nothing else.
+// on the model gateway the listing is fal's catalog of models serve can price from their input, each job priced when it
+// runs, with the operator's price list (AGENT_FAL_PRICES) where one is set.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { serve, withEnv } from "./support.mjs";
@@ -21,13 +22,13 @@ function fakeCatalog(t, models) {
 
 const entry = (endpoint_id, category) => ({ endpoint_id, metadata: { display_name: endpoint_id, category, kind: "inference" } });
 
-test("on the model gateway the listing is the operator's priced models alone, never one of fal's catalog the operator did not price", { timeout: 120_000 }, async (t) => {
+test("on the model gateway the listing is fal's catalog of models serve can price, the operator's prices on the models it names", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003, "fal-ai/recraft/v3/text-to-image": 0.04}' }, ["FAL_KEY"]);
-  const asked = fakeCatalog(t, [entry("fal-ai/flux/schnell", "text-to-image"), entry("fal-ai/unpriced/model", "text-to-image")]);
+  const asked = fakeCatalog(t, [entry("fal-ai/flux/schnell", "text-to-image"), entry("fal-ai/brand-new/model", "text-to-image"), entry("fal-ai/veo3.1/new-ultra", "text-to-video")]);
   const { api } = await serve(t, { runner: false });
-  const listed = await api("GET", "/settings/fal/models");
+  const listed = await api("GET", "/settings/fal/models?q=a");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.equal(listed.body.route, "gateway");
-  assert.deepEqual(listed.body.models, [{ id: "fal-ai/flux/schnell", price_usd: 0.003 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }]);
-  assert.deepEqual(asked, [], "the operator's list is read from the server's config: fal is not asked");
+  assert.deepEqual(listed.body.models.map((model) => [model.id, model.price_usd]), [["fal-ai/flux/schnell", 0.003], ["fal-ai/brand-new/model", undefined], ["fal-ai/recraft/v3/text-to-image", 0.04]]);
+  assert.equal(asked.length, 1, "fal's public catalog, read once");
 });

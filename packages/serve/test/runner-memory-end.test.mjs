@@ -190,6 +190,75 @@ test("one end at a time: none while the last is still ending, then none within a
   assert.equal(it.ends(), 2);
 });
 
+test("a check from inside an end cannot start a second end before it settles", async () => {
+  const clock = { now: 0 };
+  const ended = [];
+  let release;
+  const done = new Promise((resolve) => { release = resolve; });
+  let nested;
+  const first = {
+    runId: "run-a",
+    processes: () => ended.length === 0 ? { root: 10 } : undefined,
+    async end() {
+      ended.push({ runId: "run-a" });
+      clock.now += MEMORY_END_PACE_MS;
+      nested = it.check();
+      await done;
+      return "failed";
+    },
+  };
+  const { it } = ender({ memory: () => at(99), runs: [first, run("run-b", 20, ended)], rows: procs([11, 10, 120], [21, 20, 100]), clock });
+  const ending = it.check();
+  const askedWhileEnding = ended.map(({ runId }) => runId);
+  release();
+  await Promise.all([ending, nested]);
+  assert.deepEqual(askedWhileEnding, ["run-a"], "only one end before the first end completes");
+});
+
+test("memory end moves distinguish measuring, blocked and both cooldowns", async () => {
+  const { moveMemoryEnd } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(typeof moveMemoryEnd, "function", "the ender has one typed transition function");
+  const baseline = { usedBytes: 990, memBytes: 120, level: "v2:/runner" };
+  const hold = { why: "none_covers", most: 30, at: 10 };
+  const selecting = { kind: "selecting" };
+  const ending = { kind: "ending", baseline };
+  const measuring = { kind: "measuring", baseline, reads: 0, lastEndAt: 10 };
+  const sampled = { ...measuring, reads: 1, lowest: 980 };
+  const measured = { ...sampled, reads: 2 };
+  const freed = { ...measured, lowest: 930 };
+  const blocked = { kind: "blocked", lastEndAt: 10 };
+  const cooling = { kind: "cooling", lastEndAt: 10 };
+  const walked = { kind: "cooling", hold, lastEndAt: 10 };
+  const withHistory = { ...selecting, lastEndAt: 10 };
+  const begin = { kind: "chosen", baseline };
+  const complete = { kind: "settled", baseline, as: "failed", at: 10 };
+  const sample = { kind: "sample", used: 980 };
+  const high = { kind: "selection", low: false, keepWalk: false };
+  const low = { ...high, low: true };
+  const walkHeld = { kind: "walk-held", hold };
+  const elapsed = { kind: "release-pace" };
+  const events = [begin, complete, sample, high, low, walkHeld, elapsed];
+  const rows = [
+    [selecting, [ending, undefined, undefined, selecting, selecting, { kind: "cooling", hold }, undefined]],
+    [ending, [undefined, measuring, undefined, undefined, undefined, undefined, undefined]],
+    [measuring, [undefined, undefined, sampled, withHistory, withHistory, undefined, undefined]],
+    [sampled, [undefined, undefined, measured, blocked, withHistory, undefined, undefined]],
+    [blocked, [undefined, undefined, undefined, blocked, withHistory, undefined, undefined]],
+    [cooling, [undefined, undefined, undefined, withHistory, withHistory, undefined, undefined]],
+    [walked, [undefined, undefined, undefined, withHistory, withHistory, undefined, undefined]],
+  ];
+  for (const [state, expected] of rows) {
+    events.forEach((event, i) => assert.deepEqual(moveMemoryEnd(state, event), expected[i], `${state.kind} × ${event.kind}`));
+  }
+  assert.deepEqual(moveMemoryEnd(ending, { ...complete, as: false }), cooling);
+  assert.equal(moveMemoryEnd(ending, { ...complete, baseline: { ...baseline } }), undefined, "another end cannot settle this choice");
+  assert.deepEqual(moveMemoryEnd(walked, { ...high, keepWalk: true }), walked);
+  assert.deepEqual(moveMemoryEnd(measured, { ...sample, used: 900 }), measured, "the third sample cannot count");
+  const released = moveMemoryEnd(freed, elapsed);
+  assert.deepEqual(released, { kind: "measuring", baseline, reads: 2, lowest: 930 }, "half freed opens the pace");
+  assert.equal(moveMemoryEnd(released, elapsed), undefined, "the same end releases its pace once");
+});
+
 test("a second end is paced from the first's end, not its start: an end that took two minutes leaves a minute before the next", async () => {
   const ended = [];
   let free;
@@ -208,6 +277,30 @@ test("a second end is paced from the first's end, not its start: an end that too
   clock.now = 120_000 + 60_000;
   await it.check();
   assert.equal(ended.length, 2);
+});
+
+test("a clock rollback can put an untaken end back within its pace", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  let pct = 99;
+  let reads = 0;
+  const { it } = ender({
+    memory: () => { reads += 1; return at(pct); },
+    runs: [run("run-a", 10, ended, undefined, false)], rows: procs([11, 10, 120]), clock,
+  });
+  await it.check();
+  clock.now = MEMORY_END_PACE_MS;
+  pct = 91.9;
+  await it.check();
+  assert.equal(reads, 2);
+  clock.now -= 1;
+  pct = 99;
+  await it.check();
+  assert.equal(reads, 2, "a clock rollback below the deadline holds the next read");
+  assert.equal(ended.length, 1);
+  clock.now += 1;
+  await it.check();
+  assert.equal(ended.length, 2, "the next end can be selected at the deadline");
 });
 
 test("an end that throws still lets the next come, paced from it", async () => {
@@ -558,10 +651,14 @@ const endableLoop = (root, froms, own = false) => () => {
   };
 };
 
-for (const from of ["queued", "parked"]) {
-  test(`a run ended for memory (claimed ${from}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
+for (const from of ["queued", "parked"]) for (const live of [false, true]) {
+  test(`a run ended for memory (claimed ${from}${live ? ", live usage" : ""}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
     const opened = await stores();
-    await queue(opened.server, "run-1");
+    if (live) {
+      await opened.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {
+        host_scope: { source: "example", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+      } });
+    } else await queue(opened.server, "run-1");
     if (from === "parked") {
       const earlier = await opened.server.claim("run-1", "runner-earlier", { leaseMs: 60_000 });
       await opened.server.release(earlier, { state: "parked" });
@@ -1012,10 +1109,14 @@ test("a shim the kernel refuses (prctl failing) is dropped once, said on the run
   const refused = [...shim.slice(0, 3), "999999"];
   const lines = [];
   const { loop } = await childLoopOn(t, [process.execPath, "-e", "setInterval(() => {}, 60000)"], { subreaper: refused, log: (line) => lines.push(line) });
-  const root = await until(() => loop.processes()?.root);
-  assert.ok(root, "the run's process started");
-  const argv = readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0");
-  assert.equal(argv[0], process.execPath, "it is the run's own program, no shim in front of it");
+  // Linux can expose the child PID while exec is still filling its procfs command line.
+  const executable = await until(() => {
+    const root = loop.processes()?.root;
+    if (root === undefined) return undefined;
+    return readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0", 1)[0];
+  });
+  assert.ok(executable, "the run's process published its command line");
+  assert.equal(executable, process.execPath, "it is the run's own program, no shim in front of it");
   assert.equal(lines.filter((line) => /subreaper/.test(line)).length, 1, lines.join("\n"));
   assert.match(lines.find((line) => /subreaper/.test(line)), /failed its probe \(agentrun: the run.s process could not be made its tree.s subreaper/);
 });

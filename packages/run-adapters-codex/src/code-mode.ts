@@ -18,6 +18,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 // cycle with harness.ts: read repairOutput only inside functions, never at module top level (pinned by "code mode and the harness
 // load in either order and the repair reads repairOutput"). A host loads harness.js first, so at that point none of its const bindings is set.
 import { repairOutput } from "./harness.js";
+import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
 import { callKey, completedNested, execRecovery, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
@@ -37,8 +38,6 @@ export const SHOWN_STREAM = "codex.nested-shown";
  *  script that failed (recoveredFailed): `{ exec, failed }`, written before the answer is injected. That answer carries no status
  *  header for its rollout line to be read by, so the exec's end on the host's record, live or replayed after a later crash, reads this. */
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 interface Journal {
   append(stream: string, record: unknown): void;
@@ -69,8 +68,8 @@ export interface CodeModeDeps {
   threadId(): string;
   /** The host's gate is on (CodexHarnessOptions.gate): every fresh nested call is tied to its script's line before it runs. */
   gated?: boolean;
-  /** How often the barrier looks again for a script's line, and what a declined call is told. */
-  tries: number;
+  /** How long the barrier looks for a script's line now (barrier.ts), and what a declined call is told. */
+  waitMs(): number;
   declined: string;
   /** The host's record of each `exec` (SessionIO.ownCalls): its row from its rollout lines, and each nested call it makes
    *  named under it before the call reaches the gate. */
@@ -86,12 +85,34 @@ export interface CodeModeDeps {
   hostFailed?(text: string): void;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
   deadline?: number;
+  /** What the host's silence is timed on (CodexHarnessOptions.clock). Default the real clock. */
+  clock?: SilenceClock;
 }
+
+/** The clock the host's silence (HOST_SILENCE_MS) is timed on. A test passes one it moves itself, so a quiet host's turn
+ *  fails without the test waiting out the minute. */
+export interface SilenceClock {
+  now(): number;
+  setTimeout(fire: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+}
+
+/** The real clock. Its timer is unref'd: a host's silence never holds the process open. */
+export const REAL_CLOCK: SilenceClock = {
+  now: () => Date.now(),
+  setTimeout: (fire, ms) => {
+    const timer = setTimeout(fire, ms);
+    timer.unref?.();
+    return timer;
+  },
+  clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
 
 /** How long past its yield (the time Codex waits on an `exec` or a `wait` before it answers "Script running") the code-mode host
  *  may leave one unanswered, no nested call of it running, before the turn fails. The first `exec` of a session also starts
- *  the host: Codex gives up on its handshake by itself at about 30 s, inside this. Codex itself waits on the host without
- *  bound: a host that took the session and then went quiet held the turn open until the invocation was stopped. */
+ *  the host: Codex gives up on its handshake by itself at about 30 s, inside this. Codex 0.164.0 waited on the host without
+ *  bound once it took the session (a quiet host held the turn open until the invocation was stopped); 0.174.0 gives up on
+ *  a quiet host by itself at about a minute (test/code-mode-host-down.test.mjs), which this check still bounds. */
 export const HOST_SILENCE_MS = 60_000;
 
 interface Dangling {
@@ -217,23 +238,28 @@ export function codeMode(deps: CodeModeDeps) {
   const execOf = new Map<string, string>();
   /** The execs this drive answered itself (recoverItems): their output is the session's words, with no script status. */
   const answeredHere = new Set<string>();
+  /** The execs whose script has ended, as the rollout says (completed, failed, or ended by the model's `wait` with
+   *  `terminate`): a nested call of one still queued for the session's tool slot is not run (endedScript). */
+  const ended = new Set<string>();
+  /** The execs one of whose nested calls has come: the model's words before the script are that call's (callWords). */
+  const called = new Set<string>();
   /** The `exec` or `wait` waiting on the code-mode host now (its script, and how long Codex waits before it yields), the
    *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
   let awaited: { exec: string; yieldMs: number } | undefined;
   let nestedLive = 0;
-  let silence: ReturnType<typeof setTimeout> | undefined;
+  const clock = deps.clock ?? REAL_CLOCK;
+  let silence: unknown;
   /** Times the host's silence again: from now, while an `exec` or `wait` waits on it and no nested call runs. */
   const watch = () => {
-    if (silence) clearTimeout(silence);
+    if (silence !== undefined) clock.clearTimeout(silence);
     silence = undefined;
     if (!awaited || nestedLive > 0 || !deps.hostFailed) return;
-    const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - Date.now());
+    const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
     const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
-    silence = setTimeout(() => {
+    silence = clock.setTimeout(() => {
       silence = undefined;
       deps.hostFailed?.(`the host left it unanswered for ${Math.round(ms / 1000)} s`);
     }, ms);
-    silence.unref?.();
   };
   machine.signal?.addEventListener?.("abort", () => {
     awaited = undefined;
@@ -282,10 +308,31 @@ export function codeMode(deps: CodeModeDeps) {
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
+    if (said.kind === "finished") ended.add(said.exec);
     if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`);
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
+  });
+
+  /** Each `exec` an answer of the model's carried (the proxy's announcement, before Codex has it), with its script, until
+   *  Codex answers it. */
+  const unanswered = new Map<string, string | undefined>();
+  machine.onAnswer?.((exec) => {
+    if (exec !== undefined && deps.ownCalls) unanswered.set(exec, machine.announcedInput?.(exec));
+  });
+  // Codex answered an `exec` (the model's next request carries its output): its row is written now, when no line or
+  // nested call of it wrote one yet, before the answer after it can say anything. A script that calls no host tool has no
+  // nested call to write it, and its line is read from the rollout on a timer and at the turn's end, after the words the
+  // model said past it: written then, the row would follow those words on the host's record, and the turn would read as one
+  // that said nothing after its last call.
+  machine.onAnswered?.((callIds) => {
+    for (const exec of callIds) {
+      if (!unanswered.has(exec)) continue;
+      const input = unanswered.get(exec);
+      unanswered.delete(exec);
+      void openRow(exec, scripts.inputOf(exec) ?? input).catch((error) => deps.log("codex: an exec's row was not written", { exec, error: String(error) }));
+    }
   });
 
   /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
@@ -294,22 +341,23 @@ export function codeMode(deps: CodeModeDeps) {
   /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. False: a
    *  `never` call is declined, a replay-safe one runs untied. */
   const admit = async (callId: string, never: boolean): Promise<boolean> => {
-    for (let i = 0; ; i++) {
+    let ambiguous = false;
+    const look = async () => {
       await synced();
       const tie = tieNow();
       if (tie.kind === "ambiguous") {
         deps.log(never ? "codex: declined a nested call while two scripts are live" : "codex: a nested call runs untied: two scripts are live", { callId, live: tie.live });
+        ambiguous = true;
         return false;
       }
-      if (tie.kind === "tied") {
-        execOf.set(callId, tie.exec);
-        logged.add(callId);
-        await journal.flush();
-        return true;
-      }
-      if (i + 1 >= deps.tries) break;
-      await sleep(50 * 2 ** i);
-    }
+      if (tie.kind !== "tied") return undefined;
+      execOf.set(callId, tie.exec);
+      logged.add(callId);
+      await journal.flush();
+      return true;
+    };
+    if (await untilLogged(look, deps.waitMs(), machine.signal)) return true;
+    if (ambiguous) return false;
     deps.log(never ? "codex: declined a call whose function_call line is not in the log" : "codex: a nested call runs untied: its script's line is not in the log", { callId });
     return false;
   };
@@ -361,6 +409,34 @@ export function codeMode(deps: CodeModeDeps) {
   const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
+    /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
+     *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
+    withHost(): boolean {
+      return awaited !== undefined || nestedLive > 0;
+    },
+    /** Whether `callId` is a nested call of a script that has ended: Codex has answered its exec or the `wait` on its cell, so
+     *  nothing reads the call's answer. The harness asks it as the call's turn in the session's one tool slot comes, and runs
+     *  no such call: a script the model ended while hundreds of its calls queued would otherwise run them all, one at a
+     *  time, after it, and hold the next script's calls behind them. */
+    endedScript(callId: string): boolean {
+      const exec = execOf.get(callId);
+      return exec !== undefined && exec !== UNWATCHED && ended.has(exec);
+    },
+    /** Which of the model's words go with `callId` in the transcript: `all` for a call of the model's own; `none` for a
+     *  script's later call, which comes whenever the script makes it, after words
+     *  the model said since (beside a `wait` on the script, or its answer): kept as the model's own, they stay its answer
+     *  when the turn ends on them; and for a script's first call, its exec's id: it takes only the words of the answer that
+     *  carried the script and those before it, never a later answer's, however late the script makes the call. A script's
+     *  call tied to no exec yet (its exec's line not read, the latest answer carrying none) names none: it takes the words
+     *  of the latest answer that carried an exec and earlier ones, as no script comes from a later answer. */
+    callWords(callId: string): "all" | "none" | { exec?: string } {
+      if (!NESTED_CALL.test(callId)) return "all";
+      const exec = execOf.get(callId);
+      if (exec === undefined || exec === UNWATCHED) return {};
+      if (called.has(exec)) return "none";
+      called.add(exec);
+      return { exec };
+    },
     /** The app-server's request handler, with a code-mode host tool call handled before the harness's own. */
     request<R extends { method: string; params?: Record<string, unknown> }>(next: (req: R) => Promise<unknown>) {
       return async (req: R): Promise<unknown> => {
@@ -588,6 +664,7 @@ export function codeMode(deps: CodeModeDeps) {
     /** A turn ended: the calls answered from the log were for it alone. */
     turnEnded(): void {
       recovered.clear();
+      unanswered.clear();
       awaited = undefined;
       watch();
     },

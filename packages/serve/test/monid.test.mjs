@@ -3,17 +3,20 @@
 // save's pin: monid-save.test.mjs; a pinned endpoint through the loop: runner-monid-endpoint.test.mjs). No network, no
 // real key.
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { FAUX_ENV } from "../dist/model.js";
-import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid } from "../dist/monid.js";
+import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords, rateWaitOf } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
-import fakeMonid, { calls, KEY, LISTING } from "./fixtures/faux-monid.mjs";
-import { agent, client, follow, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import fakeMonid, { calls, GATEWAY_PAGE, KEY, LISTING } from "./fixtures/faux-monid.mjs";
+import { agent, client, follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
@@ -233,19 +236,21 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
-  const sleep = async (ms) => void waits.push(ms);
+  const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
   const end = 1_000_000 + 10_000;
   for (let n = 0; n < 5; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [1_000, 1_000], "three at once, then the window's first two a window on");
+  assert.deepEqual(waits, [1_000], "three at once, then two together in the next window");
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 3_000);
   pace.hold(500);
-  for (let n = 0; n < 4; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [500, 500, 500, 1_500], "none before monid's hold ends, then three, then a window on");
+  for (let n = 0; n < 3; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [500], "all three slots are due as soon as the hold ends");
   waits.length = 0;
   assert.equal(await pace.slot(1_000_000 + 4_500, sleep), false, "due at the save's end: not sent");
-  assert.equal(await pace.slot(end, sleep), true, "a read refused for its time reserved nothing");
-  assert.deepEqual(waits, [1_500]);
+  assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the fourth read waits a full window after the hold");
+  for (let n = 0; n < 2; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the refusal leaves all three slots free in the next window");
   // A read's own wait (a 5xx, an unanswered read) is waited first.
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 8_000);
@@ -253,7 +258,155 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   assert.deepEqual(waits, [700]);
 });
 
-test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async () => {
+test("a clock tick during a slot check does not delay a read when there is room", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now++);
+  const pace = monidPace({ windowMs: 60_000, limit: 55 });
+  const waits = [];
+  const sleep = async (ms) => void waits.push(ms);
+  for (let read = 0; read < 50; read++) assert.equal(await pace.slot(1_045_000, sleep), true);
+  assert.deepEqual(waits, []);
+});
+
+test("a Monid sleep that leaves the clock unchanged returns after one wait", async (t) => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const pace = monidPace({ windowMs: 1_000, limit: 1 });
+  const waits = [];
+  const sleep = async (ms) => {
+    assert.equal(waits.length, 0, "a sleep that leaves the clock unchanged is called only once");
+    waits.push(ms);
+  };
+  assert.equal(await pace.slot(start + 5_000, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
+test("a Monid slot delegates a wait to the injected sleep once", async (t) => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const pace = monidPace({ windowMs: 1_000, limit: 1 });
+  const waits = [];
+  const sleep = async (ms) => {
+    waits.push(ms);
+    t.mock.timers.tick(waits.length === 1 ? 1 : ms);
+  };
+  assert.equal(await pace.slot(start + 5_000, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
+test("a ticking clock preserves the retry delay and full-window wait", async (t) => {
+  let now = 1_000_000;
+  const end = now + 5_000;
+  t.mock.method(Date, "now", () => now++);
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); now += ms; };
+  const retry = monidPace({ windowMs: 1_000, limit: 1 });
+  assert.equal(await retry.slot(end, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+
+  const windowMs = 1_000;
+  const full = monidPace({ windowMs, limit: 1 });
+  assert.equal(await full.slot(end, sleep), true);
+  const first = Date.now();
+  assert.equal(await full.slot(end, sleep), true);
+  assert.ok(Date.now() >= first + windowMs, "the second send is at least one window after the first");
+});
+
+function pacedInspects(windowMs) {
+  const sent = [];
+  const client = monidClient({ key: KEY, pace: monidPace({ windowMs, limit: 1 }), fetch: async () => {
+    sent.push(Date.now());
+    return Response.json({});
+  } });
+  return { sent, inspect: (signal) => client.inspect({ provider: "faux", endpoint: "/person/enrich" }, signal) };
+}
+
+function mockMonidTime(t, now) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const timerNow = Date.now.bind(Date);
+  let elapsed = 0;
+  let wallOffset = 0;
+  // A wall-clock step must not move the pending timers or the elapsed clock.
+  const wall = t.mock.method(Date, "now", () => timerNow() + wallOffset);
+  const monotonic = t.mock.method(performance, "now", () => elapsed);
+  syncBuiltinESMExports();
+  t.after(() => {
+    wall.mock.restore();
+    monotonic.mock.restore();
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  });
+  return {
+    tick(ms) { elapsed += ms; t.mock.timers.tick(ms); },
+    stepWall(ms) { wallOffset += ms; },
+  };
+}
+
+for (const [name, windowMs, shortfall] of [["a second wake in the same millisecond", 1_000, 1],
+  ["a five-millisecond shortfall in a five-second window", 5_000, 5]]) {
+  test(`the default Monid sleep waits through ${name}`, async (t) => {
+    const start = 1_000_000;
+    const due = start + windowMs;
+    const clock = mockMonidTime(t, start);
+    const { sent, inspect } = pacedInspects(windowMs);
+    await inspect();
+    const pending = inspect();
+    assert.deepEqual(sent, [start]);
+
+    clock.stepWall(-shortfall);
+    clock.tick(windowMs);
+    await nextTurn();
+    if (shortfall === 1) {
+      clock.stepWall(-1);
+      clock.tick(1);
+      await nextTurn();
+    }
+    clock.tick(shortfall);
+    await pending;
+    assert.deepEqual(sent, [start, due], "the second read waits until the full window elapses");
+  });
+}
+
+test("a one-second default Monid sleep ends at its monotonic cap after a ten-second backward step", async (t) => {
+  const windowMs = 1_000;
+  const step = 10_000;
+  const slack = 3;
+  const clock = mockMonidTime(t, 1_000_000);
+  const { inspect } = pacedInspects(windowMs);
+  await inspect();
+  let elapsed;
+  const pending = inspect().then(() => { elapsed = performance.now(); });
+  clock.tick(500);
+  clock.stepWall(-step);
+  clock.tick(500);
+  await nextTurn();
+  clock.tick(slack);
+  await nextTurn();
+  // Let a regressed sleep complete too, so the assertion reports its elapsed time.
+  if (elapsed === undefined) clock.tick(step - slack);
+  await pending;
+  assert.equal(elapsed, windowMs + slack, "the backward step cannot extend the wait past its monotonic cap");
+});
+
+test("the default Monid sleep removes its abort listener on a normal wake or abort", async (t) => {
+  const clock = mockMonidTime(t, 1_000_000);
+  for (const abort of [true, false]) {
+    const { sent, inspect } = pacedInspects(1_000);
+    const controller = new AbortController();
+    const { signal } = controller;
+    await inspect();
+    const pending = inspect(signal);
+    assert.equal(getEventListeners(signal, "abort").length, 1);
+    if (abort) controller.abort();
+    else clock.tick(1_000);
+    await pending;
+    assert.equal(sent.length, abort ? 1 : 2);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  }
+});
+
+test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
   for (const headers of [{ status: 429, headers: { "retry-after": "30" } }, { status: 200, headers: { "ratelimit-remaining": "0", "ratelimit-reset": "30" } }]) {
     const shared = monidReads();
     let first = true;
@@ -264,12 +417,12 @@ test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-
       return new Response(headers.status === 429 ? JSON.stringify({ message: "Rate limited." }) : await res.text(), headers);
     };
     const waits = [];
-    const sleep = async (ms) => void waits.push(ms);
+    const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
     const pinned = await pinMonid([ENRICH], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in pinned, JSON.stringify(pinned));
     const after = await pinMonid(["monid:apollo/people/match"], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in after);
-    assert.ok(waits.length >= 1 && waits.every((ms) => ms > 29_000 && ms <= 30_000), `${headers.status}: ${waits}`);
+    assert.deepEqual(waits, [30_000], `hold from ${headers.status}`);
     // A save whose time ends inside the hold is refused at once, unsent.
     const short = await pinMonid(["monid:apollo/organizations/enrich"], { key: KEY, fetch: async () => assert.fail("sent inside monid's hold"), shared: (shared.paces.forEach((pace) => pace.hold(30_000)), shared), sleep, budgetMs: 1_000 });
     assert.deepEqual(short.refused, [{ tool: "monid:apollo/organizations/enrich", message: "monid:apollo/organizations/enrich could not be pinned: monid's listing of it could not be read (not sent: the key's reads under monid's rate are spent for this save's time; saved again in 30 s or later, it reads on from what this save read).", cause: "unread" }]);
@@ -281,12 +434,21 @@ test("a read waiting its turn that another read's 429 holds waits out the hold t
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
   // While this read waits its 2 s (a 503's), another read on the key is answered 429 with Retry-After 5.
-  const sleep = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(5_000));
+  const sleep = async (ms) => {
+    waits.push(ms);
+    if (waits.length === 1) pace.hold(5_000);
+    t.mock.timers.tick(ms);
+  };
   assert.equal(await pace.slot(3_000_000 + 10_000, sleep, undefined, 2_000), true);
-  assert.deepEqual(waits, [2_000, 5_000], "woken inside the hold, it waits for the hold's end");
+  assert.deepEqual(waits, [2_000, 3_000], "woken inside the hold, it waits for the hold's end");
   waits.length = 0;
-  const sooner = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(20_000));
-  assert.equal(await pace.slot(3_000_000 + 10_000, sooner), false, "the hold runs past the save's time: not sent");
+  const tooLate = async (ms) => {
+    waits.push(ms);
+    pace.hold(20_000);
+    t.mock.timers.tick(ms);
+  };
+  assert.equal(await pace.slot(3_000_000 + 10_000, tooLate, undefined, 2_000), false, "the hold runs past the save's time: not sent");
+  assert.deepEqual(waits, [2_000]);
 });
 
 test("a grant a save could not pin says why as monid's read of it did: `unread` (its words: could not be read) for no answer, 408, 429 or a 5xx; `refused`, never in those words, for 401, 402, 403, another 4xx or one monid does not list", async (t) => {
@@ -432,24 +594,189 @@ test("a refusal is an error in words: the wallet (402), the workspace's budget (
   assert.match((await run("/person/enrich", "not-a-secret")).error, /refused the key \(401\)/);
 });
 
+test("a gateway's web page in place of an answer never reaches the model: monid's own 504 says the run may have gone ahead and is not sent again; a provider's 504 page says retry later, uncharged", async () => {
+  const from = calls.length;
+  const gateway = await monid().run({ provider: "faux", endpoint: "/gateway", input: { body: { name: "Ada" } } });
+  assert.equal(gateway.error, "monid answered 504: monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again");
+  assert.equal(gateway.status, 504);
+  assert.equal(chargeOf(gateway), null, "it may have run: its charge is unknown, never $0");
+  assert.deepEqual(sent(from), ["POST /v1/run"], "sent once, never again");
+  const provider = await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape: "gateway" } } });
+  assert.equal(provider.error, "the provider answered 504: the provider's gateway timed out (504); retry later (monid charges nothing for a provider's error)");
+  assert.equal(chargeOf(provider), 0);
+  for (const answer of [gateway, provider]) assert.doesNotMatch(JSON.stringify(answer), /<|html|center/i);
+  // A page in another status, and one that is not a page, said as words.
+  assert.equal(providerWords(GATEWAY_PAGE, KEY, 500), "the provider answered with a web page, not JSON (500)");
+  assert.equal(providerWords("upstream says 1 < 2", KEY, 400), "upstream says 1 < 2");
+});
+
+test("an async run monid's reads keep failing for (a gateway's 504 pages) is stopped early, not waited on to the deadline; a stop monid won't take (409) reads the run once more and answers as it ended, else says it may still bill", async () => {
+  const reads = (from) => calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  // The reads fail for longer than unreadMs, well before the wait's end: stopped then, the stop refused, the run read.
+  const from = calls.length;
+  const ended = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck" });
+  assert.deepEqual([ended.status, ended.output, ended.cost], ["COMPLETED", { rows: 1 }, { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  assert.deepEqual(reads(from).slice(-2), ["POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"]);
+  assert.equal(chargeOf(ended), 0.002, "settled at what it cost");
+  const gone = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-gone" });
+  assert.match(gone.error, /^the run could not be read for 0 s \(monid's last read: 504\); monid would not stop it \(409: it may not be stoppable\), and it may still run and bill what it uses$/);
+  assert.equal(chargeOf(gone), null, "unknown, never $0");
+  assert.doesNotMatch(JSON.stringify(gone), /<|html/i);
+});
+
+test("an async run whose reads hang unanswered is stopped once the first hanging read has been out unreadMs: a read is held to what is left of it, never a request's whole limit", { timeout: 10_000 }, async () => {
+  const from = calls.length;
+  // A request's own limit (requestMs) is 20 s: were a hanging read given all of it, this test would time out.
+  const ended = await monid({ pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-hang" });
+  assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  const reads = calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
+});
+
+for (const { name, wallAtAbort, elapsedAtAbort, waits } of [
+  { name: "the wall clock is one millisecond behind the read timer", wallAtAbort: 199, elapsedAtAbort: 200, waits: [1] },
+  { name: "less than a minimum read remains", wallAtAbort: 198, elapsedAtAbort: 198.5, waits: [1, 1.5] },
+]) {
+  test(`a hanging poll uses the unread window when ${name}`, async (t) => {
+    let wall = 1_000_000;
+    let elapsed = 0;
+    let firstRead;
+    let timers = 0;
+    const delay = AbortSignal.timeout.bind(AbortSignal);
+    const slept = [];
+    const reads = [];
+    t.mock.method(Date, "now", () => Math.floor(wall));
+    t.mock.method(performance, "now", () => elapsed);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      if (ms > 200) return delay(ms);
+      const timer = new AbortController();
+      const first = timers++ === 0;
+      queueMicrotask(() => {
+        wall += first ? wallAtAbort : ms;
+        elapsed += first ? elapsedAtAbort : ms;
+        timer.abort(new DOMException("the read timed out", "TimeoutError"));
+      });
+      return timer.signal;
+    });
+    const ended = await monid({
+      pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000,
+      sleep: async (ms) => {
+        slept.push(ms);
+        assert.ok(slept.length <= 3, "the poll should have reached its unread deadline");
+        wall += ms;
+        elapsed += ms;
+      },
+      fetch: (url, init) => {
+        const path = new URL(url).pathname.replace(/run\d+/, "<run>");
+        if (path.startsWith("/v1/runs/")) {
+          firstRead ??= elapsed;
+          reads.push([`${init.method} ${path}`, elapsed - firstRead]);
+        }
+        return fakeMonid(url, init);
+      },
+    }).run({ provider: "faux", endpoint: "/stuck-hang" });
+    assert.deepEqual(reads, [["GET /v1/runs/<run>", 0], ["POST /v1/runs/<run>/stop", 200], ["GET /v1/runs/<run>", 200]]);
+    assert.deepEqual(slept, waits);
+    assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  });
+}
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");
   assert.deepEqual(await Promise.all(["/wallet", "/budget"].map((endpoint) => charged(endpoint))), [undefined, undefined], "refused as sent, or blocked: never ran");
   assert.equal(await charged("/person/enrich", { key: "not-a-secret" }), undefined, "a wrong key runs nothing");
   assert.deepEqual(await Promise.all(["/broken", "/late"].map((endpoint) => charged(endpoint))), [null, null], "FAILED and TIMED_OUT say no cost");
-  assert.equal(await charged("/slow", {}, AbortSignal.abort()), null, "stopped by its caller: it may have used some");
+  assert.equal(await charged("/slow", {}, AbortSignal.abort()), undefined, "stopped by its caller and read to its end: monid's record says STOPPED with no cost, which it bills nothing for");
+  assert.equal(await charged("/slow", { stopReadMs: 0 }, AbortSignal.abort()), null, "stopped by its caller and not read after: it may have used some");
   assert.equal(await charged("/person/enrich", { fetch: async () => { throw new Error("offline"); } }), null, "it may have gone ahead");
 });
 
-test("what one call is held at: a per-call price; a matrix's dearest variant; a tiered price's default and every tier; nothing for a price by usage", () => {
+test("what one call is held at: a per-call price and its flat fee; nothing for every other price, a per-unit matrix and a tiered one included, which are priced by usage", () => {
   const usd = (value) => ({ value, currency: "USD" });
   assert.equal(fixedUsd({ type: "PER_CALL", amount: usd(0.026) }), 0.026);
-  assert.equal(fixedUsd({ type: "PER_UNIT_MATRIX", variants: [{ price: { type: "PER_CALL", amount: usd(0.01) } }, { price: { type: "PER_CALL", amount: usd(0.04) } }] }), 0.04);
-  assert.equal(fixedUsd({ type: "TIERED", default: { type: "PER_CALL", amount: usd(0.01) }, tiers: [{ price: { type: "PER_CALL", amount: usd(0.02) } }] }), 0.03);
-  for (const price of [{ type: "PER_RESULT", amount: usd(0.001) }, { type: "PER_UNIT", amount: usd(0.5), per: 1, unit: "credit" }, { type: "METERED", amount: usd(0.1), per: { unit: "MINUTE", count: 1 } }, { type: "PER_CALL", amount: { value: 1, currency: "EUR" } }, { type: "TIERED", default: { type: "PER_RESULT", amount: usd(0.1) }, tiers: [] }, { type: "PER_UNIT_MATRIX", variants: [{ price: { type: "PER_CALL", amount: usd(0.01) } }, { price: { type: "PER_RESULT", amount: usd(0.001) } }] }, undefined]) {
+  assert.equal(fixedUsd({ type: "PER_CALL", amount: usd(0.002), flatFee: usd(0.001) }), 0.003, "a flat fee is part of every call");
+  for (const price of [
+    { type: "PER_RESULT", amount: usd(0.001) },
+    { type: "PER_RESULT", amount: usd(0.00012), flatFee: usd(0.012) },
+    { type: "PER_UNIT", amount: usd(0.5), per: 1, unit: "credit" },
+    { type: "METERED", amount: usd(0.1), per: { unit: "MINUTE", count: 1 } },
+    { type: "PER_CALL", amount: { value: 1, currency: "EUR" } },
+    { type: "PER_CALL", amount: usd(0.01), flatFee: { value: 1, currency: "EUR" } },
+    { type: "PER_UNIT_MATRIX", unit: "result", per: 20, variants: [{ when: { route: "a" }, price: { type: "PER_CALL", amount: usd(0.0006) } }, { when: { route: "b" }, price: { type: "PER_CALL", amount: usd(0.0012) } }] },
+    { type: "TIERED", default: { type: "PER_CALL", amount: usd(0.01) }, tiers: [{ label: "Pages", selector: { label: "Pages", key: "pages", in: "output" }, price: { type: "PER_CALL", amount: usd(0.02) } }] },
+    { type: "TIERED", default: { type: "PER_RESULT", amount: usd(0.1) }, tiers: [] },
+    undefined,
+  ]) {
     assert.equal(fixedUsd(price), undefined, JSON.stringify(price));
   }
+});
+
+test("monid's own anyapi searches (inspect answers read from monid, cut short): each a per-unit matrix, pinned priced by usage with a warning, whatever its dearest variant; its input the body monid gives", async () => {
+  const inspected = JSON.parse(await readFile(new URL("./fixtures/monid-anyapi-inspect.json", import.meta.url), "utf8"));
+  const answer = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const asked = JSON.parse(init.body);
+    return path === "/v1/inspect" && inspected[asked.endpoint] ? new Response(JSON.stringify(inspected[asked.endpoint]), { status: 200 }) : new Response("{}", { status: 404 });
+  };
+  for (const endpoint of ["/twitter.search", "/reddit.search"]) {
+    const { price } = inspected[endpoint];
+    assert.equal(price.type, "PER_UNIT_MATRIX");
+    // The route picks the variant, and with no route monid's source charges what it charges: its dearest variant
+    // (reddit's $0.0012) bounds nothing.
+    assert.ok(price.variants.some((variant) => variant.when.route === false), endpoint);
+    assert.equal(fixedUsd(price), undefined, endpoint);
+  }
+  const grants = ["monid:anyapi/twitter.search", "monid:anyapi/reddit.search"];
+  const pinned = await pinMonid(grants, { key: KEY, fetch: answer });
+  assert.deepEqual(Object.values(pinned.pin).map((one) => one.usd), [null, null]);
+  assert.deepEqual(pinned.warnings.map((warning) => [warning.tool, warning.reason]), [["monid:anyapi/reddit.search", "priced_by_usage"], ["monid:anyapi/twitter.search", "priced_by_usage"]]);
+  // The tool's input is the body monid gives, its required field kept; `bodyType` is no part of it.
+  const twitter = pinned.pin["monid:anyapi/twitter.search"].input;
+  assert.deepEqual([Object.keys(twitter.properties), twitter.required, twitter.properties.body.required], [["body"], ["body"], ["query"]]);
+  assert.ok(twitter.properties.body.properties.route.enum.includes("axolotl"));
+});
+
+test("a provider's error reaches the model in its own words, whatever its shape: a string, a detail beside an error, a nested object; cut of secret-shaped text and the key, and at its length", async () => {
+  const words = async (shape) => (await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape } } })).error;
+  assert.equal(await words("string"), "the provider answered 400: queryType must be one of Latest, Top (monid charges nothing for a provider's error)");
+  assert.equal(await words("detail"), `the provider answered 400: {"error":"Bad Request","detail":"missing required field: route"} (monid charges nothing for a provider's error)`);
+  assert.equal(await words("nested"), `the provider answered 400: {"error":{"code":"INVALID_ARGUMENT","message":"query is empty","field":"query"}} (monid charges nothing for a provider's error)`);
+  assert.equal(await words("none"), "the provider answered 400: no message (monid charges nothing for a provider's error)");
+  const secret = await words("secret");
+  assert.match(secret, /^the provider answered 400: upstream rejected token \[redacted\] for this query \(monid charges/);
+  assert.doesNotMatch(secret, /Wc3MhT8q/);
+  const long = await words("long");
+  assert.ok(long.length < PROVIDER_ERROR_MAX + 120, `${long.length} characters`);
+  assert.match(long, /^the provider answered 400: x+\.\.\. \(monid charges nothing/);
+  // A lone message is said as it is; the key the call went on never is, in any shape.
+  assert.equal(providerWords({ message: "No match found", status: 404 }, KEY), "No match found");
+  for (const error of [`bad key ${KEY}`, { error: `bad key ${KEY}` }, { message: `bad key ${KEY}`, request: { auth: KEY } }]) {
+    assert.doesNotMatch(providerWords(error, KEY), new RegExp(KEY), JSON.stringify(error));
+  }
+});
+
+test("a 429, monid's or a provider's, is marked with the wait it names: a Retry-After header, else a number its error gives, else its words; any other answer, or a 429 naming none, is not", async () => {
+  const run = (endpoint, body, fetch = fakeMonid) => monidClient({ key: KEY, fetch }).run({ provider: endpoint === "/search" ? "picky" : "faux", endpoint, input: { body } });
+  // AnyAPI's, as prod met it: the wait in its words, and no charge.
+  const words = await run("/limited", {});
+  assert.equal(rateWaitOf(words), 80881);
+  assert.equal(chargeOf(words), 0);
+  assert.equal(rateWaitOf(await run("/limited-header", { wait: 3600 })), 3600, "its Retry-After header");
+  const answering = (status, record, headers = {}) => async () => new Response(JSON.stringify(record), { status, headers: { "content-type": "application/json", ...headers } });
+  const provider = (error, httpStatus = 429) => ({ runId: "r1", status: "COMPLETED", output: null, providerResponse: { httpStatus, error }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider({ message: "slow down", retry_after: 7200 })))), 7200, "a number its error gives");
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider("slow down")))), undefined, "a 429 naming no wait");
+  // monid's own limit on the key, refused as sent: its Retry-After.
+  const own = await run("/x", {}, answering(429, { message: "Rate limited." }, { "retry-after": "3" }));
+  assert.equal(rateWaitOf(own), 3);
+  assert.equal(chargeOf(own), undefined, "refused as sent: no charge");
+  // A Retry-After written as an HTTP date: the seconds until it.
+  const dated = rateWaitOf(await run("/x", {}, answering(429, provider("slow down"), { "retry-after": new Date(Date.now() + 7_200_000).toUTCString() })));
+  assert.ok(dated >= 7_195 && dated <= 7_200, String(dated));
+  // A provider's other refusal, even one whose words name a time, is no rate limit.
+  assert.equal(rateWaitOf(await run("/x", {}, answering(400, provider("retry in 60 seconds", 400)))), undefined);
+  assert.equal(rateWaitOf(await run("/search", { shape: "string" })), undefined);
 });
 
 test("a call is sent with maxCost in whole micro-dollars, rounded down; monid's refusal for it is no charge", async () => {
@@ -496,6 +823,88 @@ test("under a cap, a pinned endpoint is refused before it is sent unless the run
   assert.equal(said(await run(await toolLedger(undefined))).status, "COMPLETED", "with no cap, it runs");
 });
 
+test("each pricing type's hold and maxCost: a fixed price held at its pin, its flat fee in it, and sent at monid's price now; every price by usage, a matrix or tiered price an older save pinned as fixed included, held at monid's estimate for the call's input and sent with it", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const one = (usd) => ({ description: "An endpoint.", input: { type: "object" }, usd });
+  const pin = {
+    // A per-call price with a flat fee, pinned as a save pins it now ($0.002 + $0.001).
+    "monid:priced/fee": one(0.003),
+    // A fixed price monid has lowered since the save: held at its $1.50 pin, sent at $1, its price now.
+    "monid:faux/person/lookup": one(1.5),
+    // Priced by usage at the save: per result, per unit, metered.
+    "monid:faux/person/search": one(null),
+    "monid:metered/rows": one(null),
+    "monid:priced/metered": one(null),
+    // A per-unit matrix and a tiered price an older save pinned as fixed, at $0.0012: monid estimates each call higher.
+    "monid:priced/matrix": one(0.0012),
+    "monid:priced/tiered": one(0.0012),
+  };
+  const monidTools = monidForClaim(pin, env, () => localWorkspace(work), "run-holds", () => true);
+  const ledger = await toolLedger(5);
+  const held = {};
+  for (const [i, [name, input]] of [
+    ["monid:priced/fee", {}],
+    ["monid:faux/person/lookup", { body: { name: "Ada" } }],
+    ["monid:faux/person/search", { body: { name: "Ada", limit: 3 } }],
+    ["monid:metered/rows", { body: { limit: 2 } }],
+    ["monid:priced/metered", {}],
+    ["monid:priced/matrix", { body: { route: "b" } }],
+    ["monid:priced/tiered", {}],
+  ].entries()) {
+    const tool = monidTools.tools.find((one) => monidTools.catalogOf(one.name) === name);
+    const callId = `h${i}`;
+    const from = calls.length;
+    const answer = await bookedIn({ call: callId, paid: ledger }, () => tool.call(input, { callId, signal: new AbortController().signal, attempt: 0 }));
+    assert.equal(answer.isError, undefined, `${name}: ${answer.text}`);
+    const run = calls.slice(from).filter((call) => call.path === "/v1/run").at(-1);
+    const booked = paidBookings(await ledger.records()).filter((row) => row.call === callId && row.kind === "agentrun.tool_started");
+    held[name] = { heldUsd: booked.at(-1).heldUsd, maxCost: run.body.maxCost };
+  }
+  assert.deepEqual(held, {
+    "monid:priced/fee": { heldUsd: 0.003, maxCost: 0.003 },
+    "monid:faux/person/lookup": { heldUsd: 1.5, maxCost: 1 },
+    "monid:faux/person/search": { heldUsd: 0.003, maxCost: 0.003 },
+    "monid:metered/rows": { heldUsd: 0.004, maxCost: 0.004 },
+    "monid:priced/metered": { heldUsd: 0.01, maxCost: 0.01 },
+    "monid:priced/matrix": { heldUsd: 0.002, maxCost: 0.002 },
+    "monid:priced/tiered": { heldUsd: 0.0045, maxCost: 0.0045 },
+  });
+});
+
+test("a usage-priced call monid estimates above an older save's pin runs at that estimate: held at it, sent with it as maxCost, settled at its charge, never refused for the stale pin", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const MATRIX = "monid:priced/matrix";
+  const { tools: [tool] } = monidForClaim({ [MATRIX]: { description: "Search.", input: { type: "object" }, usd: 0.0012 } }, env, () => localWorkspace(work), "run-matrix", () => true);
+  const ledger = await toolLedger(1);
+  const from = calls.length;
+  const answer = await bookedIn({ call: "m1", paid: ledger }, () => tool.call({ body: { route: "b" } }, { callId: "m1", signal: new AbortController().signal, attempt: 0 }));
+  assert.equal(JSON.parse(answer.text).status, "COMPLETED", answer.text);
+  // Its price read (an inspect: priced by usage now), its estimate read (maxCost 0, refused unrun), then the call at it.
+  assert.deepEqual(calls.slice(from).map((call) => [call.path, call.body?.maxCost]), [["/v1/inspect", undefined], ["/v1/run", 0], ["/v1/run", 0.002]]);
+  // The pin's hold given back unsent (no charge row), the estimate's read marked at $0 and given back, the call held at
+  // the estimate and settled at its charge.
+  const booked = paidBookings(await ledger.records()).filter((row) => row.call === "m1");
+  assert.deepEqual(booked.map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.0012], ["agentrun.tool_started", 0], ["agentrun.tool_started", 0.002], ["agentrun.tool_cost", 0.002]]);
+  assert.equal(ledger.heldUsd(), 0);
+  assert.equal(Math.round(ledger.spentUsd() * 1e6) / 1e6, 0.002);
+});
+
+test("a fixed price monid has raised past the agent's pin is refused unsent, in words that say to save the agent again: nothing is charged or run", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const LOOKUP = "monid:faux/person/lookup";
+  const { tools: [tool] } = monidForClaim({ [LOOKUP]: { description: "Look a person up.", input: { type: "object" }, usd: 0.5 } }, env, () => localWorkspace(work));
+  const ledger = await toolLedger(5);
+  const from = calls.length;
+  const answer = await bookedIn({ call: "p1", paid: ledger }, () => tool.call({ body: { name: "Ada" } }, { callId: "p1", signal: new AbortController().signal, attempt: 0 }));
+  assert.deepEqual([answer.isError, JSON.parse(answer.text)], [true, { error: `${LOOKUP} was not sent: monid now prices it at $1 a call, above the $0.50 it was pinned at when the agent was saved. A call is never sent above its pin.` }]);
+  assert.deepEqual(sent(from), [], "only its price was read");
+  assert.deepEqual([ledger.spentUsd(), ledger.heldUsd()], [0, 0]);
+  assert.deepEqual(paidBookings(await ledger.records()).map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.5], ["agentrun.tool_cost", 0]], "held at its pin, settled at nothing");
+});
+
 test("a template eval's monid unavailable: every endpoint, fixed-price or priced by usage, answers as monid unreachable does, sends nothing, and holds or books nothing", async (t) => {
   const work = await scratch(t);
   // The faux and its key are there: the fake must answer in their place, never reach them.
@@ -537,22 +946,65 @@ test("/usage by meter during a monid run in flight: tokens are the run's model c
   assert.ok((await api("POST", `/runs/${id}/cancel`, {})).status < 300);
 });
 
+// The read after a stop monid took is bounded (STOP_READ_MS, 15 s), and so is each read in it (what is left of the 15 s,
+// at most a stop's own limit): the caller is gone, so nothing else ends it. Each row runs on a clock the test moves, from
+// monid's default bound (no stopReadMs given), and asserts the answer lands within 16 s of the stop.
+for (const { row, after } of [
+  { row: "its every read RUNNING", after: "running" },
+  { row: "its every read hanging unanswered", after: "hang" },
+]) {
+  test(`a run its caller stopped, its stop taken and then ${row}, is answered within 16 s of the stop, its run's id kept`, async (t) => {
+    let wall = 1_000_000;
+    let stoppedAt;
+    const limits = new Map();
+    const reads = [];
+    t.mock.method(Date, "now", () => wall);
+    // A request's own limit, kept with its signal: a read left hanging ends at it, the clock moved by it.
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      const limit = new AbortController();
+      limits.set(limit.signal, { limit, ms });
+      return limit.signal;
+    });
+    const fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (/^\/v1\/runs\/[^/]+\/stop$/.test(path)) stoppedAt ??= wall;
+      if (stoppedAt === undefined || init.method !== "GET" || !/^\/v1\/runs\//.test(path)) return fakeMonid(url, init);
+      reads.push(wall - stoppedAt);
+      assert.ok(reads.length < 50, `read past its bound: ${reads.join(", ")}`);
+      if (after === "running") return Response.json({ runId: path.split("/")[3], status: "RUNNING" });
+      const held = limits.get(init.signal);
+      assert.ok(held, "a read after the stop has its own limit");
+      wall += held.ms;
+      held.limit.abort(new DOMException("the read timed out", "TimeoutError"));
+      throw init.signal.reason;
+    };
+    const answered = await monidClient({ key: KEY, fetch, sleep: async (ms) => void (wall += ms) }).run({ provider: "faux", endpoint: "/slow" }, AbortSignal.abort());
+    const took = wall - stoppedAt;
+    assert.ok(took <= 16_000, `answered ${took} ms after the stop (reads at ${reads.join(", ")})`);
+    assert.ok(took >= 14_000, `read for its bound, not cut short: ${took} ms`);
+    assert.match(answered.error ?? "", /monid was asked to stop it/, JSON.stringify(answered));
+    assert.match(String(answered.runId ?? ""), /^run\d+$/, "its run's id kept, to read it back by");
+  });
+}
+
 test("a run its caller stops is asked to stop at monid and answers so; one that outlasts the wait is stopped too", async () => {
   const controller = new AbortController();
   const from = calls.length;
   const stopped = await monid({ sleep: async () => controller.abort() }).run({ provider: "faux", endpoint: "/slow" }, controller.signal);
-  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it/);
-  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`], "never read again, never sent again");
+  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it, and then: the run was stopped before it completed \(STOPPED\)/);
+  // Read once more after the stop monid took, for how it ended and what it charged; never sent again.
+  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`, `GET /v1/runs/${stopped.runId}`], "read to its end, never sent again");
   const outlasted = await monid({ waitMs: 50, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(outlasted.error, /did not end in 0\.05 s; monid was asked to stop it/);
-  assert.equal(calls.at(-1).path, `/v1/runs/${outlasted.runId}/stop`);
+  assert.deepEqual(calls.slice(-2).map((call) => `${call.method} ${call.path}`), [`POST /v1/runs/${outlasted.runId}/stop`, `GET /v1/runs/${outlasted.runId}`]);
 });
 
 test("at the deadline the stop goes at once: after a sleep that spent the whole wait nothing is read, and a slow read is cut at the deadline", async () => {
   const waitMs = 300;
   let from = calls.length;
   let start = Date.now();
-  const spent = await monid({ waitMs, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
+  // The deadline's own timing: the read after a stop monid took (stopReadMs) is left out here.
+  const spent = await monid({ waitMs, stopReadMs: 0, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(spent.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${spent.runId}/stop`], "no read past the deadline");
   assert.ok(Date.now() - start < waitMs + 200, `stopped ${Date.now() - start} ms after the start`);
@@ -568,7 +1020,7 @@ test("at the deadline the stop goes at once: after a sleep that spent the whole 
   start = Date.now();
   // A read's limit is an unref'd timer, as a socket would hold the loop: this holds it in the socket's place.
   const held = setInterval(() => {}, 1_000);
-  const slow = await monid({ waitMs, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
+  const slow = await monid({ waitMs, stopReadMs: 0, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
   assert.match(slow.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${slow.runId}/stop`]);
   assert.ok(reads.length >= 1 && reads.every((read) => read.cut !== undefined && read.cut - start <= waitMs + 150), JSON.stringify(reads.map((read) => [read.at - start, read.cut - start])));
@@ -632,16 +1084,20 @@ test("capabilities list no monid tool: an endpoint is granted by name, monid:<pr
   assert.deepEqual(tools.filter((name) => /monid/.test(name)), []);
 });
 
-test("a pinned endpoint's run is 409 on claude-agent while the saved monid key is gone, and runs on it once the key is back", { timeout: 60_000 }, async (t) => {
+test("a pinned endpoint's run on claude-agent starts without it while the saved monid key is gone, saying why, and runs on it once the key is back", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["MONID_API_KEY"]);
-  const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), fauxMonid: FAUX_MONID });
+  const { api, store } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), fauxMonid: FAUX_MONID });
   assert.equal((await api("PUT", "/settings/tool-keys/monid", { values: { MONID_API_KEY: KEY } })).status, 204);
   const saved = await api("POST", "/agents", agent("finder-claude", { harness: "claude-agent", instructions: "Run monid's /person/enrich on Ada.", tools: ["read", ENRICH], tool_settings: allowed(ENRICH) }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.deepEqual(saved.body.warnings, [], "the key, read at the save, pinned it");
   assert.equal((await api("DELETE", "/settings/tool-keys/monid")).status, 204);
-  const refused = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
-  assert.deepEqual([refused.status, refused.body.error.details.unbound, refused.body.error.details.missing], [409, [], { [ENRICH]: ["MONID_API_KEY"] }]);
+  const without = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
+  assert.equal(without.status, 202, JSON.stringify(without.body));
+  const { body: launch } = await store.runs.launch(without.body.run_id);
+  assert.deepEqual((launch.tools_left_out ?? []).filter((one) => one.tool !== "browser"), [{ tool: ENRICH, why: `${ENRICH} is one of this agent's tools, and this run has none: it needs a Monid key: save one in Settings → API Keys (or set MONID_API_KEY where the server starts)` }]);
+  const { rows: unkeyed } = await follow(api, without.body.run_id, ["completed", "failed"], { deadlineMs: 55_000 });
+  assert.deepEqual(unkeyed.filter((row) => row.tool_name === ENRICH).map((row) => row.summary), [], "the run has no endpoint of the pin to call: nothing is sent to monid");
   assert.equal((await api("PUT", "/settings/tool-keys/monid", { values: { MONID_API_KEY: KEY } })).status, 204);
   const ran = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
   assert.equal(ran.status, 202, JSON.stringify(ran.body));

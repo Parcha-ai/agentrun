@@ -24,11 +24,17 @@ export default {
       return [...document.querySelectorAll('[aria-label="The answer\'s fields"] *')].filter((e) => e.getBoundingClientRect().right > box.right + 1).length;
     });
     check(overflow === 0, `${overflow} elements run past the report's edge`);
+    // The run may still be settling: its end read adds the run's artifact, and the raw JSON opened before it stays open.
+    // Read once it shows; when it never does, say what the Report showed in its place and how the run stood.
     await page.getByRole("button", { name: "Show raw JSON" }).click();
     const raw = page.getByLabel("The answer's JSON");
-    await raw.waitFor();
-    check((await raw.textContent())?.includes('"what_it_does"') === true, "the raw JSON lacks its keys");
-    const rawWide = await raw.evaluate((e) => e.scrollWidth > e.clientWidth + 1);
-    check(!rawWide, "the raw JSON is wider than its box");
+    const seen = await raw.waitFor().then(() => raw.evaluate((e) => ({ text: e.textContent ?? "", wide: e.scrollWidth > e.clientWidth + 1 }))).catch(async (e) => {
+      const toggle = await page.getByRole("button", { name: /^Show (raw JSON|fields)$/ }).allTextContents();
+      const fieldsShown = await page.getByLabel("The answer's fields").count();
+      const now = await api("GET", `/runs/${encodeURIComponent(started.body.run_id)}`);
+      throw new Error(`the raw JSON was not there to read (${e.message.split("\n")[0]}): the Report's toggle read ${JSON.stringify(toggle)}, ${fieldsShown} fields view shown, the run ${now.body?.status ?? now.status}`);
+    });
+    check(seen.text.includes('"what_it_does"'), "the raw JSON lacks its keys");
+    check(!seen.wide, "the raw JSON is wider than its box");
   },
 };

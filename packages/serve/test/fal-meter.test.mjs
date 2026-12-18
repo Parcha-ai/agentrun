@@ -3,21 +3,28 @@
 // sent, refused unsent when the cap can't take it, and settled at what its reply says of it. A fake MCP server stands in
 // for fal's, with fal's tool names, its get_pricing answers for these endpoints (read 2026-11-20) and its reply shapes.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import zlib, { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { falResults } from "../dist/fal-price.js";
+import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
 const { sessionSpendOf } = await import("../../run-adapters/dist/runner.js");
+const { bookedSpend, costWordsOf } = await import("../dist/runner/metrics.js");
 const TOKEN = "mcp-token";
 /** fal's OpenAPI for some endpoints, read 2026-12-08 and trimmed to their input. */
 const OPENAPI = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
@@ -26,6 +33,7 @@ const near = (actual, expected, what) => assert.ok(typeof actual === "number" &&
 
 /** fal's get_pricing answers, by endpoint: [unit_price, unit]. */
 const PRICES = {
+  "google/nano-banana-3": [1, "units"],
   "fal-ai/ideogram/v3": [0.03, "images"],
   "fal-ai/flux/schnell": [0.003, "megapixels"],
   "fal-ai/elevenlabs/tts/eleven-v3": [0.1, "1000 characters"],
@@ -58,17 +66,17 @@ const VOICE_MAX_BYTES = 32 * 1024 * 1024;
 
 /** A run_model reply as fal's reads: `status`, the job's handles, and its result when completed. */
 const reply = (args, { status = "completed", result, replayed = false } = {}) => ({
-  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/1/status", response_url: "https://queue.fal.run/x/requests/1", ...(result ? { result, has_result: true } : {}) }) }],
+  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af/status", response_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af", ...(result ? { result, has_result: true } : {}) }) }],
 });
 
 /** A fake fal server, a gateway pinned to it and the run's ledger. `capUsd`: the run's cap (null: none). `entry`:
  *  what the pin holds of the server beside its URL and tools. `run`: what a job answers. `pricing`: what get_pricing
  *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). `ends`: what
  *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job.
- *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
+ *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -100,7 +108,6 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   }
   const work = await mkdtemp(join(tmpdir(), "fal-meter-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  const store = memorySessionStore();
   const inner = await store.open(cap.TOOL_SESSION);
   let turnWritesLeft = turnWriteFailures;
   const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
@@ -116,10 +123,12 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const settles = [];
   const refused = new Map();
   const paid = {
+    amend: tools.amend,
+    rememberCharge: tools.rememberCharge,
     admit: (request) => (admits.push(request), tools.admit(request)),
     settle: (id, usd, options) => {
       settles.push(id);
-      const left = refused.get(id) ?? settleRefusals;
+      const left = refused.get(id) ?? (typeof settleRefusals === "function" ? settleRefusals(options) : settleRefusals);
       if (left > 0) {
         refused.set(id, left - 1);
         return Promise.reject(new Error("the ledger could not write the settle"));
@@ -130,15 +139,18 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
-    redact: keepText,
+    resultGuard,
+    run: runId,
+    redact,
     pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
     now,
+    ...(verifiedUnits ? { falVerifiedUnits: verifiedUnits } : {}),
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
-    falLengths: falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
+    falLengths: worstFor ? { worstFor, ruleFor: async () => ({ why: "no rule" }) } : falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
     ...(url ? { fetch: (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(url, fake.url), init) } : {}),
     media: async (at, _signal, read) => {
@@ -156,20 +168,31 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
     } }),
   });
   let calls = 0;
-  const call = (tool, args) => {
+  const call = (tool, args, sending) => {
     const callId = `c${(calls += 1)}`;
-    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId });
+    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
     return ledger ? bookedIn({ call: callId, paid }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
-  const turns = async () => (await records()).filter((r) => r.kind === "runner.turn").map((r) => r.data.usd ?? null);
+  const turns = async () => (await records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
   const received = (tool) => fake.log.filter((one) => one.method === "tools/call" && one.tool === tool).length;
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
+
+async function sentUnpriced(run, tool, job, why) {
+  const before = run.received(tool);
+  await run.call(tool, job);
+  assert.equal(run.received(tool), before + 1, why);
+  assert.deepEqual(run.asked.jobs.at(-1).args.input, JSON.parse(JSON.stringify(job.input)), why);
+  assert.equal(run.admits.at(-1).holdUsd, 3, why);
+  assert.equal(run.admits.at(-1).least.usd, 0.01, why);
+  if (tool === "submit_job") await run.settleOpen();
+  assert.equal((await run.turns()).at(-1), null, why);
+}
 
 test("a fal image job is held before it is sent and booked at fal's price per image times its images", async (t) => {
   const run = await setup(t);
@@ -197,18 +220,18 @@ test("a job that returns fewer images than it asked for is booked at the images 
 test("flux/schnell is booked per megapixel, each image rounded up to a whole one", async (t) => {
   const run = await setup(t, { run: (args) => reply(args, { result: { images: Array.from({ length: args.input.num_images ?? 1 }, () => ({ url: "https://v3.fal.media/i.jpg", ...(args.input.image_size === "square_hd" ? { width: 1024, height: 1024 } : { width: 1024, height: 768 }), content_type: "image/jpeg" })) } }) });
   await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: "landscape_4_3", num_images: 1 } });
-  near(run.spent(), 0.003, "1024x768: 1 megapixel at $0.003");
+  near(run.spent(), 0.003, "1024x768: 0.75 of fal's megapixel (1024x1024 pixels), rounded up to 1 at $0.003");
   assert.equal(run.admits[0].basis, "fal's price for fal-ai/flux/schnell: $0.003 per megapixel × 1 (image_size landscape_4_3, 1 image), from get_pricing at 2026-11-20T12:00:00.000Z");
   await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: "square_hd", num_images: 2 } });
-  near(run.admits[1].holdUsd, 0.012, "1024x1024 is 2 megapixels each, 2 images");
-  near(run.spent(), 0.003 + 0.012, "both jobs");
+  near(run.admits[1].holdUsd, 0.006, "1024x1024 is fal's megapixel, 1 each, 2 images");
+  near(run.spent(), 0.003 + 0.006, "both jobs");
 });
 
 test("a voiceover is booked per 1000 characters of its text", async (t) => {
   const run = await setup(t, { run: (args) => reply(args, { result: { audio: { url: "https://v3.fal.media/o.mp3", content_type: "audio/mpeg", file_size: 367848 }, timestamps: null } }) });
   await run.call("run_model", { endpoint_id: TTS, input: { text: "a".repeat(1500), voice: "Aria", stability: 0.4 } });
-  near(run.spent(), 0.15, "1500 characters at $0.10 per 1000");
-  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 1.5 (the 1500 characters of its text), from get_pricing at 2026-11-20T12:00:00.000Z`);
+  near(run.spent(), 0.2, "1500 characters, 2 thousands begun at $0.10");
+  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 2 (the 1500 characters of its text, held in whole thousands), from get_pricing at 2026-11-20T12:00:00.000Z`);
 });
 
 test("a job is held and booked at the rate its settings are billed at: get_pricing's rate times the model page's ratio, a default included", async (t) => {
@@ -237,32 +260,29 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   near(run.admits[6].holdUsd, 4 * (0.3 + 0.015), "4 images at 4K, each with the web search's $0.015");
   await run.call("run_model", head(FABRIC, { resolution: "720p" }));
   near(run.admits[7].holdUsd, 0.15 * 4, "Fabric at 720p, the 4 s voice");
-  // A value the page names no rate for is refused unsent.
-  const refused = await run.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", rendering_speed: "turbo" } });
-  assert.equal(textOf(refused), `mcp:fal/run_model was not sent: fal bills fal-ai/ideogram/v3 per image at a rate its rendering_speed sets, and fal's model page names no rate for rendering_speed "turbo", so a run with a spend cap can't send it. Nothing was sent.`);
-  assert.equal(run.received("run_model"), 8, "fal received the eight priced jobs, not the refused one");
+  await run.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", rendering_speed: "turbo" } });
+  near(run.admits[8].holdUsd, 0.09, "no rate for this spelling, held at the highest tier");
+  assert.equal((await run.turns())[8], null);
   // The variants: Nano Banana Pro edit at Nano Banana Pro's rates; Ideogram character at its page's rates, $0.15 an image
   // at BALANCED (its default) against get_pricing's $0.05; a variant of a family billed by its settings that is not
-  // decided here is refused unsent, never held at get_pricing's one rate.
-  const variants = await setup(t, { capUsd: 5, run: (args) => reply(args, { status: "processing" }) });
+  // decided here has no known charge.
+  const variants = await setup(t, { capUsd: 20, run: (args) => reply(args, { status: "processing" }) });
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro/edit", input: { prompt: "a poster", image_urls: ["https://v3.fal.media/files/i.png"], num_images: 4, resolution: "4K", enable_web_search: true } });
   near(variants.admits[0].holdUsd, 4 * (0.3 + 0.015), "edit: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/ideogram/character", input: { prompt: "a mascot", reference_image_urls: ["https://v3.fal.media/files/r.png"] } });
   near(variants.admits[1].holdUsd, 0.15, "character: BALANCED, its default, at the page's $0.15");
-  const undecided = await variants.call("run_model", { endpoint_id: "fal-ai/veo3.1/ultra", input: { prompt: "a sunrise", duration: "8s" } });
-  assert.equal(textOf(undecided), "mcp:fal/run_model was not sent: fal bills fal-ai/veo3.1 by its settings and fal-ai/veo3.1/ultra has no rate decided here, so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(variants.received("run_model"), 2, "fal received the two priced jobs, not the undecided one");
-  // Nano Banana Pro under another id at its rates; Nano Banana 2 at 4K; Ideogram v4 tiling, whose rate is not decided,
-  // refused; a job whose prompt may ask for more images than num_images, refused (the lead's examples, 2026-11-23).
+  // Nano Banana Pro under another id at its rates; Nano Banana 2 at 4K; Ideogram v4 tiling at its page's per-megapixel
+  // rate. A prompt that can ask for more images than num_images has no known charge.
   await variants.call("run_model", { endpoint_id: "fal-ai/gemini-3-pro-image-preview", input: { prompt: "a poster", num_images: 4, resolution: "4K", enable_web_search: true } });
   near(variants.admits[2].holdUsd, 1.26, "Gemini 3 Pro: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-2", input: { prompt: "a poster", resolution: "4K" } });
   near(variants.admits[3].holdUsd, 0.16, "Nano Banana 2: 1 image at 4K, double its $0.08");
-  const tiling = await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern" } });
-  assert.equal(textOf(tiling), "mcp:fal/run_model was not sent: fal bills ideogram/v4 by its settings and ideogram/v4/tiling has no rate decided here, so a run with a spend cap can't send it. Nothing was sent.");
-  const unlimited = await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
-  assert.equal(textOf(unlimited), "mcp:fal/run_model was not sent: fal bills fal-ai/nano-banana-pro per image, and this job's limit_generations false lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true), so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(variants.received("run_model"), 4, "fal received the four priced jobs, none of the refused");
+  await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern", expansion_model: "None" } });
+  near(variants.admits[4].holdUsd, 0.24, "Ideogram v4 tiling: square_hd, its default, held at 4 megapixels at BALANCED's $0.06");
+  await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
+  assert.match(variants.admits[5].basis, /additional generations/);
+  assert.equal((await variants.turns())[5], null);
+  await sentUnpriced(variants, "run_model", { endpoint_id: "fal-ai/veo3.1/ultra", input: { prompt: "a sunrise", duration: "8s" } });
   // Settled at the images returned, at the same rate, the web search's charge per image.
   const done = await setup(t, { capUsd: 5, run: (args) => reply(args, { result: { images: [{ url: "https://v3.fal.media/1.png" }, { url: "https://v3.fal.media/2.png" }] } }) });
   await done.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", num_images: 2 } });
@@ -354,14 +374,17 @@ test("a reply lost after the job left is booked at its hold, the price it was se
   assert.equal((await open.cost()).usd, null);
 });
 
-test("a unit that can't be known before the job runs: refused unsent under a cap, in words; with no cap it runs, booked as an unknown charge", async (t) => {
+test("a job with unknown units runs under a cap and without one, with unknown charge", async (t) => {
   const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
   const capped = await setup(t);
-  const refused = await capped.call("run_model", job);
-  assert.equal(refused.isError, true);
-  assert.equal(textOf(refused), "mcp:fal/run_model was not sent: fal bills fal-ai/whisper per compute second, which can't be known before the job runs, so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(capped.received("run_model"), 0, "fal never received the job");
-  assert.deepEqual(await capped.records(), [], "nothing booked");
+  await capped.call("run_model", job);
+  assert.equal(capped.received("run_model"), 1);
+  assert.deepEqual(await capped.turns(), [null]);
+  assert.equal((await capped.cost()).usd, null);
+  assert.equal(capped.admits[0].holdUsd, 3);
+  assert.equal(capped.admits[0].least.usd, 0.01);
+  assert.equal(capped.spent(), 1, "counts the room it held toward the cap");
+  assert.match(capped.admits[0].basis, /could not be worked out/);
 
   const open = await setup(t, { capUsd: null, run: (args) => reply(args, { result: { text: "hello" } }) });
   const result = await open.call("run_model", job);
@@ -374,14 +397,10 @@ test("a unit that can't be known before the job runs: refused unsent under a cap
 
 test("a price that can't be read makes the job unpriceable: get_pricing failing, or listing no price for the endpoint", async (t) => {
   const failing = await setup(t, { pricing: () => ({ content: [{ type: "text", text: "rate limited" }], isError: true }) });
-  const refused = await failing.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "x" } });
-  assert.equal(textOf(refused), "mcp:fal/run_model was not sent: fal's price for fal-ai/ideogram/v3 could not be read (its get_pricing answered an error), so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(failing.received("run_model"), 0);
+  await sentUnpriced(failing, "run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "x" } });
 
   const unlisted = await setup(t);
-  const unknown = await unlisted.call("run_model", { endpoint_id: "fal-ai/not-a-model", input: { prompt: "x" } });
-  assert.equal(textOf(unknown), "mcp:fal/run_model was not sent: fal's price for fal-ai/not-a-model could not be read (its get_pricing lists no USD price for it), so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(unlisted.received("run_model"), 0);
+  await sentUnpriced(unlisted, "run_model", { endpoint_id: "fal-ai/not-a-model", input: { prompt: "x" } });
 
   const noEndpoint = await setup(t);
   assert.match(textOf(await noEndpoint.call("run_model", { input: { prompt: "x" } })), /^mcp:fal\/run_model was not sent: this job names no endpoint_id to price/);
@@ -395,43 +414,42 @@ test("a price that can't be read makes the job unpriceable: get_pricing failing,
 
 test("a job billed by the media it is given is priced at the length its media play, read before the call: the longest", async (t) => {
   const media = { "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes, "https://v3.fal.media/files/voice.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/page.html": new TextEncoder().encode("<html></html>") };
-  const run = await setup(t, { media, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
+  // A cap over the $3 whole minute sync-lipsync v2 is held at.
+  const run = await setup(t, { capUsd: 10, media, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
   const job = { endpoint_id: "fal-ai/sync-lipsync/v2", input: { video_url: "https://v3.fal.media/files/voice.wav", audio_url: "https://v3.fal.media/files/voice.mp3" } };
   await run.call("run_model", job);
   assert.deepEqual(run.asked.media.sort(), ["https://v3.fal.media/files/voice.mp3", "https://v3.fal.media/files/voice.wav"], "each was read");
   assert.deepEqual(run.asked.reads, [{ httpsOnly: true, maxRedirects: 0 }, { httpsOnly: true, maxRedirects: 0 }], "fal's own media read https only, following no redirect");
   assert.deepEqual(run.asked.uploads, [], "media already on fal's media is not copied");
   assert.deepEqual(run.asked.jobs[0].args.input, job.input, "and fal is sent the job as the agent made it");
-  near(run.spent(), (3.096 / 60) * 3, "the 3.096 s voice, longer than the 2 s one, at $3 a minute");
+  // fal's page states $3 a minute of video and no fractional or per-second billing, so it is held in whole minutes.
+  near(run.spent(), 3, "the 3.096 s voice, longer than the 2 s one, as 1 whole minute at $3 a minute");
   // A length its input names is not what fal bills: the media are, read before the call.
   await run.call("run_model", { ...job, input: { ...job.input, duration: 0.001 } });
-  near(run.admits.at(-1).holdUsd, (3.096 / 60) * 3, "held at the 3.096 s voice, not the 0.001 s it names");
+  near(run.admits.at(-1).holdUsd, 3, "held at the 3.096 s voice, a whole minute, not the 0.001 s it names");
   run.admits.pop();
-  assert.equal(run.admits[0].basis, "fal's price for fal-ai/sync-lipsync/v2: $3 per minute × 0.0516 (the longest of its input media, read before the call), from get_pricing at 2026-11-20T12:00:00.000Z");
+  assert.equal(run.admits[0].basis, "fal's price for fal-ai/sync-lipsync/v2: $3 per minute × 1 (the longest of its input media, 3.096 s read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
   await run.call("run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://v3.fal.media/files/voice.wav" } });
-  near(run.admits[1].holdUsd, (2 / 60) * 0.03, "2 s at $0.03 a minute");
+  near(run.admits[1].holdUsd, 0.03, "2 s at $0.03 a minute, a whole minute");
+  assert.match(run.admits[1].basis, /× 1 \(its input media's length, 2 s read before the call, in whole minutes\)/);
 
   // Media whose length can't be read as it plays (not media, not there): the job is unpriceable.
   for (const audio_url of ["https://v3.fal.media/files/page.html", "https://v3.fal.media/files/gone.mp3"]) {
-    const before = run.received("run_model");
-    const refused = await run.call("run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url } });
-    assert.equal(textOf(refused), `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and the length ${audio_url} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted), so a run with a spend cap can't send it. Nothing was sent.`);
-    assert.equal(run.received("run_model"), before, "never sent");
+    await sentUnpriced(run, "run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url } });
   }
 });
 
-test("media on another host is priced at the length it plays, never a length its header states, and an mp4 there is refused unsent", async (t) => {
+test("media on another host is priced at the length it plays, never a length its header states, and an mp4 there runs unpriced", async (t) => {
   const { voiceSeconds } = await import("../dist/media-duration.js");
   const played = voiceSeconds(SAMPLES.mp3Info.bytes);
   const media = { "https://media.example/forged.mp3": forgedMp3(), "https://media.example/clip.mp4": SAMPLES.mp4.bytes };
   const run = await setup(t, { media, run: (args) => reply(args, { status: "processing" }) });
   // The forged Info header claims 1 frame (26 ms); the file plays 3.096 s.
   await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/forged.mp3" } });
-  near(run.admits[0].holdUsd, (played / 60) * 0.03, "held at the frames it plays, not its header's 1 frame");
+  near(run.admits[0].holdUsd, 0.03, "held at the frames it plays, a whole minute");
+  assert.match(run.admits[0].basis, new RegExp(`its input media's length, ${Math.round(played * 1e6) / 1e6} s read before the call`), "the frames it plays, not its header's 1 frame");
   // An mp4's only length is the one its movie header states: whoever sends the job made the file, so it is not priced.
-  const refused = await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/dubbing", input: { video_url: "https://media.example/clip.mp4", target_lang: "es" } });
-  assert.equal(textOf(refused), "mcp:fal/submit_job was not sent: fal bills fal-ai/elevenlabs/dubbing per minute of its input media, and the length https://media.example/clip.mp4 plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted), so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(run.received("submit_job"), 1, "only the priced job was sent");
+  await sentUnpriced(run, "submit_job", { endpoint_id: "fal-ai/elevenlabs/dubbing", input: { video_url: "https://media.example/clip.mp4", target_lang: "es" } });
   assert.equal(run.asked.uploads.length, 1, "and only its media was copied: a file whose length can't be read is never uploaded");
 });
 
@@ -446,11 +464,11 @@ test("media on another host is read once and copied to fal's storage, and the jo
   assert.deepEqual(run.asked.reads, [{ maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 }], "read https only, under the byte cap, following no redirect");
   assert.deepEqual(run.asked.uploads, [{ data: Buffer.from(SAMPLES.wav.bytes).toString("base64"), file_name: "input.wav" }], "the bytes read were the bytes uploaded");
   assert.deepEqual(run.asked.jobs.map((job) => job.args.input), [{ audio_url: "https://v3.fal.media/files/up/1-input.wav", language_code: "en" }], "fal was sent its own copy, never the host's URL");
-  near(run.admits[0].holdUsd, (2 / 60) * 0.03, "held at the 2 s that were read and copied");
-  assert.match(run.admits[0].basis, /its input media's length, read before the call/);
+  near(run.admits[0].holdUsd, 0.03, "held at the 2 s that were read and copied, a whole minute");
+  assert.match(run.admits[0].basis, /its input media's length, 2 s read before the call, in whole minutes/);
 
   // submit_jobs: each job's own media copied, a job on fal's media left as it is; the same file in two fields, once.
-  const many = await setup(t, { media: { "https://media.example/a.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes }, run: (args) => reply(args, { status: "processing" }) });
+  const many = await setup(t, { capUsd: 10, media: { "https://media.example/a.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes }, run: (args) => reply(args, { status: "processing" }) });
   await many.call("submit_jobs", { requests: [
     { index: 0, endpoint_id: "fal-ai/sync-lipsync/v2", input: { video_url: "https://media.example/a.wav", audio_url: "https://media.example/a.wav" } },
     { index: 1, endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://v3.fal.media/files/voice.mp3" } },
@@ -462,25 +480,21 @@ test("media on another host is read once and copied to fal's storage, and the jo
   ]);
 });
 
-test("media on another host whose copy to fal's storage fails is refused unsent under a cap, in words", async (t) => {
+test("media on another host whose copy to fal's storage fails runs unpriced under a cap", async (t) => {
   const media = { "https://media.example/voice.wav": SAMPLES.wav.bytes };
   const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/voice.wav" } };
-  const said = (why) => `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and https://media.example/voice.wav is not on fal's own media and could not be copied there (${why}): fal would fetch it again from a host that can serve other bytes than the ones measured, so a run with a spend cap can't send it. Nothing was sent.`;
   for (const [answer, why] of [
     [() => ({ isError: true, content: [{ type: "text", text: "upload failed" }] }), "upload_file answered an error"],
     [() => ({ content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://media.example/copy.wav" }) }] }), "upload_file answered https://media.example/copy.wav, not an https URL on fal.media"],
     [() => ({ content: [{ type: "text", text: "uploaded" }] }), "upload_file answered no URL"],
   ]) {
     const run = await setup(t, { media, upload: answer });
-    const refused = await run.call("run_model", job);
-    assert.equal(textOf(refused), said(why));
-    assert.equal(run.received("run_model"), 0, "never sent");
+    await sentUnpriced(run, "run_model", job, why);
     assert.equal(run.asked.uploads.length, 1, "one copy tried, never again");
   }
-  // upload_file gives no answer at all (the request failed on its way): refused the same.
+  // upload_file gives no answer at all.
   const silent = await setup(t, { media, gate: (_url, message) => (message?.method === "tools/call" && message.params?.name === "upload_file" ? { status: 502, body: { error: "bad gateway" } } : undefined) });
-  assert.equal(textOf(await silent.call("run_model", job)), said("upload_file did not answer"));
-  assert.equal(silent.received("run_model"), 0, "never sent");
+  await sentUnpriced(silent, "run_model", job);
   // With no cap the job runs as it was made, booked as an unknown charge, as any job that can't be priced is.
   const open = await setup(t, { capUsd: null, media, upload: () => ({ isError: true, content: [{ type: "text", text: "upload failed" }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
   await open.call("run_model", job);
@@ -518,7 +532,8 @@ test("media on another host over 64 KB is copied through a signed PUT: upload_fi
   assert.deepEqual(run.asked.uploads, [{ prepare_upload: true, file_name: "input.wav", file_size: big.byteLength }], "upload_file was asked to prepare a PUT of the file's size, its bytes not sent as data");
   assert.deepEqual(run.asked.puts, [{ url: "https://storage.fal.example/put/big-input.wav?sig=1", bytes: [...big] }], "the bytes read were the bytes PUT, to the URL fal signed");
   assert.deepEqual(run.asked.jobs.map((job) => job.args.input), [{ audio_url: "https://v3.fal.media/files/up/big-input.wav", language_code: "en" }], "fal was sent its own copy, never the host's URL");
-  near(run.admits[0].holdUsd, (20 / 60) * 0.03, "held at the 20 s that were read and copied");
+  near(run.admits[0].holdUsd, 0.03, "held at the 20 s that were read and copied, a whole minute");
+  assert.match(run.admits[0].basis, /its input media's length, 20 s read before the call, in whole minutes/);
 
   // A file at the base64 limit still goes as data, no PUT.
   const small = await setup(t, { media: { "https://media.example/short.wav": SAMPLES.wav.bytes }, run: (args) => reply(args, { status: "processing" }) });
@@ -527,11 +542,10 @@ test("media on another host over 64 KB is copied through a signed PUT: upload_fi
   assert.deepEqual(small.asked.puts, []);
 });
 
-test("a copy over 64 KB whose signed PUT can't be made or fails is refused unsent under a cap, in words, and the bytes go nowhere fal did not sign", async (t) => {
+test("a copy over 64 KB whose signed PUT can't be made or fails runs unpriced under a cap, and the bytes go nowhere fal did not sign", async (t) => {
   const big = silentWav(20);
   const media = { "https://media.example/long.wav": big };
   const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/long.wav" } };
-  const said = (why) => `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and https://media.example/long.wav is not on fal's own media and could not be copied there (${why}): fal would fetch it again from a host that can serve other bytes than the ones measured, so a run with a spend cap can't send it. Nothing was sent.`;
   for (const [options, why, puts] of [
     [{ put: null }, `the file is ${big.byteLength} bytes, over the 64000 upload_file takes as data, and this server can't PUT it to fal's storage`, 0],
     [{ upload: () => ({ isError: true, content: [{ type: "text", text: "no" }] }) }, "upload_file answered an error", 0],
@@ -541,8 +555,7 @@ test("a copy over 64 KB whose signed PUT can't be made or fails is refused unsen
     [{ upload: () => prepared(), put: async () => { throw new Error("the host answered 403"); } }, "the PUT to upload_file's upload_url failed: the host answered 403", 1],
   ]) {
     const run = await setup(t, { media, ...options });
-    assert.equal(textOf(await run.call("run_model", job)), said(why));
-    assert.equal(run.received("run_model"), 0, "never sent");
+    await sentUnpriced(run, "run_model", job, why);
     assert.equal(run.asked.puts.length, puts, why);
   }
 });
@@ -563,11 +576,11 @@ test("calls that copy the same bytes at once share one copy, and a copy that fai
   assert.deepEqual(run.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://v3.fal.media/files/up/1-input.wav", "https://v3.fal.media/files/up/1-input.wav"], "both leave naming the one copy");
   // A copy that failed is not kept: the next call of the same bytes copies them again.
   let fails = 1;
-  const flaky = await setup(t, { media, upload: () => (fails-- > 0 ? { isError: true, content: [{ type: "text", text: "upload failed" }] } : { content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/again.wav" }) }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
-  assert.equal((await flaky.call("run_model", stt("https://media.example/a.wav"))).isError, true, "the first copy failed: refused");
+  const flaky = await setup(t, { capUsd: 4, media, upload: () => (fails-- > 0 ? { isError: true, content: [{ type: "text", text: "upload failed" }] } : { content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/again.wav" }) }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
+  await sentUnpriced(flaky, "run_model", stt("https://media.example/a.wav"));
   await flaky.call("run_model", stt("https://media.example/a.wav"));
   assert.equal(flaky.asked.uploads.length, 2, "a failed copy is tried again");
-  assert.deepEqual(flaky.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://v3.fal.media/files/up/again.wav"]);
+  assert.deepEqual(flaky.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://media.example/a.wav", "https://v3.fal.media/files/up/again.wav"]);
 });
 
 test("only an endpoint fal bills by the length of the media it is given is priced from that length; another billed per second whose input names none is unpriceable", async (t) => {
@@ -576,23 +589,18 @@ test("only an endpoint fal bills by the length of the media it is given is price
   await dub.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/dubbing", input: { audio_url: "https://media.example/voice.mp3", target_lang: "es" } });
   // fal bills dubbing by the minute, rounded up (its model page, read 2026-11-23): the 3.096 s voice is a whole minute.
   near(dub.admits[0].holdUsd, 0.6, "dubbing: the 3.096 s voice, billed as 1 whole minute, at $0.60 a minute");
-  assert.equal(dub.admits[0].basis, "fal's price for fal-ai/elevenlabs/dubbing: $0.6 per minute × 1 (its input media's length, read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
+  assert.equal(dub.admits[0].basis, "fal's price for fal-ai/elevenlabs/dubbing: $0.6 per minute × 1 (its input media's length, 3.096 s read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
   // LatentSync bills per second of its output video, with a minimum up to 40 s that get_pricing does not state;
   // infinitalk and merge-audio-video bill an output no input states either.
-  const capped = await setup(t, { media });
+  const capped = await setup(t, { media, capUsd: 20 });
   for (const [endpoint_id, input] of [
     ["fal-ai/latentsync", { video_url: "https://media.example/clip.mp4", audio_url: "https://media.example/voice.mp3" }],
     ["fal-ai/infinitalk", { image_url: "https://media.example/face.png", audio_url: "https://media.example/voice.mp3", prompt: "a host speaks" }],
     ["fal-ai/ffmpeg-api/merge-audio-video", { video_url: "https://media.example/clip.mp4", audio_url: "https://media.example/voice.mp3" }],
   ]) {
-    const refused = await capped.call("run_model", { endpoint_id, input });
-    // Nor does fal's OpenAPI for any of them give a length rule: none takes a duration.
-    assert.equal(textOf(refused), `mcp:fal/run_model was not sent: fal bills ${endpoint_id} per second, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it gives its input no duration field naming the length in seconds, so a length it names is not read, so a run with a spend cap can't send it. Nothing was sent.`, endpoint_id);
-    // A length it names changes nothing: still refused unsent.
-    const named = await capped.call("run_model", { endpoint_id, input: { ...input, duration: 0.001 } });
-    assert.equal(textOf(named), textOf(refused), `${endpoint_id} with duration 0.001`);
+    await sentUnpriced(capped, "run_model", { endpoint_id, input });
+    await sentUnpriced(capped, "run_model", { endpoint_id, input: { ...input, duration: 0.001 } });
   }
-  assert.equal(capped.received("run_model"), 0, "never sent under a cap");
   assert.deepEqual(capped.asked.media, [], "their media were never read");
   const open = await setup(t, { capUsd: null, media, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
   await open.call("run_model", { endpoint_id: "fal-ai/latentsync", input: { video_url: "https://media.example/clip.mp4", audio_url: "https://media.example/voice.mp3" } });
@@ -600,14 +608,11 @@ test("only an endpoint fal bills by the length of the media it is given is price
   assert.deepEqual(await open.turns(), [null], "booked as an unknown charge");
 });
 
-test("a music job naming a 10 s length beside a 10 min composition plan is refused unsent under a cap; the plan alone is held at its sections", async (t) => {
+test("a music job naming a 10 s length beside a 10 min composition plan runs unpriced under a cap; the plan alone is held at its sections", async (t) => {
   const plan = { positive_global_styles: [], negative_global_styles: [], sections: Array.from({ length: 5 }, () => ({ duration_ms: 120_000 })) };
   const capped = await setup(t, { capUsd: 100 });
-  const refused = await capped.call("run_model", { endpoint_id: "fal-ai/elevenlabs/music", input: { music_length_ms: 10_000, composition_plan: plan } });
-  assert.equal(textOf(refused), "mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/music per minute, and this job's input names both music_length_ms and a composition_plan: a plan sets the song's length and music_length_ms goes only with a prompt (fal's OpenAPI), so send one of them, so a run with a spend cap can't send it. Nothing was sent.");
-  const loose = await capped.call("run_model", { endpoint_id: "fal-ai/elevenlabs/music", input: { composition_plan: plan, respect_sections_durations: false } });
-  assert.match(textOf(loose), /^mcp:fal\/run_model was not sent: .* respect_sections_durations false, so the model may change its sections' lengths/);
-  assert.equal(capped.received("run_model"), 0, "never sent under a cap");
+  await sentUnpriced(capped, "run_model", { endpoint_id: "fal-ai/elevenlabs/music", input: { music_length_ms: 10_000, composition_plan: plan } });
+  await sentUnpriced(capped, "run_model", { endpoint_id: "fal-ai/elevenlabs/music", input: { composition_plan: plan, respect_sections_durations: false } });
   const held = await setup(t, { capUsd: 100, run: (args) => reply(args, { status: "processing" }) });
   await held.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/music", input: { composition_plan: plan } });
   near(held.admits[0].holdUsd, 6, "10 minutes at $0.60 a minute");
@@ -635,14 +640,14 @@ const TALKING_MEDIA = {
 };
 const head = (endpoint_id, input) => ({ endpoint_id, input: { image_url: "https://v3.fal.media/files/face.png", audio_url: "https://v3.fal.media/files/voice.mp3", ...input } });
 
-test("a talking head is held at its voice's length in whole seconds, read before the call from its audio_url alone, https only, under the voice's byte cap", async (t) => {
+test("a talking head is held at the next whole second past its voice's length, read before the call from its audio_url alone, https only, under the voice's byte cap", async (t) => {
   const run = await setup(t, { media: TALKING_MEDIA, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4", content_type: "video/mp4" } } }) });
   const fabric = await run.call("run_model", head(FABRIC, { resolution: "480p" }));
   assert.equal(fabric.isError, undefined, textOf(fabric));
   assert.deepEqual(run.asked.media, ["https://v3.fal.media/files/voice.mp3"], "only the voice was read, never the image");
   assert.deepEqual(run.asked.reads, [{ maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 }], "read https only, under the voice's cap, following no redirect");
-  near(run.admits[0].holdUsd, 4 * 0.08, "the 3.096 s voice, billed as 4 whole seconds, at $0.08 a second");
-  assert.equal(run.admits[0].basis, "fal's price for veed/fabric-1.0: $0.08 per second × 4 (its voice at audio_url, read before the call, in whole seconds), from get_pricing at 2026-11-20T12:00:00.000Z");
+  near(run.admits[0].holdUsd, 4 * 0.08, "the 3.096 s voice, held at 4 whole seconds, at $0.08 a second");
+  assert.equal(run.admits[0].basis, "fal's price for veed/fabric-1.0: $0.08 per second × 4 (its voice at audio_url, 3.096 s read before the call, to the next whole second past it, in whole seconds), from get_pricing at 2026-11-20T12:00:00.000Z");
   // Fabric's output states no length: it is booked at its hold, the voice's length.
   near(run.spent(), 0.32, "booked at the hold");
 
@@ -650,7 +655,8 @@ test("a talking head is held at its voice's length in whole seconds, read before
   // A length its input states is not what fal bills: the voice is.
   await omni.call("run_model", head(OMNIHUMAN, { audio_url: "https://v3.fal.media/files/voice.wav", duration: 1 }));
   assert.deepEqual(omni.asked.media, ["https://v3.fal.media/files/voice.wav"], "only the voice was read");
-  near(omni.admits[0].holdUsd, 2 * 0.16, "the 2 s voice at $0.16 a second, not the 1 s its input states");
+  // A video's last frame can run past its audio: a voice of exactly 2 s is held at 3.
+  near(omni.admits[0].holdUsd, 3 * 0.16, "the 2 s voice, held at 3 s at $0.16 a second, not the 1 s its input states");
   // OmniHuman's output states the length fal billed ("Duration of audio input/video output as used for billing"): it
   // settles there, in whole seconds.
   near(omni.spent(), 3 * 0.16, "settled at the 2.4 s it states, billed as 3 whole seconds");
@@ -659,48 +665,38 @@ test("a talking head is held at its voice's length in whole seconds, read before
   const forged = await setup(t, { media: TALKING_MEDIA, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
   await forged.call("run_model", head(FABRIC, { resolution: "480p", audio_url: "https://v3.fal.media/files/forged.mp3" }));
   near(forged.admits[0].holdUsd, 4 * 0.08, "the forged MP3's frames, 4 whole seconds, not its header's 1 frame");
-  // A length a hair over a whole second from summing its frames is that whole second.
+  // A length a hair over a whole second from summing its frames is that whole second, held at the next one past it.
   await forged.call("run_model", head(FABRIC, { resolution: "480p", audio_url: "https://v3.fal.media/files/three.mp3" }));
-  near(forged.admits[1].holdUsd, 3 * 0.08, "125 frames of 24 ms: 3 s, not 4");
+  near(forged.admits[1].holdUsd, 4 * 0.08, "125 frames of 24 ms: 3 s, held at 4");
 });
 
-test("a talking head whose voice can't be read, or whose rate get_pricing doesn't state, is refused unsent under a cap", async (t) => {
-  const run = await setup(t, { media: TALKING_MEDIA });
-  const refusedFor = async (job) => {
-    const result = await run.call("run_model", job);
-    assert.equal(result.isError, true, JSON.stringify(job));
-    return textOf(result);
-  };
-  // Fabric's resolution sets its rate and has no default (its OpenAPI), so a job that sends none, or one fal's model page
-  // names no rate for, is not priced.
+test("a talking head whose voice can't be read, or whose rate get_pricing doesn't state, runs unpriced under a cap", async (t) => {
+  // No named rate for this resolution. Hold the highest at the voice's measured length.
   for (const resolution of [undefined, "480", "1080p"]) {
-    const text = await refusedFor(head(FABRIC, resolution === undefined ? {} : { resolution }));
-    assert.match(text, /^mcp:fal\/run_model was not sent: fal bills veed\/fabric-1\.0 per second at a rate its resolution sets/, String(resolution));
+    const tier = await setup(t, { media: TALKING_MEDIA });
+    await tier.call("run_model", head(FABRIC, resolution === undefined ? {} : { resolution }));
+    near(tier.admits[0].holdUsd, 4 * 0.15, "highest rate for the measured voice");
+    assert.deepEqual(await tier.turns(), [null]);
   }
-  assert.deepEqual(run.asked.media, [], "no voice was read for a rate that can't be priced");
+  const run = await setup(t, { media: TALKING_MEDIA, capUsd: 50 });
   // A voice that is not at an https URL is never read.
   for (const audio_url of ["http://media.example/voice.mp3", "ftp://media.example/voice.mp3", "", 3, undefined]) {
-    const text = await refusedFor(head(OMNIHUMAN, { audio_url }));
-    assert.match(text, /^mcp:fal\/run_model was not sent: fal bills fal-ai\/bytedance\/omnihuman\/v1\.5 per second of the video it makes, as long as the voice at its audio_url, and this job's audio_url is not an https URL on fal\.media/, String(audio_url));
+    await sentUnpriced(run, "run_model", head(OMNIHUMAN, { audio_url }));
   }
   // A readable voice off fal's own media is never read either: fal fetches it again, and another host could serve fal a
   // longer voice than the one this read measured.
-  const elsewhere = await refusedFor(head(FABRIC, { resolution: "480p", audio_url: "https://media.example/voice.mp3" }));
-  assert.equal(elsewhere, "mcp:fal/run_model was not sent: fal bills veed/fabric-1.0 per second of the video it makes, as long as the voice at its audio_url, and this job's audio_url is not an https URL on fal.media, written as fal answered it (a voice fal made, or one uploaded to fal): the voice's length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times, so a run with a spend cap can't send it. Nothing was sent.");
+  await sentUnpriced(run, "run_model", head(FABRIC, { resolution: "480p", audio_url: "https://media.example/voice.mp3" }));
   assert.deepEqual(run.asked.media, [], "never read");
   // A voice whose length can't be read: not there, not media, a WAV whose fields disagree, an ISO file (whose only
   // length is the one its header states), or refused by the reader (too big, a private host, its deadline): fail closed.
   for (const audio_url of ["https://v3.fal.media/files/gone.mp3", "https://v3.fal.media/files/page.html", "https://v3.fal.media/files/forged.wav", "https://v3.fal.media/files/voice.m4a"]) {
-    const text = await refusedFor(head(FABRIC, { resolution: "480p", audio_url }));
-    assert.equal(text, `mcp:fal/run_model was not sent: fal bills veed/fabric-1.0 per second of the voice at its audio_url, and the length of ${audio_url} could not be read, so a run with a spend cap can't send it. Nothing was sent.`);
+    await sentUnpriced(run, "run_model", head(FABRIC, { resolution: "480p", audio_url }));
   }
-  assert.equal(run.received("run_model"), 0, "nothing was sent");
-  assert.deepEqual(await run.records(), [], "nothing booked");
 
   // A hold over the cap: refused unsent, its voice read and its price stated.
   const small = await setup(t, { capUsd: 0.3, media: TALKING_MEDIA });
   const over = await small.call("run_model", head(FABRIC, { resolution: "480p" }));
-  assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.30 cap, and the next step, mcp:fal\/run_model, could cost up to \$0\.32 \(fal's price for veed\/fabric-1\.0: \$0\.08 per second × 4 \(its voice at audio_url, read before the call, in whole seconds\)/);
+  assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.30 cap, and the next step, mcp:fal\/run_model, could cost up to \$0\.32 \(fal's price for veed\/fabric-1\.0: \$0\.08 per second × 4 \(its voice at audio_url, 3\.096 s read before the call, to the next whole second past it, in whole seconds\)/);
   assert.equal(small.received("run_model"), 0, "fal never received the job");
   near(small.spent(), 0, "nothing booked");
 
@@ -711,7 +707,63 @@ test("a talking head whose voice can't be read, or whose rate get_pricing doesn'
   assert.deepEqual(await open.turns(), [null], "an unknown charge");
 });
 
-test("submit_jobs is held at the sum of its jobs; one job that can't be priced refuses the whole call under a cap", async (t) => {
+test("a talking head whose voice comes cut, gzip with no content-length, is sent unpriced through the real media read, never priced at the part that came", async (t) => {
+  // The voice's host sends it gzip-encoded and delimited by its connection's close, then closes the connection halfway
+  // through: the read is a read to make again, so the voice is unread and the job goes on as one whose voice can't be read.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const gz = gzipSync(SAMPLES.mp3Info.bytes);
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n"), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  // Whole: held at its 3.096 s, to the next whole second past it.
+  const whole = await voiceFrom(gz);
+  await whole.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(whole.admits[0].holdUsd, 4 * 0.08, "the whole voice, read through the real media read");
+  // Cut halfway: unread, sent unpriced; never held at the part of the voice that came.
+  await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
+});
+
+test("a talking head whose voice comes zstd with a window over 8 MiB is sent unpriced through the real media read, never refused for it", async (t) => {
+  // The voice's host sends it zstd-encoded, its frame declaring a window of 2^24 bytes: the media read refuses it (the
+  // window is over undici's limit), and that refusal is the voice's alone, never the job's. The voice is unread, so the
+  // job goes on as one whose voice can't be read. A window of exactly 2^23 reads, and the job is held at its voice.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const windowed = (log) => new Promise((resolve, reject) => {
+    const out = [];
+    const encoder = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_windowLog]: log } });
+    encoder.on("data", (bytes) => out.push(bytes)).on("end", () => resolve(Buffer.concat(out))).on("error", reject);
+    encoder.end(SAMPLES.mp3Info.bytes);
+  });
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: zstd\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  const within = await voiceFrom(await windowed(23));
+  await within.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(within.admits[0].holdUsd, 4 * 0.08, "a window of 2^23: the voice read, held at its 3.096 s to the next whole second");
+  await sentUnpriced(await voiceFrom(await windowed(24)), "run_model", head(FABRIC, { resolution: "480p" }), "a window over 8 MiB: the voice unread, the job sent unpriced");
+});
+
+test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {
   const run = await setup(t, { run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: args.requests.map((one) => ({ index: one.index, endpoint_id: one.endpoint_id, status: "submitted", request_id: `r${one.index}`, submission_replayed: false })) }) }] }) });
   const requests = [
     { index: 0, endpoint_id: "fal-ai/ideogram/v3", input: { rendering_speed: "TURBO", prompt: "x", num_images: 1 } },
@@ -726,9 +778,374 @@ test("submit_jobs is held at the sum of its jobs; one job that can't be priced r
   assert.deepEqual(run.asked.pricing, [{ endpoint_id: "fal-ai/ideogram/v3" }, { endpoint_id: TTS }, { endpoint_id: KLING }], "each endpoint's price read once, one endpoint a call");
   assert.match(run.admits[0].basis, /^fal's price for fal-ai\/ideogram\/v3: \$0\.03 per image × 1 \(num_images\); fal's price for fal-ai\/elevenlabs\/tts\/eleven-v3: /);
 
-  const refused = await run.call("submit_jobs", { requests: [...requests.slice(0, 1), { index: 1, endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } }] });
-  assert.equal(textOf(refused), "mcp:fal/submit_jobs was not sent: fal bills fal-ai/whisper per compute second, which can't be known before the job runs, so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(run.received("submit_jobs"), 1, "the second call never reached fal");
+  const lines = safetyLog(t);
+  const mixed = [...requests.slice(0, 1), { index: 1, endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } }];
+  await run.call("submit_jobs", { requests: mixed });
+  assert.equal(run.received("submit_jobs"), 2);
+  assert.deepEqual(run.asked.jobs[1].args.requests, mixed);
+  const mixedHold = run.admits.find((item) => item.call === "c2" && item.hold);
+  near(mixedHold.holdUsd, 3.03, "priced job plus room for one unknown");
+  near(mixedHold.least.usd, 0.01, "enough to send one item");
+  await run.settleOpen();
+  assert.deepEqual((await run.turns()).slice(-2), [0.03, null]);
+  const short = await setup(t, { capUsd: 0.02 });
+  await short.call("submit_jobs", { requests: mixed });
+  assert.deepEqual(short.asked.jobs[0].args.requests, [mixed[1]]);
+  assert.deepEqual(lines, Array(2).fill("event=fal_unpriced run=unknown route=mcp jobs=1"));
+});
+
+test("an unpriced MCP job logs after approval and before the server answers", async (t) => {
+  const lines = safetyLog(t);
+  const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/voice.mp3" } };
+  let atServer;
+  const run = await setup(t, { runId: "kite-run", run: (args) => {
+    atServer = lines.slice();
+    return reply(args);
+  } });
+  await run.call("run_model", job, async () => "approval declined");
+  assert.equal(run.received("run_model"), 0);
+  assert.deepEqual(lines, []);
+  await run.call("run_model", job);
+  assert.deepEqual(atServer, ["event=fal_unpriced run=kite-run route=mcp jobs=1"]);
+  assert.deepEqual(lines, atServer);
+});
+
+test("estimates for settings reserve room without changing the request or billing the estimate", async (t) => {
+  const worstFor = async () => ({ seconds: { seconds: 10, from: "duration" }, outputs: { n: 4, from: "num_images" } });
+  for (const [endpoint_id, input, expected] of [
+    ["fal-ai/ideogram/v3", { rendering_speed: "turbo", num_images: 2 }, 0.18],
+    ["fal-ai/nano-banana-pro", { limit_generations: false, num_images: 1 }, 2 * 4 * 0.15],
+    [KLING, { duration: "long" }, 0.7],
+  ]) {
+    const meter = await setup(t, { capUsd: 10, worstFor });
+    await meter.call("run_model", { endpoint_id, input });
+    assert.deepEqual(meter.asked.jobs[0].args.input, input);
+    near(meter.admits[0].holdUsd, expected, endpoint_id);
+    assert.deepEqual(await meter.turns(), [null]);
+    assert.equal((await meter.cost()).usd, null);
+    const short = await setup(t, { capUsd: expected - 0.001, worstFor });
+    assert.equal((await short.call("run_model", { endpoint_id, input })).isError, true);
+    assert.equal(short.received("run_model"), 0);
+  }
+});
+
+test("search on a token-priced image uses twice the list estimate only at admission and books the full reported cost", async (t) => {
+  const run = await setup(t, { capUsd: 20, run: (args) => reply(args, { result: { usage: { cost: 5 } } }) });
+  const endpoint_id = "google/nano-banana-3";
+  const input = { prompt: "a kite" };
+  await run.call("run_model", { endpoint_id, input });
+  await run.call("run_model", { endpoint_id, input: { ...input, enable_web_search: true } });
+  near(run.admits[1].holdUsd, run.admits[0].holdUsd * 2, "search estimate");
+  assert.equal(run.asked.jobs[1].args.input.enable_web_search, true);
+  assert.deepEqual(await run.turns(), [5, 5], "a stated charge can exceed either hold");
+  const turns = (await run.records()).filter((r) => r.kind === "runner.turn");
+  for (const [i, turn] of turns.entries()) near(turn.data.overHoldUsd, 5 - run.admits[i].holdUsd, "overage on the same turn");
+});
+
+test("a capped unpriced call needs one cent of room for each job, even at exact exhaustion", async (t) => {
+  const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
+  const full = await setup(t, { capUsd: 0.03 });
+  await full.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "kite", rendering_speed: "TURBO" } });
+  assert.equal(full.spent(), 0.03);
+  assert.equal((await full.call("run_model", job)).isError, true);
+  assert.equal(full.received("run_model"), 1);
+  const requests = [0, 1].map((index) => ({ index, ...job }));
+  for (const capUsd of [0.019, 0.02, 7]) {
+    const pair = await setup(t, { capUsd });
+    await pair.call("submit_jobs", { requests });
+    assert.equal(pair.received("submit_jobs"), 1);
+    assert.equal(pair.asked.jobs[0].args.requests.length, capUsd < 0.02 ? 1 : 2);
+    await pair.settleOpen();
+    assert.equal(pair.spent(), Math.min(capUsd, 6));
+    assert.equal((await pair.cost()).usd, null);
+    assert.deepEqual(await pair.turns(), capUsd < 0.02 ? [null] : [null, null]);
+  }
+});
+
+const unknownJob = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
+const smallJob = { endpoint_id: "fal-ai/ideogram/v3", input: { rendering_speed: "TURBO", prompt: "x" } };
+const submittedBatch = ({ requests }) => asText({ results: requests.map(({ index }, at) =>
+  ({ index: index ?? at, status: "submitted", request_id: "batch-" + (index ?? at) })).reverse() });
+
+test("a batch reserves each unknown cent before priced items and keeps indices and keys in one send", async (t) => {
+  for (const reverse of [false, true]) {
+    const questions = [];
+    const resultGuard = { mode: reverse ? "shadow" : "gate", runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "allow" }; } };
+    const completed = ({ requests }) => asText({ results: requests.map(({ index }) =>
+      ({ index, status: "completed", request_id: "batch-" + index, result: { text: "TEXT-A" } })).reverse() });
+    const run = await setup(t, { capUsd: 0.04, run: completed, resultGuard });
+    const requests = [{ index: 7, ...smallJob }, { index: 5, ...unknownJob }, { index: 3, ...unknownJob }]
+      .map((job) => ({ ...job, submission_key: "k" + job.index }));
+    if (reverse) requests.reverse();
+    let approvals = 0;
+    const answer = await run.call("submit_jobs", { submission_key: "batch", requests }, async () => { approvals++; });
+    assert.equal(approvals, 1);
+    assert.equal(run.received("submit_jobs"), 1);
+    assert.deepEqual(run.asked.jobs[0].args, { submission_key: "batch", requests: requests.filter((r) => r.index !== 7) });
+    assert.deepEqual(questions.map(q => q.arguments), [{ submission_key: "batch", requests }]);
+    assert.equal(questions[0].result_text, textOf(answer), "result moderation sees the reply with the skipped job restored");
+    const { results } = JSON.parse(textOf(answer));
+    assert.deepEqual(results.map((r) => r.index), requests.map((r) => r.index));
+    const skip = results.find((r) => r.index === 7);
+    assert.equal(skip.status, "rejected");
+    assert.equal(skip.error.type, "budget_exceeded");
+    assert.match(skip.error.message, /0\.03.*0\.02/);
+    assert.equal(skip.request_id, undefined);
+    assert.deepEqual(run.admits.filter((r) => !r.hold).map((r) => r.holdUsd), [0.03, 0.01]);
+    await run.settleOpen();
+    near(run.spent(), 0.04);
+  }
+});
+
+/** The run's paid-tools session as its journal reads it back (journal-reader.ts folds each charge into its turn): the
+ *  session's key, then its records in its own conversation. */
+async function journalOf(run) {
+  const { reportedTurns } = await import("@parcha/agentrun-kernel");
+  const entries = reportedTurns(await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
+  return [{ id: "0", conversationId: 1, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries];
+}
+
+async function batchUsage(run) {
+  const { usageLinesOf } = await import("../dist/run-usage.js");
+  const { lines } = usageLinesOf(await journalOf(run));
+  assert.equal(lines.length, 1);
+  return lines[0];
+}
+
+test("a costly first item can be skipped, with one call, known subtotal and unknown count", async (t) => {
+  const run = await setup(t, { capUsd: 0.05, run: submittedBatch });
+  const requests = [{ endpoint_id: TTS, input: { text: "a".repeat(1000) } }, smallJob, unknownJob];
+  const answer = await run.call("submit_jobs", { requests });
+  const { results } = JSON.parse(textOf(answer));
+  assert.deepEqual(results.map((r) => r.index), [0, 1, 2]);
+  assert.equal(results[0].error.type, "budget_exceeded");
+  assert.equal(run.asked.jobs[0].args.requests.length, 2);
+  assert.deepEqual(run.admits.filter((r) => !r.hold).map((r) => r.holdUsd), [0.03, 0.02]);
+  await run.settleOpen();
+  const usage = await batchUsage(run);
+  assert.equal(usage.quantity, 1);
+  assert.equal(usage.usd, null);
+  assert.equal(usage.so_far_usd, 0.03);
+  assert.equal(usage.unpriced, 1);
+});
+
+test("ambiguous indices fail before holding, and a declined subset returns every hold", async (t) => {
+  const run = await setup(t, { capUsd: 0.03, run: submittedBatch });
+  for (const index of [1, -1, "7", 1.5]) {
+    const answer = await run.call("submit_jobs", { requests: [{ ...unknownJob, index }, smallJob] });
+    assert.equal(answer.isError, true);
+  }
+  assert.equal(run.admits.length, 0);
+  const args = { requests: [smallJob, unknownJob] };
+  await run.call("submit_jobs", args, async () => "declined");
+  assert.equal(run.received("submit_jobs"), 0);
+  assert.deepEqual(await run.turns(), []);
+  await run.call("submit_jobs", args);
+  assert.equal(run.received("submit_jobs"), 1);
+  await run.settleOpen();
+  near(run.spent(), 0.03);
+});
+
+test("a batch validates even a key on a job that would be skipped", async (t) => {
+  const run = await setup(t, { capUsd: 0.01, runId: "key-check", url: "https://mcp.fal.ai/mcp" });
+  const answer = await run.call("submit_jobs", { requests: [unknownJob, { ...smallJob, submission_key: "k".repeat(112) }] });
+  assert.equal(answer.isError, true);
+  assert.match(textOf(answer), /submission_key/);
+  assert.equal(run.admits.length, 0);
+  assert.equal(run.received("submit_jobs"), 0);
+});
+
+test("a batch retries a temporary reservation release once before approval and sends once", async (t) => {
+  const run = await setup(t, { capUsd: 0.06, run: submittedBatch, settleRefusals: (options) => options?.givenBack ? 1 : 0 });
+  let approvals = 0;
+  await run.call("submit_jobs", { requests: [smallJob, smallJob] }, async () => {
+    approvals++;
+    assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id]);
+  });
+  assert.equal(approvals, 1);
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.equal(run.asked.jobs[0].args.requests.length, 2);
+  assert.equal(run.admits.length, 3);
+  await run.settleOpen();
+  near(run.spent(), 0.06);
+  assert.equal((await batchUsage(run)).quantity, 1);
+});
+
+test("a batch stops before approval if its temporary reservation cannot be released", async (t) => {
+  const run = await setup(t, { capUsd: 1, settleRefusals: 2 });
+  let approvals = 0;
+  const answer = await run.call("submit_jobs", { requests: [smallJob, smallJob] }, async () => { approvals++; });
+  assert.equal(answer.isError, true);
+  assert.equal(approvals, 0);
+  assert.equal(run.admits.length, 1);
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id]);
+  assert.equal(run.received("submit_jobs"), 0);
+  near(run.spent(), 0);
+});
+
+test("a refused booking write for an immediate batch result is retried without another submit", async (t) => {
+  const run = await setup(t, {
+    settleRefusals: (options) => options?.givenBack ? 0 : 1,
+    run: () => asText({ results: [0, 1].map((index) => ({ index, status: "rejected", error: { type: "validation_error" } })) }),
+  });
+  await run.call("submit_jobs", { requests: [smallJob, smallJob] });
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.deepEqual(await run.turns(), [0, 0]);
+});
+
+test("declining approval releases all admitted batch items before the next call", async (t) => {
+  const run = await setup(t, { capUsd: 0.05, run: submittedBatch });
+  const args = { requests: [smallJob, unknownJob, unknownJob] };
+  const declined = await run.call("submit_jobs", args, async () => "declined");
+  assert.equal(declined.isError, true);
+  assert.equal(run.received("submit_jobs"), 0);
+  assert.deepEqual(run.settles, run.admits.map((r) => r.id));
+  assert.deepEqual(await run.turns(), []);
+  await run.call("submit_jobs", args);
+  assert.deepEqual(run.asked.jobs[0].args.requests, args.requests);
+  await run.settleOpen();
+  near(run.spent(), 0.05);
+  const usage = await batchUsage(run);
+  assert.equal(usage.quantity, 1, "only the second call counts");
+  assert.equal(usage.unpriced, 2);
+  assert.equal(usage.so_far_usd, 0.03);
+});
+
+test("declining approval retries each refused release once, and the next call has its room back", async (t) => {
+  const run = await setup(t, { capUsd: 0.05, run: submittedBatch, settleRefusals: (options) => options?.givenBack ? 1 : 0 });
+  const args = { requests: [smallJob, unknownJob, unknownJob] };
+  const declined = await run.call("submit_jobs", args, async () => "declined");
+  assert.equal(declined.isError, true);
+  assert.equal(run.received("submit_jobs"), 0);
+  assert.deepEqual(run.settles, run.admits.flatMap((r) => [r.id, r.id]), "each release refused once, then written");
+  assert.deepEqual(await run.turns(), []);
+  await run.call("submit_jobs", args);
+  assert.deepEqual(run.asked.jobs[0].args.requests, args.requests, "the whole room is back for the next call");
+  await run.settleOpen();
+  near(run.spent(), 0.05);
+});
+
+test("the batch's booking writes a refused give-back a second time, and any other settle once, its refusal passed on", async () => {
+  const writes = [];
+  const admits = [];
+  let refusals = 0;
+  const booking = givingBackTwice({
+    admit: async (request) => (admits.push(request.id), {}),
+    settle: async (id, usd, options) => {
+      writes.push([id, usd, options?.givenBack === true]);
+      if (refusals > 0) { refusals--; throw new Error("the write was refused"); }
+      return usd;
+    },
+  });
+  await booking.admit({ id: "a" });
+  assert.deepEqual(admits, ["a"], "an admission goes through once");
+  refusals = 1;
+  await assert.rejects(booking.settle("charge", 0.25), /the write was refused/);
+  assert.deepEqual(writes, [["charge", 0.25, false]], "a charge's settle is written once, never retried: its refusal is the caller's");
+  writes.length = 0;
+  refusals = 1;
+  await booking.settle("hold", 0, { givenBack: true });
+  assert.deepEqual(writes, [["hold", 0, true], ["hold", 0, true]], "a give-back refused once is written again");
+  writes.length = 0;
+  refusals = 2;
+  await assert.rejects(booking.settle("hold", 0, { givenBack: true }), /the write was refused/);
+  assert.deepEqual(writes, [["hold", 0, true], ["hold", 0, true]], "twice at most");
+});
+
+test("a batch at exact exhaustion submits nothing, and a batch at exactly the floors admits every unknown", async (t) => {
+  const run = await setup(t, { capUsd: 0.03, run: submittedBatch });
+  const requests = [unknownJob, smallJob, unknownJob, unknownJob];
+  let approvals = 0;
+  const send = () => run.call("submit_jobs", { requests }, async () => { approvals++; });
+  const { results } = JSON.parse(textOf(await send()));
+  assert.deepEqual(results.map((item) => item.status), ["submitted", "rejected", "submitted", "submitted"]);
+  assert.equal(results[1].error.type, "budget_exceeded");
+  assert.deepEqual(run.admits.slice(1).map((r) => r.holdUsd), [0.01, 0.01, 0.01]);
+  await run.settleOpen();
+  assert.equal((await send()).isError, true);
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.equal(approvals, 1);
+  near(run.spent(), 0.03);
+});
+
+test("a split batch keeps scoped keys and distinguishes compacted positions from explicit indices", async (t) => {
+  const questions = [];
+  const run = await setup(t, { resultGuard: receiptGuard(questions), capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
+    submission_key: args.submission_key,
+    jobs: args.requests.map((one, at) => ({ index: one.index ?? at, submission_key: one.submission_key, request_id: receiptId(at), status: "submitted" })),
+  }) });
+  const answer = await run.call("submit_jobs", { submission_key: "outer", requests: [
+    { ...smallJob, index: 9 }, { ...unknownJob, submission_key: "first" }, { ...unknownJob, index: 0, submission_key: "second" },
+  ] });
+  const sent = run.asked.jobs[0].args;
+  assert.match(sent.submission_key, /^outer\.[0-9a-f]{16}$/);
+  const mark = sent.submission_key.slice("outer".length);
+  assert.deepEqual(sent.requests.map((r) => r.submission_key), ["first" + mark, "second" + mark]);
+  const body = JSON.parse(textOf(answer));
+  assert.equal(body.submission_key, "outer");
+  assert.deepEqual(questions, []);
+  assert.deepEqual(body.jobs.map((r) => [r.index, r.submission_key]), [[9, undefined], [1, "first"], [0, "second"]]);
+  await run.settleOpen();
+});
+
+test("a partial batch keeps the server's unindexed error alongside the local budget rejection", async (t) => {
+  const gate = (_url, msg) => msg?.params?.name === "submit_jobs" ? { toolError: "Invalid arguments for this model" } : undefined;
+  const run = await setup(t, { capUsd: 0.02, gate });
+  const answer = await run.call("submit_jobs", { requests: [smallJob, unknownJob] });
+  assert.equal(answer.isError, true);
+  assert.match(textOf(answer), /Invalid arguments for this model/);
+  assert.match(textOf(answer), /budget_exceeded/);
+  assert.match(textOf(answer), /"index":1,"status":"unknown"/);
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.deepEqual(await run.turns(), [null]);
+});
+
+test("a lost or ambiguous batch answer never causes another send or a guessed charge", async (t) => {
+  for (const capUsd of [null, 1]) {
+    for (const lost of [true, false]) {
+      const gate = (_url, msg) => lost && msg?.params?.name === "submit_jobs" ? { status: 502, body: { error: "lost" } } : undefined;
+      const run = await setup(t, { capUsd, gate, run: () => asText({ results: [0, 0].map((index) => ({ index, status: "rejected" })) }) });
+      await run.call("submit_jobs", { requests: [smallJob, unknownJob] });
+      await run.settleOpen();
+      assert.equal(run.received("submit_jobs"), 1);
+      assert.deepEqual(await run.turns(), [0.03, null]);
+      if (capUsd === null) assert.equal(run.spent(), null, "no cap and one unknown cost");
+      else near(run.spent(), capUsd);
+    }
+  }
+});
+
+test("batch polls settle out of order and a later claim amends only the outstanding receipt once", async (t) => {
+  const store = memorySessionStore();
+  const open = () => setup(t, { store, capUsd: 2, runId: "batch", run: submittedBatch,
+    ends: ({ request_ids }) => waitedReply(...request_ids.map((id) => ({
+      ...completedEntry(id, 0), result: { usage: { cost: id === "batch-1" ? 0.5 : 0.25 } },
+    }))),
+  });
+  const first = await open();
+  await first.call("submit_jobs", { requests: [unknownJob, unknownJob, smallJob] });
+  await first.call("wait_for_jobs", { request_ids: ["batch-1"] });
+  assert.deepEqual(await first.turns(), [0.5]);
+  await first.settleOpen();
+  near(first.spent(), 2.49);
+  const next = await open();
+  for (let i = 0; i < 2; i++) await next.call("wait_for_jobs", { request_ids: ["batch-2", "batch-0", "batch-1"] });
+  near(next.spent(), 0.78);
+  assert.equal((await next.records()).filter((r) => r.kind === "runner.charge").length, 1);
+  assert.equal(next.received("submit_jobs"), 0);
+});
+
+test("an unpriced job cannot hide an excluded model in the same batch", async (t) => {
+  for (const endpoint_id of ["openrouter/router/video", "openrouter/router/video/enterprise", "bria/video/background-removal/realtime"]) {
+    for (const capUsd of [1, null]) {
+      const run = await setup(t, { capUsd });
+      const requests = [{ index: 0, endpoint_id: "fal-ai/whisper", input: {} }, { index: 1, endpoint_id, input: {} }];
+      const answer = await run.call("submit_jobs", { requests });
+      assert.equal(answer.isError, true);
+      assert.equal(run.received("submit_jobs"), 0);
+      assert.deepEqual(await run.records(), []);
+    }
+  }
 });
 
 test("submit_jobs books each job by its own outcome: a replayed or rejected one $0", async (t) => {
@@ -736,7 +1153,7 @@ test("submit_jobs books each job by its own outcome: a replayed or rejected one 
   await run.call("submit_jobs", { requests: [{ index: 0, endpoint_id: "fal-ai/ideogram/v3", input: { rendering_speed: "TURBO", prompt: "x" } }, { index: 1, endpoint_id: TTS, input: { text: "a".repeat(1000) } }, { index: 2, endpoint_id: KLING, input: { prompt: "w", duration: "10" } }] });
   near(run.admits[0].holdUsd, 0.03 + 0.1 + 0.7, "held at the sum");
   await run.settleOpen();
-  assert.deepEqual(await run.turns(), [0.03], "only the job fal accepted anew");
+  assert.deepEqual(await run.turns(), [0, 0, 0.03], "only the job fal accepted anew");
 });
 
 test("a price its owner saved for a tool wins over fal's metering for that tool", async (t) => {
@@ -816,6 +1233,145 @@ const submittedReply = (request_id, endpoint_id = NANO) => asText({ status: "sub
 /** wait_for_jobs' answer, as fal's reads, with its `jobs` entries. */
 const waitedReply = (...jobs) => asText({ status: "resolved", all_terminal: jobs.every((job) => job.terminal === true), jobs });
 const completedEntry = (request_id, images, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, result: { images: Array.from({ length: images }, (_, at) => ({ url: `https://v3.fal.media/${request_id}-${at}.png` })) } });
+// Losing the process drops the gateway's open jobs without running settleOpen. Give each
+// successor only the persisted records, just as a new process would read them.
+async function reclaim(t, run, ends) {
+  const store = memorySessionStore();
+  await (await store.open(cap.TOOL_SESSION)).append(await run.records());
+  return setup(t, { store, runId: "jobs", capUsd: 8, run: () => assert.fail("resubmitted"), ends });
+}
+
+test("the same fal request id in another run cannot amend a recovered job", async (t) => {
+  const id = "job-1";
+  const first = await setup(t, { runId: "other", capUsd: 8, run: () => submittedReply(id, unknownJob.endpoint_id) });
+  await first.call("submit_job", unknownJob);
+  const next = await reclaim(t, first, () => waitedReply({ ...completedEntry(id, 0),
+    endpoint_id: unknownJob.endpoint_id, result: { usage: { cost: 0.9 } } }));
+  await next.call("wait_for_jobs", { request_ids: [id] });
+  const rows = await next.records();
+  assert.equal(rows.filter((row) => row.kind === "runner.charge").length, 0);
+  assert.equal((await batchUsage(next)).usd, null);
+  near(next.spent(), 3);
+});
+
+for (const cost of [0.9, null, 4.2]) {
+  test(`lost claim after submit_job keeps an unpriced job amendable once (cost ${cost})`, async (t) => {
+    const id = "job-1";
+    const first = await setup(t, { runId: "jobs", capUsd: 8, run: () => submittedReply(id, unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    assert.deepEqual(await first.turns(), []);
+    const ends = () => waitedReply({ ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id,
+      result: cost === null ? {} : { usage: { cost } } });
+    let run = await reclaim(t, first, ends);
+    for (let poll = 0; poll < 2; poll++) {
+      await run.call("wait_for_jobs", { request_ids: [id] });
+      const line = await batchUsage(run);
+      assert.equal(line.usd, cost);
+      assert.equal(line.quantity, 1);
+      near(run.spent(), cost ?? 3);
+      const rows = await run.records();
+      const turn = rows.find((r) => r.kind === "runner.turn").data;
+      assert.equal(turn.usd, null);
+      assert.match(turn.awaitingCharge.key, /^[0-9a-f]{64}$/);
+      const charges = rows.filter((r) => r.kind === "runner.charge");
+      assert.deepEqual(charges.map((r) => r.data.usd), cost === null ? [] : [cost]);
+      if (cost === null) assert.equal(line.unpriced, 1);
+      if (cost > 3) near(charges[0].data.overHoldUsd, 1.2);
+      if (!poll) run = await reclaim(t, run, ends);
+    }
+  });
+}
+
+for (const partial of [false, true]) test(`lost claim after submit_jobs matches receipts across reverse polls (partial ${partial})`, async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, run: submittedBatch });
+  await first.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ({
+    ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id,
+    result: partial && id === "batch-0" ? {} : { usage: { cost: id === "batch-1" ? 0.25 : 0.9 } },
+  }))));
+  await run.call("wait_for_jobs", { request_ids: ["batch-1"] });
+  near(run.spent(), 3.25);
+  assert.equal((await batchUsage(run)).unpriced, 1);
+  await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  const line = await batchUsage(run);
+  assert.equal(line.quantity, 1);
+  if (partial) {
+    assert.equal(line.usd, null);
+    assert.equal(line.unpriced, 1);
+    near(line.so_far_usd, 0.25);
+    near(run.spent(), 3.25);
+  } else near(line.usd, 1.15);
+  const rows = await run.records();
+  const jobs = rows.filter((r) => r.kind === "runner.request" && r.data.pending);
+  assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => [r.data.turn, r.data.usd]),
+    [[jobs[1].data.turn, 0.25], ...(partial ? [] : [[jobs[0].data.turn, 0.9]])]);
+});
+
+test("a later wait prices a closed unknown job once, including on a fresh claim", async (t) => {
+  const endpoint_id = "fal-ai/whisper";
+  for (const kind of ["submit", "wait", "immediate"]) {
+    const store = memorySessionStore();
+    let result = {};
+    const entry = () => ({ ...completedEntry("req-1", 0), endpoint_id, result });
+    const open = () => setup(t, { store, runId: "same-run",
+      run: () => kind === "immediate" ? asText(entry()) : submittedReply("req-1", endpoint_id),
+      ends: (_, tool) => tool === "get_submission" ? asText(entry()) : waitedReply(entry()),
+    });
+    const first = await open();
+    await first.call(kind === "immediate" ? "run_model" : "submit_job", { endpoint_id, input: { audio_url: "https://media.example/voice.mp3" } });
+    if (kind === "wait") await first.call("wait_for_jobs", { request_ids: ["req-1"] });
+    await first.settleOpen();
+    assert.deepEqual(await first.turns(), [null]);
+    const next = kind === "submit" ? await open() : first;
+    result = kind === "wait" ? { billable_units: 9 } : { usage: { cost: 0.2 } };
+    await next.call("get_submission", { request_id: "req-1" });
+    result = { usage: { cost: 1.5 } };
+    await next.call("wait_for_jobs", { request_ids: ["req-1"] });
+    near(next.spent(), kind === "wait" ? 0.01 : 0.2, kind);
+    assert.equal((await next.records()).filter((r) => r.kind === "runner.charge").length, 1);
+  }
+});
+
+for (const lost of [false, true]) test(`a batch keeps each setting rate across claims in reverse order (lost claim ${lost})`, async (t) => {
+  const endpoint_id = "fal-ai/kling-video/v2.6/pro/text-to-video";
+  const store = memorySessionStore();
+  const requests = [true, false].map((generate_audio, index) => ({
+    index, endpoint_id, input: { duration: "abc", generate_audio },
+  }));
+  const open = () => setup(t, {
+    store, runId: "by-setting", capUsd: 5,
+    pricing: () => asText({ prices: [{ endpoint_id, unit: "seconds", unit_price: 0.07, currency: "USD" }] }),
+    run: submittedBatch,
+    ends: () => waitedReply(...[1, 0].map((i) => ({
+      ...completedEntry("batch-" + i, 0, i), endpoint_id, billable_units: 5, result: { seed: 7 },
+    }))),
+  });
+  const first = await open();
+  await first.call("submit_jobs", { requests });
+  if (!lost) await first.settleOpen();
+  const next = await open();
+  assert.deepEqual(await next.turns(), [null, null]);
+  near(next.spent(), 2.1, "the maximum durations");
+  for (let i = 0; i < 2; i++) await next.call("wait_for_jobs", { request_ids: ["batch-1", "batch-0"] });
+  near(next.spent(), 1.05, "the two reported durations");
+  const charges = (await next.records()).filter((r) => r.kind === "runner.charge");
+  assert.deepEqual(charges.map((r) => r.data.usd).sort(), [0.35, 0.7]);
+});
+
+test("a wait settles the original unknown job once, from reported cost or known billable units", async (t) => {
+  const endpoint_id = "fal-ai/whisper";
+  for (const [result, expected] of [[{ usage: { cost: 0.2 } }, 0.2], [{ usage: { cost: 1.25 } }, 1.25], [{ billable_units: 9 }, 0.01], [{ usage: { cost: "0.2" } }, null]]) {
+    const run = await setup(t, { capUsd: 1, run: () => submittedReply("req-1", endpoint_id),
+      ends: () => waitedReply({ ...completedEntry("req-1", 0), endpoint_id, result }) });
+    await run.call("submit_job", { endpoint_id, input: { audio_url: "https://media.example/voice.mp3" } });
+    assert.deepEqual(await run.turns(), []);
+    for (let i = 0; i < 2; ++i) await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+    await run.settleOpen();
+    assert.deepEqual(await run.turns(), [expected]);
+    near(run.spent(), expected ?? 1, "only a reported cost replaces a hold");
+  }
+});
+
 /** A job fal's content policy refused, as fal's wait_for_jobs entry reads (its field errors beside its status). */
 const contentPolicyEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "failed", terminal: true, job_outcome: "failed", rejection: "content_policy", http_status: 422, field_errors: [{ path: ["body", "prompt"], message: "The content could not be processed because it contained material flagged by a content checker.", type: "content_policy_violation" }], field_error_codes: ["content_policy_violation"], error: "No output was produced." });
 /** A job fal failed on its input's validation, naming the job. */
@@ -825,6 +1381,616 @@ const failedEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, requ
 const runningEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "in_progress", terminal: false, job_outcome: "pending" });
 /** `promise`, or a failure after `ms`: a call left waiting on a step that never settles fails the test, never hangs it. */
 const within = (promise, ms = 30_000, what = "the call") => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still waiting after ${ms} ms`)), ms).unref())]);
+
+const receiptId = index => `01a1fa6e-6585-7862-9e90-${String(index).padStart(12, "0")}`;
+const receiptBatch = ({ requests }) => asText({ results: requests.map(({ index }, at) =>
+  ({ index: index ?? at, status: "submitted", request_id: receiptId(index ?? at) })).reverse() });
+
+for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a result arrives in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const id = receiptId(1);
+  const submitted = submittedReply(id);
+  const pending = waitedReply(runningEntry(id));
+  const done = waitedReply(completedEntry(id, 1));
+  let poll = pending;
+  const run = await setup(t, { resultGuard, run: () => submitted, ends: () => poll });
+  const receipt = await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(receipt, submitted);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [JSON.parse(textOf(receipt)).request_id] });
+  assert.equal(textOf(await wait()), textOf(pending));
+  const url = `https://queue.fal.run/x/requests/${id}`;
+  for (const body of [
+    { status: "IN_QUEUE", request_id: id, queue_position: 2, logs: [], result: null, media: [] },
+    { status: "pending", queue_status: "IN_PROGRESS", request_id: id, submission_journal_status: "confirmed" },
+    { status: "queued", request_id: id, poll_after_ms: 20, retry_after: 1, retry_after_ms: 1000, position: 2 },
+    { status: "IN_PROGRESS", request_id: id, logs: [] },
+    { status_url: (url + "/status?").padEnd(512, "x") },
+    { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
+  ]) {
+    poll = asText(body);
+    const { status_url, response_url, cancel_url, ...safe } = body;
+    assert.equal(textOf(await run.call("get_submission", { request_id: id })), mode === "gate" ? JSON.stringify(safe) : textOf(poll));
+  }
+  assert.deepEqual(questions, []);
+  poll = done;
+  assert.equal(textOf(await wait()), mode === "gate" ? "LINE-A" : textOf(done));
+  assert.deepEqual(questions.map(q => q.result_text), [textOf(done)]);
+  assert.deepEqual(await run.turns(), [0.15]);
+});
+
+for (const mode of ["gate", "shadow"]) test("fal partial batches check completed results and preserve pending receipts in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
+  const run = await setup(t, { capUsd: 0.04, resultGuard, run: receiptBatch });
+  const batch = await run.call("submit_jobs", { requests });
+  assert.equal(batch.isError, undefined);
+  assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", receiptId(1), receiptId(2)]);
+  assert.deepEqual(questions, []);
+  const waiting = receiptId(2);
+  const mixed = waitedReply(completedEntry("done", 1, 1), { ...runningEntry(waiting, 2), endpoint_id: unknownJob.endpoint_id });
+  const submit = async guard => (await setup(t, { capUsd: 0.04, resultGuard: guard, run: () => mixed })).call("submit_jobs", { requests });
+  const poll = await setup(t, { resultGuard, ends: () => mixed });
+  const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", waiting] })];
+  assert.equal(questions.length, 2);
+  for (const question of questions) {
+    assert.match(question.result_text, /done-0.png/);
+    assert.ok(!question.result_text.includes(waiting));
+  }
+  if (mode === "gate") {
+    for (const answer of answers) {
+      assert.match(textOf(answer), /LINE-A/);
+      assert.ok(textOf(answer).includes(waiting));
+      assert.doesNotMatch(textOf(answer), /done-0.png/);
+    }
+  } else assert.deepEqual(answers, [await submit(undefined), mixed]);
+});
+
+test("fal queue fields never exempt result content, including a separate structured answer", async t => {
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const queued = { request_id: receiptId(1), status: "IN_QUEUE" };
+  const queue = await setup(t, { resultGuard, run: () => asText(queued) });
+  assert.equal(textOf(await queue.call("run_model", NANO_JOB)), JSON.stringify(queued));
+  assert.deepEqual(questions, []);
+  const actual = { ...queued, result: { text: "TEXT-A" } };
+  for (const response of [asText(actual), { ...asText(queued), structuredContent: actual }, { ...asText(actual), structuredContent: queued }]) {
+    const run = await setup(t, { resultGuard, run: () => response });
+    const answer = await run.call("run_model", NANO_JOB);
+    assert.equal(textOf(answer), response.structuredContent ? "LINE-A\n" + JSON.stringify(queued) : "LINE-A");
+    assert.equal(questions.at(-1).result_text.trim(), JSON.stringify(actual));
+  }
+  assert.equal(questions.length, 3);
+  const other = await setup(t, { resultGuard, entry: {}, ends: () => asText(queued) });
+  assert.equal(textOf(await other.call("get_submission", { submission_key: "key" })), "LINE-A");
+});
+
+test("fal receipt fields with unexpected values or finished jobs go through result moderation", async t => {
+  const id = receiptId(1);
+  const url = `https://queue.fal.run/x/requests/${id}/status`;
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+  let body;
+  const run = await setup(t, { resultGuard, ends: () => asText(body) });
+  const missed = [];
+  for (const change of [
+    { media: [{ url: "https://media.example/a" }] }, { logs: [{ message: "Notes" }] }, { status_url: url.padEnd(513, "x") },
+    { status: { text: "Notes" } }, { next_action: ["Notes"] }, { status: "completed" }, { terminal: true }, { has_result: true },
+    { request_id: "job-1" }, { queue_position: "2" }, { poll_after_ms: false }, { position: null }, { retry_after: "soon" },
+    { retry_after_ms: "1000" }, { terminal: 0 }, { has_result: "false" }, { submission_replayed: "false" }, { all_terminal: 0 },
+    { next_action: "More notes" }, { next_action: "x".repeat(600) }, { submission_journal_status: "other" },
+    { status: "other" }, { queue_status: "other" }, { job_outcome: "other" }, { endpoint_id: 1 },
+    { submission_key: "x".repeat(129) }, { status_url: url + " notes" }, { status_url: url + "x".repeat(600) },
+    { response_url: url.replace("https:", "http:") }, { cancel_url: url.replace(".run/", ".run.example/") },
+  ]) {
+    body = { request_id: id, status: "IN_QUEUE", ...change };
+    const answer = await run.call("get_submission", { request_id: id });
+    if (textOf(answer) !== "LINE-A" || questions.pop() !== JSON.stringify(body)) missed.push(change);
+  }
+  assert.deepEqual(missed, []);
+});
+
+const receiptGuard = (questions, verdict = "refuse") => ({
+  mode: "gate", agentId: "agent-a", runId: "run-a",
+  async check(q) { questions.push(q.result_text); return { verdict, text: "LINE-A" }; },
+});
+
+for (const tool of ["get_submission", "wait_for_jobs"]) test("fal poll IDs must be requested by " + tool, async t => {
+  const id = receiptId(1), questions = [];
+  let poll;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(id), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const ask = tool === "get_submission" ? { request_id: id.toUpperCase() } : { request_ids: [receiptId(3), id.toUpperCase()] };
+  const read = row => {
+    poll = tool === "get_submission" ? asText(row) : waitedReply(row);
+    return run.call(tool, ask);
+  };
+  assert.equal(textOf(await read(runningEntry(id))), textOf(poll));
+  assert.deepEqual(questions, []);
+  for (const row of [runningEntry(receiptId(2)), { request_id: receiptId(2), status: "IN_QUEUE" }]) {
+    assert.equal(textOf(await read(row)), "LINE-A");
+    assert.equal(questions.pop(), textOf(poll));
+  }
+});
+
+for (const tool of ["submit_job", "get_submission"]) test("fal submitted keys must match on " + tool, async t => {
+  const questions = [], id = receiptId(1);
+  let body;
+  const echo = () => asText(body);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: echo, ends: echo });
+  const args = tool === "submit_job" ? NANO_JOB : { request_id: id };
+  const ask = { ...args, submission_key: "Label:A" };
+  body = { status: "IN_QUEUE", request_id: id, submission_key: ask.submission_key };
+  assert.equal(textOf(await run.call(tool, ask)), JSON.stringify(body));
+  assert.deepEqual(questions, []);
+  body.submission_key = "Label:B".padEnd(125, "b");
+  for (const call of [ask, args]) {
+    assert.equal(textOf(await run.call(tool, call)), "LINE-A");
+    assert.equal(questions.pop(), JSON.stringify(body));
+  }
+});
+
+test("fal keyed polls accept only the recorded job after the run suffix is removed", async t => {
+  const questions = [], id = receiptId(1), key = "Label:A";
+  let returned = id.toUpperCase(), sent;
+  const run = await setup(t, { runId: "my-run", url: "https://mcp.fal.ai/mcp", resultGuard: receiptGuard(questions),
+    run: ({ submission_key }) => asText({ status: "submitted", request_id: id, submission_key }),
+    ends: ({ submission_key }) => {
+      sent = submission_key;
+      return asText({ status: "IN_QUEUE", request_id: returned, submission_key });
+    },
+  });
+  const read = submission_key => run.call("get_submission", { submission_key });
+  const submitted = await run.call("submit_job", { ...NANO_JOB, submission_key: key });
+  assert.equal(JSON.parse(textOf(submitted)).submission_key, key);
+  assert.equal(textOf(await read(key)), JSON.stringify({ status: "IN_QUEUE", request_id: returned, submission_key: key }));
+  assert.match(sent, /^Label:A\.[0-9a-f]{16}$/);
+  assert.equal(sent, run.asked.jobs[0].args.submission_key);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("other")), "LINE-A");
+  returned = receiptId(2);
+  assert.equal(textOf(await read(key)), "LINE-A");
+  assert.deepEqual(questions.map(q => JSON.parse(q).submission_key), ["other", key]);
+});
+
+for (const kind of ["throw", "refuse", "shadow"]) test("fal key recovery keeps the paid ID on a fresh gateway under " + kind, async t => {
+  const id = receiptId(8), submission_key = "job-8", questions = [];
+  const options = { runId: "claim", url: "https://mcp.fal.ai/mcp" };
+  const first = await setup(t, { ...options, run: () => submittedReply(id) });
+  await first.call("submit_job", { ...NANO_JOB, submission_key });
+  const resultGuard = { ...receiptGuard(questions), mode: kind === "shadow" ? "shadow" : "gate", async check(q) {
+    questions.push(q.result_text);
+    if (kind === "throw") throw new Error("CHECK-A");
+    return { verdict: "refuse", text: "LINE-A" };
+  } };
+  const safe = { status: "IN_QUEUE", request_id: id, submission_key, queue_position: 2 };
+  const base = "https://queue.fal.run/owner/model/requests/" + id;
+  let extra = {};
+  const next = await setup(t, { ...options, resultGuard, ends: args => asText({ ...safe, submission_key: args.submission_key, ...extra }) });
+  for (extra of [{}, { endpoint_id: NANO }, { status_url: base + "/status", response_url: base, cancel_url: base + "/cancel" }]) {
+    const reply = await next.call("get_submission", { submission_key });
+    assert.deepEqual(reply, asText(kind === "shadow" ? { ...safe, ...extra } : safe));
+  }
+  assert.equal(questions.length, kind === "shadow" ? 3 : 0);
+  extra = { ...extra, endpoint_id: NANO };
+  const recovered = JSON.parse(textOf(await next.call("get_submission", { submission_key })));
+  extra = { endpoint_id: KLING };
+  const follow = await next.call("get_submission", { request_id: recovered.request_id });
+  assert.deepEqual(follow, asText({ status: "IN_QUEUE", request_id: id, queue_position: 2, ...(kind === "shadow" ? extra : {}) }));
+  if (kind === "shadow") return;
+  for (extra of [{ result: { text: "RESULT-A" } }, { submission_key: "other" }, { request_id: "other" }]) {
+    const reply = await next.call("get_submission", { submission_key });
+    assert.equal(reply.isError, true);
+    assert.ok(!textOf(reply).includes(id));
+  }
+  assert.equal(questions.length, 3);
+});
+
+for (const tool of ["get_submission", "wait_for_jobs"]) test("fal ID polls accept the recorded submission key on " + tool, async t => {
+  const id = receiptId(1), questions = [];
+  let submission_key = "key-1";
+  const reply = () => {
+    const row = { ...runningEntry(id), submission_key };
+    return tool === "get_submission" ? asText(row) : waitedReply(row);
+  };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(id), ends: reply });
+  await run.call("submit_job", { ...NANO_JOB, submission_key });
+  const read = () => run.call(tool, tool === "get_submission" ? { request_id: id } : { request_ids: [id] });
+  assert.deepEqual(await read(), reply());
+  assert.deepEqual(questions, []);
+  submission_key = "other";
+  assert.equal(textOf(await read()), "LINE-A");
+});
+
+test("fal key recovery cannot choose between two recorded IDs for the same key", async t => {
+  const questions = [], submission_key = "key";
+  let index = 0;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(receiptId(++index)),
+    ends: () => submittedReply(receiptId(1)),
+  });
+  for (let i = 0; i < 2; i++) await run.call("submit_job", { ...NANO_JOB, submission_key });
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await run.call("get_submission", { submission_key })), "LINE-A");
+});
+
+test("fal waits with several requested IDs cannot match an endpoint on an anonymous row", async t => {
+  const questions = [];
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => waitedReply({ status: "IN_QUEUE", endpoint_id: NANO }) });
+  assert.equal(textOf(await run.call("wait_for_jobs", { request_ids: [receiptId(1), receiptId(2)] })), "LINE-A");
+});
+
+for (const tool of ["submit_job", "submit_jobs"]) test("fal excess receipt rows on " + tool + " cannot evict an earlier job", async t => {
+  const questions = [], id = receiptId(1);
+  let reply = submittedReply(id);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => reply, ends: () => submittedReply(id, KLING) });
+  await run.call("submit_job", NANO_JOB);
+  reply = asText({ results: Array.from({ length: 257 }, (_, i) => ({ ...runningEntry(receiptId(i + 10)), index: 0 })) });
+  const malformed = await run.call(tool, tool === "submit_jobs" ? { requests: [NANO_JOB] } : NANO_JOB);
+  const later = await run.call("get_submission", { request_id: id });
+  assert.deepEqual([textOf(malformed), textOf(later)].map(text => text === "LINE-A"), [true, true]);
+  assert.equal(questions.length, 2);
+});
+
+for (const kind of ["duplicate index", "identical row", "extra index", "unsent index", "conflicting structured ID"]) test("fal malformed submits install no partial record on " + kind, async t => {
+  const questions = [], id = receiptId(1);
+  const results = [runningEntry(id), runningEntry(receiptId(2), kind === "duplicate index" ? 0 : kind === "unsent index" ? 2 : 1)];
+  if (kind === "identical row") results[1] = results[0];
+  const single = kind === "conflicting structured ID";
+  const reply = single ? { ...submittedReply(id), structuredContent: runningEntry(receiptId(2)) } : asText({ results });
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => reply, ends: () => submittedReply(id, KLING) });
+  await run.call(single ? "submit_job" : "submit_jobs", single ? NANO_JOB : { requests: kind === "extra index" ? [NANO_JOB] : [NANO_JOB, NANO_JOB] });
+  assert.equal(questions.length, 1);
+  assert.ok(questions[0].includes(id));
+  await run.call("get_submission", { request_id: id });
+  assert.equal(questions.length, 1);
+});
+
+test("fal batch receipts keep the outer key and the job keys distinct", async t => {
+  const questions = [];
+  const requests = ["first", "second"].map(submission_key => ({ ...NANO_JOB, submission_key }));
+  const results = requests.map((_, index) => ({ index, status: "submitted", request_id: receiptId(index), submission_key: requests[1 - index].submission_key }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ submission_key: "outer", results }) });
+  const answer = await run.call("submit_jobs", { submission_key: "outer", requests });
+  assert.equal(textOf(answer), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
+});
+
+test("fal batch receipts match each endpoint by index even when both endpoints were sent", async t => {
+  const questions = [], requests = [NANO_JOB, smallJob];
+  const results = requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted", endpoint_id: requests[1 - index].endpoint_id }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results }) });
+  assert.equal(textOf(await run.call("submit_jobs", { requests })), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
+});
+
+test("fal receipt endpoints must match the submitted endpoint even on later polls", async t => {
+  const questions = [], id = receiptId(1);
+  let poll = submittedReply(id);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => poll, ends: () => poll });
+  assert.deepEqual(await run.call("submit_job", NANO_JOB), poll);
+  const read = () => run.call("get_submission", { request_id: id });
+  assert.equal(textOf(await read()), textOf(poll));
+  assert.deepEqual(questions, []);
+  poll = submittedReply(id, unknownJob.endpoint_id);
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.deepEqual(questions, [textOf(poll)]);
+  const wrong = submittedReply(receiptId(2), smallJob.endpoint_id);
+  const other = await setup(t, { resultGuard: receiptGuard(questions), run: () => wrong });
+  assert.equal(textOf(await other.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.equal(questions[1], textOf(wrong));
+});
+
+test("fal receipts use the endpoint of each sent job after a budget split", async t => {
+  const questions = [];
+  const pending = { index: 2, request_id: receiptId(2), status: "submitted", endpoint_id: unknownJob.endpoint_id };
+  const wrong = { ...pending, index: 1, request_id: receiptId(1), endpoint_id: smallJob.endpoint_id };
+  const requests = [smallJob, unknownJob, unknownJob];
+  // The budget skips job 0. The server sees jobs 1 and 2 at positions 0 and 1 and returns them in reverse order.
+  const run = await setup(t, { capUsd: 0.04, resultGuard: receiptGuard(questions),
+    run: () => asText({ results: [{ ...pending, index: 1 }, { ...wrong, index: 0 }] }),
+  });
+  const answer = await run.call("submit_jobs", { requests });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  assert.deepEqual(JSON.parse(questions[0]).results.at(-1), wrong);
+});
+
+for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecorded pending handles in " + mode, async t => {
+  const questions = [], id = receiptId(1), known = receiptId(2);
+  const base = "https://queue.fal.run/owner/model/requests/" + id;
+  const safe = { status: "IN_QUEUE", request_id: id, queue_position: 2 };
+  const urls = { status_url: base + "/status", response_url: base, cancel_url: base + "/cancel" };
+  let poll;
+  const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => submittedReply(known), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const read = () => run.call("get_submission", { request_id: id.toUpperCase() });
+  for (const fields of [{ endpoint_id: "owner/".padEnd(64, "a"), ...urls }, { status_url: base }, { response_url: base }, { cancel_url: base }, { endpoint_id: KLING }]) {
+    poll = asText({ ...safe, ...fields });
+    assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
+  }
+  const recorded = runningEntry(known, 1);
+  poll = waitedReply({ ...safe, ...urls, endpoint_id: NANO }, recorded);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [id, known] });
+  assert.deepEqual(await wait(), mode === "gate" ? waitedReply(safe, recorded) : poll);
+  assert.deepEqual(questions, []);
+  poll = asText({ ...safe, endpoint_id: "Notes" });
+  assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
+  assert.deepEqual(questions, mode === "gate" ? [] : [textOf(poll)]);
+  if (mode === "shadow") {
+    poll = waitedReply({ status: "IN_QUEUE", endpoint_id: NANO });
+    assert.deepEqual(await wait(), poll);
+    assert.equal(questions.at(-1), textOf(poll));
+    return;
+  }
+  for (const row of [{ ...safe, request_id: receiptId(3) }, { ...safe, result: { text: "RESULT-A" } }, { status: "IN_QUEUE" }, { ...safe, all_terminal: true }]) {
+    poll = asText({ ...row, endpoint_id: NANO, ...urls });
+    assert.equal(textOf(await read()), "LINE-A");
+    assert.equal(questions.pop(), textOf(poll));
+  }
+  poll = asText({ ...safe, ...urls, jobs: [recorded] });
+  assert.equal(textOf(await wait()), "LINE-A\n" + JSON.stringify({ jobs: [recorded] }));
+  assert.deepEqual(JSON.parse(questions.pop()), { ...safe, ...urls, jobs: [] });
+});
+
+async function assertFiledJob(run, job) {
+  const path = `evidence/fal/${job.request_id}.json`;
+  assert.deepEqual((await readdir(run.work, { recursive: true })).sort(), ["evidence", "evidence/fal", path]);
+  assert.deepEqual(JSON.parse(readFileSync(join(run.work, path), "utf8")), job.result);
+}
+
+const rawReceipt = text => ({ content: [{ type: "text", text }] });
+
+for (const mode of ["gate", "shadow"]) {
+  for (const field of ["endpoint_id", "status"]) test(`fal duplicate ${field} on a submit and recorded read in ${mode}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const body = { status: "IN_QUEUE", request_id, endpoint_id: NANO, queue_position: 1 };
+    const raw = JSON.stringify(body).replace(`"${field}":`, `"${field}":"LABEL-A","${field}":`);
+    const reply = () => rawReceipt(raw);
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: reply, ends: reply });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = mode === "gate" ? JSON.stringify(body) : raw;
+    assert.deepEqual([textOf(submit), textOf(poll)], [expected, expected]);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields on the wait envelope and pending row in " + mode, async t => {
+    const questions = [], id = receiptId(1);
+    const body = { status: "resolved", all_terminal: false, jobs: [runningEntry(id)] };
+    const raw = JSON.stringify(body).replace('"jobs":', '"jobs":"LABEL-A","jobs":')
+      .replace('"index":', '"index":"LABEL-B","index":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id] });
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields in an allowed mixed wait match the checked and filed result in " + mode, async t => {
+    const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1, 1);
+    const body = { jobs: [runningEntry(id), done] };
+    const raw = JSON.stringify(body).replace('"result":', '"result":"LABEL-A","result":')
+      .replace('"url":', '"url":"LABEL-B","url":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions, "allow"), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+    assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    await assertFiledJob(run, done);
+  });
+}
+
+test("fal duplicate fields in a text receipt never accompany a separate checked structured result", async t => {
+  const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1);
+  const body = { status: "IN_QUEUE", request_id: id };
+  const raw = JSON.stringify(body).replace('"status":', '"status":"LABEL-A","status":');
+  const structuredContent = { jobs: [done, runningEntry(id, 1)] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => submittedReply(id),
+    ends: () => ({ ...rawReceipt(raw), structuredContent }) });
+  await run.call("submit_job", NANO_JOB);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  assert.deepEqual(wait, asText(body));
+  await assertFiledJob(run, done);
+});
+
+for (const mode of ["gate", "shadow"]) {
+  for (const shape of ["path", "encoded query"]) test(`fal queue URLs follow the ${mode} receipt rules for ${shape}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const url = shape === "path" ? "https://queue.fal.run/owner/model/label-a" : "https://queue.fal.run/job?note=" + "%41".repeat(82);
+    const safe = { status: "submitted", request_id, endpoint_id: NANO, has_result: false };
+    let receipt = { ...safe, status_url: url, response_url: url, cancel_url: url };
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => asText(receipt), ends: () => asText(receipt) });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = asText(mode === "gate" ? safe : receipt);
+    assert.deepEqual([submit, poll], [expected, expected]);
+    for (const field of ["status_url", "response_url", "cancel_url"]) {
+      receipt = { ...safe, [field]: url };
+      assert.deepEqual(await run.call("get_submission", { request_id }), asText(mode === "gate" ? safe : receipt));
+    }
+    assert.deepEqual(questions, []);
+  });
+}
+
+test("fal strips queue URLs on the batch envelope even when every pending row is clean", async t => {
+  const questions = [], results = [runningEntry(receiptId(1)), runningEntry(receiptId(2), 1)];
+  const run = await setup(t, { resultGuard: receiptGuard(questions),
+    run: () => asText({ results, status_url: "https://queue.fal.run/jobs/status", response_url: "https://queue.fal.run/jobs" }) });
+  assert.deepEqual(await run.call("submit_jobs", { requests: [NANO_JOB, NANO_JOB] }), asText({ results }));
+  assert.deepEqual(questions, []);
+});
+
+test("fal queue URLs are removed from the batch envelope and each pending job, including on refusal", async t => {
+  const questions = [], request_id = receiptId(1);
+  const urls = { status_url: "https://queue.fal.run/jobs/status", cancel_url: "https://queue.fal.run/jobs/cancel", response_url: "https://queue.fal.run/jobs" };
+  const pending = runningEntry(request_id), done = completedEntry(receiptId(2), 1, 1);
+  const row = { ...pending, ...urls };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results: [row], ...urls }), ends: () => waitedReply(row, done) });
+  const submit = await run.call("submit_jobs", { requests: [NANO_JOB] });
+  assert.deepEqual(submit, asText({ results: [pending] }));
+  const answer = await run.call("wait_for_jobs", { request_ids: [request_id, done.request_id] });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ jobs: [pending] }));
+  assert.deepEqual(questions.map(text => JSON.parse(text).jobs), [[done]]);
+  assert.deepEqual(await readdir(run.work), []);
+});
+
+for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a stripped row beside checked output on " + verdict, async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), row = runningEntry(receiptId(2), 1);
+  const { endpoint_id, ...safe } = row;
+  const run = await setup(t, { resultGuard: receiptGuard(questions, verdict), ends: () => waitedReply(done, row) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, row.request_id] });
+  assert.deepEqual(JSON.parse(questions[0]).jobs, [done]);
+  if (verdict === "allow") await assertFiledJob(run, done);
+  else assert.deepEqual(await readdir(run.work), []);
+  assert.equal(textOf(reply), verdict === "allow" ? textOf(waitedReply(done, safe)) : "LINE-A\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal ID recovery files an allowed structured result even when the text only contains a receipt", async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), pending = runningEntry(receiptId(2), 1);
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const structuredContent = { jobs: [done, pending] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => ({ ...text, structuredContent }) });
+  assert.deepEqual(await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] }), text);
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  await assertFiledJob(run, done);
+});
+
+test("fal ID recovery leaves a cut structured result unfiled and keeps its pending ID", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"),
+    ends: () => ({ ...text, structuredContent: { jobs: [done, pending] } }) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.match(textOf(reply), /rest of this result was not read/);
+  assert.ok(textOf(reply).includes(pending.request_id));
+  assert.deepEqual(await readdir(run.work), []);
+});
+
+test("fal key recovery strips matching and distinct structured receipts before filing", async t => {
+  const filing = t.mock.method(falResults, "of");
+  const questions = [], receipt = runningEntry(receiptId(1));
+  const { endpoint_id, ...safe } = receipt;
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  for (const extra of [{}, { queue_position: 2 }]) {
+    structuredContent = { ...receipt, ...extra };
+    assert.deepEqual(await run.call("get_submission", { submission_key: "key" }), asText(safe));
+    assert.deepEqual(filing.mock.calls.at(-1).arguments[1].structuredContent, { ...safe, ...extra });
+  }
+  assert.deepEqual(questions, []);
+});
+
+test("fal settles a mixed wait by the original job ID even when delivery redacts it", async t => {
+  const id = receiptId(1), pending = runningEntry(receiptId(2), 1);
+  const run = await setup(t, { resultGuard: receiptGuard([], "allow"), run: () => submittedReply(id),
+    ends: () => waitedReply(completedEntry(id, 1), pending),
+    redact: text => text.includes('"completed"') ? text.replaceAll(id, "[redacted]") : text });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), []);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, pending.request_id] });
+  assert.equal(JSON.parse(textOf(wait)).jobs[0].request_id, "[redacted]");
+  assert.deepEqual(await run.turns(), [0.15]);
+});
+
+test("fal key recovery checks a different structured ID", async t => {
+  const questions = [], receipt = runningEntry(receiptId(1));
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  const read = () => run.call("get_submission", { submission_key: "key" });
+  const { endpoint_id, ...safe } = receipt;
+  assert.deepEqual(await read(), asText(safe));
+  structuredContent = runningEntry(receiptId(2));
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.ok(questions[0].includes(structuredContent.request_id));
+});
+
+test("fal ID polls reject an explicitly requested key that conflicts with the recorded job", async t => {
+  const questions = [], request_id = receiptId(1);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(request_id),
+    ends: args => asText({ status: "IN_QUEUE", request_id, submission_key: args.submission_key }) });
+  await run.call("submit_job", { ...NANO_JOB, submission_key: "first" });
+  const read = submission_key => run.call("get_submission", { request_id, submission_key });
+  assert.equal(JSON.parse(textOf(await read("first"))).request_id, request_id);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("second")), "LINE-A");
+  assert.equal(JSON.parse(questions[0]).submission_key, "second");
+});
+
+test("fal receipt lookups refresh recency and evict the least recent of 256 submissions", async t => {
+  const questions = [];
+  let poll;
+  const run = await setup(t, { capUsd: 1000, resultGuard: receiptGuard(questions), ends: () => poll,
+    run: ({ requests }) => requests ? asText({ results: requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted" })) })
+      : submittedReply(receiptId(256)),
+  });
+  await run.call("submit_jobs", { requests: Array.from({ length: 256 }, (_, i) => ({ ...NANO_JOB, submission_key: "key-" + i })) });
+  const read = async (index, endpoint = NANO) => {
+    poll = submittedReply(receiptId(index), endpoint);
+    return textOf(await run.call("get_submission", { request_id: receiptId(index) }));
+  };
+  assert.equal(await read(0), textOf(poll));
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(questions, []);
+  const byId = await read(1, unknownJob.endpoint_id);
+  const recovered = await run.call("get_submission", { submission_key: "key-1" });
+  const { endpoint_id, ...safe } = JSON.parse(textOf(poll));
+  assert.equal(byId, JSON.stringify(safe));
+  assert.deepEqual(recovered, asText(safe));
+  poll = submittedReply(receiptId(0));
+  assert.equal(textOf(await run.call("get_submission", { submission_key: "key-0" })), textOf(poll));
+  assert.equal(await read(0, unknownJob.endpoint_id), "LINE-A");
+  assert.equal(await read(256, unknownJob.endpoint_id), "LINE-A");
+});
+
+test("fal mixed polls keep the pending receipt when a large result is cut", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => waitedReply(done, pending) });
+  const answer = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.deepEqual(await readdir(run.work), []);
+  const { endpoint_id, ...safe } = pending;
+  assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal top-level content or completion beside pending jobs is checked and leaves their IDs visible", async t => {
+  const questions = [], pending = { index: 0, status: "submitted", request_id: receiptId(1) };
+  let top;
+  const run = await setup(t, { capUsd: 20, resultGuard: receiptGuard(questions), run: () => asText({ results: [pending], ...top }) });
+  for (top of [{ note: "Notes" }, { has_result: true }, { terminal: true }, { endpoint_id: NANO }, { submission_key: "other" }]) {
+    const answer = await run.call("submit_jobs", { requests: [unknownJob] });
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+    assert.deepEqual(JSON.parse(questions.pop()), { results: [], ...top });
+  }
+});
+
+test("fal error replies are checked whole even when the body is a receipt", async t => {
+  const questions = [], reply = { ...submittedReply(receiptId(1)), isError: true };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => reply });
+  assert.equal(textOf(await run.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.deepEqual(questions, [textOf(reply)]);
+});
+
+const budgetMessage = "This job needed a $0.03 hold with $0.01 left in the budget.";
+for (const [name, fields] of [
+  ["foreign message", { message: "Notes" }], ["extra field", { message: budgetMessage, extra: "Notes" }], ["matching wording", { message: budgetMessage }],
+]) {
+  test(`fal budget errors from the server are judged and preserve the receipt with ${name}`, async t => {
+    const pending = { index: 0, status: "submitted", request_id: receiptId(0) };
+    const rejected = { index: 1, status: "rejected", error: { type: "budget_exceeded", ...fields } };
+    const questions = [];
+    const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+    const run = await setup(t, { capUsd: 8, resultGuard, run: () => asText({ results: [pending, rejected] }) });
+    const answer = await run.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+    assert.deepEqual(questions, [JSON.stringify({ results: [rejected] })]);
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  });
+}
 
 test("a submitted job that completed with fewer units than it was held at is charged the units it states, not its hold", async (t) => {
   // 2 images asked for, held at $0.30; fal's wait says the job completed with 1.
@@ -895,7 +2061,7 @@ test("a submitted job never waited on is booked at its hold when the claim lets 
   assert.deepEqual(run.settles, [run.admits[0].id], "its step settled once");
 });
 
-test("submit_jobs is booked once, when each of its jobs has ended or the claim lets the run go, at the sum of each job's own charge", async (t) => {
+test("submit_jobs settles each job once, on its own answer or release of the claim", async (t) => {
   const requests = [
     { index: 0, ...NANO_JOB },
     { index: 1, endpoint_id: NANO, input: { prompt: "a second poster", num_images: 1 } },
@@ -908,16 +2074,26 @@ test("submit_jobs is booked once, when each of its jobs has ended or the claim l
   });
   await run.call("submit_jobs", { requests });
   near(run.admits[0].holdUsd, 0.3 + 0.15 + 0.35, "held at the sum of its jobs");
-  assert.equal(run.admits[0].pending, true, "admitted pending");
+  assert.ok(run.admits.slice(1).every((item) => item.pending), "each job admitted pending");
   await run.call("wait_for_jobs", { request_ids: ["req-0", "req-1", "req-2"] });
-  assert.deepEqual(await run.turns(), [], "one job still running: the call is not settled yet");
+  assert.deepEqual(await run.turns(), [0.15, 0.15], "two jobs settled while the last runs");
   await run.settleOpen();
   const turns = await run.turns();
-  assert.equal(turns.length, 1, "settled once");
-  near(turns[0], 0.15 + 0.15 + 0.35, "the completed job's 1 image, the content policy refused one at its price (1 image), the one still running at its hold");
+  assert.deepEqual(turns, [0.15, 0.15, 0.35]);
   await run.call("wait_for_jobs", { request_ids: ["req-2"] });
   await run.settleOpen();
-  assert.equal((await run.turns()).length, 1, "nothing more");
+  assert.equal((await run.turns()).length, 3, "nothing more");
+});
+
+test("declining a pending submit before send releases its hold exactly once", async t => {
+  const run = await setup(t);
+  const answer = await run.call("submit_job", NANO_JOB, async () => "declined");
+  assert.equal(answer.isError, true);
+  await run.settleOpen();
+  assert.equal(run.received("submit_job"), 0);
+  assert.equal(run.admits.length, 1);
+  assert.equal(run.settles.length, 1);
+  assert.equal(run.spent(), 0);
 });
 
 test("an open submit's hold counts against the cap: a submit that does not fit beside it is refused unsent, never left waiting", async (t) => {
@@ -998,7 +2174,8 @@ test("a submitted job never waited on whose settle at the claim's release the le
 });
 
 test("a submitted job whose settle on the wait the ledger's store fails to write stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
-  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 1 });
+  // Refused on its first try and on the runner's two retries of it (run-adapters runner.ts TURN_WRITE_RETRY_MS).
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 3 });
   await run.call("submit_job", NANO_JOB);
   await run.call("wait_for_jobs", { request_ids: ["req-1"] });
   assert.deepEqual(await run.turns(), [], "the store refused the wait's settle: nothing booked yet");
@@ -1056,4 +2233,477 @@ test("publicMediaUpload PUTs a copy's bytes through the public-host guard: https
   await assert.rejects(publicMediaUpload(guard())("http://storage.fal.example/put", bytes, signal), /refused: http: is not https/);
   await assert.rejects(publicMediaUpload(guard({ "https://storage.fal.example/moved": () => new Response(null, { status: 307, headers: { location: "https://elsewhere.example/put" } }) }))("https://storage.fal.example/moved", bytes, signal), /refused: a redirect, and this upload follows none/);
   assert.deepEqual(sent.map((one) => one.url), ["https://storage.fal.example/moved"], "http never dialled, the redirect's target never dialled");
+});
+
+const imageJob = { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a kite", image_size: "square_hd", num_images: 2 } };
+
+function safetyLog(t) {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  return lines;
+}
+
+test("fal safety on run_model forces only an explicit non-true checker setting on", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t);
+  for (const value of [false, 1, "false", null]) {
+    const input = Object.freeze({ ...imageJob.input, enable_safety_checker: value });
+    const result = await run.call("run_model", { ...imageJob, input });
+    assert.equal(JSON.parse(textOf(result)).status, "completed");
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, { ...imageJob.input, enable_safety_checker: true });
+  }
+  assert.equal(lines.length, 4);
+});
+
+test("fal safety removes and logs every explicit disable_safety_checker except boolean false", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  const values = ["true", "True", "1", 1, "yes", null, "false", 0, true];
+  for (const value of values) {
+    await run.call("run_model", { ...imageJob, input: { ...imageJob.input, disable_safety_checker: value } });
+  }
+  assert.deepEqual(run.asked.jobs.map(({ args }) => args), values.map(() => imageJob));
+  assert.deepEqual(lines, values.map(() => "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=disable_safety_checker"));
+});
+
+test("fal safety on submit_job removes each filter-off spelling even with a fixed price", async (t) => {
+  const run = await setup(t, { entry: { meter: "fal", prices: { submit_job: 0.07 } } });
+  for (const level of ["OFF", "None", "Block_None", "disabled", " off", "OFF "]) {
+    await run.call("submit_job", { ...imageJob, input: { ...imageJob.input, safety_filter_level: level } });
+    assert.deepEqual(run.asked.jobs.at(-1).args, imageJob);
+    assert.equal(run.admits.at(-1).holdUsd, 0.07);
+  }
+  assert.deepEqual(run.asked.pricing, []);
+});
+
+test("fal safety on submit_jobs preserves request order and logs only the changed keys per job", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  const first = { ...imageJob, index: 9, submission_key: "one" };
+  const second = { ...imageJob, index: 2 };
+  const third = { ...imageJob, index: 7 };
+  const requests = [
+    { ...first, input: { ...first.input, disable_safety_checker: true, safety_filter_level: "off" } },
+    second,
+    { ...third, input: { ...third.input, safety_tolerance: 2.5 } },
+  ];
+  await run.call("submit_jobs", { requests });
+  assert.deepEqual(run.asked.jobs[0].args.requests, [first, second, { ...third, input: { ...third.input, safety_tolerance: 2 } }]);
+  assert.equal(run.admits[0].holdUsd, 0.018);
+  assert.deepEqual(lines, [
+    "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=disable_safety_checker,safety_filter_level",
+    "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=safety_tolerance",
+  ]);
+});
+
+test("fal safety keeps ordinary inputs and allowed settings byte-for-byte at the same price", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t);
+  for (const input of [imageJob.input, { ...imageJob.input, enable_safety_checker: true, disable_safety_checker: false, safety_filter_level: "block_some", safety_tolerance: 2, metadata: { enable_safety_checker: false } }]) {
+    await run.call("run_model", { ...imageJob, input });
+    assert.equal(JSON.stringify(run.asked.jobs.at(-1).args.input), JSON.stringify(input));
+    assert.equal(run.admits.at(-1).holdUsd, 0.006);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("fal safety clamps Veo string tolerance without falling back to the model default", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { entry: { meter: "fal", prices: { run_model: 0.01 } } });
+  for (const [given, expected] of [["3", "2"], ["4", "2"], ["1", "1"], ["2", "2"], [1, 1]]) {
+    await run.call("run_model", { endpoint_id: "fal-ai/veo3.1", input: { safety_tolerance: given } });
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, { safety_tolerance: expected });
+  }
+  assert.equal(lines.length, 2);
+});
+
+test("fal safety leaves unreadable tolerance alone and logs the key without its value", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  for (const value of ["unknown", "", null, true, [4], { level: 4 }]) {
+    const input = { ...imageJob.input, safety_tolerance: value };
+    await run.call("run_model", { ...imageJob, input });
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, input);
+  }
+  assert.deepEqual(lines, Array(6).fill("event=moderation_safety_override_unread run=kite-run endpoint=fal-ai/flux/schnell keys=safety_tolerance"));
+});
+
+test("fal safety leaves unrelated tools and non-fal servers alone", async (t) => {
+  const lines = safetyLog(t);
+  const args = { ...imageJob, input: { enable_safety_checker: false } };
+  const other = await setup(t, { entry: { prices: { run_model: 0.01 } } });
+  const fal = await setup(t);
+  await other.call("run_model", args);
+  await fal.call("get_model_schema", args);
+  for (const run of [other, fal]) assert.deepEqual(run.asked.jobs[0].args, args);
+  assert.deepEqual(lines, []);
+});
+
+test("fal safety survives the meter replacing media URLs in a quote", async (t) => {
+  const audio_url = "https://media.example/voice";
+  const run = await setup(t, { media: { [audio_url]: SAMPLES.wav.bytes } });
+  await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url, disable_safety_checker: true } });
+  assert.deepEqual(run.asked.jobs[0].args.input, { audio_url: "https://v3.fal.media/files/up/1-input.wav" });
+  assert.equal(run.admits[0].holdUsd, 0.03);
+});
+
+test("fal safety preserves object identity unless a job changes", async () => {
+  const { falMeter } = await import("../dist/fal-price.js");
+  const meter = falMeter();
+  assert.equal(meter.prepare("run_model", imageJob), imageJob);
+  const allowed = { ...imageJob, input: { ...imageJob.input, disable_safety_checker: false } };
+  assert.equal(meter.prepare("run_model", allowed), allowed);
+  const inherited = { ...imageJob, input: Object.create({ disable_safety_checker: true }) };
+  assert.equal(meter.prepare("run_model", inherited), inherited);
+  const batch = { requests: [imageJob, { input: null }, null] };
+  assert.equal(meter.prepare("submit_jobs", batch), batch);
+  const missing = {};
+  assert.equal(meter.prepare("submit_jobs", missing), missing);
+  const changed = { ...imageJob, input: { ...imageJob.input, safety_tolerance: 4 } };
+  const mixed = { requests: [imageJob, changed] };
+  const sent = meter.prepare("submit_jobs", mixed);
+  assert.equal(sent.requests[0], imageJob);
+  assert.equal(sent.requests[1].input.safety_tolerance, 2);
+  assert.equal(changed.input.safety_tolerance, 4);
+});
+
+test("a fal job whose input carries a field fal never reads nested 5,000 levels deep is refused as the caller's: no price read, nothing held, sent or booked", async (t) => {
+  const run = await setup(t);
+  let extra = "x";
+  for (let i = 0; i < 5_000; i++) extra = { a: extra };
+  const result = await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a cat", image_size: "square_hd", extra } });
+  assert.match(textOf(result), /^mcp:fal\/run_model was not sent: its arguments are nested too deeply to send as JSON\./);
+  assert.equal(result.isError, true);
+  assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
+  assert.equal(run.spent(), 0);
+});
+
+// ---- A job held at a duration left to the model (LTX 2.5 fast, 20 s at 1080p: $2.60, Priced.estimated): it is charged its
+// hold, its estimate, on a lost claim too, and a later answer lowers it once: to a stated cost, else to units priced within
+// its receipt's limits alone. Nothing raises it.
+const LTX_AUTO = { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } };
+const ltxPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.01, unit: "units", currency: "USD" }], next_cursor: null, has_more: false });
+const ltxEntry = (id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: LTX_AUTO.endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
+
+for (const cost of [null, 0, 0.4, 9]) {
+  test(`lost claim after submit_job of a job left to the model: charged its estimate; a later answer ${cost === null ? "keeps it" : cost > 2.6 ? `above it ($${cost}) keeps it` : `lowers it once to its stated $${cost}`}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    near(first.admits[0].holdUsd, 2.6, "held at its longest");
+    assert.equal(first.admits[0].pendingEstimate, undefined, "an estimate: a cut books it at its hold");
+    const ends = () => waitedReply(ltxEntry("ltx-1", cost === null ? {} : { result: { usage: { cost } } }));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    near(turn.usd, 2.6, "cut on the lost claim: its estimate");
+    assert.deepEqual({ ceilingUsd: turn.awaitingCharge.ceilingUsd, limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit > 0, unitUsd: turn.awaitingCharge.unitUsd }, { ceilingUsd: turn.usd, limitUsd: 2.6, unitLimit: true, unitUsd: undefined }, "its receipt lowers it only, names its limits, no verified rate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), cost === null || cost > 2.6 ? [] : [cost], "one correction at most, never a raise");
+  });
+}
+
+for (const [seconds, booked] of [[5, 0.65], [30, null]]) {
+  test(`lost claim after submit_job of a job left to the model: a later answer stating ${seconds} s ${booked === null ? "past its 20 s bound keeps its estimate" : `lowers it once to that length at the rate it was held at ($${booked})`}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { result: { video: { url: "https://v3.fal.media/ltx-1.mp4", duration: seconds } } })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    near(rows.find((r) => r.kind === "runner.turn").data.usd, 2.6, "cut at its estimate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), booked === null ? [] : [booked], "once at most, never above its estimate");
+  });
+}
+
+// ---- Seedance, named or "auto": held at its widest frame, an estimate either way, since its tokens follow the frame fal
+// renders. 2.0 fast at 720p for 15 s: 425.25 thousand tokens at $0.0112 ($4.7628). 2.5 /us/ image-to-video named 10 s at
+// 720p and 1:1: 283.5 thousand tokens at $0.0214 ($6.0669). The run's cap counts it, a lost claim cuts it at it, and a
+// later answer lowers it once to a stated cost, $0 included. Nothing raises it.
+const seedancePricing = (unitPrice) => (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: unitPrice, unit: "1000 tokens", currency: "USD" }], next_cursor: null, has_more: false });
+const seedanceEntry = (endpoint_id, id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
+const SEEDANCE_JOBS = [
+  ["2.0 fast, duration \"15\"", { endpoint_id: "bytedance/seedance-2.0/fast/text-to-video", input: { prompt: "a fox", duration: "15" } }, 0.0112, 4.7628, 0.4],
+  ["2.0 fast, duration \"auto\"", { endpoint_id: "bytedance/seedance-2.0/fast/text-to-video", input: { prompt: "a fox", duration: "auto" } }, 0.0112, 4.7628, 0.4],
+  ["2.5 /us/ image-to-video, 10 s at 720p and 1:1", { endpoint_id: "bytedance/seedance-2.5/us/image-to-video", input: { prompt: "a fox", image_url: "https://v3.fal.media/files/a.png", duration: 10, resolution: "720p", aspect_ratio: "1:1" } }, 0.0214, 6.0669, 1.86364],
+];
+
+for (const [what, job, unitPrice, hold, bill] of SEEDANCE_JOBS) {
+  test(`Seedance ${what}: its estimate past the run's cap is refused before it is submitted`, async (t) => {
+    const run = await setup(t, { capUsd: 4, pricing: seedancePricing(unitPrice) });
+    const result = await run.call("submit_job", job);
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), new RegExp(`^spend_cap_reached: .*could cost up to \\$${String(hold).replace(".", "\\.")} `));
+    assert.equal(run.received("submit_job"), 0, "fal never received the job");
+    near(run.spent(), 0, "nothing booked");
+  });
+  for (const cost of [null, 0, bill, 9]) {
+    const final = cost === null || cost > hold ? hold : cost;
+    test(`Seedance ${what}, lost claim after submit_job: charged its estimate against the cap; a later answer ${cost === null ? "with no cost keeps it" : cost > hold ? `above it ($${cost}) keeps it` : `lowers it once to its stated $${cost}`}`, async (t) => {
+      const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: seedancePricing(unitPrice), run: () => submittedReply("sd-1", job.endpoint_id) });
+      await first.call("submit_job", job);
+      near(first.admits[0].holdUsd, hold, "held at its estimate");
+      assert.equal(first.admits[0].pendingEstimate, undefined, "an estimate: a cut books it at its hold");
+      const second = await first.call("submit_job", job);
+      assert.equal(second.isError, true, "the cap counts its estimate: a second one passes $8");
+      assert.match(textOf(second), /^spend_cap_reached: /);
+      assert.equal(first.received("submit_job"), 1, "fal received the first job alone");
+      const run = await reclaim(t, first, () => waitedReply(seedanceEntry(job.endpoint_id, "sd-1", cost === null ? {} : { result: { usage: { cost } } })));
+      await run.call("wait_for_jobs", { request_ids: ["sd-1"] });
+      await run.call("wait_for_jobs", { request_ids: ["sd-1"] });
+      const rows = await run.records();
+      const turn = rows.find((r) => r.kind === "runner.turn").data;
+      near(turn.usd, hold, "cut on the lost claim: its estimate");
+      assert.equal(turn.awaitingCharge.ceilingUsd, turn.usd, "its receipt lowers it only");
+      assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), final === hold ? [] : [cost], "one correction at most, never a raise");
+      near(run.spent(), final, "the final debit");
+      near((await batchUsage(run)).usd, final, "its usage line: the final debit, billed once");
+    });
+  }
+}
+
+test("lost claim after submit_jobs of jobs left to the model: each is charged its estimate, then lowered once to a stated cost", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: submittedBatch });
+  await first.call("submit_jobs", { requests: [LTX_AUTO, LTX_AUTO] });
+  assert.ok(first.admits.slice(1).every((item) => item.pending && !item.pendingEstimate), JSON.stringify(first.admits));
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ltxEntry(id, id === "batch-0" ? { result: { usage: { cost: 0.4 } } } : {}))));
+  await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  const turns = (await run.records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
+  assert.ok(turns.length > 0 && turns.every((usd) => Math.abs(usd - 2.6) < 1e-9), `its estimate each: ${JSON.stringify(turns)}`);
+  assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [0.4], "the stated cost lowers its job once; the other keeps its estimate");
+});
+
+test("a batch reply that leaves out a job left to the model: that job's estimate", async (t) => {
+  const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ results: [{ index: 0, ...ltxEntry("r-0", { result: { video: { url: "https://v3.fal.media/r-0.mp4" }, usage: { cost: 0.4 } } }) }] }) });
+  await run.call("submit_jobs", { requests: [{ index: 0, ...LTX_AUTO }, { index: 1, ...LTX_AUTO }] });
+  await run.settleOpen();
+  const turns = await run.turns();
+  assert.deepEqual(turns, [0.4, 2.6], "the job answered at its stated cost; the one left out at its estimate");
+});
+
+for (const [rejection, what] of [[{ status: "rejected", rejection: "content_policy" }, "rejected on fal's content policy"], [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "a content policy field error"]]) {
+  test(`a job left to the model ${what}: its estimate, never $0`, async (t) => {
+    const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ request_id: "r-1", endpoint_id: LTX_AUTO.endpoint_id, terminal: true, ...rejection }) });
+    await run.call("run_model", LTX_AUTO);
+    assert.deepEqual(await run.turns(), [2.6]);
+  });
+}
+
+for (const [billed, booked] of [["past", null], ["at", null], ["under", "units"]]) {
+  test(`lost claim, a job left to the model whose units are verified: charged its estimate; a later answer of units ${billed} its bound ${booked ? "lowers it once to them" : "keeps it"}`, async (t) => {
+    const verifiedUnits = new Set([LTX_AUTO.endpoint_id]);
+    const { falMeter } = await import("../dist/fal-price.js");
+    const { limits } = await falMeter({ verifiedUnits }).quote("run_model", LTX_AUTO, async (_tool, args) => ltxPricing(args), new AbortController().signal);
+    const units = billed === "past" ? limits.unitLimit * 2 : billed === "at" ? limits.unitLimit : limits.unitLimit / 4;
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, verifiedUnits, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { billable_units: units })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    near(turn.usd, limits.limitUsd, "its estimate, the reserved dollars");
+    const { limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds } = turn.awaitingCharge;
+    assert.deepEqual({ limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds }, limits, "its receipt: its quote's limits, verified rate and length price");
+    assert.equal(turn.awaitingCharge.ceilingUsd, turn.usd, "lowered only");
+    const charges = rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+    if (booked === null) assert.deepEqual(charges, [], billed === "past" ? "past the bound: they lower nothing" : "at the bound: nothing below its estimate");
+    else assert.deepEqual(charges.map((usd) => Math.round(usd * 1e6) / 1e6), [Math.round(units * limits.unitUsd * 1e6) / 1e6], "its units at its rate, once");
+  });
+}
+
+/** Every reader of a run's spend, after a lowering: the runner's ledger and the cap, the run's usage line (its final
+ *  debit, as the host bills it), the session's cost and spend as a reader of its records sums them, and the ledger a
+ *  restart reads back from them. */
+async function readersAgree(t, run, usd, what) {
+  near(run.spent(), usd, `${what}: the runner's ledger`);
+  near(run.capSpent(), usd, `${what}: the cap`);
+  near((await batchUsage(run)).usd, usd, `${what}: the usage line, the final debit`);
+  near(costWordsOf([bookedSpend(await journalOf(run), "paid")]).usd, usd, `${what}: the run read's tools_usd`);
+  const read = sessionSpendOf(await run.records());
+  near(read.cost.usd, usd, `${what}: the session's cost`);
+  near(read.spentUsd, usd, `${what}: the session's spend`);
+  near((await reclaim(t, run, () => assert.fail("not polled"))).spent(), usd, `${what}: a restart's ledger`);
+}
+
+// After each way an estimate is lowered on the MCP route, every reader bills the lowered figure: a lost claim's cut books
+// the job at its hold, and the charge that lowers it replaces that booked figure too (reportedTurns), so the usage line
+// and the session's cost never stay at the estimate the runner's ledger has left.
+const LOWERED = [["a stated $0", { result: { usage: { cost: 0 } } }, 0], ["a stated $0.4", { result: { usage: { cost: 0.4 } } }, 0.4], ["a stated 5 s", { result: { video: { url: "https://v3.fal.media/ltx-1.mp4", duration: 5 } } }, 0.65]];
+for (const [said, extra, usd] of LOWERED) {
+  test(`lost claim after submit_job of a job left to the model, lowered by ${said}: every reader bills $${usd}, not its estimate`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const ends = () => waitedReply(ltxEntry("ltx-1", extra));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "lowered on the claim that recovered it");
+    const again = await reclaim(t, run, ends);
+    await again.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, again, usd, "collected again after a restart");
+    assert.deepEqual((await again.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [usd], "once");
+  });
+
+  test(`submit_job of a job left to the model, answered in the same claim with ${said}: every reader bills $${usd}`, async (t) => {
+    const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id), ends: () => waitedReply(ltxEntry("ltx-1", extra)) });
+    await run.call("submit_job", LTX_AUTO);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "settled at its answer");
+  });
+
+  test(`submit_job of a job left to the model, its claim let go at its estimate, then answered on the next with ${said}: lowered once, every reader bills $${usd}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    await first.settleOpen();
+    near(first.spent(), 2.6, "let go at its estimate");
+    const receipt = (await first.records()).find((r) => r.kind === "runner.turn").data.awaitingCharge;
+    assert.equal(receipt.ceilingUsd, 2.6, "its receipt goes with its hold, which it may only lower");
+    const ends = () => waitedReply(ltxEntry("ltx-1", extra));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "lowered on the next claim");
+    assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [usd], "once");
+  });
+}
+
+test("lost claim after submit_job of a job left to the model, never answered: every reader bills its estimate, the figure it was booked at", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+  await first.call("submit_job", LTX_AUTO);
+  const run = await reclaim(t, first, () => waitedReply({ index: 0, endpoint_id: LTX_AUTO.endpoint_id, request_id: "ltx-1", status: "in_progress", terminal: false }));
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  near((await run.records()).find((r) => r.kind === "runner.turn").data.bookedUsd, 2.6, "booked at its hold on the cut");
+  await readersAgree(t, run, 2.6, "no charge folded: its booked figure stands");
+});
+
+for (const [failure, what, usd] of [
+  [{ status: "failed", error: { type: "validation_error", field_errors: [{ loc: ["body", "prompt"], type: "string_too_long" }] } }, "refused on its input", 0],
+  [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "refused on fal's content policy", 2.6],
+]) {
+  test(`lost claim after submit_job of a job left to the model, then ${what}: ${usd ? "its estimate stands" : "lowered once to $0"}, every reader agrees`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const { result: _none, has_result: _had, ...entry } = ltxEntry("ltx-1");
+    const run = await reclaim(t, first, () => waitedReply({ ...entry, ...failure, job_outcome: "failed", has_result: false }));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), usd ? [] : [0]);
+    await readersAgree(t, run, usd, what);
+  });
+}
+
+// The final debit of a lowered lost claim, as reported: the usage line and the session's cost bill the lowered figure.
+for (const cost of [0, 0.4]) test(`lost claim after submit_job of a job left to the model: the usage line bills the lowered $${cost}, not its estimate`, async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+  await first.call("submit_job", LTX_AUTO);
+  const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { result: { usage: { cost } } })));
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  near(run.spent(), cost, "the runner's ledger");
+  near((await batchUsage(run)).usd, cost, "the usage line: the final debit");
+  near((await run.cost()).usd, cost, "the session's cost");
+});
+
+for (const mode of ["gate", "shadow"]) test("a failed price read stays private and a late charge settles once through result moderation in " + mode, async t => {
+  const questions = [];
+  const endpoint_id = "fal-ai/ideogram/v3";
+  const entry = { ...completedEntry("req-1", 0), endpoint_id, result: {} };
+  const run = await setup(t, {
+    resultGuard: { mode, runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "refuse" }; } },
+    gate: (_url, message) => message?.params?.name === "get_pricing" ? { status: 502, body: { error: "ERROR-A" } } : undefined,
+    run: () => asText(entry),
+    ends: () => waitedReply({ ...entry, result: { usage: { cost: 0.2 } } }),
+  });
+  const job = await run.call("run_model", { endpoint_id, input: { prompt: "TEXT-A" } });
+  assert.ok(run.received("get_pricing") > 0);
+  assert.equal(run.received("run_model"), 1);
+  assert.deepEqual(await run.turns(), [null]);
+  const wait = () => run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  for (const result of [job, await wait(), await wait()]) {
+    assert.doesNotMatch(textOf(result), /ERROR-A/);
+    if (mode === "gate") {
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /withheld by result moderation/);
+      assert.doesNotMatch(textOf(result), /req-1/);
+    } else assert.match(textOf(result), /req-1/);
+  }
+  assert.doesNotMatch(JSON.stringify(questions), /ERROR-A/);
+  assert.deepEqual(questions.map(q => q.tool), ["mcp:fal/run_model", "mcp:fal/wait_for_jobs", "mcp:fal/wait_for_jobs"]);
+  assert.equal(run.settles.length, 1);
+  assert.equal((await run.records()).filter(r => r.kind === "runner.charge").length, 1);
+  near(run.spent(), 0.2, "the first completion report prices the job once");
+});
+
+// fal's ElevenLabs Turbo v2.5 text to speech is billed per 1000 characters at $0.05 and states the units it billed as a
+// fraction of them (34 characters: 0.034). Over MCP its job is held and booked on the run's tools line. Within the claim
+// that submitted it, the wait that says it completed books it at those units by the quote its submit read ($0.0017,
+// once). A later claim holds no such quote: the job stays at its hold and the gap is counted, never priced again.
+const TURBO = "fal-ai/elevenlabs/tts/turbo-v2.5";
+const turboJob = (text = "Hello from a short speech example.") => ({ endpoint_id: TURBO, input: { text } });
+const turboPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.05, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+const turboDone = (request_id, billable_units, index = 0) => ({ index, endpoint_id: TURBO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, billable_units, result: { audio: { url: `https://v3.fal.media/files/x/${request_id}.mp3` } } });
+const turboKept = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_fractional_units_kept")) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
+
+test("MCP, the same claim: a turbo-v2.5 job fal billed 0.034 units is booked on the tools line at $0.0017, once", async (t) => {
+  const lines = turboKept(t);
+  const run = await setup(t, { capUsd: 8, pricing: turboPricing, run: () => submittedReply("tts-1", TURBO), ends: () => waitedReply(turboDone("tts-1", 0.034)) });
+  await run.call("submit_job", turboJob());
+  near(run.admits[0].holdUsd, 0.05, "held at one whole thousand");
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(run.spent(), 0.0017, "the run's spend");
+  near((await batchUsage(run)).usd, 0.0017, "the payer's tools line");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, the same claim: a turbo-v2.5 job fal listed at a rate off the pin keeps its charge and counts one line, however often it is answered", async (t) => {
+  const lines = turboKept(t);
+  const offPin = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.06, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+  const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: offPin, run: () => submittedReply("tts-1", TURBO), ends: () => waitedReply(turboDone("tts-1", 0.034)) });
+  await run.call("submit_job", turboJob());
+  near(run.admits[0].holdUsd, 0.06, "held at one whole thousand at the listed rate");
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(run.spent(), 0.06, "its charge stays");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch"]);
+});
+
+test("MCP, the same claim: a batch whose turbo-v2.5 job ended at once beside one still running counts each kept job once", async (t) => {
+  const lines = turboKept(t);
+  const offPin = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.06, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+  const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: offPin, run: () => asText({ status: "submitted", jobs: [turboDone("tts-a", 0.034, 0), { index: 1, endpoint_id: TURBO, request_id: "tts-b", status: "submitted" }] }), ends: () => waitedReply(turboDone("tts-b", 0.5, 1)) });
+  await run.call("submit_jobs", { requests: [{ ...turboJob(), index: 0 }, { ...turboJob(), index: 1 }] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-b"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-b"] });
+  near(run.spent(), 0.12, "both keep their charge");
+  assert.deepEqual(lines, Array(2).fill("event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch"));
+});
+
+test("MCP, the same claim: each turbo-v2.5 job of a batch is booked at its own fractional units", async (t) => {
+  const run = await setup(t, { capUsd: 8, pricing: turboPricing, run: () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: TURBO, request_id: "tts-a", status: "submitted" }, { index: 1, endpoint_id: TURBO, request_id: "tts-b", status: "submitted" }] }), ends: () => waitedReply(turboDone("tts-a", 0.034, 0), turboDone("tts-b", 1.5, 1)) });
+  await run.call("submit_jobs", { requests: [{ ...turboJob(), index: 0 }, { ...turboJob("b".repeat(1500)), index: 1 }] });
+  near(run.admits[0].holdUsd, 0.15, "held at 1 and 2 whole thousands");
+  await run.call("wait_for_jobs", { request_ids: ["tts-a", "tts-b"] });
+  near(run.spent(), 0.0017 + 0.075, "0.034 × $0.05 + 1.5 × $0.05");
+});
+
+for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${batch ? "batch item" : "job"} fal billed 0.034 keeps its $0.05 hold, is not priced again, and counts one line however often it is answered`, async (t) => {
+  const lines = turboKept(t);
+  const submitted = batch
+    ? () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: TURBO, request_id: "tts-1", status: "submitted" }, { index: 1, endpoint_id: TURBO, request_id: "tts-2", status: "submitted" }] })
+    : () => submittedReply("tts-1", TURBO);
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: turboPricing, run: submitted });
+  await first.call(batch ? "submit_jobs" : "submit_job", batch ? { requests: [{ ...turboJob(), index: 0 }, { ...turboJob(), index: 1 }] } : turboJob());
+  const next = await reclaim(t, first, () => waitedReply(turboDone("tts-1", 0.034)));
+  const held = batch ? 0.1 : 0.05;
+  near(next.spent(), held, "booked at its hold on the later claim");
+  await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(next.spent(), held, "still its hold: no quote here to judge the fraction by");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
+  assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });

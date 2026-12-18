@@ -88,9 +88,31 @@ async function lengthOf(file: string, stats: Stats, cap: number): Promise<number
   return size;
 }
 
-/** Opens `file` to read: as itself, or, compressed, as the bytes it decompresses to. Rejects as open does, and for a
- *  compressed file that does not decompress or decompresses past its cap. */
+/** Session files held in memory, by the name memoryFile gave each: read as a file of those bytes, never the disk's. */
+const inMemory = new Map<string, Buffer>();
+let memoryFiles = 0;
+
+/** `bytes` as a session file every reader reads by `name` (its last part says the file's kind, as a file's name does),
+ *  until `drop`: a transcript a caller holds and no disk does (serve's pane timeline reads a pane's mirrored transcript
+ *  so). The file is a name of this process's alone, under a prefix no path on disk has. */
+export function memoryFile(name: string, bytes: Uint8Array): { file: string; drop: () => void } {
+  const file = `memory:${++memoryFiles}/${name}`;
+  inMemory.set(file, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  return { file, drop: () => void inMemory.delete(file) };
+}
+
+/** A handle on bytes held in memory, as a file of them reads. */
+const memoryHandle = (bytes: Buffer): SessionHandle => ({
+  read: async (buffer, offset, length, position) => ({ bytesRead: position >= bytes.length ? 0 : bytes.copy(buffer, offset, position, Math.min(bytes.length, position + length)) }),
+  stat: async () => ({ dev: 0, ino: 0, size: bytes.length, mtimeMs: 0 }),
+  close: async () => undefined,
+});
+
+/** Opens `file` to read: as itself, or, compressed, as the bytes it decompresses to; one memoryFile named, as its bytes.
+ *  Rejects as open does, and for a compressed file that does not decompress or decompresses past its cap. */
 export async function openSession(file: string): Promise<SessionHandle> {
+  const held = inMemory.get(file);
+  if (held) return memoryHandle(held);
   const handle = await open(file, "r");
   if (!isCompressed(file)) return handle;
   let stats: Stats;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureParams, captureWithinBudget, imageSize, SCREENSHOT_MAX_EDGE_PX, ScreenshotBudgetError } from "../dist/index.js";
+import { captureParams, captureWithinBudget, imageSize, SCREENSHOT_MAX_EDGE_PX, SCREENSHOT_MAX_TILES, ScreenshotBudgetError, tilesOf } from "../dist/index.js";
 
 const u16 = (n) => [(n >> 8) & 0xff, n & 0xff];
 const u32 = (n) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
@@ -43,6 +43,33 @@ test("CDP's capture parameters: a clip moves to the document, a full page is the
   assert.deepEqual(captureParams({ clip: { x: 10, y: 20, width: 30, height: 40 } }, layout), { format: "png", clip: { x: 10, y: 320, width: 30, height: 40, scale: 1 } });
 });
 
+test("CDP's capture parameters: a page clip is the document's own region, captured beyond the viewport wherever the page is scrolled", () => {
+  const layout = { cssVisualViewport: { pageX: 0, pageY: 300, clientWidth: 1273, clientHeight: 624 }, cssContentSize: { width: 1273, height: 15600 } };
+  assert.deepEqual(captureParams({ type: "png", pageClip: { x: 0, y: 12000, width: 1273, height: 2000 } }, layout), { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 12000, width: 1273, height: 2000, scale: 1 } });
+  assert.deepEqual(captureParams({ type: "jpeg", quality: 40, scale: 0.5, pageClip: { x: 0, y: 0, width: 1273, height: 1273 } }, layout), { format: "jpeg", quality: 40, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1273, height: 1273, scale: 0.5 } });
+});
+
+test("a full page over the long edge is tiles of its whole width from the top, each within the edge, at most SCREENSHOT_MAX_TILES; one that fits is none", () => {
+  assert.equal(tilesOf({ width: 1288, height: 2000, scale: 1 }), null, "a page that fits the edge is one capture");
+  assert.equal(tilesOf({ width: 0, height: 9000, scale: 1 }), null, "a page whose size does not read");
+  const plain = tilesOf({ width: 1288, height: 15600, scale: 1 });
+  assert.deepEqual([plain.tiles.length, plain.step, plain.scale, plain.cutAt], [8, 2000, undefined, null]);
+  assert.deepEqual(plain.tiles.at(-1), { x: 0, y: 14000, width: 1288, height: 1600 });
+  const dense = tilesOf({ width: 1288, height: 15600, scale: 2 });
+  assert.deepEqual([dense.tiles.length, dense.step, dense.scale, dense.cutAt], [13, 1288, 2000 / 2576, null], "at two device px a tile is scaled to the edge by its width, and as high as it is wide");
+  for (const plan of [plain, dense]) {
+    for (const [i, tile] of plan.tiles.entries()) {
+      const image = [tile.width, tile.height].map((edge) => Math.round(edge * plan.page.scale * (plan.scale ?? 1)));
+      assert.ok(Math.max(...image) <= SCREENSHOT_MAX_EDGE_PX, `tile ${i + 1}: ${image.join("x")}`);
+      assert.equal(tile.y, i === 0 ? 0 : plan.tiles[i - 1].y + plan.tiles[i - 1].height, "consecutive, from the top");
+    }
+  }
+  const long = tilesOf({ width: 1288, height: 40000, scale: 1 });
+  assert.deepEqual([long.tiles.length, long.cutAt], [SCREENSHOT_MAX_TILES, SCREENSHOT_MAX_TILES * 2000], "cut off at the cap, and where");
+  const wide = tilesOf({ width: 2400, height: 1500, scale: 1 });
+  assert.deepEqual([wide.tiles, wide.scale], [[{ x: 0, y: 0, width: 2400, height: 1500 }], 2000 / 2400], "a page over the edge by its width alone is one tile, scaled");
+});
+
 /** A page as Chrome captures it: `css` (its viewport and its document, in CSS pixels) times its device scale and the
  *  scale asked, rounded; `bytes` the base64 bytes it comes to at a quality and pixel count, so the byte budget can bite. */
 const page = ({ viewport = { width: 1288, height: 711 }, document = 8319, dpr = 1, bytes = () => 0, scales = true } = {}) => {
@@ -58,6 +85,16 @@ const page = ({ viewport = { width: 1288, height: 711 }, document = 8319, dpr = 
   };
   return { capture, calls };
 };
+
+test("a capture saved as a file has no byte bound: a PNG stays a PNG, held to the long edge alone, and a full page too narrow to shrink is a PNG viewport", async () => {
+  const busy = page({ dpr: 2, bytes: (pixels) => pixels });
+  const kept = await captureWithinBudget(busy.capture, { type: "png" }, { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Infinity });
+  assert.deepEqual([kept.size.type, kept.size.width, kept.size.height], ["png", 2000, 1104]);
+  const tall = page({ dpr: 2, document: 15600 });
+  const viewport = await captureWithinBudget(tall.capture, { type: "png", fullPage: true }, { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Infinity });
+  assert.equal(viewport.size.type, "png");
+  assert.equal(tall.calls.every((options) => options.type === "png"), true, JSON.stringify(tall.calls));
+});
 
 test("an image within budget is the first capture, taken as requested", async () => {
   const { capture, calls } = page();

@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { runLocal } from "../lib/cli.mjs";
 
 /** A server on `token` with `agents` (one page), their creation, a pane's start (answered `existing: true` when
- *  `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message }) the refusal every other start
- *  gets), and, when `run` is given, a run's read: `run.cap` its cap (null for
+ *  `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message, ...more of the error }) the
+ *  refusal every other start gets), and, when `run` is given, a run's read: `run.cap` its cap (null for
  *  none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. `seen.requests` in order; the bodies of
  *  `seen.agents` and `seen.runs`. */
 export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run } = {}) {
@@ -38,7 +38,10 @@ export async function projectServer(t, token, { agents = [], existing = false, m
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
       if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
-      if (refuse) return json(refuse.status, { error: { code: refuse.code, message: refuse.message } });
+      if (refuse) {
+        const { status, ...error } = refuse;
+        return json(status, { error });
+      }
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();
@@ -74,13 +77,18 @@ export function checkout(dir, url) {
 
 /** A WebSocket server that takes the handshake, then reads every frame and answers none: a leave's close is never
  *  answered, as a deployed pane's front once left it for 20 s and more. `held` the sockets it took. With `cap` (dollars,
- *  null for none), a run's read (GET /v2/runs/{id}) answers a running run with that cap; every other request 426. */
-export async function silentServer(t, { cap } = {}) {
+ *  null for none), a run's read (GET /v2/runs/{id}) answers a running run with that cap, `run`'s fields over it, and a
+ *  raise (PATCH /v2/runs/{id}) is kept in `patches` and answered with the run; every other request 426. */
+export async function silentServer(t, { cap, run = {} } = {}) {
   const held = [];
-  const server = createServer((req, res) => {
+  const patches = [];
+  const server = createServer(async (req, res) => {
     const read = /^\/v2\/runs\/([^/]+)$/.exec(req.url);
-    if (cap === undefined || req.method !== "GET" || !read) return res.writeHead(426).end();
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: decodeURIComponent(read[1]), status: "running", cost: cap === null ? { usd: 0.1 } : { usd: 0.1, cap_usd: cap } }));
+    if (cap === undefined || !["GET", "PATCH"].includes(req.method) || !read) return res.writeHead(426).end();
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.method === "PATCH") patches.push({ path: req.url, body: JSON.parse(body) });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: decodeURIComponent(read[1]), status: "running", cost: cap === null ? { usd: 0.1 } : { usd: 0.1, cap_usd: cap }, ...run }));
   });
   server.on("upgrade", (req, socket) => {
     held.push(socket);
@@ -93,5 +101,5 @@ export async function silentServer(t, { cap } = {}) {
     for (const socket of held) socket.destroy();
     server.close();
   });
-  return { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`, held };
+  return { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`, held, patches };
 }

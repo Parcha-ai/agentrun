@@ -1,3 +1,4 @@
+import { format, kindLabel, type Labels, workflowLabels } from "../labels";
 // The workflow graph, drawn into an SVG, with what the
 // console adds on top. The shape comes from the paths alone: a chain is a spine, an escalate step an exit pill off it, a
 // route or a parallel fans its branches out under its card and joins them, and a map, a loop or a child workflow is a
@@ -43,7 +44,14 @@ const WHO: Record<string, string> = {
   chain: "control", parallel: "control", map: "control", loop: "control", workflow: "control",
 };
 const STATES = new Set(["done", "working", "held", "failed", "escalated", "stopped", "not-run", "review", "pending"]);
-const WORD: Record<string, string> = { review: "needs review", "not-run": "", pending: "" };
+export function stateWord(words: Labels, state: string): string {
+  if (state === "held") return words.heldShort;
+  if (state === "not-run") return words.notRun.toLowerCase();
+  return STATES.has(state) ? words[state as keyof Labels].toLowerCase() : state;
+}
+
+const itemState = (it: ItemMark) => STATES.has(it.status) ? it.status : "pending";
+const cardState = (words: Labels, state: string) => state === "pending" || state === "not-run" ? "" : stateWord(words, state);
 
 type Node = { path: string; kind: string; label: string; via: string };
 type Kid = { node: Node; order: number; name: string | null };
@@ -58,7 +66,7 @@ type Rect = { x: number; y: number; w: number; h: number };
 /** Where the drawing put each node: its whole box (`cx` its spine, from the box's left), and its card or exit pill. A
  *  chain with steps has a box and no card. */
 export type GraphLayout = { w: number; h: number; boxes: Record<string, Rect & { cx: number }>; cards: Record<string, Rect> };
-type Ctx = { svg: SVGSVGElement; kids: Record<string, Kid[]>; marks: GraphMarks; taken: Set<string>; room: Room; boxes: GraphLayout["boxes"]; cards: GraphLayout["cards"] };
+type Ctx = { words: Labels; svg: SVGSVGElement; kids: Record<string, Kid[]>; marks: GraphMarks; taken: Set<string>; room: Room; boxes: GraphLayout["boxes"]; cards: GraphLayout["cards"] };
 
 function el(tag: string, attrs: Record<string, string | number> | null, ...kids: (Node_ | string | null | undefined | (Node_ | string | null)[])[]): SVGElement {
   const n = document.createElementNS(NS, tag);
@@ -104,12 +112,25 @@ function treeOf(nodes: Node[]) {
   return { byPath, kids };
 }
 
+// The legend and the SVG must agree, including provider overrides and routes that ask no model.
+function whoOf(node: Node, marks: GraphMarks) {
+  const meta = marks.meta?.[node.path];
+  if (meta?.decision && meta.provider) return meta.provider === "parallel" || meta.provider === "openrouter" ? meta.provider : "jev";
+  if (node.kind === "route" && meta && !meta.decision) return "control";
+  return WHO[node.kind] ?? "code";
+}
+
+function stateOf(path: string, marks: GraphMarks) {
+  const raw = path === marks.fired ? "escalated" : marks.status?.[path];
+  return raw && STATES.has(raw) ? raw : "";
+}
+
 function look(ctx: Ctx, path: string) {
-  const { diff = {}, status = {}, fired } = ctx.marks;
-  const raw = path === fired ? "escalated" : status[path];
-  const state = raw && STATES.has(raw) ? raw : "";
+  const { diff = {}, fired } = ctx.marks;
+  const state = stateOf(path, ctx.marks);
   const tag = diff.added?.includes(path) ? "NEW" : diff.edited?.includes(path) ? "EDITED" : diff.moved?.includes(path) ? "MOVED" : "";
-  return { state, tag, fired: path === fired, selected: ctx.marks.selected?.path === path && ctx.marks.selected.item == null };
+  const caption = tag === "NEW" ? ctx.words.newTag : tag === "EDITED" ? ctx.words.editedTag : tag === "MOVED" ? ctx.words.movedTag : "";
+  return { state, tag, caption, fired: path === fired, selected: ctx.marks.selected?.path === path && ctx.marks.selected.item == null };
 }
 
 /** A node's group holds its own shapes only, so a state's class never reaches the nodes drawn inside it. */
@@ -119,14 +140,12 @@ function group(ctx: Ctx, node: Node, shape: string) {
   const mcp = meta?.tool ? mcpCallTool(meta.tool) : null;
   const ran = ctx.marks.ran?.[node.path];
   const shownModel = meta?.decision ? (ran?.model ?? meta.model) : meta?.model;
-  let title = `${node.label} (${node.kind}${mcp ? `: ${mcp.tool} on ${mcp.server}, an MCP server's tool` : node.via ? ` via ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran)}` : ""})`;
-  if (l.state) title += `: ${l.state.replace("-", " ")}`;
-  if (l.tag) title += `${l.state ? ", " : ": "}${l.tag.toLowerCase()}`;
+  let title = `${node.label} (${kindLabel(ctx.words, node.kind).toLowerCase()}${mcp ? `: ${format(ctx.words.onServer, mcp)}, ${ctx.words.mcpHint.charAt(0).toLowerCase() + ctx.words.mcpHint.slice(1)}` : node.via ? ` ${ctx.words.viaLabel} ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran, ctx.words)}` : ""})`;
+  if (l.state) title += `: ${stateWord(ctx.words, l.state)}`;
+  if (l.caption) title += `${l.state ? ", " : ": "}${l.caption.toLowerCase()}`;
   if (meta?.questions?.length) title += `\n${meta.questions.map((q) => `• ${q.text}`).join("\n")}`;
-  // A decision is coloured by its provider; a route by a value in the state asks no one, so it is control.
-  const who = meta?.decision && meta.provider ? `who-${meta.provider === "parallel" || meta.provider === "openrouter" ? meta.provider : "jev"}`
-    : node.kind === "route" && meta && !meta.decision ? "who-control" : `who-${WHO[node.kind] ?? "code"}`;
-  let cls = `node ${shape} ${who}`;
+  const who = whoOf(node, ctx.marks);
+  let cls = `node ${shape} who-${who}`;
   if (l.state) cls += ` ${l.state}`;
   if (l.fired) cls += " fired";
   if (l.tag) cls += ` ${l.tag.toLowerCase()}`;
@@ -154,14 +173,15 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
   const meta = ctx.marks.meta?.[node.path];
   const h = cardH(ctx, node);
   const verdict = ctx.marks.verdict?.[node.path];
-  const word = l.state in WORD ? WORD[l.state] : l.state;
+  const word = cardState(ctx.words, l.state);
   const nq = meta?.questions?.length ?? 0;
   // An MCP server's tool (`mcp:<server>/<tool>`) reads as "<tool> on <server>", with an MCP badge; any other by its name.
   // A model node a run ran names its tier and the model it ran on; a decision's model is on its chip row.
   const mcp = meta?.tool ? mcpCallTool(meta.tool) : null;
   const ran = ctx.marks.ran?.[node.path];
-  const kind = (ran && !meta?.decision ? kindWithModel(node.kind, ran) : node.kind) + (mcp ? ` · ${mcp.tool} on ${mcp.server}` : meta?.tool ? ` · ${meta.tool}` : node.via ? ` · ${node.via}` : "") + (meta?.decision && nq ? ` · ${nq} ${nq === 1 ? "question" : "questions"}` : "");
-  const badges = [meta?.images?.length ? "IMG" : "", meta?.web ? "WEB" : "", mcp ? "MCP" : ""].filter(Boolean);
+  const name = kindLabel(ctx.words, node.kind).toLowerCase();
+  const kind = (ran && !meta?.decision ? kindWithModel(name, ran, ctx.words) : name) + (mcp ? ` · ${format(ctx.words.onServer, mcp)}` : meta?.tool ? ` · ${meta.tool}` : node.via ? ` · ${node.via}` : "") + (meta?.decision && nq ? ` · ${nq} ${nq === 1 ? ctx.words.question : ctx.words.questions}` : "");
+  const badges = [meta?.images?.length ? ctx.words.imageBadge : "", meta?.web ? ctx.words.webBadge : "", mcp ? ctx.words.mcpBadge : ""].filter(Boolean);
   const badgeW = badges.reduce((s, b) => s + tagWidth(b) + 4, 0);
   ctx.cards[node.path] = { x, y, w: W, h };
   if (l.selected) g.appendChild(el("rect", { x: x - 4, y: y - 4, width: W + 8, height: h + 8, class: "sel" }));
@@ -184,7 +204,7 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
     if (model && room > 24) g.appendChild(el("text", { x: x + 24 + pw + 6, y: y + 47.5, class: "model" }, clip(model, fits(room, SMALL))));
     if (v) g.appendChild(el("text", { x: x + W - 10, y: y + 47.5, class: "verdict", "text-anchor": "end" }, v));
   } else if (verdict) g.appendChild(el("text", { x: x + W - 10, y: y + 17, class: "verdict", "text-anchor": "end" }, verdict));
-  if (l.tag) tag(g, x + W - tagWidth(l.tag), y - 7, l.tag);
+  if (l.caption) tag(g, x + W - tagWidth(l.caption), y - 7, l.caption);
 }
 
 function leaf(ctx: Ctx, node: Node): Box {
@@ -195,11 +215,11 @@ function leaf(ctx: Ctx, node: Node): Box {
 function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
   const l = look(ctx, node.path);
   // An exit that is done was passed by: its condition did not hold.
-  const word = l.state === "done" ? "passed" : l.state in WORD ? WORD[l.state] : l.state;
-  const text = clip(node.label === node.kind ? "exit" : `exit: ${node.label}`, 40);
+  const word = l.state === "done" ? ctx.words.passed : cardState(ctx.words, l.state);
+  const text = clip(node.label === node.kind ? ctx.words.exit.toLowerCase() : `${ctx.words.exit.toLowerCase()}: ${node.label}`, 40);
   const pill = wide(text, SMALL) + 16;
   return {
-    w: TICK + pill + (l.tag ? 6 + tagWidth(l.tag) : 0) + (word ? 6 + wide(word, TAG) : 0), h: ROW, cx: 0, exit: true,
+    w: TICK + pill + (l.caption ? 6 + tagWidth(l.caption) : 0) + (word ? 6 + wide(word, TAG) : 0), h: ROW, cx: 0, exit: true,
     place: (x, y) => {
       const g = group(ctx, node, "exit");
       const mid = y + ROW / 2;
@@ -212,7 +232,7 @@ function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
         el("rect", { x: x + TICK, y: mid - PILL / 2, width: pill, height: PILL, class: "exit-box" }),
         el("text", { x: x + TICK + 8, y: mid + 3.5, class: "exit-text" }, text),
       ]);
-      if (l.tag) { tag(g, at + 6, mid - 6.5, l.tag); at += 6 + tagWidth(l.tag); }
+      if (l.caption) { tag(g, at + 6, mid - 6.5, l.caption); at += 6 + tagWidth(l.caption); }
       if (word) g.appendChild(el("text", { x: at + 6, y: mid + 3.5, class: "state" }, word));
     },
   };
@@ -295,12 +315,12 @@ const shortName = (label: string) => {
 };
 
 /** A named cell: the item's name on top, its outcome (or its state) and the probability behind it under. */
-function richCell(g: SVGElement, node: Node, it: ItemMark, x: number, y: number, picked: boolean) {
-  const state = STATES.has(it.status) ? it.status : "pending";
+function richCell(words: Labels, g: SVGElement, node: Node, it: ItemMark, x: number, y: number, picked: boolean) {
+  const state = itemState(it);
   const name = it.label ? shortName(it.label) : `#${it.index + 1}`;
-  const word = it.outcome ?? (state === "review" ? "needs review" : state === "not-run" ? "not run" : state);
+  const word = it.outcome ?? stateWord(words, state);
   const p = it.p !== undefined ? `${it.pAnswer ? `${clip(it.pAnswer, 8)} ` : ""}${it.p.toFixed(2)}` : "";
-  const tip = `#${it.index + 1}${it.label ? ` ${it.label}` : ""}: ${state === "review" ? "needs review" : state.replace("-", " ")}${it.outcome ? `, ${it.outcome}` : ""}${it.pNote ? ` (${it.pNote})` : ""}`;
+  const tip = `#${it.index + 1}${it.label ? ` ${it.label}` : ""}: ${stateWord(words, state)}${it.outcome ? `, ${it.outcome}` : ""}${it.pNote ? ` (${it.pNote})` : ""}`;
   const cell = el("g", { class: `rcell ${state}${it.tone ? ` tone-${it.tone}` : ""}${picked ? " picked" : ""}`, "data-path": node.path, "data-item": it.index },
     el("title", null, tip),
     el("rect", { x, y, width: RW, height: RH, class: "cell" }),
@@ -314,6 +334,7 @@ function richCell(g: SVGElement, node: Node, it: ItemMark, x: number, y: number,
 /** A map's items: one cell per item (named cells for a short list, rows of ten small ones past it), and a count of them
  *  by state under the cells. */
 function itemGrid(ctx: Ctx, node: Node) {
+  const { words } = ctx;
   const items = ctx.marks.items?.[node.path] ?? [];
   if (!items.length) return null;
   const rich = items.length <= RICH;
@@ -327,7 +348,7 @@ function itemGrid(ctx: Ctx, node: Node) {
   const tones: Record<string, number> = {};
   for (const it of items) if (it.outcome) tones[it.outcome] = (tones[it.outcome] ?? 0) + 1;
   const outcomes = Object.entries(tones).map(([o, n]) => `${n} ${o}`);
-  const parts = [`${counts.done ?? 0}/${items.length} done`, counts.working ? `${counts.working} working` : "", counts.held ? `${counts.held} held` : "", counts.failed ? `${counts.failed} failed` : "", counts.review ? `${counts.review} review` : "", ...outcomes].filter(Boolean);
+  const parts = [`${counts.done ?? 0}/${items.length} ${stateWord(words, "done")}`, counts.working ? `${counts.working} ${stateWord(words, "working")}` : "", counts.held ? `${counts.held} ${stateWord(words, "held")}` : "", counts.failed ? `${counts.failed} ${stateWord(words, "failed")}` : "", counts.review ? `${counts.review} ${stateWord(words, "review")}` : "", ...outcomes].filter(Boolean);
   const caption = parts.join(" · ");
   return {
     w: Math.max(w, wide(caption, SMALL)), h,
@@ -337,11 +358,11 @@ function itemGrid(ctx: Ctx, node: Node) {
       items.forEach((it, k) => {
         const x = x0 + (k % cols) * (cw + gap);
         const yy = y + Math.floor(k / cols) * (chh + gap);
-        const state = STATES.has(it.status) ? it.status : "pending";
+        const state = itemState(it);
         const picked = sel?.path === node.path && sel.item === it.index;
-        if (rich) { richCell(g, node, it, x, yy, picked); return; }
+        if (rich) { richCell(ctx.words, g, node, it, x, yy, picked); return; }
         add(g, el("rect", { x, y: yy, width: CELL, height: CELL, class: `cell ${state}${picked ? " picked" : ""}`, "data-path": node.path, "data-item": it.index },
-          el("title", null, `#${it.index + 1}${it.label ? ` ${it.label}` : ""}: ${state === "review" ? "needs review" : state.replace("-", " ")}`)));
+          el("title", null, `#${it.index + 1}${it.label ? ` ${it.label}` : ""}: ${stateWord(words, state)}`)));
       });
       add(g, el("text", { x: cx, y: y + h - 4, class: "caption", "text-anchor": "middle" }, caption));
     },
@@ -411,15 +432,31 @@ function layoutOf(ctx: Ctx, node: Node): Box {
 
 /** The nodes the drawing shows as boxes of their own (a card or an exit), laid out from the root: every node but a chain
  *  with steps, and a frame's one body only. The count every page prints beside a graph. */
-export function drawnNodeCount(graph: GraphInput | null | undefined): number {
+function drawnNodes(graph: GraphInput | null | undefined) {
   const { byPath, kids } = treeOf(nodesOf(graph));
-  const count = (node: Node): number => {
-    const k = kids[node.path] ?? [];
-    const as = drawnAs(node, k);
-    const inner = as === "frame" ? count(k[0].node) : as === "chain" || as === "fan" ? k.reduce((n, c) => n + count(c.node), 0) : 0;
-    return (as === "chain" ? 0 : 1) + inner;
+  const nodes: { node: Node; grid: boolean }[] = [];
+  const visit = (node: Node) => {
+    const children = kids[node.path] ?? [];
+    const as = drawnAs(node, children);
+    if (as !== "chain") nodes.push({ node, grid: as === "frame" && node.kind === "map" });
+    if (as === "frame") visit(children[0].node);
+    else if (as === "chain" || as === "fan") for (const child of children) visit(child.node);
   };
-  return byPath["/root"] ? count(byPath["/root"]) : 0;
+  if (byPath["/root"]) visit(byPath["/root"]);
+  return nodes;
+}
+
+export const drawnNodeCount = (graph: GraphInput | null | undefined) => drawnNodes(graph).length;
+
+export function legendOf(graph: GraphInput | null | undefined, marks: GraphMarks = {}) {
+  const kinds = new Set<string>(), states = new Set<string>();
+  for (const { node, grid } of drawnNodes(graph)) {
+    kinds.add(whoOf(node, marks));
+    const state = stateOf(node.path, marks);
+    if (state) states.add(state);
+    if (grid) for (const item of marks.items?.[node.path] ?? []) states.add(itemState(item));
+  }
+  return { kinds, states };
 }
 
 /** A count of nodes in words: "1 node", "4 nodes". */
@@ -433,7 +470,7 @@ const nodesOf = (graph: GraphInput | null | undefined): Node[] => (graph && Arra
 /** Draws `graph` (the DSL's workflowGraph) into `svg` at its natural size, which CSS shrinks to fit and never grows.
  *  Drawing again clears the last. Returns the drawing's size and where it put each node. `roomy` leaves room between
  *  the nodes for the controls an editor draws over them. */
-export function drawWorkflowGraph(svg: SVGSVGElement, graph: GraphInput | null | undefined, marks: GraphMarks = {}, { roomy = false }: { roomy?: boolean } = {}): GraphLayout {
+export function drawWorkflowGraph(svg: SVGSVGElement, graph: GraphInput | null | undefined, marks: GraphMarks = {}, { roomy = false, words = workflowLabels }: { roomy?: boolean; words?: Labels } = {}): GraphLayout {
   while (svg.firstChild) svg.removeChild(svg.firstChild);
   svg.classList.add("wf");
   const tree = treeOf(nodesOf(graph));
@@ -448,14 +485,14 @@ export function drawWorkflowGraph(svg: SVGSVGElement, graph: GraphInput | null |
     return { w, h, boxes, cards };
   };
   if (!tree.byPath["/root"]) return size(0, 0);
-  const ctx: Ctx = { svg, kids: tree.kids, marks, taken: new Set(marks.taken ?? []), room, boxes, cards };
+  const ctx: Ctx = { words, svg, kids: tree.kids, marks, taken: new Set(marks.taken ?? []), room, boxes, cards };
   const drawn = layout(ctx, tree.byPath["/root"]);
   drawn.place(pad, pad);
   let w = drawn.w, h = drawn.h;
   const removed = (marks.diff?.removed ?? []).map((r) => `${r.label} (${r.kind})`);
   if (removed.length) {
-    const lines = ["Removed:", ...removed.map((t) => clip(t, fits(Math.max(w, 300), NOTE)))];
-    const list = el("g", { class: "removed-list" }, el("title", null, `Removed: ${removed.join(", ")}`));
+    const lines = [`${words.removed}:`, ...removed.map((t) => clip(t, fits(Math.max(w, 300), NOTE)))];
+    const list = el("g", { class: "removed-list" }, el("title", null, `${words.removed}: ${removed.join(", ")}`));
     lines.forEach((line, i) => { list.appendChild(el("text", { x: pad, y: pad + h + 33 + i * LINE, class: "removed" }, line)); w = Math.max(w, wide(line, NOTE)); });
     svg.appendChild(list);
     h += 22 + lines.length * LINE;

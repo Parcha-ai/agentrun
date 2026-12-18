@@ -53,7 +53,7 @@ export const RUNNER_APART_WORDS = `no run on this server can use a paired comput
  *  and E2B, Daytona or Modal set to dial) says on such a server: its row in GET /v2/computers and its test. Its
  *  machines' sockets are taken by the server's attach hub, and a runner of its own process takes them only through its
  *  relay (dial-relay.ts), which it keeps once it has the server's public address; with none, its create refuses (the
- *  computer package's hosted/provider.ts, naming the same fixes, the relay's first). */
+ *  computer package's packages/computer/src/hosted/provider.ts, naming the same fixes, the relay's first). */
 export const dialApartWords = (label: string): string => `no run on this server can use ${label}: its machines dial this server, and its runner runs in a process of its own and relays no machine's socket: ${RELAY_FIX}, or ${ONE_PROCESS_FIX}`;
 
 /** A runner's relay of the paired computers (dial-relay.ts pairedRelayOn): its hub, where the server moves a box's

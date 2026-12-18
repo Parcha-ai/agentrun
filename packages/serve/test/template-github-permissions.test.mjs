@@ -55,22 +55,30 @@ test("a permissions map that could not be read says the check could not be made,
 });
 
 /** A GitHub whose GET /app/installations/{id} answers as `routes[id]` says: {status, body} at once, or {hang: true} never.
- *  The connection reads it as the App's installations `accounts` (id n is account `a<n>`). */
-async function githubWith(t, routes) {
+ *  The connection reads it as the App's installations `accounts` (id n is account `a<n>`). `together: n` holds every
+ *  answer until n requests are open at once (or every installation was asked), then gives them all: a reader that asks
+ *  fewer than n at a time never gets one, whatever the machine's speed. */
+async function githubWith(t, routes, { together } = {}) {
   const seen = [];
+  const held = [];
   let open = 0;
   let peak = 0;
+  const answer = (res, route) => res.writeHead(route.status, { "content-type": "application/json" }).end(JSON.stringify(route.body));
   const server = createServer((req, res) => {
     const id = Number(/\/app\/installations\/(\d+)$/.exec(req.url ?? "")?.[1]);
+    // Anything else on this loopback port (another program on the machine probing ports) is not the read: not counted.
+    if (!Number.isInteger(id)) return void res.writeHead(404).end();
     seen.push(id);
     const route = routes[id];
-    if (!route || route.hang) {
+    if (!route || route.hang || together) {
       open++;
       peak = Math.max(peak, open);
       res.on("close", () => open--);
-      return;
     }
-    res.writeHead(route.status, { "content-type": "application/json" }).end(JSON.stringify(route.body));
+    if (!route || route.hang) return;
+    if (!together) return answer(res, route);
+    held.push([res, route]);
+    if (open >= together || seen.length === Object.keys(routes).length) for (const [waiting, its] of held.splice(0)) answer(waiting, its);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
@@ -83,18 +91,40 @@ async function githubWith(t, routes) {
 }
 const ok = (permissions) => ({ status: 200, body: { permissions } });
 
-test("many slow installations: the permissions read answers within its limit, reads four at a time, and says the unread accounts could not be checked", { timeout: 60_000 }, async (t) => {
+test("many installations: the permissions read asks four at a time, and keeps reading as each answers: every account read or named, in order", { timeout: 60_000 }, async (t) => {
   const routes = {};
-  for (let id = 1; id <= 20; id++) routes[id] = id <= 6 ? ok({ issues: "write" }) : { hang: true };
+  for (let id = 1; id <= 20; id++) routes[id] = id <= 6 ? ok({ issues: "write" }) : { status: 404, body: { message: "Not Found" } };
+  // Nothing is answered until four reads are open at once: a reader that asks fewer at a time waits out its limit and
+  // reads nothing. The limit is far past what twenty loopback reads take, so it never decides the outcome here.
+  const { connect, seen, peak } = await githubWith(t, routes, { together: 4 });
+  const held = await connect.installationPermissions(undefined, { withinMs: 20_000 });
+  assert.deepEqual(held.installations?.map((i) => i.account), ["a1", "a2", "a3", "a4", "a5", "a6"], JSON.stringify(held));
+  assert.deepEqual(held.unread?.map((u) => u.account), Array.from({ length: 14 }, (_, at) => `a${at + 7}`));
+  assert.equal(held.unread[0].why, "GitHub gave no permissions for the installation on a7 (HTTP 404)");
+  assert.equal(seen.length, 20, "every installation asked once");
+  assert.equal(peak(), 4, "four reads open at once, never more");
+});
+
+test("read and unread accounts together: the warning names every unread account and none that was read, one reason said once for all that share it", async () => {
+  const writes = (n) => Array.from({ length: n }, (_, at) => ({ account: `a${at + 1}`, permissions: { issues: "write" } }));
+  const cut = { installations: writes(6), unread: Array.from({ length: 14 }, (_, at) => ({ account: `a${at + 7}`, why: "no answer within 0.4 s" })) };
+  assert.deepEqual(await appPermissionWarnings(RELEASE_NOTES, onApp, reads(cut)), [{ field: "grants.mcp:github/issue_write", reason: "not_set_up_here", message: "mcp:github/issue_write needs Issues: write of the GitHub App, and this server could not check whether it has it on a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20 (no answer within 0.4 s): if release-notes can't use it there, it keeps its draft in its answer." }]);
+  // Reasons that differ are said per account, in order, the read accounts still left out.
+  const apart = { installations: writes(1), unread: [{ account: "a2", why: "no answer within 0.4 s" }, { account: "a3", why: "GitHub gave no permissions for the installation on a3 (HTTP 404)" }] };
+  assert.match((await appPermissionWarnings(RELEASE_NOTES, onApp, reads(apart)))[0].message, /could not check whether it has it on a2 \(no answer within 0\.4 s\); a3 \(GitHub gave no permissions for the installation on a3 \(HTTP 404\)\): if release-notes can't use it there/);
+});
+
+test("installations that never answer: the permissions read answers at its limit, asks no more than four, and says the check could not be made", { timeout: 60_000 }, async (t) => {
+  const routes = {};
+  for (let id = 1; id <= 20; id++) routes[id] = { hang: true };
+  // Every read hangs, so the read can only answer through its limit, and how fast this machine is changes nothing:
+  // no account read, the reason the limit's.
   const { warned, seen, peak } = await githubWith(t, routes);
-  const started = Date.now();
   const warnings = await warned({ withinMs: 400 });
-  assert.ok(Date.now() - started < 3000, `answered in ${Date.now() - started} ms`);
   assert.equal(warnings.length, 1, JSON.stringify(warnings));
   assert.equal(warnings[0].reason, "not_set_up_here");
-  assert.match(warnings[0].message, /could not check whether it has it on a7, a8, a9, .*, a19, a20 \(no answer within 0\.4 s\): if release-notes can't use it there, it keeps its draft/);
-  assert.ok(!warnings[0].message.includes("a1 ") && !warnings[0].message.includes("a6 "), "the accounts that were read are not named as unread");
-  assert.equal(seen.length, 10, "the ten that were reached before the limit; the rest were never asked");
+  assert.match(warnings[0].message, /could not check whether it has it \(no answer within 0\.4 s\): if release-notes can't use it/);
+  assert.ok(seen.every((id) => id <= 4), `the four reads open hold every slot, so no other installation is asked: asked ${JSON.stringify(seen)}`);
   assert.ok(peak() <= 4, `at most four reads open at once, saw ${peak()}`);
 });
 

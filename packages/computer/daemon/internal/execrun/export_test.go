@@ -27,6 +27,13 @@ func SetGuardHooks(t *testing.T, forked, reaping func(guardPid int)) {
 	t.Cleanup(func() { afterGuardFork, beforeGuardWait = nil, nil })
 }
 
+// SetImageEnvPath has every program's environment read the image's declared env from path, for the test's duration.
+func SetImageEnvPath(t *testing.T, path string) {
+	was := imageEnvPath
+	imageEnvPath = path
+	t.Cleanup(func() { imageEnvPath = was })
+}
+
 // SetGuardArgs has Start add what args returns for p to the guard's argv, after GuardCommand, for the test's duration.
 func SetGuardArgs(t *testing.T, args func(p Program) []string) {
 	guardArgs = args

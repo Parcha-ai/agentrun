@@ -39,6 +39,8 @@ test("an agy pane run's start counts its first prompt as its pane sends it, agy'
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
   assert.equal(short?.message, "This run's budget for model requests ($0.30) cannot pay for its first prompt on gemini-4-neon: agy sends it with room for at least 17,408 output tokens, beside its title request, which costs up to $0.37 there. Give the run at least $0.37 for model requests.");
   assert.equal(await shareShortOf(env, "agy", AGY, 0.37, "", undefined, "agy"), undefined);
+  // A pane never sends the run's input: the person types the first prompt into it later, so a long input asks for no more.
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.37, "x".repeat(20_000), undefined, "agy"), undefined, "20,000 bytes of input a pane never sends");
   // $0.37: 17,408 output tokens and 7,508 of input at $16.50 and $3.30 a million ($0.312), and the title's 3,072 and 800
   // ($0.053): what a fresh dogfood run needed on its first prompt ($0.32 beside the title's hold).
   assert.equal(await shareShortOf(env, "agy", AGY, 0.3), undefined, "a headless run's start is as it was");

@@ -95,10 +95,15 @@ export interface AgentRun extends Omit<Resources, "runs" | "computers"> {
 
 /** A client for one AgentRun server. The local server's discovery (its data directory, its record of its address) is the
  *  CLI's: this client reads no file, only its options and the environment. */
+/** The client's own send, for this package's modules that call a route the generated table does not hold yet (held.ts's
+ *  ports). Not exported from the package: the request still goes only to the base URL's origin, with its key. */
+export const SEND = Symbol("send");
+
 export class AgentRun {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
+  readonly [SEND] = (x: Exchange): Promise<Response> => this.#send(x);
   readonly #apiKey: string;
   readonly #fetch: typeof fetch;
   #reached = false;

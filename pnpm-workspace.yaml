@@ -47,3 +47,11 @@ permissions:
     skills: false
   '@parcha/agentrun-serve':
     skills: false
+
+# A dependency changed in place, by a patch pnpm applies on install (made with `pnpm patch` and `pnpm patch-commit`).
+# pi's edit tool: every jsdiff diff of one edit shares a 2-second budget, past which a window is shown and patched as one
+# replacement; unbounded, a large rewrite's diff held the run for minutes (packages/serve/test/pi-edit-diff-bound.test.mjs).
+# Upgrading pi means making the patch again for the new version, or dropping it once pi bounds the diff itself.
+# docker/build-inputs.mjs copies each patch into the image's install.
+patchedDependencies:
+  '@earendil-works/pi-coding-agent@1.8.0': scripts/pnpm-patches/@earendil-works__pi-coding-agent@1.8.0.patch

@@ -3,6 +3,7 @@
 // run (RunFinal), so a row left untaken by the end would stay so for good; a runner that dies right after the end leaves
 // none. Both writes that end a run: runs.update, and a journal commit that lands a final run patch.
 import assert from "node:assert/strict";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
@@ -38,6 +39,8 @@ test("a normal end that commits with an accepted cancel waiting reads cancelled,
   await store.runs.update(claim, { state: "ended", summary: "done" });
   const run = await store.runs.get("run-1");
   assert.deepEqual([run.state, run.outcome], ["stopped", "cancelled"], "the 202 promised a cancelled run, so the end that raced it is the cancel's");
+  const timeline = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, store, "run-1", BACKGROUND_CONTEXT);
+  assert.deepEqual(timeline, [], "a row-only end has no journal event to show");
   const cancelRow = await commandRow(store, cancel.id);
   assert.ok(cancelRow.takenAt !== null && cancelRow.refused === null, `the cancel taken, not refused: ${JSON.stringify(cancelRow)}`);
   assert.equal((await commandRow(store, steer.id)).refused, endedReason("stopped"), "a cancel refuses the message waiting behind it");
@@ -141,3 +144,22 @@ test("a journal commit that lands a final run patch refuses the run's other unta
   assert.ok(steerRow.takenAt !== null, `the steer settled in the end's commit: ${JSON.stringify(steerRow)}`);
   assert.equal(steerRow.refused, endedReason("ended"));
 });
+
+for (const keepsEnd of [false, true]) {
+  test(`a cancel winning a ${keepsEnd ? "look-back with a pending message" : "normal end"} reaches the timeline in the same commit`, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store);
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+    const journal = store.journal(claim);
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    if (keepsEnd) await store.command("run-1", { kind: "steer", body: { text: "Again." } });
+    const cancel = await store.command("run-1", { kind: "cancel" });
+    const end = await journal.mintId();
+    journal.stage({ run: { state: "ended", keepsEnd }, effect: end, ...(keepsEnd ? { take: [{ command: cancel.id, effect: end }] } : {}) });
+    await commitWrites(journal, [{ type: "entry", value: { id: end, conversationId: 1, kind: "agentrun.end", data: { state: "ended" } } }], BACKGROUND_CONTEXT);
+    const run = await store.runs.get("run-1");
+    assert.equal(run.outcome, "cancelled");
+    const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, store, "run-1", BACKGROUND_CONTEXT);
+    assert.deepEqual(rows.filter((r) => r.kind === "phase" && r.summary === "Run cancelled").map((r) => r.timestamp), [new Date(run.endedAt).toISOString()]);
+  });
+}

@@ -5,7 +5,7 @@
 // placement's folder skips the run's .agents/skills/ under its own prefix; a grep that throws leaves no worker
 // running; and the tool's text says when an answer was cut, and why.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -99,16 +99,7 @@ test("the source placement's folder skips the run's .agents/skills/ under its ow
   assert.deepEqual(await reads.grep("needle", { max: 2 }), direct, "through the claim's skills, the same");
 });
 
-/** The worker threads this process runs now. */
-const workers = () => readdirSync("/proc/self/task").filter((task) => {
-  try {
-    return readFileSync(`/proc/self/task/${task}/comm`, "utf8").trim() === "WorkerThread";
-  } catch {
-    return false;
-  }
-}).length;
-
-test("a root grep whose folder side fails leaves no skill-grep worker running when it throws", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
+test("a root grep whose folder side fails leaves no skill-grep worker running when it throws", async (t) => {
   const work = localWorkspace(folder());
   const failing = {
     read: (path, range) => work.read(path, range), stat: (path) => work.stat(path), list: (path) => work.list(path),
@@ -116,16 +107,18 @@ test("a root grep whose folder side fails leaves no skill-grep worker running wh
   };
   // A line the regex backtracks on until grep's deadline, in the skills' texts: their grep's worker runs that long.
   const reads = readingSkills(failing, skill(`${"a".repeat(40)}!`));
-  const before = workers();
+  // The folder fails without starting a worker. Observe the skills worker itself: a previous
+  // grep's thread may still be leaving the process when this search starts.
+  const events = [];
+  const started = (worker) => {
+    events.push("started");
+    worker.once("exit", () => events.push("exited"));
+  };
+  process.on("worker", started);
+  t.after(() => process.off("worker", started));
   const refused = await refusal(reads.grep("(a+)+$", { timeMs: 1500 }));
-  // A worker's thread outlives its "exit" event by a few ms (up to 6.5 ms measured on Node 24 under load; a third of the
-  // time it is still listed at the event). A worker left running would run on to grep's 1.5 s deadline, so 500 ms tells
-  // the two apart.
-  const settled = Date.now() + 500;
-  while (workers() > before && Date.now() < settled) await new Promise((resolve) => setTimeout(resolve, 10));
-  const left = workers();
   assert.match(refused ?? "answered", /the disk's grep failed/);
-  assert.equal(left, before, "the skills' grep worker ended before the grep threw");
+  assert.deepEqual(events, ["started", "exited"], "the skills' grep worker ended before the grep threw");
 });
 
 /** Hands over a Workspace whose grep answers `found`. */

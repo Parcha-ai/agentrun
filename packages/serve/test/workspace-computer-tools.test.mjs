@@ -48,8 +48,9 @@ function scriptComputer(run, tools) {
 /** The file tools alone: no computer's shell in Mode 1. */
 const FILES = ["read", "write", "edit"];
 /** With Archil's exec (Mode 2, no computer's shell): bash only. */
-const LOCAL = [...FILES, "bash"];
-const COMPUTER = [...LOCAL, "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
+const DISK = [...FILES, "grep"];
+const LOCAL = [...DISK, "bash"];
+const COMPUTER = [...FILES, "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
 /** The computer's tools, a desktop's and a phone's alike. */
 const TOOLS = [...COMPUTER_TOOLS];
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
@@ -310,7 +311,7 @@ test("exec false on a desktop whose provider mounts: the run's folder is mounted
     const root = scratch();
     const computer = fakeScreen(root);
     const run = await runTools(localWorkspace(root), { kind: "desktop", computer, hello: helloOf("desktop", DESKTOP_GROUPS), check: { readBackOf }, exec: false }, { mode, context: ctx });
-    assert.deepEqual(names(run), [...FILES, ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
+    assert.deepEqual(names(run), [...(mode === 2 ? DISK : FILES), ...TOOLS], `mode ${mode}: the file tools on the run's folder and the computer's tools, no bash`);
     assert.equal(run.shell, "none", `mode ${mode}`);
     assert.equal(run.hands.processes, undefined, `mode ${mode}: no background processes`);
     assert.ok(computer.methods().includes("readBack"), `mode ${mode}: the folder is attached`);
@@ -335,7 +336,7 @@ test("exec false on a desktop whose provider mounts: the run's folder is mounted
   }
   // A phone in Mode 2 has Archil's bash ("local") as a rule; exec false takes it away too.
   const phone = await runTools(localWorkspace(scratch()), { kind: "phone", computer: fakeScreen(scratch()), hello: helloOf("phone", PHONE_GROUPS), exec: false }, { mode: 2, context: ctx });
-  assert.deepEqual(names(phone), [...FILES, ...TOOLS]);
+  assert.deepEqual(names(phone), [...DISK, ...TOOLS]);
   await phone.end();
 });
 

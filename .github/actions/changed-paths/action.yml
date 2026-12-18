@@ -1,7 +1,7 @@
 name: Does this change reach these paths?
 description: >
-  Whether a change touches any of the given paths, for jobs that run only when it does (image-custody and runas on the
-  server's paths, receipts-spec on the spec's). Needs a checkout of fetch-depth 2: the merge commit and its first parent,
+  Whether a change touches any of the given paths, for a step that runs only when it does (the checks shard's Codex pin
+  check). A whole job gates on ci.yml's changes job instead. Needs a checkout of fetch-depth 2: the merge commit and its first parent,
   the base branch's tip, whose diff is what a pull request changes. A base the clone cannot reach (a new branch, a force
   push) counts as reaching them.
 inputs:

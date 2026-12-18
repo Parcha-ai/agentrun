@@ -109,10 +109,10 @@ test("the list itself: a generic name is a meta tool only on its provider's host
   assert.equal(metaToolOf("https://strata.klavis.ai./mcp/?strata_id=x", "execute_action")?.reason, REASON, "klavis.ai. is klavis.ai");
   assert.equal(metaToolOf("https://mcp.zapier.com./api/mcp/s/x/mcp", "write_code_action")?.reason, REASON, "mcp.zapier.com. is mcp.zapier.com");
   assert.equal(metaToolOf("http://127.0.0.1:9/mcp", "write_code_action"), undefined);
-  for (const name of ["COMPOSIO_MULTI_EXECUTE_TOOL", "COMPOSIO_REMOTE_WORKBENCH", "execute_zapier_write_action", "Arcade_UseTool", "mcp-exec", "portal_execute", "portal_codemode_execute"]) {
+  for (const name of ["COMPOSIO_MULTI_EXECUTE_TOOL", "COMPOSIO_REMOTE_WORKBENCH", "execute_zapier_write_action", "Arcade_UseTool", "mcp-exec", "portal_execute", "portal_codemode_execute", "computers_code", "disks_code"]) {
     assert.equal(metaToolOf("http://127.0.0.1:9/mcp", name)?.reason, REASON, name);
   }
-  for (const name of ["COMPOSIO_SEARCH_TOOLS", "add", "execute", "code"]) assert.equal(metaToolOf("http://127.0.0.1:9/mcp", name), undefined, `${name} runs nothing by name, or is no known meta tool`);
+  for (const name of ["COMPOSIO_SEARCH_TOOLS", "add", "execute", "code", "computers_search", "disks_search"]) assert.equal(metaToolOf("http://127.0.0.1:9/mcp", name), undefined, `${name} runs nothing by name, or is no known meta tool`);
   for (const host of ["strata.klavis.ai", "strata.klavis.ai.", "strata.klavis.ai..", "strata.klavis.ai..."]) {
     assert.equal(metaToolOf(`https://${host}/mcp/?strata_id=x`, "execute_action")?.reason, REASON, host);
   }

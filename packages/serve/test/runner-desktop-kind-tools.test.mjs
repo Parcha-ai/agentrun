@@ -40,7 +40,7 @@ const FAUX_DESKTOP = { kind: "desktop", provider: "faux-desktop" };
 const DENY_DESKTOP = { desktop: { permission: "deny" } };
 /** A model the pinned Codex runs its own code mode for, and one it does not (codexRunsCodeMode). */
 const CODE_MODE_MODEL = "gpt-6-sol";
-const CLASSIC_MODEL = "gpt-6.2-sol";
+const CLASSIC_MODEL = "gpt-5.5";
 const CLICK = { steps: [{ click: [10, 10] }] };
 
 /** The runner's one composer over --faux's computers: a faux desktop for a claim whose agent names one. */

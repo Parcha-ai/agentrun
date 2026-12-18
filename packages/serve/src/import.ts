@@ -11,10 +11,10 @@ import { availableParallelism, homedir, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { AssistantEntry, ROOT_CONVERSATION_ID, type StorageWrite, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
-import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, withRetired, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
+import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, type ReadOptions, withRetired, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
 import { type Found, hoursOf, type OpenAt, summaryLines } from "./import-summary.js";
 import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
@@ -33,6 +33,7 @@ import { journalEntries } from "./runner/journal-reader.js";
 import { bodyOf, type NewRevision, openStore, SchemaVersionUnknown, type Store, StoreFromEarlierVersion, StoreOwned, storeTarget } from "./store/index.js";
 import { STORE_FILE } from "./store/sqlite/store.js";
 import { foundOverStore } from "./store-reads/import-summary.js";
+import { entriesOf, message } from "./import-entries.js";
 
 /** What `runImport`, `planImport` and the CLI reach of the server's open store: the agents it reads and writes, the runs it
  *  lists, the one `importRun` write and the journal reads its dedup needs. A narrow view, so the setup worker can serve it
@@ -427,7 +428,7 @@ async function findKeys(plan: Plan, add: (keys: readonly string[]) => void, cut:
           over = true;
           break;
         }
-        const part = stats ? await readSession(locatorOf(entry), listed.source, { seen, lookups: lookupsOf(plan) }).catch(() => undefined) : undefined;
+        const part = stats ? await readImportPart(locatorOf(entry), listed.source, { seen, lookups: lookupsOf(plan) }).catch(() => undefined) : undefined;
         if (!part || !stats) continue;
         stamps.set(locatorKey(locatorOf(entry)), stampOf(stats));
         parts.push(part);
@@ -704,7 +705,7 @@ export async function planImport({ home, sources = SOURCES, all = false, deleted
           over = true;
           break;
         }
-        const part = await readSession(locatorOf(listed), listed.source, { seen: seen(listed.source), lookups }).catch(() => undefined);
+        const part = await readImportPart(locatorOf(listed), listed.source, { seen: seen(listed.source), lookups }).catch(() => undefined);
         if (part) read.push(part);
       }
       if (over) {
@@ -751,7 +752,7 @@ export async function untiedFound(plan: Plan): Promise<Found[]> {
   for (const { locator, source } of plan.untied) {
     const stats = await sizeNow(locator, source);
     if (!stats || stats.bytes > MAX_SESSION_BYTES) continue;
-    const session = await readSession(locator, source, { seen: counted(source), lookups: lookupsOf(plan) }).catch(() => undefined);
+    const session = await readImportPart(locator, source, { seen: counted(source), lookups: lookupsOf(plan) }).catch(() => undefined);
     if (session) threads.set(`${source}:${session.id}`, [...(threads.get(`${source}:${session.id}`) ?? []), session]);
   }
   const found: Found[] = [];
@@ -921,6 +922,14 @@ function staged(base: Set<string>): { seen: Set<string>; commit(): void } {
   const seen = { has: (record: string) => added.has(record) || base.has(record), add: (record: string) => added.add(record) } as Set<string>;
   return { seen, commit: () => added.forEach((record) => base.add(record)) };
 }
+// An unreadable part must leave its copy keys available to the next part.
+async function readImportPart(locator: Locator, source: Source, { seen, ...options }: ReadOptions & { seen: Set<string> }): Promise<Session> {
+  const part = staged(seen);
+  const read = await readSession(locator, source, { ...options, seen: part.seen });
+  part.commit();
+  return read;
+}
+
 const LARGE_CHILD: Pick<Skipped, "why" | "kind"> = { why: `a subagent of it is over ${MAX_SESSION_BYTES} bytes`, kind: "large" };
 
 /** A run's subagents, theirs, and so on down, each once (the import's children relation, as readChildren walks it):
@@ -971,7 +980,7 @@ async function readChildren(plan: Plan, session: Session, parts: readonly Sessio
       // Every subagent read is held with the run: one more than the run's cap holds ends the read, and the run is left out.
       // No subagent is passed over for its size: the run would be kept without its usage.
       if (!fits(budget, stats.bytes)) throw new RunTooLarge();
-      const child = await readSession(locator, session.source, { seen, lookups: lookupsOf(plan), ...(chain ? { chain } : {}) }).catch(() => undefined);
+      const child = await readImportPart(locator, session.source, { seen, lookups: lookupsOf(plan), ...(chain ? { chain } : {}) }).catch(() => undefined);
       if (!child) continue;
       out.push(child);
       // A subagent's own subagents (Codex names each one's parent thread) are the run's too.
@@ -1161,86 +1170,6 @@ export async function projectFiles(
   }
   return { instructions, skills };
 }
-
-/** A turn's transcript entry, with the source's ids of the records it was read from (`record_uuids`) and of a request's
- *  later parts (`record_keys`, Turn.keys): a later import counts a copy of them once. */
-const message = (turn: Turn, model: string | undefined): { entry: typeof UserEntry; model: unknown; data?: unknown } => {
-  const written = entryOf(turn, model);
-  const ids = { ...(turn.uuids?.length ? { record_uuids: turn.uuids } : {}), ...(turn.role === "assistant" && turn.keys?.length ? { record_keys: turn.keys } : {}) };
-  return Object.keys(ids).length ? { ...written, data: { ...(written.data as object | undefined), ...ids } } : written;
-};
-
-const entryOf = (turn: Turn, model: string | undefined): { entry: typeof UserEntry; model: unknown; data?: unknown } => {
-  if (turn.role === "user")
-    return {
-      entry: UserEntry,
-      model: {
-        role: "user",
-        content: [{ type: "text", text: turn.text }],
-        timestamp: turn.at,
-      },
-    };
-  // The harness's own line, as an interrupt is written: a user's entry, by its author, so no request.
-  if (turn.role === "note")
-    return {
-      entry: UserEntry,
-      model: { role: "user", content: [{ type: "text", text: turn.text }], timestamp: turn.at },
-      data: { author: turn.author },
-    };
-  if (turn.role === "toolResult")
-    return {
-      entry: ToolResultEntry as unknown as typeof UserEntry,
-      model: {
-        role: "toolResult",
-        toolCallId: turn.callId,
-        toolName: turn.name,
-        content: [{ type: "text", text: turn.text }],
-        isError: turn.isError,
-        timestamp: turn.at,
-      },
-      data: { diagnostics: [] },
-    };
-  const [provider, ...id] = (turn.model ?? model ?? "imported/unknown").split("/");
-  const cost = turn.costUsd;
-  // A request the source gave no counts for keeps zeros, which a run's metrics read as unmetered, never as 0 tokens.
-  const { input, output, cacheRead, cacheWrite, cacheWrite1h } = turn.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  return {
-    entry: AssistantEntry as unknown as typeof UserEntry,
-    model: {
-      role: "assistant",
-      content: turn.error !== undefined ? [] : [...(turn.text ? [{ type: "text", text: turn.text }] : []), ...turn.calls],
-      api: "imported",
-      provider,
-      model: id.join("/") || provider,
-      // The source's own id for the response: a later import counts it once, whichever file holds it.
-      ...(turn.key ? { responseId: turn.key } : {}),
-      // No total when the source did not price the request: the timeline's sum is then unknown, never this request at 0.
-      usage: {
-        input,
-        output,
-        cacheRead,
-        cacheWrite,
-        ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
-        totalTokens: input + output + cacheRead + cacheWrite,
-        cost: cost === undefined ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
-        // Its zeros are counted in a later request of the session (the source wrote a total): known, never unmetered.
-        ...(turn.folded ? { folded: true } : {}),
-      },
-      // A failed request's zero counts are its counts, as a live run's failed request's are.
-      ...(turn.error !== undefined ? { stopReason: "error", errorMessage: turn.error } : { stopReason: turn.calls.length ? "toolUse" : "stop" }),
-      timestamp: turn.at,
-    },
-    // A request another run of the import counts (settled kept its `mirrors`): shown here, counted there.
-    ...(turn.mirrors ? { data: { mirrors: { source: turn.mirrors.source, session: turn.mirrors.sessionId } } } : {}),
-  };
-};
-
-/** The entries `message` makes of a session's turns, as a transcript holds them. */
-const entriesOf = (session: Session): EntryLike[] =>
-  session.turns.map((turn) => {
-    const { entry, model, data } = message(turn, session.model);
-    return { kind: entry.kind, model: [model], ...(data ? { data } : {}) } as EntryLike;
-  });
 
 /** What a session read whole used, its subagents' requests with it, and when it asked: its metrics and time at work,
  *  and its own requests by hour. */
@@ -1483,7 +1412,7 @@ export async function runImport(store: ImportStore, plan: Plan, options: ImportO
         over = true;
         break;
       }
-      const part = stats ? await readSession(locatorOf(entry), listed.source, { seen: run.seen, lookups: lookupsOf(plan), ...(cached(listed.source) ? { chain: true } : {}) }).catch((error: unknown) => void report.skipped.push(unread(file, error))) : void report.skipped.push({ what: file, why: "gone since it was listed", kind: "vanished" });
+      const part = stats ? await readImportPart(locatorOf(entry), listed.source, { seen: run.seen, lookups: lookupsOf(plan), ...(cached(listed.source) ? { chain: true } : {}) }).catch((error: unknown) => void report.skipped.push(unread(file, error))) : void report.skipped.push({ what: file, why: "gone since it was listed", kind: "vanished" });
       if (!part || !stats) continue;
       searched.push(part);
       if (part.sourceTitle !== undefined && (!titled || stats.mtimeMs >= titled.at)) titled = { at: stats.mtimeMs, title: part.sourceTitle };

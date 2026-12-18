@@ -99,13 +99,13 @@ async function bridged(t, secrets, wrap = (client) => client) {
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
-async function paneKeys(t, grants, events = []) {
+async function paneKeys(t, grants, events = [], more = {}) {
   const fx = onePasswordFixture(await scratch(t));
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
   const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
-  const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => (events.push({ carried: [...values] }), carried.push(...values)), audit: (lines) => audit.push(...lines) });
+  const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => (events.push({ carried: [...values] }), carried.push(...values)), audit: (lines) => audit.push(...lines), ...more });
   return { fx, secrets, carried, audit, rows };
 }
 
@@ -234,6 +234,34 @@ test("a key not granted, one 1Password refuses, a malformed use, or a pane with 
   const none = await bare("agentrun-secret ls");
   assert.deepEqual([none.code, none.out], [2, "agentrun-secret: this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does\n"]);
   assert.equal(bareMade(), 0);
+});
+
+test("a pane that reads other agents' workspaces (a workspace disk's /ws) cuts every agent's granted value from its views, and still gives its commands this agent's alone", async (t) => {
+  const grants = [...GRANTS, { agent: "someone-else", name: "GH_TOKEN", reference: "op://Shared/Sentry/credential" }];
+  const events = [];
+  const { fx, secrets, carried, audit } = await paneKeys(t, grants, events, { seesOtherAgents: true });
+  const { sh, root } = await bridged(t, secrets);
+  // What another agent's command saved in its own workspace, which this pane reads at /ws.
+  writeFileSync(join(root, "other.env"), `SHARED=${fx.values.shared}\n`);
+  const primed = await secrets.prime();
+  // Another agent's grant of a name this agent has too is read under its own name; one the service account can't read is
+  // named, as this agent's own are.
+  assert.deepEqual(primed, { held: ["GH_TOKEN", "GH_TOKEN (agent someone-else)", "LINEAR_API_KEY"], unread: ["OPS_KEY (agent someone-else)"] });
+  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear, fx.values.shared].sort());
+  // This agent's own values are carried on their own, before any other agent's is read: a slow read of another agent's
+  // never holds this agent's masks back past the pane's start.
+  assert.deepEqual(events.map((e) => [...e.carried].sort()), [[fx.values.github, fx.values.envLinear].sort(), [fx.values.shared]]);
+  assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
+  const read = await sh("cat other.env");
+  assert.equal(read.out, `SHARED=${"*".repeat(fx.values.shared.length)}\n`);
+  // Masked, never granted: another agent's name is refused, and this agent's own GH_TOKEN is its own value.
+  const asked = await sh("agentrun-secret exec --keys OPS_KEY -- printenv OPS_KEY");
+  assert.equal(asked.code, 2);
+  assert.match(asked.out, /OPS_KEY is not granted to this agent/);
+  assert.deepEqual(await sh("agentrun-secret ls"), { code: 0, out: "GH_TOKEN\nLINEAR_API_KEY\n" });
+  // Without it (the agent's own disk, no /ws), another agent's grant is not read.
+  const { secrets: own } = await paneKeys(t, grants);
+  assert.deepEqual(await own.prime(), { held: ["GH_TOKEN", "LINEAR_API_KEY"], unread: [] }, "another agent's grants are not read");
 });
 
 test("the owner's grants: saved and read whole through the API, 422 in words for a bad one, none by default", async (t) => {

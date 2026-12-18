@@ -81,6 +81,11 @@ const REFUSED = [
   ["a user in the namespace, with an account Composio doesn't list", { composio_user_id: TOKENS, connected_account_id: "ca_nobody_listed" }, "connected_account_id"],
   // A Composio answering every user's accounts, whatever user_ids asks: the owner's comes back under the owner's user.
   ["a user in the namespace, with the owner's account Composio answers under the owner's user", { composio_user_id: TOKENS, connected_account_id: OWNERS_ACCOUNT }, "connected_account_id", { ignoreUserIds: true }],
+  ...[{ slug: "calendar" }, {}, undefined].map((toolkit) => [
+    `an account listed with ${toolkit?.slug ?? (toolkit ? "no slug" : "no toolkit")}`,
+    { composio_user_id: TOKENS, connected_account_id: TOKENS_ACCOUNT }, "connected_account_id",
+    { accounts: { gmail: [{ status: "ACTIVE", auth_config: MANAGED, id: TOKENS_ACCOUNT, user: TOKENS, shown: { toolkit } }] } },
+  ]),
   // Only an ACTIVE account calls as its user: one Composio lists as the user's own but started and never finished, or
   // expired, is never bound, and a Composio that answers every status whatever `statuses` asks doesn't change that.
   ["a user in the namespace, with its own account Composio lists as only started", { composio_user_id: TOKENS, connected_account_id: "ca_token_ops_started" }, "connected_account_id", { accounts: { gmail: [...ACCOUNTS.gmail, { status: "INITIATED", auth_config: MANAGED, id: "ca_token_ops_started", user: TOKENS }] } }],

@@ -9,7 +9,7 @@
 // lost claim cut counts at its hold), so a restart or a moved claim reads the same figure, and a raise of the cap ends
 // the wrap-up from its next call.
 
-import { leastMoney, money } from "@parcha/agentrun-kernel/kernel/cap";
+import { centsMoney, leastMoney, money } from "@parcha/agentrun-kernel/kernel/cap";
 
 /** What a call reads once its run's cap is nearly taken: the same words every time, never a count the model could argue with. */
 export const WRAP_UP_TEXT = "Budget nearly spent: stop calling tools and answer now from what you have.";
@@ -86,19 +86,25 @@ export const stepAndAnswerFor = (figures: RequestFigures | undefined, typical: (
 
 /** The sentence that says a cap (`capUsd`) is below what `model`, at `effort` when its request named one, needs for one
  *  more step and an answer (`needUsd`, stepAndAnswerFor), of a run's cap or of an agent's (`whose`); undefined when it is
- *  not below, or the need is unknown. The one wording of the run's wrap-up (wrapUpText) and the agent's save warning. */
-export function capBelowText(whose: "run" | "agent", capUsd: number, model: string | undefined, effort: string | undefined, needUsd: number | undefined): string | undefined {
+ *  not below, or the need is unknown. The one wording of the run's wrap-up (wrapUpText) and the agent's save warning.
+ *  `rate`: on a run with rates (`limits.rates`), the host's dollars one of the model's provider's dollars counts at. The
+ *  cap and the need are the host's dollars then, so the sentence names the cap as its host set it and the share of it
+ *  left for the model, with the need in that model's dollars, as its provider prices it. */
+export function capBelowText(whose: "run" | "agent", capUsd: number, model: string | undefined, effort: string | undefined, needUsd: number | undefined, rate?: number): string | undefined {
   if (needUsd === undefined || !Number.isFinite(needUsd) || !(needUsd > capUsd)) return undefined;
   const named = `${model ?? "its model"}${effort ? ` at ${effort} effort` : ""}`;
+  if (rate !== undefined && Number.isFinite(rate) && rate > 0 && rate !== 1) {
+    return `This ${whose}'s cap of ${money(capUsd)} leaves ${centsMoney(capUsd / rate)} for ${named}, below the about ${leastMoney(needUsd / rate)} it needs for one more step and an answer`;
+  }
   return `This ${whose}'s cap of ${money(capUsd)} is below what ${named} needs for one more step and an answer, about ${leastMoney(needUsd)}`;
 }
 
 /** The words a call reads once its run wraps up: WRAP_UP_TEXT, and on a cap (`capUsd`) below what `model` (at `effort`,
  *  the effort its last request named) needs for one more step and an answer (`needUsd`, stepAndAnswerFor) a sentence
  *  naming them, so whoever reads the run sees that the cap, not the run, ended its tools. The model is told the same and
- *  answers as WRAP_UP_TEXT asks. */
-export function wrapUpText(capUsd: number, model: string | undefined, needUsd: number | undefined, effort?: string): string {
-  const below = capBelowText("run", capUsd, model, effort, needUsd);
+ *  answers as WRAP_UP_TEXT asks. `rate`: on a run with rates, the model's provider's (capBelowText). */
+export function wrapUpText(capUsd: number, model: string | undefined, needUsd: number | undefined, effort?: string, rate?: number): string {
+  const below = capBelowText("run", capUsd, model, effort, needUsd, rate);
   return below === undefined ? WRAP_UP_TEXT : `${WRAP_UP_TEXT} ${below}.`;
 }
 

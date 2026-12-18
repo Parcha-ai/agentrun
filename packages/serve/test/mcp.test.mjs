@@ -1,4 +1,4 @@
-// The MCP endpoint (POST /v2/mcp), as a coding agent's MCP client meets it on the faux model: initialize, the fifteen
+// The MCP endpoint (POST /v2/mcp), as a coding agent's MCP client meets it on the faux model: initialize, all
 // tools, an agent made and run to its answer, its file and its events; the Bearer token taken and nothing else (no cookie,
 // no credential, no foreign Origin, no GET); each tool answering as its /v2 routes do; the computer tools listed on every
 // server, a keyless one saying why it has none to give; the 2026-07-28 revision with no handshake beside the older ones;
@@ -11,12 +11,13 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { call, cookieOf, scratch, serve, withEnv } from "./support.mjs";
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
-const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
+const DISK_TOOLS = ["disks_list", "disks_files", "disks_read", "disks_write", "disks_delete", "disks_search", "disks_code"];
+const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS, ...DISK_TOOLS];
 /** The protocol versions the endpoint speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-/** The tools whose structured content is the endpoint's own shape, so they declare it. */
-const OUTPUT_SCHEMAS = ["whoami", "runs_files"];
+/** The tools that declare the shape of their structured content. */
+const OUTPUT_SCHEMAS = ["whoami", "runs_files", ...COMPUTER_TOOLS, ...DISK_TOOLS];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 /** A password for a test's owner, plainly no secret (as owner-auth.test.mjs makes them). */
@@ -62,7 +63,7 @@ function mcpClient(server, { token = server.token, headers = {} } = {}) {
 const v2 = (server, method, path, body) =>
   fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(body ? { "content-type": "application/json" } : {}) }, body: body && JSON.stringify(body) }).then(async (res) => ({ status: res.status, body: await res.json() }));
 
-test("demo: an MCP client sets up and drives an agent: initialize, the fifteen tools, agents_create, runs_start, runs_get until done, runs_files read, runs_events paged; then the token alone is taken: no cookie, no credential, no foreign Origin, no GET", async (t) => {
+test("demo: an MCP client sets up and drives an agent: initialize, all tools, agents_create, runs_start, runs_get until done, runs_files read, runs_events paged; then the token alone is taken: no cookie, no credential, no foreign Origin, no GET", async (t) => {
   const server = await serve(t, { accounts: true, openSetup: true });
   const mcp = mcpClient(server);
   const init = await mcp.request("initialize", INIT);
@@ -74,7 +75,7 @@ test("demo: an MCP client sets up and drives an agent: initialize, the fifteen t
   assert.deepEqual([initialized.status, initialized.text], [202, ""], "a notification is taken, with no body");
 
   const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((tool) => tool.name), TOOLS, "exactly fifteen, the computer tools with no setting");
+  assert.deepEqual(tools.map((tool) => tool.name), TOOLS, "all tools, even with no computer provider or disk");
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object", tool.name);
     assert.ok(tool.description.length > 40, tool.name);
@@ -444,7 +445,7 @@ test("an older client is served as before: initialize agrees a 2025-era version,
   assert.deepEqual((await mcp.request("ping")).result, {});
 });
 
-test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by its own negotiation, lists the fifteen tools and calls them, checking each output schema", async (t) => {
+test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by its own negotiation, lists all tools and calls them, checking each output schema", async (t) => {
   const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   const server = await serve(t);
   for (const mode of [{ pin: MODERN }, "auto"]) {
@@ -474,7 +475,7 @@ test("GET /llms.txt: public, the repository's text, naming the MCP endpoint and 
   assert.equal((await fetch(`${server.url}/llms.txt`, { method: "POST" })).status, 405);
 });
 
-test("the MCP SDK's own client connects, lists the fifteen tools and calls one", async (t) => {
+test("the MCP SDK's own client connects, lists all tools and calls one", async (t) => {
   let sdk;
   try {
     sdk = await Promise.all([import("@modelcontextprotocol/sdk/client/index.js"), import("@modelcontextprotocol/sdk/client/streamableHttp.js")]);
@@ -533,7 +534,7 @@ test("runs_start takes a spend cap: its schema lists max_cost_usd (a number abov
 
 /** The tool names a doc gives as a list: `a`, `b` and `c` (backticked) or a, b and c (plain). */
 const listed = (list) => list.split(/,\s*(?:and\s+)?|\s+and\s+/).map((name) => name.trim().replace(/^`|`$/g, "")).filter(Boolean);
-const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "twenty-one", "twenty-two", "twenty-three", "twenty-four", "twenty-five", "twenty-six", "twenty-seven", "twenty-eight", "twenty-nine"];
 /** Every backticked tool name in a Markdown table's first column, between `start` and the next heading. */
 function tableTools(markdown, start) {
   const from = markdown.indexOf(start);
@@ -593,19 +594,20 @@ test("a server with no provider keys and no Docker lists the computer tools all 
 
   const every = (await mcp.tool("computers_providers", {})).structuredContent;
   assert.deepEqual(every.kinds.map((one) => one.kind), ["sandbox", "desktop", "phone"]);
-  for (const { kind, picks, skipped } of every.kinds) {
+  for (const { kind, picks, skipped, unconfigured } of every.kinds) {
     assert.deepEqual(picks, [], `no ${kind} provider is ready: ${JSON.stringify(picks)}`);
-    assert.ok(skipped.length > 0 && skipped.every((one) => typeof one.reason === "string" && one.reason !== ""), `each ${kind} provider skipped says why: ${JSON.stringify(skipped)}`);
+    assert.ok(skipped.every((one) => typeof one.reason === "string" && one.reason !== ""), `each ${kind} provider skipped says why: ${JSON.stringify(skipped)}`);
+    assert.ok(skipped.every((one) => !unconfigured.includes(one.provider)), `a provider is skipped or unconfigured, never both: ${JSON.stringify({ skipped, unconfigured })}`);
   }
-  // A desktop holds no run folder, so a vendor's is skipped for its key alone, by name. (A Mode 1 sandbox on a vendor is
-  // skipped for the run folder it can't mount, Settings' words.)
-  assert.match(every.kinds[1].skipped.find((one) => one.provider === "e2b")?.reason ?? "", /E2B_API_KEY/, "a vendor is skipped for its key, by name");
-  const sandbox = every.kinds[0].skipped;
-  assert.ok(sandbox.some((one) => one.provider === "docker"), JSON.stringify(sandbox));
+  // A provider with no keys here is one name in unconfigured, never a row of its own saying to save them in Settings.
+  for (const kind of [0, 1]) assert.ok(every.kinds[kind].unconfigured.includes("e2b") && !every.kinds[kind].skipped.some((one) => one.provider === "e2b"), JSON.stringify(every.kinds[kind]));
+  const sandbox = every.kinds[0];
+  assert.ok(sandbox.skipped.some((one) => one.provider === "docker"), "Docker needs no key: skipped saying why");
 
   const refused = await mcp.tool("computers_start", { kind: "sandbox" }, { ok: false });
   const { error } = refused.structuredContent;
   assert.equal(error.code, "computer_unavailable", JSON.stringify(error));
-  assert.deepEqual(error.details.skipped.map((one) => one.provider).sort(), sandbox.map((one) => one.provider).sort(), "the start says what it skipped, as the ranking does");
+  assert.deepEqual(error.details.skipped.map((one) => one.provider).sort(), sandbox.skipped.map((one) => one.provider).sort(), "the start says what it skipped, as the ranking does");
+  assert.deepEqual([...error.details.unconfigured].sort(), [...sandbox.unconfigured].sort(), "and which providers have no keys here, as one list");
   assert.equal((await v2(server, "GET", "/runs?label=agentrun.mcp:computer")).body.runs.length, 0, "no run was made");
 });

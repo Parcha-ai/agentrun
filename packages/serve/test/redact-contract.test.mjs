@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { addressForms } from "../dist/calendar/address.js";
-import { redactLearned, redactSecrets } from "../dist/learn/secrets.js";
+import { redactLearned, redactSecrets } from "../dist/redact/secrets.js";
 import { adversarial, BACKSLASH, BOM, CUT_KEY, DENSE, ENTRIES, fill, SHY, short, SIZE, WORK_PARTS, workPartName, ZWSP } from "./fixtures/redact-work.mjs";
 
 /** A held value of 64 characters in no secret's shape. */
@@ -1451,8 +1451,8 @@ for (const c of CASES) {
 }
 
 test("valueLeft: a held value only a view finds, wholly inside a cut in place, is not left; split by a cut's edge, it is", async () => {
-  // New with valueLeft (learn/secrets.ts): imported where it is read, so the cases above still run on a build without it.
-  const { valueLeft } = await import("../dist/learn/secrets.js");
+  // New with valueLeft (redact/secrets.ts): imported where it is read, so the cases above still run on a build without it.
+  const { valueLeft } = await import("../dist/redact/secrets.js");
   const address = `https://h.example/feed/me%40h.example/${P24.join("")}/basic.ics`;
   assert.equal(valueLeft(`see ${address} ok`, [address, decodeURIComponent(address)]), false);
   assert.equal(valueLeft(`cb?token=${P24[0]}\n${P24[1]} ok`, [P24.join("")]), true);

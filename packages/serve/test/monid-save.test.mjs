@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { KEY } from "./fixtures/faux-monid.mjs";
+import { KEY, LISTING } from "./fixtures/faux-monid.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
@@ -140,7 +140,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
-  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 11, "the listing's eleven pages, read once for all eight saves");
+  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, Math.ceil(LISTING.length / 2), "the listing's pages (two to a page), read once for all eight saves");
   assert.deepEqual(answered.filter((call) => call.path === "/v1/inspect").map((call) => call.endpoint).sort(), ["/news_articles/search", "/organizations/enrich", "/people/match", "/person/enrich"], "each endpoint inspected once for all eight saves");
 });
 

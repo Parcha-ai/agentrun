@@ -43,7 +43,7 @@ const answerIn = (file) => until(() => existsSync(file) && readFileSync(file, "u
 
 /** A pane whose terminal runs the stand-in CLI, on a proxy that enforces its peer check; `jail` as the pane takes it. A
  *  viewer attaches, which starts the terminal; the CLI's answer, and the environment it was given. */
-async function paneWithCaller(t, jail) {
+async function paneWithCaller(t, jail, { serverFacts = () => ({ host: "127.0.0.1" }), proc, beforeAttach } = {}) {
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
@@ -53,8 +53,12 @@ async function paneWithCaller(t, jail) {
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" } };
   const lines = [];
   let given;
+  let starts = 0;
   const pane = await startPtyPane({
     runId: "run-pane-peer",
+    serverFacts,
+    // In the refusal case, observe a premature launch directly instead of waiting for the CLI to exit.
+    ...(beforeAttach ? { spawn: () => { starts++; throw new Error("unexpected terminal start"); } } : {}),
     makeBox: async () => {
       throw new Error("no sandbox in this test");
     },
@@ -64,7 +68,7 @@ async function paneWithCaller(t, jail) {
     hand: { put: async () => true, drop: async () => undefined },
     cli: CLAUDE_CLI,
     tag: "pane-peer",
-    jailed: { probe: process.execPath, path: dirname(process.execPath), read: [dirname(process.execPath), dirname(CALLER)], write: [base] },
+    jailed: { proc, probe: process.execPath, path: dirname(process.execPath), read: [dirname(process.execPath), dirname(CALLER)], write: [base] },
     policy: () => claudePanePolicy(route, ["Bash"]),
     configure: async ({ proxy }) => async () => {
       // The stand-in jail runs on node from its PATH (#!/usr/bin/env node), and so does the CLI.
@@ -75,15 +79,37 @@ async function paneWithCaller(t, jail) {
     log: (line) => lines.push(line),
   });
   t.after(() => pane.stop());
+  beforeAttach?.();
   const ws = new WebSocket(`ws://127.0.0.1:${pane.host.port}`, { headers: { authorization: `Bearer ${pane.host.token}` } });
   t.after(() => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30 }));
+  if (beforeAttach) {
+    const [code] = await once(ws, "close");
+    assert.equal(starts, 0);
+    assert.equal(code, 1011);
+    assert.match(lines.join("\n"), /filesystem isolation/);
+    assert.equal(model.messages().length, 0);
+    return;
+  }
   const cli = await answerIn(join(base, "cli.json")).catch((error) => {
     throw new Error(`${error.message}; the pane said: ${lines.slice(-20).join(" | ")}`);
   });
   return { pane, model, base, given, cli, lines };
 }
+
+test("a shared terminal needs filesystem isolation even when only the CLI rules out tier B", { skip, timeout: 30_000 }, async (t) => {
+  const serverFacts = () => ({ runner: { placement: "separate" } });
+  await assert.rejects(paneWithCaller(t, STAND_IN_JAIL, { serverFacts, proc: "the CLI reads /proc/self" }), /filesystem isolation/);
+});
+
+test("a new terminal checks for additional callers since the pane opened", { skip, timeout: 30_000 }, async (t) => {
+  let apiKeys = 0;
+  await paneWithCaller(t, "/nonexistent/agentrun-jail", {
+    serverFacts: () => ({ host: "127.0.0.1", apiKeys }),
+    beforeAttach: () => { apiKeys = 1; },
+  });
+});
 
 /** The stand-in run as another local process (not the pane's), with the CLI's own environment: its answer. */
 async function outsider(t, { base, given }) {
@@ -115,6 +141,19 @@ test("the jail's CLI is its first child: found as it starts, and none once the j
     assert.equal(Number(readFileSync(`/proc/${found}/stat`, "utf8").split(") ").at(-1).split(" ")[1]), jail.pid, "it is the jail's child");
   } finally {
     jail.kill("SIGKILL");
+  }
+  // A fork of the jail that runs the jail's own command line (the jail's count of its uid's tasks, before the CLI's
+  // fork) is never the CLI, even while it is the only child, and the earliest.
+  // The delay is the shell's own loop, so no other child runs meanwhile.
+  // In a process group of its own, killed whole at the end: a failure before the shell's own kill would otherwise leave
+  // its fork spinning. The fork's loop is bounded too, so even an orphan ends on its own.
+  const counting = spawn("/bin/sh", ["-c", "(j=0; while [ $j -lt 20000000 ]; do j=$((j+1)); done) & P=$!; i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; kill $P; /bin/sleep 30 & wait"], { stdio: "ignore", detached: true });
+  try {
+    const found = await jailedProcessOf(counting.pid);
+    assert.ok(found, "a child was found");
+    assert.equal(readFileSync(`/proc/${found}/cmdline`, "latin1"), "/bin/sleep\u000030\u0000", "the child that ran a program of its own");
+  } finally {
+    process.kill(-counting.pid, "SIGKILL");
   }
   const childless = spawn("/bin/sh", ["-c", "exit 0"], { stdio: "ignore" });
   await once(childless, "exit");

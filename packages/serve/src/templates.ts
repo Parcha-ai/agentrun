@@ -144,8 +144,8 @@ const CHOICE_FIELDS = ["id", "label", "model", "harness", "warning", "note", "se
 const CHOICE_WORDS = "{id, label, model, harness, warning?, note?, secrets?}";
 
 /** A manifest's `model.choices`, checked: each problem said through `bad`, in words that say the rule. A choice's harness
- *  is one of the package's `harness` list (`harness`), or any this server knows when the package names none. */
-function modelChoices(given: unknown, harness: readonly string[] | undefined, bad: (message: string) => void): ModelChoice[] {
+ *  is one of the package's `harness` list (`harness`), or any this server knows (`allowedHarnesses`) when the package names none. */
+function modelChoices(given: unknown, harness: readonly string[] | undefined, allowedHarnesses: readonly string[], bad: (message: string) => void): ModelChoice[] {
   if (!Array.isArray(given) || !given.length || given.length > MAX_CHOICES) return bad(`model.choices is a list of 1 to ${MAX_CHOICES} choices, each ${CHOICE_WORDS}: the models an owner may pick one of at install`), [];
   const text = (value: unknown, max: number) => typeof value === "string" && value.trim() !== "" && value.length <= max;
   const ids = new Set<unknown>();
@@ -161,8 +161,8 @@ function modelChoices(given: unknown, harness: readonly string[] | undefined, ba
     ids.add(choice.id);
     if (!text(choice.label, MAX_CHOICE_LABEL)) no(`${at}.label is text of 1 to ${MAX_CHOICE_LABEL} characters, shown beside the choice at install`);
     if (typeof choice.model !== "string" || !MODEL_REF.test(choice.model)) no(`${at}.model is "provider/model-id"`);
-    const harnesses: readonly string[] = harness ?? HARNESSES;
-    if (typeof choice.harness !== "string" || !harnesses.includes(choice.harness)) no(`${at}.harness is one of ${harness ? `the package's harness list (${harness.join(", ")})` : HARNESSES.join(", ")}: the choice runs on it`);
+    const harnesses: readonly string[] = harness ?? allowedHarnesses;
+    if (typeof choice.harness !== "string" || !harnesses.includes(choice.harness)) no(`${at}.harness is one of ${harness ? `the package's harness list (${harness.join(", ")})` : allowedHarnesses.join(", ")}: the choice runs on it`);
     if (choice.warning !== undefined && !text(choice.warning, MAX_CHOICE_TEXT)) no(`${at}.warning is text of 1 to ${MAX_CHOICE_TEXT} characters, shown word for word beside the choice at install`);
     if (choice.note !== undefined && !text(choice.note, MAX_CHOICE_TEXT)) no(`${at}.note is text of 1 to ${MAX_CHOICE_TEXT} characters, a setup line shown beside the choice at install`);
     const secrets = choice.secrets ?? [];
@@ -229,8 +229,9 @@ export type Package = {
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
-   *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
-  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[] } };
+   *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
+   *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
+  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -261,7 +262,7 @@ export type Package = {
   workflow?: Json;
   /** The agent's instructions: agent.md's body. Empty for a workflow package, whose nodes carry their own. */
   instructions: string;
-  /** Skill files by path under the agent's skills folder (`review/SKILL.md`), each rule beside each SKILL.md. */
+  /** Skill files by path under the agent's skills folder (e.g. `review/SKILL.md`), each rule beside its SKILL.md. */
   skills: Record<string, string>;
   /** The names of its rules/ files (each one in `skills` beside every SKILL.md), so an export writes them as rules/ again. */
   rules?: string[];
@@ -402,6 +403,21 @@ const inputFilled = (value: unknown, given: Record<string, unknown>): unknown =>
   if (Array.isArray(value)) return value.map((item) => inputFilled(item, given)).filter((item) => item !== undefined);
   if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, inputFilled(item, given)]).filter(([, item]) => item !== undefined));
   return value;
+};
+
+/** The package's input schema with each input's default from setup (one placeholder alone) filled as a trigger's input
+ *  is (typedFilled, so a list stays a list): one whose parameter was given no value, or a value the input does not take,
+ *  keeps no default, never the placeholder. */
+const inputSchemaFilled = (schema: Json, given: Record<string, unknown>): Json => {
+  if (!isObject(schema.properties)) return schema;
+  const properties = Object.fromEntries(Object.entries(schema.properties).map(([name, field]) => {
+    if (!isObject(field) || typeof field.default !== "string" || !WHOLE.test(field.default)) return [name, field];
+    const { default: placeholder, ...rest } = field;
+    const value = typedFilled(placeholder as string, given);
+    const check = schemaCheck(rest);
+    return [name, unset(value) || "why" in check || check.check(value).length ? rest : { ...rest, default: value }];
+  }));
+  return { ...schema, properties };
 };
 
 /** A trigger filled from the apply's parameters: its target.input and a composio source's config typed (inputFilled),
@@ -592,9 +608,11 @@ function scalarSchema(type: ScalarType, f: Json, at: string, bad: (message: stri
  * A package's `inputs` (each run's typed input, the agent's input_schema) or `parameters` (the setup an apply takes),
  * compiled: a closed object schema of each field by its machine name, required unless it says `required: false`. The
  * vocabulary: type, required, title, description, examples, default, enum, pattern, format, minimum/maximum,
- * minLength/maxLength, and `type: array` of a scalar (`items`); nothing else. A default (on a field that is not
- * required) and each example meet their own field. An input named `content` is the run's message: a string. Undefined
- * when the package names none.
+ * minLength/maxLength, and `type: array` of a scalar (`items`); nothing else. A parameter's default (on one that is not
+ * required, since apply fills a blank one with it) and each example meet their own field. An input's default only starts
+ * a run form at it, so a required input may have one; it is a value the input takes, or one placeholder alone,
+ * `${parameters.<name>}`, the setup's answer, which readPackage checks against its parameter and apply fills
+ * (inputSchemaFilled). An input named `content` is the run's message: a string. Undefined when the package names none.
  */
 function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message: string) => void): Json | undefined {
   if (value === undefined) return undefined;
@@ -638,7 +656,10 @@ function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message
       else bad(`${at}.examples is a list of one or more values it takes`);
     }
     if (f.default !== undefined) {
-      if (f.required !== false) bad(`${at} is required and has a default: a default is for one that may be left out (required: false)`);
+      if (of === "inputs" && typeof f.default === "string" && f.default.includes("${parameters.")) {
+        if (WHOLE.test(f.default)) schema.default = f.default;
+        else bad(`${at}.default holds a placeholder: a default from setup is one placeholder alone, "\${parameters.<name>}"`);
+      } else if (of === "parameters" && f.required !== false) bad(`${at} is required and has a default: a default is for one that may be left out (required: false)`);
       else if (!meets(f.default)) bad(`${at}.default is not a value it takes`);
       else schema.default = f.default;
     }
@@ -664,8 +685,9 @@ export function badTriggerCaps(triggers: readonly unknown[]): { index: number; n
 }
 
 /** Reads the package at `from` (its folder, or its files: PackageFiles) checked whole: a valid package, or PackageError
- *  with every problem found. */
-export function readPackage(from: string | PackageFiles, { evalFixtures = true }: { evalFixtures?: boolean } = {}): Package {
+ *  with every problem found. `harnesses`: the ids `harness` and `model.choices[].harness` may name, the server's
+ *  table's (harness-table.ts tableIds); the built-in ones by default. */
+export function readPackage(from: string | PackageFiles, { evalFixtures = true, harnesses = HARNESSES as readonly string[] }: { evalFixtures?: boolean; harnesses?: readonly string[] } = {}): Package {
   const src = typeof from === "string" ? folderFiles(from) : from;
   const dir = src.where;
   const problems: string[] = [];
@@ -776,12 +798,17 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // Display only: what a marketplace page and the console's list file it under, and its tags.
   if (f.category !== undefined && !(CATEGORIES as readonly unknown[]).includes(f.category)) bad(MANIFEST, `category is one of ${CATEGORIES.join(", ")}, not ${JSON.stringify(f.category)}`);
   const tags = f.tags === undefined ? [] : Array.isArray(f.tags) && f.tags.length <= MAX_TAGS && f.tags.every((tag) => typeof tag === "string" && TAG.test(tag)) && new Set(f.tags).size === f.tags.length ? (f.tags as string[]) : (bad(MANIFEST, `tags is a list of at most ${MAX_TAGS} tags, each once, each lowercase letters, digits and dashes (${TAG.source})`), []);
-  const harness = f.harness === undefined ? undefined : list(f.harness, "harness", (id) => (HARNESSES as readonly string[]).includes(id));
-  if (harness && !harness.length) bad(MANIFEST, `harness is a non-empty preference list of ${HARNESSES.join(", ")}; leave it out for any`);
+  let harness: string[] | undefined;
+  if (f.harness !== undefined) {
+    const given = f.harness;
+    if (!Array.isArray(given) || !given.length || !given.every((id) => typeof id === "string" && harnesses.includes(id))) bad(MANIFEST, `harness is a non-empty preference list of ${harnesses.join(", ")}; leave it out for any`);
+    else if (new Set(given).size !== given.length) bad(MANIFEST, "harness names one item twice");
+    else harness = given as string[];
+  }
   const ref = (value: unknown) => value === undefined || (typeof value === "string" && MODEL_REF.test(value));
   if (f.model !== undefined && !(isObject(f.model) && !unknownFields(f.model, ["tier", "prefer", ...MODEL_TIER_NAMES, "choices"]).length && typeof f.model.tier === "string" && Object.hasOwn(MODEL_TIERS, f.model.tier) && ref(f.model.prefer) && MODEL_TIER_NAMES.every((tier) => ref((f.model as Record<string, unknown>)[tier])))) bad(MANIFEST, `model is {tier: ${Object.keys(MODEL_TIERS).join(" | ")}, prefer?: "provider/model-id", ${MODEL_TIER_NAMES.map((tier) => `${tier}?: "provider/model-id"`).join(", ")}, choices?: [${CHOICE_WORDS}]}`);
   // The named models an owner may pick one of at install; the package's own tier and preference stay the default.
-  const choices = isObject(f.model) && f.model.choices !== undefined ? modelChoices(f.model.choices, harness, (message) => bad(MANIFEST, message)) : undefined;
+  const choices = isObject(f.model) && f.model.choices !== undefined ? modelChoices(f.model.choices, harness, harnesses, (message) => bad(MANIFEST, message)) : undefined;
   if (f.effort !== undefined && !(THINKING_LEVELS as readonly unknown[]).includes(f.effort)) bad(MANIFEST, `effort is one of ${THINKING_LEVELS.join(", ")}`);
   const tools = f.tools === undefined ? undefined : list(f.tools, "tools");
   if (tools?.some(isMcpName)) bad(MANIFEST, "tools grants no MCP tool: mcp lists them, by server");
@@ -814,13 +841,13 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
   // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
-  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[] } } | undefined;
+  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...]}}, at least one`;
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}}, at least one`;
     if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
     else {
-      const policy: { bash?: BashPolicy; fal?: { models: string[] } } = {};
+      const policy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } = {};
       const refusals: string[] = [];
       if (given.bash !== undefined) {
         if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
@@ -831,10 +858,13 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       if (fal !== undefined) {
         // The fal tool makes jobs on these models alone. A package names ids; one written in the shape before ({id: price})
         // is applied as its ids, its prices never used: a job's price is the operator's (AGENT_FAL_PRICES) or fal's own.
-        const issues = isObject(fal) && !unknownFields(fal, ["models"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: [<fal model id>, ...]}" }];
+        // only_listed: true holds its fal tool to these models alone, on the model gateway too (fal-gateway.ts falToolOf).
+        const issues = isObject(fal) && !unknownFields(fal, ["models", "only_listed"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: [<fal model id>, ...], only_listed?: true}" }];
+        const onlyListed = isObject(fal) ? fal.only_listed : undefined;
         if (issues.length) refusals.push(issues[0]!.message);
+        else if (onlyListed !== undefined && onlyListed !== true) refusals.push("tool_policy.fal.only_listed is true: the fal tool makes jobs on these models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there");
         else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
-        else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!] };
+        else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!], ...(onlyListed === true ? { only_listed: true as const } : {}) };
       }
       for (const refusal of refusals) bad(MANIFEST, refusal);
       if (!refusals.length) toolPolicy = policy;
@@ -870,6 +900,16 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   const parameters = fieldsSchema(f.parameters, "parameters", (message) => bad(MANIFEST, message)) ?? { type: "object", additionalProperties: false, properties: {} };
   const fields = fieldsOf(parameters);
   const inputSchema = fieldsSchema(f.inputs, "inputs", (message) => bad(MANIFEST, message));
+  // An input's default from setup names a parameter of the input's own type (an integer one fills a number input too).
+  for (const [key, field] of Object.entries((inputSchema?.properties ?? {}) as Record<string, Json>)) {
+    const whole = typeof field.default === "string" ? WHOLE.exec(field.default) : null;
+    if (!whole) continue;
+    const parameter = Object.hasOwn(fields, whole[1]!) ? fields[whole[1]!]! : undefined;
+    const kind = (one: Json) => (one.type === "array" && isObject(one.items) ? `array of ${String(one.items.type)}` : String(one.type));
+    const a = (word: string) => `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`;
+    if (!parameter) bad(MANIFEST, `inputs.${key}.default: ${field.default} names no parameter`);
+    else if (kind(parameter) !== kind(field) && !(parameter.type === "integer" && field.type === "number")) bad(MANIFEST, `inputs.${key}.default: ${field.default} is ${a(kind(parameter))} parameter, and the input ${a(kind(field))}`);
+  }
   const secrets = list(f.secrets, "secrets", (secret) => /^[A-Z][A-Z0-9_]{0,127}$/.test(secret));
   for (const secret of secrets.filter((name) => !PACKAGE_SECRETS.includes(name))) bad(MANIFEST, `secrets names ${secret}, a key this server cannot hold: a package needs the keys Settings saves and a run is handed (${PACKAGE_SECRETS.join(", ")})`);
   // Each run's limits: its spend cap (per_run_usd, the agent's max_cost_usd), required once a budget is given, and the most
@@ -1138,7 +1178,7 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // package lists is checked as a grant.
   const every = mcp.flatMap(({ toolkit, tools: listed }) => listed.map((tool) => mcpToolName(toolkit, tool)));
   const made = compiled(p, samples, { ...(harness ? { harness: harness[0]! } : {}), ...(p.model?.prefer ? { model: p.model.prefer } : {}), ...(Object.keys(declared).length ? { modelTiers: declared } : {}), mcp: mcp.map((need) => ({ ...need, server: need.toolkit })), defaultTools: [], grants: every });
-  for (const issue of definitionBodyIssues(made.agent)) bad(issue.field.startsWith("skills.") ? `skills/${issue.field.slice("skills.".length)}` : MANIFEST, `${issue.field.startsWith("skills.") ? "" : `the agent it makes: ${issue.field}: `}${issue.message}`);
+  for (const issue of definitionBodyIssues(made.agent, { harnesses })) bad(issue.field.startsWith("skills.") ? `skills/${issue.field.slice("skills.".length)}` : MANIFEST, `${issue.field.startsWith("skills.") ? "" : `the agent it makes: ${issue.field}: `}${issue.message}`);
   // A sample stands in for a value apply is given: at a target.input field a parameter with no default fills whole, what
   // hangs on the value (a pattern, a bound, a choice) is the apply's, on the value given. Its type, and whether the
   // inputs name the field at all, are checked here.
@@ -1258,8 +1298,8 @@ export async function checkWorkflowPackage(p: Package, where: string): Promise<P
   return p;
 }
 
-export function readPackages(dir: string = TEMPLATES_DIR): Package[] {
-  return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => readPackage(join(dir, entry.name))).sort((a, b) => a.name.localeCompare(b.name));
+export function readPackages(dir: string = TEMPLATES_DIR, { harnesses }: { harnesses?: readonly string[] } = {}): Package[] {
+  return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => readPackage(join(dir, entry.name), harnesses ? { harnesses } : undefined)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** A package as GET /v2/templates lists it: what an apply asks for and makes. */
@@ -1361,10 +1401,17 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
   }
   const given = body.parameters ?? {};
   if (!isObject(given)) issues.push({ field: "parameters", reason: "wrong_type", message: "parameters is an object of the package's parameters, by name" });
-  // A parameter left blank (left out, or "") takes its default; then they are checked as a run's input is (the same
-  // compiler, the same words), so a blank required one is missing.
-  // A declared parameter given blank is left out (its default filled); an undeclared one stays, for the check to refuse.
+  // A parameter left out takes its default; then they are checked as a run's input is (the same compiler, the same
+  // words). A required one given "" is left out too, so it is missing. One with a default given "" is refused, never
+  // filled with its default in silence: left out, it takes it. One with no default given "" is left out, as before (a
+  // package may say what blank means, as kyb's "Empty: none"). An undeclared one stays, for the check to refuse.
   const fields = fieldsOf(p.parameters);
+  const required = new Set(Array.isArray(p.parameters?.required) ? p.parameters.required as string[] : []);
+  for (const [key, spec] of Object.entries(fields)) {
+    if (!isObject(given) || !Object.hasOwn(given, key) || given[key] !== "" || required.has(key) || spec.default === undefined) continue;
+    issues.push({ field: `parameters.${key}`, reason: "too_short", message: `parameters.${key} is empty: give it a value, or leave it out to take its default (${asText(spec.default)})` });
+  }
+  // Blank for the fill below, "" included: the refusal above is the one issue an optional "" gets.
   const blank = (key: string) => !isObject(given) || givenOf(given, key) === undefined || given[key] === "";
   const parameters: Json = Object.fromEntries([
     ...Object.entries(isObject(given) ? given : {}).filter(([key]) => !blank(key) || !Object.hasOwn(fields, key)),
@@ -1501,6 +1548,32 @@ export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shel
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
 /** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
 export const NOT_GRANTED = "not_granted";
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** What an apply's body chose beyond the apply itself (its grants, agent_id, dry_run, revision and sha), by name: the
+ *  parameters it gave (each named, never its value: one may be a token), its server picks, its overrides. An update is
+ *  its body whole, so one sent again without them does not keep them. */
+export function appliedChoices(body: Json): string[] {
+  return Object.entries(body).flatMap(([key, value]): string[] => {
+    if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+    if (key !== "parameters" || !isObject(value)) return [key];
+    return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+  });
+}
+
+/** The fix of an apply's NOT_GRANTED warning: the CLI line that applies the template `templateId` again with its MCP
+ *  tools granted, every one (--grant-all) or each by name (`tools`, the ones of a saved server here: an apply's grants
+ *  are the agent's whole list, so a tool granted before is named again). Onto the agent `agentId` names, the one the
+ *  apply made or updated, since an apply again without it makes a second agent; none in a fresh apply's plan, which
+ *  makes it. What the apply chose (`choices`, appliedChoices) is named, to send again. */
+export function grantFix(templateId: string, agentId: string | undefined, tools: readonly string[], choices: readonly string[]): string {
+  const apply = `agentrun template apply ${shellWord(templateId)}${agentId === undefined ? "" : ` --agent-id ${shellWord(agentId)}`}`;
+  const what = agentId === undefined ? "Apply with the tools the agent should have granted" : `Apply again onto the agent ${agentId} with the tools it should have granted (without --agent-id, an apply makes a second agent)`;
+  const sent = choices.length ? ` Send this apply's ${choices.join(", ")} with it again, in the body: an apply without them does not keep them (a parameter goes back to its default, a server or model pick to the template's).` : "";
+  return `${what}: \`${apply} --grant-all\` grants every MCP tool the template lists, or \`${apply} ${tools.map((tool) => `--grant ${shellWord(tool)}`).join(" ")}\` names each (leave out any it should not have).${sent}`;
+}
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
@@ -1519,13 +1592,8 @@ function idleShell(name: string, tools: readonly string[], words: string): strin
  *  template. */
 export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "needs">, here: ShellHere): ComputerPick | { refused: string; fix?: string } | undefined {
   if (!p.computer) return undefined;
-  // A shell that is a sandbox runs the agent in the box, where a runner-only tool (browser) is refused: such a package
-  // cannot take that shell, so its list falls to the next entry, as it does where there is no shell at all.
-  const runnerOnly = (p.tools ?? []).filter((tool) => toolOf(tool)?.runnerOnly);
-  const found = "none" in here ? undefined : here;
-  const clash = found && found.computer.kind === "sandbox" && runnerOnly.length ? `${found.words} runs ${runnerOnly.join(", ")} nowhere` : undefined;
-  const shell = clash ? undefined : found;
-  const lack = "none" in here ? here.none : clash ?? "this server has none";
+  const shell = "none" in here ? undefined : here;
+  const lack = "none" in here ? here.none : "this server has none";
   const fix = ("none" in here ? here.fix : undefined) ?? COMPUTER_FIX;
   // A package that needs programs (its list is [shell] alone) takes a sandbox, whose box each run checks for them: a
   // shell that is no sandbox (Archil's serverless exec runs on the runner, whose programs no run checks) is refused.
@@ -1596,12 +1664,13 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   const tools = granted.length ? [...(named ?? (pick ? [] : chosen.defaultTools)), ...granted] : named;
   // No permission for a tick: a grant is no allow (this server's tool settings decide). Only a pin, or a pin's empty fill's
   // deny; and, where no one can approve, the tick's allow (below).
-  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: string[] }> = {};
+  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: string[]; only_listed?: true }> = {};
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
   if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
-  // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
-  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models] };
+  // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
+  // fal's catalog has that the server can price, unless only_listed holds it to them; on a server's own fal key, the only ones).
+  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models], ...(p.toolPolicy.fal.only_listed ? { only_listed: true as const } : {}) };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {
@@ -1634,7 +1703,7 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
     // The apply's choice: unattended only when it says never (none given: the agent asks).
     ...(chosen.approvals === "never" ? { approvals: "never" } : {}),
     // The package's typed input (manifest `inputs`): what each run's input is checked against, and how the model reads it.
-    ...(isObject(p.inputSchema) ? { input_schema: p.inputSchema } : {}),
+    ...(isObject(p.inputSchema) ? { input_schema: inputSchemaFilled(p.inputSchema, parameters) } : {}),
     // The package's answer schema (manifest `output`): each completed run's structured answer, checked, is its result.output.
     ...(isObject(p.outputSchema) ? { output_schema: p.outputSchema } : {}),
     // The package's checkout (manifest `checkout`): the server fetches it before each run's first turn.

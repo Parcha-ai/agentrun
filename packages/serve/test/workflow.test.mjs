@@ -24,7 +24,7 @@ test("a workflow run executes its model node and completes with the workflow's o
   assert.ok(rows.some((r) => r.kind === "tool_use" && r.tool_name === "submit"), "the node's submit call is a row");
   assert.equal(rows.at(-1).kind, "usage");
   const run = (await api("GET", `/runs/${started.run_id}`)).body;
-  assert.deepEqual([run.status, run.kind, run.result, run.review], ["completed", "workflow", { output: { answer: 42 }, final_answer: null }, null], "a run that did not escalate has no review");
+  assert.deepEqual([run.status, run.kind, run.result, run.review], ["completed", "workflow", { output: { answer: 42 }, final_answer: null, artifact: { main: null, embeds: [], problem: null } }, null], "a run that did not escalate has no review");
   const row = storeRun(data, started.run_id);
   assert.deepEqual([row.state, row.kind, row.summary], ["completed", "workflow", "answer"]);
   assert.deepEqual((await api("GET", "/runs?agent=flow")).body.runs.map((r) => [r.kind, r.status]), [["workflow", "completed"]]);
@@ -54,7 +54,8 @@ test("a workflow run takes no message (501), and a cancel ends it cancelled and 
   assert.deepEqual([message.status, message.body.error.capability], [501, "messages.steer_workflow_runs"]);
   const cancel = await api("POST", `/runs/${started.run_id}/cancel`);
   assert.deepEqual([cancel.status, cancel.body.cancel_requested], [202, true]);
-  const { last } = await follow(api, started.run_id, ["cancelled"]);
+  const { last, rows } = await follow(api, started.run_id, ["cancelled"]);
+  assert.equal(rows.filter((row) => row.kind === "phase" && row.summary === "Run cancelled").length, 1);
   assert.equal(last.final, true);
   assert.deepEqual([storeRun(data, started.run_id).state, storeRun(data, started.run_id).summary], ["stopped", "cancelled"]);
 });

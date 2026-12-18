@@ -12,7 +12,8 @@
 //
 //   JavaScript: parent {"t":"js","request":<CodemodeRemoteRequest>}; host {"t":"x","k":K,"m":[<messages>]}, one per
 //   exchange of serveCodemodeRemote, each answered by the parent's {"t":"r","k":K,"m":<reply>}; then host {"t":"end"}.
-//   Python: parent {"t":"py","script","startedAt","seed","offered":[{name,description}],"limits"}; host
+//   Python: parent {"t":"py","script","module","startedAt","seed","offered":[{name,description}],"limits"}, `module` the
+//   name the offered tools are imported under (`tools`, or the MCP endpoint's `computers`); host
 //   {"t":"out","text"} for each print, {"t":"image","images"} for each image(...), {"t":"call","id","name","args"} for
 //   each call of an offered tool, answered by the parent's {"t":"answer","id","ok","value"|"message"}; then host
 //   {"t":"end","ok":true,"hasValue","value"} or {"t":"end","ok":false,"python"|"message"}.
@@ -94,14 +95,15 @@ async function python(): Promise<void> {
   const line = await nextScript();
   const offered = line.offered as { name: string; description: string }[];
   const names = new Set(offered.map((tool) => tool.name));
+  const module = line.module as string;
   const session = await pool.checkout({
     scriptName: "script.py",
-    externalModules: { tools: new lib.ExternalModule(Object.fromEntries([...names].map((name) => [name, () => undefined]))) },
+    externalModules: { [module]: new lib.ExternalModule(Object.fromEntries([...names].map((name) => [name, () => undefined]))) },
     limits: line.limits as { maxMemory: number; maxFeedDurationSecs: number; maxSuspensions: number },
     osPolicy: { datetime: new Date(line.startedAt as number), randomStart: { seed: line.seed as number }, sleep: "zero" },
   });
   try {
-    await session.feedRun("import tools");
+    await session.feedRun(`import ${module}`);
     let snap = await session.feedStart(line.script as string, {
       inputs: { ALL_TOOLS: offered },
       externalLookup: { image: () => undefined },
@@ -128,7 +130,7 @@ async function python(): Promise<void> {
         snap = await snap.resume(null);
         continue;
       }
-      const name = snap.functionName.startsWith("tools.") ? snap.functionName.slice("tools.".length) : undefined;
+      const name = snap.functionName.startsWith(`${module}.`) ? snap.functionName.slice(module.length + 1) : undefined;
       if (name === undefined || !names.has(name)) {
         snap = await snap.resumeNotFound();
         continue;

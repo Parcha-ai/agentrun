@@ -158,7 +158,7 @@ export function reseededLaunchOf(deps: ReseedDeps): (runId: string, epoch: numbe
       if (wrote === undefined) return row;
       if (!wrote) return CLAIM_GONE;
     }
-    // As the store wrote it (sqlite/run-launch.ts writeLaunchLearning): the body's learning member replaced, nothing read
+    // As the store wrote it (packages/serve/src/store/sqlite/run-launch.ts writeLaunchLearning): the body's learning member replaced, nothing read
     // back, so the run runs on exactly the start it wrote.
     return { ...row, body: { ...((row.body as Record<string, unknown> | null) ?? {}), learning: written } };
   };

@@ -65,6 +65,8 @@ function replyTo(context, faux) {
   const browse = first.includes("Browse the example page");
   // Files the page as evidence with browser_read, then delivers the record.
   const read = first.includes("Read the example page");
+  // A model node that searches the web once for what follows "Search the web for " (up to its full stop), then submits.
+  const nodeSearch = /Search the web for ([^.]+)\./.exec(first)?.[1];
   // "Use the learned workflow <name> on <question>.": the run's learned_workflow, then its answer as the tool said it.
   const learned = /Use the learned workflow (\S+) on (.+?)\.$/.exec(first);
   // "Reply with the learned workflow <name>'s output on <question>.": the run's learned_workflow, then its output as the
@@ -136,6 +138,8 @@ function replyTo(context, faux) {
         }), { stopReason: "toolUse" });
       })();
     }
+    if (nodeSearch && results === 0) return faux.message(faux.toolCall("web_search", { objective: nodeSearch, n: 2 }), { stopReason: "toolUse" });
+    if (nodeSearch && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if ((browse || read) && results === 0) return faux.message(faux.toolCall(read ? "browser_read" : "snapshot", {}), { stopReason: "toolUse" });
     if ((browse || read) && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if (answered) return faux.message("Submitted.");
@@ -196,6 +200,13 @@ function replyTo(context, faux) {
   // With ", then on a retry with this json: <B>", a later message (the output contract's one retry, the server's) is
   // answered with B, its words quoted as "Told: ..."; without it, every message gets the same JSON. "Answer in prose,
   // then on a retry with this json: <B>" answers the first message with no json block at all.
+  // "Save <path>, then answer with this json: <J>" / "Save <path>, then embed it.": a write of <path>, then the answer:
+  // J as its json block, or the file embedded in Markdown (run-artifact.test.mjs: a run's main artifact).
+  const saved = /^Save (\S+), then (?:answer with this json: (.+)|embed it\.)$/.exec(first);
+  if (saved) {
+    if (results === 0) return faux.message(faux.toolCall("write", { path: saved[1], content: "made by the run\n" }), { stopReason: "toolUse" });
+    return faux.message(saved[2] === undefined ? `Here it is.\n\n![The cut](${saved[1]})` : `Here is the answer.\n\n\`\`\`json\n${saved[2]}\n\`\`\``);
+  }
   const [line, ...rest] = first.split("\n");
   const structured = /^Answer (?:with this json: (.+?)|in prose)(?:, then on a retry with this json: (.+))?$/.exec(line ?? "");
   if (structured) {
@@ -341,6 +352,19 @@ function replyTo(context, faux) {
   const echoed = /Hold, then echo, until (\S+)\./.exec(first)?.[1];
   if (echoed) return untilExists(echoed).then(() => faux.message(`On ${last}: done.`));
   if (first.includes("six times seven")) return faux.message([faux.thinking("six times seven"), faux.text("The answer is 42.")]);
+  // An answer of nothing on the run's first message, as below; the message after it (the server's, when a turn ends with
+  // no answer) answered with its words quoted ("Went on: <its words>"), or with ", then with this json: <J>" with J as
+  // its last fenced json block. "Write a note, then ...": a write first, its result in the turn before the empty answer.
+  const silentFirst = /^(Write a note, then a|A)nswer with nothing, then (?:go on when told\.|with this json: (.+))$/.exec(first);
+  if (silentFirst) {
+    if (silentFirst[1] === "Write a note, then a" && results === 0) return faux.message(faux.toolCall("write", { path: "note.md", content: "noted" }), { stopReason: "toolUse" });
+    if (users.length === 1) return faux.message([faux.thinking("Thinking it over."), faux.text("")]);
+    return faux.message(silentFirst[2] === undefined ? `Went on: ${last}` : `Here is the answer.\n\n\`\`\`json\n${silentFirst[2]}\n\`\`\``);
+  }
+  // "Answer with nothing to anyone once <file> exists.": the first answer, held until the test has made that file, and
+  // every later one, nothing (a person's follow-up that shows no text, as a CLI's /compact does).
+  const silentHeld = /^Answer with nothing to anyone once (\S+) exists\.$/.exec(first);
+  if (silentHeld) return users.length === 1 ? untilExists(silentHeld[1]).then(() => faux.message("")) : faux.message("");
   // An answer of nothing: one empty thinking block and one empty text block, a stop with no tool call.
   if (first.includes("Answer with nothing")) return faux.message([faux.thinking(""), faux.text("")]);
   // "Keep <word> everywhere.": a write of <word> to a file, a read of it back, then an answer that says it (in its
@@ -383,8 +407,11 @@ function replyTo(context, faux) {
   // "Hold the follow-up until <file>.": the first turn answers at once; a follow-up's turn waits for the file.
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
+  // "Fail in these words: <text>": the provider refuses the request in exactly <text>.
+  const failWords = /^Fail in these words: (.+)$/.exec(first);
+  if (failWords) return faux.message("", { stopReason: "error", errorMessage: failWords[1] });
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
-  const failOnce = /^Fail once (\S+) exists\.$/.exec(first);
+  const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));
   // A follow-up whose answer stops at its length (max output tokens): text, no tool call, stopReason "length".
   if (first.includes("Stop the follow-up at its length") && users.length > 1) return faux.message("The follow-up's answer, cut at its length", { stopReason: "length" });
@@ -439,10 +466,10 @@ function replyTo(context, faux) {
   if (first.includes("Answer with no content.") || last === "Now answer with no content.") return faux.message([]);
   // A stop at the length limit (the model's max output tokens): text and no tool call, as a first answer or a follow-up's.
   if (first.includes("Answer until the length runs out.") || last === "Now answer until the length runs out.") return faux.message("Cut short: the length ran out", { stopReason: "length" });
-  // One answer asks for two fetches (no such tool here, so both fail), then the turn stops with no text.
+  // One answer asks for two fetches (no such tool here, so both fail), then the turn stops with no text, or says so.
   if (first.includes("Fetch two pages at once and both fail")) {
     if (results === 0) return faux.message([faux.toolCall("web_fetch", { url: "http://a.example/" }), faux.toolCall("web_fetch", { url: "http://b.example/" })], { stopReason: "toolUse" });
-    return faux.message([]);
+    return faux.message(first.includes("then say so.") ? "Both failed." : []);
   }
   // A long tool phase on pi: two fetches, each held until its file exists (faux-web-hold.mjs), then the answer.
   const gated = /Fetch the pages held until (\S+) and (\S+)\./.exec(first);

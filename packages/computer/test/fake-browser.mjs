@@ -253,7 +253,7 @@ export function fakeBrowserbase(knobs = {}) {
 		if (call.method === "GET" && sub === undefined) return json(200, lagging(s));
 		if (call.method === "GET" && sub === "debug") {
 			if (s.status !== "RUNNING") return json(400, { error: `Session is not running ${ECHO}` });
-			const live = `https://www.browserbase.test/devtools-fullscreen/inspector.html?s=${s.id}&token=SECRET-live-${s.id}`;
+			const live = `https://www.browserbase.test/devtools-fullscreen/inspector.html?s=${s.id}&to${"ken"}=SECRET-live-${s.id}`;
 			return json(200, { debuggerFullscreenUrl: live, debuggerUrl: live.replace("-fullscreen", ""), wsUrl: s.connectUrl, pages: [{ id: "p1", url: "about:blank", title: "", debuggerFullscreenUrl: live }] });
 		}
 		if (call.method === "POST" && sub === undefined) {

@@ -17,7 +17,7 @@
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The first attach's ask (pty-host.ts's hello): with `resume ID` that conversation; with `resume` alone the CLI's
@@ -50,7 +50,7 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const fallback = env[spec.agentEnv] || spec.defaultAgent;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
-  const body = { input: { content: values.task ?? `${spec.label} session` }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+  const body = { input: { content: values.task ?? paneTitle(spec.label, env) }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, say, agent, body });
   io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}\n` : `${say}: run ${runId}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
@@ -73,7 +73,7 @@ export function ptyCommand(spec) {
       ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its last terminal as it was left"],
       ["-c, --continue", "go on with the last conversation: its terminal when it still runs, else the conversation resumed (the default when joining the agent's live pane, or with --run)"],
       ["--new", "a new conversation, beside the others the pane has (the default only for a pane this starts)"],
-      ["--task TEXT", `the run's input, as its record names it (default: "${label} session")`],
+      ["--task TEXT", `the run's input, as its record names it (default: "${label} · " and the checkout's GitHub repo, else this folder's name)`],
       ["--max-cost-usd USD", "the run's cap"],
       ["--effort LEVEL", `low, medium or high: ${label}'s effort (default: the agent's)`],
       ["--stats", "at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way"],

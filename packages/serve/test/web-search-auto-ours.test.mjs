@@ -44,7 +44,9 @@ test("under auto Codex's own search stays off and agentrun's web_search is offer
   assert.deepEqual(nativeOptions(facts("codex"), planeEnv(plane)), {}, "codex, auto: Codex's live search is not turned on");
   const view = toolsView({ OPENAI_API_KEY: "not-a-secret" }).find((tool) => tool.name === "web_search");
   assert.deepEqual([view.available, view.resolves.codex], [true, "firecrawl-keyless"], "capabilities: codex's web_search is agentrun's own on auto");
-  assert.equal(view.why.codex, `${KEYLESS}; Codex's own search is an explicit pick`, "capabilities say Codex's own search is a pick");
+  // Codex's default model on OpenAI's key (openai/gpt-6.1-terra) Codex 0.174 runs in code mode, which has no search of
+  // its own: the capabilities say so, not that it is a pick.
+  assert.equal(view.why.codex, `Codex runs this model in its code mode, which offers no web search of its own; ${KEYLESS}`, "capabilities say Codex's default model has no search of its own");
 });
 
 test("a pick of native still turns on each harness's own search: Claude's WebSearch and Codex's live search through nativeOptions, pi's hosted search through its plane", () => {
@@ -54,7 +56,7 @@ test("a pick of native still turns on each harness's own search: Claude's WebSea
   const native = { web_search: { provider: "native" } };
   assert.deepEqual(planeFor(direct, { tools: ["web_search"] }, native), { web_search: "native", model: "anthropic/claude-sonnet-5-5" }, "pi, native picked in settings: its plane asks Anthropic's hosted search (adapter-run-spec turns its webSearch on)");
   assert.deepEqual(planeFor(direct, { tools: ["web_search"], model: "openai/gpt-6.1-sol", overrides: native }, {}), { web_search: "native", model: "openai/gpt-6.1-sol" }, "pi, native picked for the agent: OpenAI's hosted search");
-  const codex = planeFor({ OPENAI_API_KEY: "not-a-secret" }, { harness: "codex", tools: ["web_search"] }, native);
+  const codex = planeFor({ OPENAI_API_KEY: "not-a-secret" }, { harness: "codex", tools: ["web_search"], model: "openai/gpt-5.5" }, native);
   assert.equal(codex.web_search, "native");
   assert.deepEqual(nativeOptions(facts("codex"), planeEnv(codex)), { webSearch: "live" }, "codex, native picked: Codex's live search on");
   const claude = planeFor(direct, { harness: "claude-agent", tools: ["web_search"], overrides: native }, {});

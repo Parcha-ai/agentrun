@@ -8,7 +8,7 @@ The AgentRun connector, a Python CLI with an opt-in OSS remote execution mode. T
 | Command | `agentrun-connector` (also `python -m agentrun_connector`) |
 | Import package | `agentrun_connector` |
 
-It is a separate command from the Node CLI, `agentrun` (`npx @parcha/agentrun`). The PyPI package `agentrun-cli` is a different company's product, not this project.
+The main CLI (`npx @parcha/agentrun connect`) runs this same observer and prepares its dependencies automatically. The standalone Python distribution exposes it as `agentrun-connector`. The similarly named PyPI package `agentrun-cli` belongs to another project.
 
 Python 3.12+ is required. Observation needs nothing else:
 
@@ -45,6 +45,8 @@ agentrun-connector connect --origin https://your-console.example --workspace-id 
 ```
 
 The OSS workspace is `local`; hosted destinations use the workspace returned by their authenticated identity.
+Without `--workspace-id`, `connect` takes the workspace this machine last connected to at that origin, else the
+identity's `default_workspace_id`, else its only workspace, and asks only when none applies.
 The CLI securely prompts for the destination's API key, exchanges it for a connector-scoped credential, and
 retains only that scoped credential. OSS uses API-key enrollment, not hosted device sign-in. An unattended
 installation may use `--credential-file` with a mode-0600, source-user-owned JSON file containing `origin` and
@@ -62,21 +64,48 @@ For existing local sessions, use `agentrun-connector discover`, then ordinary `a
 projects or harness subscriptions you want. This polling mode runs the existing observer daemon. OTLP mode uses
 the externally supervised Collector instead; `daemon stop` does not stop that Collector.
 
-On a receiver advertising `token_usage.polling: true`, existing local Codex sessions also report token usage
-without changing or restarting Codex. The observer reads only native session identity, model and cumulative
-counter metadata from bounded local rollout tails; conversation content stays local. Existing totals establish
-a baseline, then new input, output, cache-read and cache-write increments retain their source UTC dates. Input
-already includes cache tokens. Polling does not backfill lifetime totals. Missing counters remain unknown;
-rotation, truncation or a tail gap establishes a fresh baseline, and dropped delivery events mean partial
-coverage. Native usage checkpoints and outgoing events commit together so retries do not double count.
-Selected failed sessions remain eligible for final counter reads, including counters flushed after the failure;
-repeated polls and daemon restarts retain the checkpoint and do not repeat reported usage.
+Receivers advertise token support per harness. `agentrun connect` automatically reads reported usage for the
+approved coding-agent sessions, projects or harnesses (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity,
+and Copilot), including native sessions that finish between polls. This works with ordinary local session recording.
+It requires no Collector, hooks or harness restart.
+
+Accounting starts at pairing. Existing Codex cumulative counters establish a baseline. Claude Code can repeat
+an API request on several content blocks, and only increases to that request's counters contribute. Input totals
+include cache reads and writes for both harnesses. The connector checkpoints usage with its queued events,
+and destinations advertising measurement IDs can recognize the same native usage from two paired observers.
+For receivers that support cumulative requests, Claude updates a single workspace-scoped receipt per response,
+so a resumed session or a second observer can deliver its final counters in any order. Codex uses its native
+per-response records when available and otherwise reads changes in the session counters.
+The timestamp, model and numeric counts accompany the session's opaque identifier. The default selection shares
+activity and counters. A session that records no counters supplies no token total. Missing
+records, dropped queue entries, a bounded read gap or a rotated Codex file can leave partial coverage.
 
 Receivers advertising `session_labels: true` also receive bounded native session titles and project basenames
 for the selected sessions. Delegated sessions can use their native task basename and nickname. Conversation
 previews, prompts and full paths are never used as labels; unsafe names fall back to a harness label and a stable
 ID suffix. An idle session's renamed title is refreshed without waiting for its activity to change. Older receivers
 continue receiving the original activity metadata, without these additional fields.
+
+To share conversations with the workspace, run `agentrun connect --share-session-details` and select the
+coding-agent sessions, projects, or harnesses to share. On a compatible destination, the polling
+connector sends retained user and assistant text plus tool calls, arguments and results for those selections.
+A project or harness selection also covers future matching sessions. Long entries are marked as truncated.
+The connector redacts recognized credential values and patterns; other sensitive content in messages and
+tool output can be visible to workspace members. Reconnect with the desired selections and omit the flag
+to end future transcript sharing. Previously delivered entries follow the destination's retention policy.
+
+To allow a workspace to run remote replies, new turns, and setup capture on selected harnesses, opt in with
+`agentrun connect --allow-remote-commands`. By default (`--remote-tools read-only`), remote turns run with
+no writes and no user or project MCP servers:
+
+- **Claude Code:** `--restricted --safe-mode --setting-sources ""` with `--permission-mode plan`, only its file-reading tools enabled (write, shell, and web tools disabled), and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`. No user, project, or local settings, hooks, or plugins load, and file tools stay inside the session's project directory.
+- **Codex:** read-only, network-disabled sandbox (`sandbox_mode="read-only"`) with web search, apps, and every server returned by `codex mcp list --json` disabled. Sandboxed read-only shell commands remain available to Codex.
+- **pi:** `--tools read,grep,find,ls --no-extensions`.
+- **Copilot:** `--available-tools=view,grep,glob`, explicit tool denies (`shell`, `write`, `memory`, `url`), `--disable-builtin-mcps`, `--disallow-temp-dir`, `--disable-mcp-server=<name>` for every user, workspace, or plugin server listed by `copilot mcp list --json` and workspace MCP configs, plus `COPILOT_ALLOW_ALL=false`, `COPILOT_ALLOW_PROCESS_SPAWN=false`, `COPILOT_PLUGIN_DIR_ONLY=true`, `COPILOT_DISABLE_RESUME_AUTO_CD=true`, `COPILOT_ASSISTED_APPROVAL=false`, and `GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS=false`. Turns refuse to start if any user or repository hook is configured or unreadable.
+- **Goose:** `GOOSE_MODE=chat` with `--no-profile` so default profile extensions do not load.
+- **opencode, Cursor, and Antigravity:** refused in read-only mode.
+
+Read-only turns fail closed if an installed CLI lacks a required isolation flag or environment control, if MCP listing fails, or if configured Copilot hooks cannot be disabled. Read-only mode prevents unattended writes and MCP tool calls (and disables hooks and profile extensions on Claude Code, Copilot, and Goose), but it does **not** prevent the model from reading files accessible to the harness (including user-readable files outside the session's project directory on Codex, pi, and Copilot) or returning text derived from readable files in its reply. Output redaction catches recognized secret patterns and environment values, not encoded, split, or paraphrased content. Reconnect with `--remote-tools own-config` only if you want remote turns to run under your full local CLI permission settings.
 
 Receivers advertising `cli_learning.session_association: true` can also show learning status beside an
 observed session. The source checks the exact project (or an enclosing project) and runtime against existing
@@ -131,6 +160,12 @@ for revoked connections. Older event timestamps cannot recreate expired receipts
 connector accepts up to 2,000 new events per minute, 100,000 receipts in the rolling window and 1,000 retained
 sessions; the server allows 100 connectors. Capacity refusal is visible and supplies retry guidance instead of
 silently dropping deduplication records. The console reads observations through authenticated `/v2/observations`.
+
+Polling connectors can request `/api/v2/control/connectors/capabilities?usage_ids=true`. When the receiver
+advertises `measurement_ids`, the heartbeat supplies a workspace scope that lets separate installations
+identify the same native request. This keeps its tokens counted once across retries, restarts and overlapping
+selections. The `cumulative_request` capability lets later Claude Code readings complete the same request.
+Historical polling totals received without request IDs retain their original counts.
 
 Observation does not inject lessons into subsequent backend jobs. For checked self-improvement while your
 application keeps starting jobs, use the [Claude Agent SDK](../docs/tutorials/claude-sdk-learning.md) or

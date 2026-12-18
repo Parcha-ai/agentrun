@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { redactLearned, redactSecrets } from "../dist/learn/secrets.js";
+import { redactLearned, redactSecrets } from "../dist/redact/secrets.js";
 import { scanned } from "../dist/redact/match.js";
 
 const dashes = "-".repeat(5);

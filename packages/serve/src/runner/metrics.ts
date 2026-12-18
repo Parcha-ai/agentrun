@@ -40,6 +40,23 @@ export type BookedSpend = { readonly usd: number | null; readonly known: number;
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
 
+/** A batch has an independent booking per submitted job. Count its call once, keeping the
+ *  separate requests for pricing, including each job whose cost is still unknown. */
+export function extraBatchItems(entries: readonly EntryLike[]): number {
+  const calls = new Set<string>();
+  const items = new Map<string, string>();
+  for (const entry of entries) {
+    const data = entry.data as { tool?: unknown; call?: unknown; givenBack?: boolean; unsent?: boolean } | undefined;
+    if (entry.kind === RUNNER_RECORDS.request && data?.tool === "fal.submit_jobs" && typeof data.call === "string") {
+      items.set(turnOf(entry), data.call);
+    } else if (entry.kind === RUNNER_RECORDS.turn && (data?.givenBack || data?.unsent)) {
+      items.delete(turnOf(entry));
+    }
+  }
+  for (const call of items.values()) calls.add(call);
+  return items.size - calls.size;
+}
+
 /** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
  *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
 export const END_CUT_FIELD = "endCut";
@@ -93,7 +110,7 @@ export function storedBasisOf(metrics: unknown, usd: number | null | undefined):
 }
 
 /** The conversation each of the run's sessions books in, by its key: the first `agentrun.session.key` entry naming it. */
-function sessionConversations(entries: readonly EntryLike[]): Map<string, number> {
+export function sessionConversations(entries: readonly EntryLike[]): Map<string, number> {
   const out = new Map<string, number>();
   for (const e of entries) {
     if (e.kind !== KINDS.sessionKey) continue;
@@ -290,6 +307,34 @@ export function runCostOf(entries: readonly EntryLike[], { unbooked = false }: {
   const known = round(parts.reduce((sum, part) => sum + part.known, 0));
   const usd = cost.usd === null ? null : round(cost.usd);
   return { usd, known, bounded: usd === null ? 0 : Math.max(0, round(usd - known)), unpriced: cost.unpriced, atMost: cost.atMost ?? 0, requests: parts.reduce((sum, part) => sum + part.requests, 0) };
+}
+
+/** How many of the run's requests (`entries`, every conversation of its journal) are still out: admitted, with no booking
+ *  yet. While one is, the run's cost reads unknown (bookedSpend) only for now: its booking may still land. */
+export function openRequestsOf(entries: readonly EntryLike[]): number {
+  const booked = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn).map(turnOf));
+  return new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && !booked.has(turnOf(e))).map(turnOf)).size;
+}
+
+/** A run's booking told apart at journal entry `from` (its newest end-of-run turn's first: end-of-run.ts reflectRanges):
+ *  `job`, what the requests admitted before it cost (the run's spend as that round's step began, earlier rounds' turns
+ *  included), `turn`, what those admitted from it on cost, each by the one rule (runCostOf), null while one has no known
+ *  cost or is counted at its hold; and how many of each are still out (`jobOpen`, `turnOpen`: admitted, no booking yet,
+ *  openRequestsOf). A request is on the side its runner.request is, wherever its booking lands (a request of the job
+ *  booked during the turn is the job's); a booking with no request of its own, on the side it is. */
+export type CostApart = { readonly job: number | null; readonly jobOpen: number; readonly turn: number | null; readonly turnOpen: number };
+export function runCostApart(entries: readonly EntryLike[], from: number): CostApart {
+  const admitted = new Map<string, number>();
+  for (const e of entries) if (e.kind === RUNNER_RECORDS.request && !admitted.has(turnOf(e))) admitted.set(turnOf(e), Number(e.id));
+  const booking = (e: EntryLike) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn;
+  // Every entry that is no booking (the session keys bookedSpend reads its sessions by) is on both sides.
+  const side = (job: boolean) => entries.filter((e) => !booking(e) || ((admitted.get(turnOf(e)) ?? Number(e.id)) < from) === job);
+  const usdOf = (part: readonly EntryLike[]) => {
+    const cost = runCostOf(part);
+    return cost.atMost > 0 ? null : cost.usd;
+  };
+  const [job, turn] = [side(true), side(false)];
+  return { job: usdOf(job), jobOpen: openRequestsOf(job), turn: usdOf(turn), turnOpen: openRequestsOf(turn) };
 }
 
 /** A run's cost as its end stores it (the run row's cost_usd and cost_upper_bound): its figure, and whether that is the most

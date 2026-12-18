@@ -209,7 +209,7 @@ export function anyShards(at = root) {
 
 /** The jobs ci.yml's plan skips for a release-only diff, and those verify then requires to have passed. */
 export const SKIPPED = ['serve-postgres', 'console', 'import-wasm'];
-export const REQUIRED = ['plan', 'test', 'test-lean'];
+export const REQUIRED = ['plan', 'changes', 'test', 'test-lean'];
 
 /**
  * verify's release-only verdict, `{ pass, say }`: the classification this job ran, the plan's exclusions, and `results`, each
@@ -243,7 +243,7 @@ async function main(argv) {
   try { classification = diff.error ? { release: false, why: `the diff from ${values.base} cannot be read: ${diff.error}` } : await classify(diff.paths, diff.diffOf); }
   catch (error) { classification = { release: false, why: `the classification failed: ${error.message.split('\n')[0]}` }; }
   if (values.verify) {
-    const results = { plan: process.env.PLAN, test: process.env.RESULT, 'test-lean': process.env.LEAN_SHARDS, 'serve-postgres': process.env.POSTGRES, console: process.env.CONSOLE, 'import-wasm': process.env.IMPORT_WASM };
+    const results = { plan: process.env.PLAN, changes: process.env.CHANGES, test: process.env.RESULT, 'test-lean': process.env.LEAN_SHARDS, 'serve-postgres': process.env.POSTGRES, console: process.env.CONSOLE, 'import-wasm': process.env.IMPORT_WASM };
     const exclude = jsonOf(process.env.EXCLUDE ?? '');
     const { pass, say } = verifyVerdict({ classification, exclude, expected: anyShards(), results });
     console.log(say);

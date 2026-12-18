@@ -1,8 +1,9 @@
-// Codex's own live web search, model by model, on the pinned binary. With `web_search = "live"`, Codex 0.164 offers it in
-// one of three ways:
-// - a model its catalog does not list (gpt-6.1-terra, gpt-6.2-sol, a gateway's own id): `{ type, external_web_access }`;
+// Codex's own live web search, model by model, on the pinned binary. With `web_search = "live"`, Codex offers it in one
+// of three ways (as of 0.174, whose catalog runs gpt-6.1-terra and gpt-6.2-* in code mode too):
+// - a model its catalog does not list (gpt-6.3-terra, gpt-7-sol, a gateway's own id): `{ type, external_web_access }`;
 // - a classic model its catalog lists (gpt-5.5): the same with `search_content_types: ["text", "image"]`;
-// - a model its catalog runs in code mode (gpt-6.1-sol, gpt-6-luna, gpt-5.6-*): no web search at all.
+// - a model its catalog runs in code mode (gpt-6.1-sol, gpt-6.1-terra, gpt-6.2-sol, gpt-6-luna, gpt-5.6-*): no web
+//   search at all.
 // The session's proxy passed only the first, so a gpt-5.5 run with Codex's search failed every request with a 403, and a
 // code-mode run had no search though its plane said native. Now the proxy passes the second too, and the facts say the
 // third has no search of Codex's own (webSearchOff), so the host never picks it there.
@@ -37,10 +38,10 @@ const SAY = { type: 'message', role: 'assistant', id: 'msg_1', status: 'complete
 const searchOf = (body) => JSON.stringify(body).includes('"web_search"') ? (body.tools ?? []).find((t) => t.type === 'web_search') ?? 'elsewhere' : undefined;
 
 test("the facts say which models Codex offers its own search on: none it runs in code mode", () => {
-  for (const model of ['gpt-6.1-sol', 'openai/gpt-6-luna', 'gpt-5.6-terra', 'gpt-6-astra']) {
+  for (const model of ['gpt-6.1-sol', 'openai/gpt-6-luna', 'gpt-5.6-terra', 'gpt-6-astra', 'gpt-6.1-terra', 'openai/gpt-6.2-sol', 'gpt-6.2-astra']) {
     assert.match(facts.webSearchOff?.(model) ?? '', /code mode/, model);
   }
-  for (const model of ['gpt-5.5', 'openai/gpt-5.5', 'gpt-6.1-terra', 'openai/gpt-6.2-sol', 'gpt-6.2-astra', 'classic-test']) {
+  for (const model of ['gpt-5.5', 'openai/gpt-5.5', 'gpt-6.3-terra', 'openai/gpt-7-sol', 'classic-test']) {
     assert.equal(facts.webSearchOff?.(model), undefined, model);
   }
 });
@@ -66,7 +67,7 @@ async function offered(model) {
 }
 
 test("on the pinned binary, the facts refuse Codex's search exactly where Codex offers none, and every model it offers it on gets its turn through the proxy", { skip, timeout: 300_000 }, async () => {
-  const ids = [...Object.keys(CODE_MODE_CATALOG), 'gpt-6.1-terra', 'openai/gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'openai/gpt-6.1-sol', 'openai/gpt-5.5'];
+  const ids = [...Object.keys(CODE_MODE_CATALOG), 'gpt-6.3-terra', 'openai/gpt-6.3-terra', 'gpt-7-sol', 'openai/gpt-6.1-terra', 'openai/gpt-6.1-sol', 'openai/gpt-5.5'];
   const seen = [];
   for (let at = 0; at < ids.length; at += 5) seen.push(...(await Promise.all(ids.slice(at, at + 5).map(async (model) => [model, await offered(model)]))));
   for (const [model, { end, tool }] of seen) {
@@ -76,7 +77,7 @@ test("on the pinned binary, the facts refuse Codex's search exactly where Codex 
   }
   const shapes = Object.fromEntries(seen.filter(([, { tool }]) => tool).map(([model, { tool }]) => [model, tool]));
   assert.deepEqual(shapes['gpt-5.5'], { type: 'web_search', external_web_access: true, search_content_types: ['text', 'image'] }, 'a classic catalog model');
-  assert.deepEqual(shapes['gpt-6.1-terra'], { type: 'web_search', external_web_access: true }, 'a model the catalog lacks');
+  assert.deepEqual(shapes['gpt-6.3-terra'], { type: 'web_search', external_web_access: true }, 'a model the catalog lacks');
 });
 
 test('gpt-5.5 searches through the proxy: the run completes past a web_search_call, and the search is booked', { skip, timeout: 120_000 }, async () => {

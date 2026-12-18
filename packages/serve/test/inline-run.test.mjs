@@ -147,6 +147,7 @@ test("an inline definition is refused in POST /agents' own words, and the extern
 function shapeOf(value, ids) {
   const text = JSON.stringify(value, (_key, v) => {
     if (typeof v !== "string") return v;
+    if (_key === "completed_turn" && /^\d+\.\d+$/.test(v)) return "<turn>";
     let s = v;
     for (const [id, name] of ids) s = s.split(id).join(name);
     return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(s) ? "<time>" : s;

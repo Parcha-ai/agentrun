@@ -17,6 +17,8 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { RUN_DEATH_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES } = await import("../dist/runner/run-death.js");
 const { ReadsBusy } = await import("../dist/runner/big-reads.js");
 const { StoreDeadline, Unanswered } = await import("../dist/store/index.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
 
 /** The words a run ends in when its harness session closed itself `closes` times in its turn. */
 const closedWords = (closes) => `the run's harness session closed itself ${closes} times in this turn, with no stop asked of it and no store fault seen. It was resumed from its journal after each of the first ${RUN_SELF_CLOSE_RESUMES}, so the runner ends it here rather than try it again on any runner.`;
@@ -77,12 +79,16 @@ function plannedLoops(plan, failing) {
 /** One run on loops that follow `plan`: its row once it ended or failed, its claims, its attempts and the runner's
  *  hand-backs. `seedCloses`: self-closes' hand-backs written in the run's turn before the runner starts, as other
  *  runners' releases. `claimUnanswered`: the runner's first claims of the run land and are then answered Unanswered. */
-async function runPlan(t, plan, { seedCloses = 0, claimUnanswered = 0 } = {}) {
+async function runPlan(t, plan, { seedCloses = 0, claimUnanswered = 0, harness } = {}) {
   const s = await stores();
   const failing = { now: false };
   const loops = plannedLoops(plan, failing);
   const events = [];
-  await queue(s.server, "run-1");
+  // On another harness's agent when one is named (the default agent's revision names none: pi).
+  if (harness) {
+    await s.server.agents.create({ id: `agent-${harness}`, name: harness }, { id: `rev-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness } });
+    await s.server.runs.create({ id: "run-1", agentId: `agent-${harness}`, revisionId: `rev-${harness}` });
+  } else await queue(s.server, "run-1");
   for (let i = 0; i < seedCloses; i++) {
     const [claim] = await s.runners[0].runs.claimMany(`runner-seed-${i}`, 1, { leaseMs: 60_000 });
     await s.runners[0].release(claim, { cut: "retry" });
@@ -118,6 +124,8 @@ async function runPlan(t, plan, { seedCloses = 0, claimUnanswered = 0 } = {}) {
     cuts: (await s.server.runAttempts.forRun("run-1")).sort((x, y) => x.epoch - y.epoch).map((attempt) => attempt.cut),
     handedBack: events.filter((event) => event.type === "handed-back").length,
     said: events.filter((event) => event.type === "error" && event.step === "self close").map((event) => event.message),
+    events,
+    server: s.server,
   };
 }
 
@@ -137,6 +145,22 @@ test("a Session that closes itself every time ends the run once the turn's budge
   assert.equal(handedBack, RUN_SELF_CLOSE_RESUMES);
   assert.deepEqual(claims.map((claim) => claim[3]), [...Array(RUN_SELF_CLOSE_RESUMES + 1).keys()]);
   assert.deepEqual(cuts, [...Array(RUN_SELF_CLOSE_RESUMES).fill("retry"), null]);
+});
+
+test("a Session that closes itself past its budget ends with a class, internal, kept on its end and served as its run_ended line says it, on pi and codex", { timeout: 90_000 }, async (t) => {
+  for (const harness of [undefined, "codex"]) {
+    const { row, events, server } = await runPlan(t, ["close"], { harness });
+    assert.equal(row.state, "failed");
+    assert.equal(row.summary, closedWords(RUN_SELF_CLOSE_RESUMES + 1));
+    await until(() => events.some((event) => event.type === "ended"), "its end was said");
+    assert.equal(events.find((event) => event.type === "ended").cause, "internal", harness ?? "pi");
+    // Kept on its end, not only read back from its words (run-failure.ts errorOfRow reads them too): the journal's end
+    // entry holds the class.
+    const ends = (await journalEntries(server.readJournal("run-1"), BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "agentrun.end");
+    assert.deepEqual(ends.map((entry) => [entry.data.state, entry.data.cause]), [["failed", "internal"]], harness ?? "pi");
+    const { error } = await viewOverStore(server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
+    assert.deepEqual([error.code, error.message, error.details], ["run_failed", closedWords(RUN_SELF_CLOSE_RESUMES + 1), { reason: "internal" }], `${harness ?? "pi"}: ${JSON.stringify(error)}`);
+  }
 });
 
 test("a Session that closes itself after a store fault every time follows the store fault's budget and words, never the close's", { timeout: 60_000 }, async (t) => {

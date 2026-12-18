@@ -51,11 +51,8 @@ function mirroringCli(line, seen) {
   };
 }
 
-test("a CLI run carrying its own key: a rollout line over 32 KiB that holds the key reads back cut on the next drive", async (t) => {
-  const carried = ["not-a-secret", "carried", randomBytes(6).toString("hex")].join("-");
-  // A tool's error that echoes the URL it called, the key in its query string, after a long compact-JSON output.
-  const rows = JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ id: i, url: `https://example.com/item/${i}`, title: `item-${i}` })));
-  const line = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: `${rows} GET https://api.example.com/search?q=x&key=${carried} 403` } });
+/** Run one turn of a run that carries `carried`, whose CLI writes `line` to its rollout and reads it back on a new drive. */
+async function mirrorThroughRunner(t, carried, line) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const redact = heldRedactor(secretRedactor([]));
@@ -78,7 +75,30 @@ test("a CLI run carrying its own key: a rollout line over 32 KiB that holds the 
     const now = await opened.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run settled and released", 30_000);
+  return seen;
+}
+
+test("a CLI run carrying its own key: a rollout line over 32 KiB that holds the key reads back cut on the next drive", async (t) => {
+  const carried = ["not-a-secret", "carried", randomBytes(6).toString("hex")].join("-");
+  // A tool's error that echoes the URL it called, the key in its query string, after a long compact-JSON output.
+  const rows = JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ id: i, url: `https://example.com/item/${i}`, title: `item-${i}` })));
+  const line = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: `${rows} GET https://api.example.com/search?q=x&key=${carried} 403` } });
+  const seen = await mirrorThroughRunner(t, carried, line);
   assert.equal(seen.blobs, 1, "the line is kept as a blob");
   assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
   assert.equal(seen.read?.[0], line.replace(carried, "[redacted]"), "the line with the key cut in place, the rest as written");
+});
+
+test("a CLI run carrying its own key: a rollout line over 32 KiB without the key, holding a stretch of 8,192 characters or more with no blank, reads back as written on the next drive", async (t) => {
+  // The shape of a steered Codex run's rollout: a reasoning item's encrypted_content, one unbroken stretch of base64,
+  // that holds no carried key. A cut that took any such stretch for a secret changed the blob after it was named, and
+  // the next turn's drive failed "journal blob <sha> (rollout:t #0) is missing".
+  const carried = ["not-a-secret", "carried", randomBytes(6).toString("hex")].join("-");
+  const encrypted = randomBytes(30_000).toString("base64");
+  const line = JSON.stringify({ type: "response_item", payload: { type: "reasoning", summary: [], encrypted_content: encrypted } });
+  assert.ok(Buffer.byteLength(line) > 32 * 1024 && !/\s/.test(encrypted) && !line.includes(carried), "over 32 KiB, one unbroken stretch, no key");
+  const seen = await mirrorThroughRunner(t, carried, line);
+  assert.equal(seen.blobs, 1, "the line is kept as a blob");
+  assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
+  assert.equal(seen.read?.[0], line, "the line byte for byte");
 });

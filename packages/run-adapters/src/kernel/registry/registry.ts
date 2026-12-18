@@ -1,6 +1,6 @@
 // The kernel's one registry of host tools: the model-visible definitions (defs.ts), each with its executor. read,
 // write and edit, and bash's own run, are the host's (pi's tools over the run's hands, until their semantics move
-// here); the kernel bounds bash and runs the five background tools itself. A desktop or a phone adds the computer's
+// here); the kernel runs grep over the hands, bounds bash and runs the five background tools itself. A desktop or a phone adds the computer's
 // tools after them (computer.ts), as its groups offer them, under its kind's settings key: observe, act, screenshot,
 // computer_op (a codemode script's every other op) and the hand-over run on the kernel's own executors over the hands'
 // computer port. A registry missing an executor for a
@@ -21,15 +21,35 @@ export type Registry = {
   invoke(name: string, args: unknown, call: ToolCall): Promise<ToolAnswer>;
 };
 
+const grep: Executor = (args, call) => answerOf(call, async () => {
+  call.signal?.throwIfAborted();
+  const { pattern, path = ".", glob, maxMatches, ...extra } = (args ?? {}) as Record<string, unknown>;
+  if (typeof pattern !== "string") throw new Error("grep needs a regex in pattern");
+  if (typeof path !== "string") throw new Error("grep's path is a string");
+  if (glob !== undefined && typeof glob !== "string") throw new Error("grep's glob is a string");
+  if (maxMatches !== undefined && (typeof maxMatches !== "number" || !Number.isSafeInteger(maxMatches) || maxMatches < 1)) throw new Error("grep's maxMatches is a whole number, 1 or more");
+  if (Object.keys(extra).length) throw new Error("grep takes only pattern, path, glob and maxMatches");
+  const text = await call.hands.grep(pattern, path, {
+    ...(glob === undefined ? {} : { glob }),
+    ...(maxMatches === undefined ? {} : { maxMatches }),
+  });
+  call.signal?.throwIfAborted();
+  return { text };
+});
+
 /** The registry of a run's host tools, by where its shell is, and its computer's kind (`kinds`: none, or the desktop or
  *  the phone it is) with its groups (`groups`, its hello's: which of the computer's tools it offers), with the host's
  *  executors. */
-export function createRegistry(options: { maxExecS: number; shell: ShellPlace; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; executors: HostExecutors }): Registry {
+export function createRegistry(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; executors: HostExecutors }): Registry {
   const { shell, executors } = options;
   const kind = CAPABILITY_KINDS.find((each) => options.kinds?.includes(each));
-  const own = hostToolDefs({ maxExecS: options.maxExecS, shell });
+  const own = hostToolDefs(options);
   const runs = new Map<string, Executor>();
   for (const def of own) {
+    if (def.name === "grep") {
+      runs.set(def.name, grep);
+      continue;
+    }
     const run = def.name === "bash"
       ? executors.bash && boundedBash(executors.bash, shell === "computer")
       : BACKGROUND_EXECUTORS[def.name] ?? executors[def.name as "read" | "write" | "edit"];

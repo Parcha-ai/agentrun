@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -106,7 +106,7 @@ function loggedOnce(lines, lead, runId, site, cls, where) {
  * the create; `record.lose(id)` makes that computer's calls answer `record.lostAnswer` and its provider no longer list
  * it. The runner's log lines and the run's stop words are kept.
  */
-async function claim({ recreates, launchRetry = { pausesMs: [], withinMs: 0, totalMs: 0 }, spec = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }) } = {}) {
+async function claim({ recreates, launchRetry = { pausesMs: [], leastMs: 0, totalMs: 0 }, spec = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }) } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-provider-words-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -153,7 +153,7 @@ async function claim({ recreates, launchRetry = { pausesMs: [], withinMs: 0, tot
       return { ok: true, value: undefined };
     },
   };
-  const run = () => computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "docker" } }, store, {
+  const run = () => computerForClaim({ runId: "run-1", epoch: 3, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "docker" } }, store, {
     mode: 1,
     kinds: KINDS,
     sealKey: randomBytes(32),
@@ -198,7 +198,9 @@ for (const [n, row] of ROWS.entries()) {
       capacityLogged(record.lines, lead, "run-1", "the claim");
       return;
     }
-    assert.ok(error.message.startsWith("Docker could not start a sandbox computer: "), error.message);
+    // Every start failure begins with its code, as capacity's does: the run reads computer_unavailable, reason unreached
+    // for a provider not reached, start_refused for any other.
+    assert.ok(error.message.startsWith("computer_unavailable: Docker could not start a sandbox computer: "), error.message);
     sayOnly(error.message, row.cls, "Docker", "sandbox", "the run's failure words");
     loggedOnce(record.lines, lead, "run-1", "claim", row.cls, "the claim");
   });
@@ -315,12 +317,12 @@ test("a create its provider fails for this server's missing computerd build ends
   const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
-  assert.equal(error.message, "Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
+  assert.equal(error.message, "computer_unavailable: Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
   assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
 });
 
 test("a create whose daemon is not this release's ends the run saying the server's parts are on different releases, never that the provider refused it or that trying again starts a new one; it is tried once with retries on, and both sha256s are on the claim's release line", async () => {
-  const launchRetry = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
+  const launchRetry = { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 };
   // The control: with the same retries, a provider not reached is tried again, so the count below would see a retry.
   const control = await claim({ launchRetry });
   control.record.createFails = { code: "unreachable", message: "connect ECONNREFUSED 127.0.0.1:2375" };
@@ -333,7 +335,7 @@ test("a create whose daemon is not this release's ends the run saying the server
   const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
-  assert.equal(error.message, `Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
+  assert.equal(error.message, `computer_unavailable: Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
   assert.doesNotMatch(error.message, /refused|no longer has it|try again|attach\.example|278de506|AGENTRUN_/i);
   assert.equal(record.creates, 1, "one create, never tried again");
   assert.deepEqual(record.lines.filter((line) => line.includes("278de50694b0")), [`run run-1 claim: release: ${said}`]);
@@ -413,8 +415,8 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
       release: async () => ({ ok: true, value: undefined }),
     };
     const lines = [];
-    const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
+    const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }), workspace: async () => null } };
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, server: await serverIdOf(store), startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),

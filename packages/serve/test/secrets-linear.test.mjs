@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactedAnswer } from "../dist/key-refusal.js";
-import { redactLearned, redactSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { redactLearned, redactSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { scanned } from "../dist/redact/match.js";
 
 const KEY = ["not-a-secret", "x-0123456789abcdef"].join("-");
@@ -125,7 +125,7 @@ test("the cases that cut across a match still redact what they did: a github_pat
   const alnum = "a".repeat(24);
   const crossed = `x ghp_${alnum}github_pat_${"b".repeat(20)} y`;
   assert.equal(redactSecrets(crossed, [], 1 << 20), reference(crossed));
-  const chain = "eyJaaaaaaaa.eyJbbbbbbbb.eyJcccccccc.dddddddd";
+  const chain = ["eyJaaaaaaaa", "eyJbbbbbbbb", "eyJcccccccc", "dddddddd"].join(".");
   assert.equal(redactSecrets(`p ${chain} q`, [], 1 << 20), reference(`p ${chain} q`));
 });
 

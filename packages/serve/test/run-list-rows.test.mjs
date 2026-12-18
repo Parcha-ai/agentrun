@@ -429,7 +429,7 @@ test("an approval that lands between a background build's read of the agent's le
   assert.deepEqual(listedItem(row.listing, deps.origin, null, []), read, "the list says what its learning says now: the workflow no longer waits");
 });
 
-test("an approval that lands between a list's own build of a run's listing (its read of the agent's learning) and its write is read by the lister's next pass: the next list says what its learning says now", { timeout: 120_000 }, async (t) => {
+test("a first list sees an approval during held-listing enrollment and the next pass keeps the current learning", { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-list-rows-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const data = join(dir, "agents");
@@ -488,7 +488,7 @@ test("an approval that lands between a list's own build of a run's listing (its 
   armed = true;
   const built = await everyItem(api, "/runs");
   assert.ok(approved, "the approval landed during the list's build");
-  assert.match(String(built[0].learning?.detail ?? ""), /Waiting for your OK/, "the list built the run's listing from its learning as it read it");
+  assert.match(String(built[0].learning?.detail ?? ""), /Learned the workflow/, "the first build could not publish before enrollment, so the retry sees the approval");
   // The lister's pass after it: no write moved the run since.
   await server.listingSettled();
   await sameAsViews(api, await everyItem(api, "/runs"), "the list says what its learning says now: the workflow no longer waits");

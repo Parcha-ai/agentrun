@@ -17,7 +17,7 @@ runs each run), with its console (`apps/console`), clients (`packages/client`, `
 - The engine is policy-agnostic: budgets, provider config and SOP text live in the host, never in the interpreter.
 - No backwards compatibility before 1.0: no migrations, legacy readers or shims.
 - Public repo: no machine paths, internal hostnames, credentials or customer data in code, tests or docs.
-- A change to modeled recovery behavior (`workflow.ts` recovery hooks, `RecoveryStore`, `pi-durable-disk/src/door.ts`)
+- A change to modeled recovery behavior (`workflow.ts` recovery hooks, `RecoveryStore`, a driver over it)
   changes `spec/receipts` or `spec/lean` in the same PR, or says why not.
 - Generated, never hand-edited: `docs/dependencies.md`, `packages/dsl/schema/`, `skills/author/references/`,
   `packages/client/src/operations.generated.ts`, `python/agentrun/_generated.py`. Review the generator's input

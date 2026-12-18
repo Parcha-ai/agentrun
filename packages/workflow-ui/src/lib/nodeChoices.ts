@@ -1,3 +1,4 @@
+import { format, workflowLabels } from "../labels";
 // The fields of a node whose value is one of a known set, or some of one, and that set: a node's out among its workflow's
 // schemas, a decision node's provider among the server's decision providers and its model among those that provider
 // lists, a model node's tier with the model it runs on here, the tools a model node names among those a node may name,
@@ -8,7 +9,7 @@ import { type EditResult, locate, schemaUsers, setField, setSchema, type Workflo
 import { workflowGraph } from "@dsl/graph";
 import { type NodeField, nodeAt } from "./nodeFields";
 
-/** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (lib/v2.ts) is one, so
+/** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (apps/console/src/lib/v2.ts) is one, so
  *  the host hands on the answer as it is. */
 export type NodeFormCapabilities = {
   /** The model each tier of a model node runs on here. */
@@ -23,7 +24,7 @@ export type NodeFormCapabilities = {
     node_tools?: readonly string[];
     /** The providers a decision node's questions run on: whether each runs here, and why not, and the models a node may
      *  name on each here (`models`, absent where it does not run or none are known yet). */
-    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string; models?: readonly string[] }[] };
+    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string; models?: readonly string[]; closed?: boolean }[] };
   };
 };
 
@@ -40,8 +41,9 @@ const isTier = (value: string): value is typeof TIERS[number] => (TIERS as reado
 
 /** The provider a decision node that names none runs on: serve's DEFAULT_DECISION_PROVIDER (packages/serve/src/decisions.ts). */
 const DEFAULT_DECISION_PROVIDER = "jev";
-/** The providers whose `models` are the only models they take, as GET /v2/capabilities' contract says of them: Parallel,
- *  one a mode. Every other provider's list is suggestions, so a model off it may be typed. */
+/** The providers whose `models` are the only models they take, for a server that does not say so itself (an offer's
+ *  `closed`, from decisions/5): Parallel, one a mode. Every other provider's list is suggestions, so a model off it may be
+ *  typed. */
 const CLOSED_MODEL_LISTS: readonly string[] = ["parallel"];
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -118,64 +120,65 @@ export function giveOutSchema(doc: WorkflowDocument, path: string, schema: Recor
 /** The choices of `field` of the node at `path`, valued `value`, or undefined for a field the form keeps plain, one with
  *  nothing to choose among. A value the document holds that the set lacks is kept among them, and so is one the server
  *  does not run: the form never drops or shuts what the document says. */
-export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined): FieldChoices | undefined {
+export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined, words = workflowLabels): FieldChoices | undefined {
   const schemas = field.name === "out" ? schemasAround(doc, path) : [];
-  if (schemas.length) return keep(value, schemas.map((id) => ({ value: id, label: id })), "No schema of this workflow has this id.");
+  if (schemas.length) return keep(value, schemas.map((id) => ({ value: id, label: id })), words.noSchema);
   const tools = capabilities?.tools ?? [];
   const nodeTools = capabilities?.workflows?.node_tools ?? [];
   if (field.name === "tools" && nodeTools.length) {
     const named = Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
     const offers = nodeTools.map((name) => tools.find((tool) => tool.name === name) ?? { name, available: true });
-    return { ...keepAll(named, offers.map((offer) => toolChoice(offer, named.includes(offer.name))), "Not a tool this server lets a node name."), none: "None ticked: the node runs without tools." };
+    return { ...keepAll(named, offers.map((offer) => toolChoice(offer, named.includes(offer.name), words)), words.unsupportedTool), none: words.noTools };
   }
   // A call node calls a host's tool by its address: one the server lists, or another it binds (an MCP tool a revision
   // grants), so one off the list may be typed.
   const calls = tools.filter((tool) => tool.calls && !tool.meta);
   if (field.name === "tool" && calls.length) {
-    return { ...keep(value, calls.map((tool) => toolChoice(tool, tool.name === value)), "Not a tool this server's call nodes call."), other: "Another tool…" };
+    return { ...keep(value, calls.map((tool) => toolChoice(tool, tool.name === value, words)), words.unsupportedCall), other: words.anotherTool };
   }
   // A decision node's model among those its provider lists here, its provider being the default where it names none. A
   // closed list keeps a model off it as the document names it; another's opens one off it under the choice to type one.
   if (field.name === "model") {
     const named = nodeAt(doc, path)?.provider;
     const provider = typeof named === "string" ? named : DEFAULT_DECISION_PROVIDER;
-    const listed = capabilities?.workflows?.decisions?.providers?.find((offer) => offer.id === provider)?.models ?? [];
+    const offer = capabilities?.workflows?.decisions?.providers?.find((each) => each.id === provider);
+    const listed = offer?.models ?? [];
     if (listed.length) {
       const options = listed.map((model) => ({ value: model, label: model }));
-      return CLOSED_MODEL_LISTS.includes(provider) ? keep(value, options, `Not a model ${provider} takes.`) : { many: false, options, other: "Another model…" };
+      return (offer?.closed ?? CLOSED_MODEL_LISTS.includes(provider)) ? keep(value, options, format(words.unknownModel, { provider })) : { many: false, options, other: words.anotherModel };
     }
   }
   const providers = capabilities?.workflows?.decisions?.providers ?? [];
   if (field.name === "provider" && providers.length) {
     return keep(value, providers.map((offer) => ({
       value: offer.id, label: offer.id,
-      ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", ...(offer.id === value ? {} : { disabled: true }) }),
-    })), "Not a provider this server lists.");
+      ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? words.unavailable, ...(offer.id === value ? {} : { disabled: true }) }),
+    })), words.unknownProvider);
   }
   // A map's, pick's or sift's items path names a list: one of its workflow's input lists, or another path typed (a list an
   // earlier node writes, a path into the item).
   const lists = field.name === "itemsPath" ? inputLists(doc, path) : [];
-  if (lists.length) return { ...keep(value, lists.map((name) => ({ value: name, label: name, description: "A list of the workflow's input." })), "Not a list of the workflow's input."), other: "Another path…" };
+  if (lists.length) return { ...keep(value, lists.map((name) => ({ value: name, label: name, description: words.inputList })), words.unknownList), other: words.anotherPath };
   // A route by value's otherwise names the branch taken when no branch matches: one of its branches.
   const branches = field.name === "otherwise" ? routeBranches(doc, path) ?? [] : [];
-  if (branches.length) return keep(value, branches.map((name) => ({ value: name, label: name })), "Not a branch of this route.");
+  if (branches.length) return keep(value, branches.map((name) => ({ value: name, label: name })), words.unknownBranch);
   const models = capabilities?.models;
   if (field.name === "tier" && models && field.input.kind === "enum") {
     return keep(value, field.input.options.map((tier) => {
       const model = isTier(tier) ? models[tier] : undefined;
-      return { value: tier, label: tier, ...(model ? { description: `Runs on ${model} here.` } : {}) };
-    }), "Not a tier this server lists.");
+      return { value: tier, label: tier, ...(model ? { description: format(words.modelHere, { model }) } : {}) };
+    }), words.unknownTier);
   }
   return undefined;
 }
 
 type ToolOffer = NonNullable<NodeFormCapabilities["tools"]>[number];
 /** A tool as a choice: what it does, or why it does not run here, and shut then unless the node names it already. */
-const toolChoice = (tool: ToolOffer, named: boolean): Choice => ({
+const toolChoice = (tool: ToolOffer, named: boolean, words: typeof workflowLabels): Choice => ({
   value: tool.name, label: tool.name,
   ...(tool.available
     ? (tool.blurb ?? tool.summary ? { description: tool.blurb ?? tool.summary } : {})
-    : { description: tool.reason ?? "Does not run on this server.", ...(named ? {} : { disabled: true }) }),
+    : { description: tool.reason ?? words.unavailable, ...(named ? {} : { disabled: true }) }),
 });
 
 /** `options`, with the document's value added when they lack it. */
@@ -195,7 +198,7 @@ export type AnswerRule = { pick: "branch" | "path"; options: Choice[]; gteNeeded
 
 /** The rule of `field` (a judged route's `unsure`, a sift's `keep`) valued `value`, or undefined for any other field,
  *  and for a value that is not such a rule, which the form shows as the JSON it is. */
-export function answerRule(doc: WorkflowDocument, path: string, field: string, value: unknown): AnswerRule | undefined {
+export function answerRule(doc: WorkflowDocument, path: string, field: string, value: unknown, words = workflowLabels): AnswerRule | undefined {
   const pick = field === "unsure" ? "branch" : field === "keep" ? "path" : undefined;
   if (!pick) return undefined;
   if (value !== undefined && !(isObject(value) && Object.keys(value).every((key) => key === pick || key === "gte")
@@ -204,14 +207,14 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
   const named = isObject(value) ? value[pick] : undefined;
   if (pick === "branch") {
     const branches = questions.find((question) => question.id === "branch")?.options ?? [];
-    return branches.length ? { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), "Not a branch of this route.").options } : undefined;
+    return branches.length ? { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), words.unknownBranch).options } : undefined;
   }
   return questions.length ? {
     pick, gteNeeded: false,
     options: keep(named, questions.flatMap((question) => [
       ...(question.type === "noul" || question.type === "score" ? [{ value: question.id, label: question.id, ...(question.instructions ? { description: question.instructions } : {}) }] : []),
-      { value: `${question.id}.confidence`, label: `${question.id}.confidence`, description: `How sure the answer to ${question.id} is.` },
-    ]), "Not a question of this sift's schema.").options,
+      { value: `${question.id}.confidence`, label: `${question.id}.confidence`, description: format(words.confidence, { id: question.id }) },
+    ]), words.unknownQuestion).options,
   } : undefined;
 }
 

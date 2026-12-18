@@ -3,7 +3,8 @@
 import type { AgentEntry } from "../agents-store.js";
 import { cliLearningOf, type CliLearningBinding } from "../store/agent-body.js";
 import type { RevisionRow, Store } from "../store/store.js";
-import { sourceKey, type SourceRecord } from "./registry.js";
+import type { SourceRecord } from "./registry.js";
+import { readSource } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 
 export async function cliCaptureOf(store: Pick<Store, "agents" | "settings">, entry: AgentEntry): Promise<{
@@ -14,8 +15,9 @@ export async function cliCaptureOf(store: Pick<Store, "agents" | "settings">, en
   if (own) return { revision: entry.revision, binding: own };
   const moved = sourceSyncOf(entry.revision.body);
   if (!moved) return undefined;
-  const source = await store.settings.get(sourceKey(entry.agent.id)) as SourceRecord | undefined;
-  if (!source || source.id !== moved.id || source.agent_id !== entry.agent.id) return undefined;
+  const stored = await readSource(store.settings, entry.agent.id);
+  if (stored.status !== "valid" || stored.row.id !== moved.id) return undefined;
+  const source = stored.row;
   const revision = await store.agents.revision(source.capture_revision);
   const binding = cliLearningOf(revision?.body);
   if (!revision || revision.agentId !== entry.agent.id || !binding || binding.runtime !== source.source.runtime

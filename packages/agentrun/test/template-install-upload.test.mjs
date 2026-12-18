@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { serve } from "../../serve/test/support.mjs";
 import { filesBody } from "../lib/deploy.mjs";
+import { main } from "../lib/cli.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const KYB = new URL("../../serve/templates/kyb/", import.meta.url).pathname;
@@ -265,6 +266,32 @@ test("a server that takes the source, or refuses it any other way, gets the one 
   }
   assert.equal(target.sent.length, 4, "one request each");
   assert.deepEqual(github.seen, []);
+});
+
+// On a terminal a dry run ends with the command that installs what it showed. A bundled package (a hosted tier answers a
+// marketplace source with the copy its image ships) has no commit and an id that is no source, so the command it names
+// is the source as given; a GitHub import's is its id at the commit read.
+test("on a terminal, a dry run names an install that works: a GitHub import's id at its commit, a bundled package's source as given", { timeout: 60_000 }, async (t) => {
+  let answer;
+  const target = await fakeServer(t, () => answer);
+  const { env } = scratch("template-install-tty");
+  const onTerminal = async (...args) => {
+    let err = "";
+    const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => true, on() {} }, stderr: { isTTY: true, write: (c) => ((err += c), true) } };
+    const code = await main(["template", "install", ...args], { ...env, AGENTRUN_BASE_URL: target.base, AGENTRUN_API_KEY: "tok" }, io);
+    return { code, hint: err.split("\n").find((line) => line.startsWith("Nothing stored.")) };
+  };
+
+  const MARKET = "github:Parcha-ai/agentrun-templates/templates/launch-video@c10189c62a0fa8e22939b554e3ede2e9b5f0a7ed";
+  answer = [200, { template: { id: "launch-video", bundled: true, name: "launch-video", source: null, sha: null, publisher: null }, instructions: "", skill_files: {}, publisher_trusted: true, stored: false, replaced: null, console_url: "http://127.0.0.1/marketplace/templates" }];
+  const bundled = await onTerminal(MARKET, "--dry-run");
+  assert.equal(bundled.code, 0);
+  assert.equal(bundled.hint, `Nothing stored. Install what you read: agentrun template install ${MARKET}`);
+
+  answer = [200, { template: { id: ID, bundled: false, name: "kyb", source: SOURCE, sha: SHA, publisher: "acme" }, instructions: "", skill_files: {}, publisher_trusted: false, stored: false, replaced: null, console_url: "http://127.0.0.1/#/templates" }];
+  const imported = await onTerminal(SOURCE, "--dry-run");
+  assert.equal(imported.code, 0);
+  assert.equal(imported.hint, `Nothing stored. Install what you read: agentrun template install ${ID}@${SHA} --trust`);
 });
 
 // The fallback keys on the two refusals alone, each by its status, code and field: anything else that merely looks like

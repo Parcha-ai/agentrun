@@ -15,11 +15,11 @@ import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { fakeSdk } from "@parcha/agentrun-harness-claude/testing";
 import { closeOpenSessions, MODEL } from "./conformance-claude-agent.mjs";
 import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { productionCliHarness } from "./production-cli-adapter.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { resolveHarness } = await import("../dist/runner/adapters/index.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -61,14 +61,18 @@ test("a learned workflow's models taken at its spec's build, before the session 
       return { text: "the node answered" };
     },
   };
-  const harness = resolveHarness("claude-agent");
+  const harness = await productionCliHarness("claude-agent", {
+    model: MODEL,
+    sessionsDir: dir,
+    fetch: scriptedOrigin([{ say: "the side answer" }], upstream),
+    price: () => 0,
+    sdk: fakeSdk({ mirrorLagMs: 10, script: (text) => (text === INPUT || text.endsWith(`\n\n${INPUT}`) ? "call node {}" : undefined), reply: () => "done" }),
+  });
+  t.after(() => harness.close());
   const loop = createAdapterLoop(async (_claim, run) => {
     atBuild = run.ledger?.models(LABEL);
     return {
-      adapter: await harness.adapter(
-        { run, model: MODEL, provider: { origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, price: () => 0, sessionsDir: dir, fetch: scriptedOrigin([{ say: "the side answer" }], upstream) },
-        { standIn: { command: process.execPath }, sdk: fakeSdk({ mirrorLagMs: 10, script: (text) => (text === INPUT || text.endsWith(`\n\n${INPUT}`) ? "call node {}" : undefined), reply: () => "done" }) },
-      ),
+      adapter: harness.adapter,
       facts: claudeFacts,
       record: harness.record,
       session: { key: "root", label: "root", system: ["Follow the script."], tools: [node], context: "fresh" },

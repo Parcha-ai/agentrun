@@ -61,15 +61,15 @@ const until = async (what, check, ms = 30_000) => {
 
 // ---- a pi turn whose final stop shows no text (#1450, #1453) ------------------------------------------------------
 
-// An empty text block is an answer of "" (the model ended its turn on purpose with nothing to say); a stop with no text
-// block at all has no answer, null (timeline.ts: a message with no text block shows none).
-for (const [what, phrase, answer] of [["one empty text block (#1450)", "Answer with one empty text block.", ""], ["only a thinking block (#1453)", "Answer only by thinking.", null], ["no content at all (#1453)", "Answer with no content.", null]]) {
-  test(`pi: a final stop of the model's own with ${what} completes the run, its answer ${JSON.stringify(answer)}`, { timeout: 90_000 }, async (t) => {
+// A stop with no answer (an empty text block, only a thinking block, no content at all) is asked once to go on; a model
+// that stops with no answer again ends the run failed with no answer (empty-final-turn.test.mjs), never working for good.
+for (const [what, phrase] of [["one empty text block (#1450)", "Answer with one empty text block."], ["only a thinking block (#1453)", "Answer only by thinking."], ["no content at all (#1453)", "Answer with no content."]]) {
+  test(`pi: a final stop of the model's own with ${what}, again when asked to go on, ends the run failed with no answer`, { timeout: 90_000 }, async (t) => {
     const { api } = await serve(t);
     const runId = await start(api, "pi", phrase);
     const { seen } = await watch(api, runId, terminal, "the stop ends the turn");
-    const view = await endsAs(api, runId, seen, "completed");
-    assert.equal(view.result?.final_answer, answer, "the answer is the stop's own text: none");
+    const view = await endsAs(api, runId, seen, "failed");
+    assert.deepEqual([view.error?.code, view.error?.details], ["run_failed", { reason: "no_answer" }], JSON.stringify(view.error));
   });
 }
 
@@ -199,8 +199,8 @@ for (const harness of ALL) {
     const runId = await start(api, harness, phrase, { tools: ["web_fetch"] });
     await until("both calls fail", async () => (await rowsOf(api, runId)).filter((r) => r.kind === "tool_result" && r.tool_status === "failed").length >= 2);
     const { seen } = await watch(api, runId, terminal, "the turn's end ends the run");
-    const view = await endsAs(api, runId, seen, "completed");
-    assert.equal(view.result?.final_answer, null, "the turn said nothing: no answer");
+    const view = await endsAs(api, runId, seen, "failed");
+    assert.deepEqual([view.error?.code, view.error?.details], ["run_failed", { reason: "no_answer" }], "the turn said nothing, and again when asked to go on: no answer");
   });
 }
 

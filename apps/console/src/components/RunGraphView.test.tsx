@@ -60,6 +60,30 @@ describe("RunGraphView", () => {
     expect(going.querySelector(".wf [data-item].working")).toBeTruthy();
     expect(going.querySelector(".wf .held")).toBeNull();
   });
+  it("keeps a paused run's clock going (the server's elapsed counts the pause) and says when a read is late; an ended run's clock stands", () => {
+    vi.useFakeTimers();
+    const workflow = { v: 2, root: { node: "code", label: "one", code: "(s) => s" } };
+    const draw = (run: Partial<RunGraph["run"]>) => {
+      const data = {
+        run: { id: "r", agent: "a", revision: "1", status: "working", paused: true, startedAt: "2026-11-24T00:00:00Z", ...run },
+        workflow, graph: workflowGraph(workflow),
+        nodes: { "/root": { status: "working" } }, decisions: [], effects: [], totals: { cost_usd: 0, decisions: 0, effects: 0, elapsed_ms: 9000 },
+      } as unknown as RunGraph;
+      const host = document.createElement("div");
+      document.body.append(host);
+      act(() => root?.unmount());
+      root = createRoot(host);
+      act(() => root!.render(createElement(RunGraphView, { data, readFile: async () => new Blob([]), lastRead: Date.now() })));
+      act(() => { vi.advanceTimersByTime(7000); });
+      return host;
+    };
+    const paused = draw({});
+    expect(paused.textContent).toContain("16s");
+    expect(paused.textContent).toMatch(/Last read 7s ago/);
+    const ended = draw({ status: "completed", paused: false, endedAt: "2026-11-24T00:00:09Z" });
+    expect(ended.textContent).toContain("9s");
+    expect(ended.textContent).not.toMatch(/Last read/);
+  });
   it("opens a node's details as a drawer beside the graph: a line and the drawer's shadow at its left edge", () => {
     const host = document.createElement("div");
     document.body.append(host);

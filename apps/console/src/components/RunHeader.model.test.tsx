@@ -19,7 +19,7 @@ const run = (requests: number, extra: Partial<Run> = {}): Run => ({ sha: null, u
   ...extra,
 } as Run);
 const tokens = (model: string, provider: string | null, requests: number) => ({ meter: "tokens", model, provider, charged_by: null, quantity: 15, unit: "token", basis: "estimate", attempt: 1, billable: true, usd: 0, requests, tokens: { input: 12, output: 3, cache_read: 0, cache_write: 0 } });
-const usage = (...lines: ReturnType<typeof tokens>[]): RunUsage => ({ run_id: "r", ended_at: null, currency: "USD", total: { usd: 0 }, lines, browser_sessions: [], computer_intervals: [], infra_usd: 0, reason: null } as unknown as RunUsage);
+const usage = (...lines: ReturnType<typeof tokens>[]): RunUsage => ({ run_id: "r", ended_at: null, currency: "USD", total: { usd: 0 }, lines, browser_sessions: [], browser_sends: { count: 0, refused: 0 }, computer_intervals: [], infra_usd: 0, reason: null } as unknown as RunUsage);
 
 async function header(props: { run: Run; readUsage?: () => Promise<RunUsage> }) {
   const host = document.createElement("div");

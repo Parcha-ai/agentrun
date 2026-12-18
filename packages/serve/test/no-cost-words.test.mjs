@@ -13,7 +13,14 @@ import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-tools-cost.mjs", import.meta.url).pathname;
 const RUN_MODEL = "mcp:fal/run_model";
-const COST_WORDS = /\$|usd|cost/i;
+const COST_WORDS = /\$|\busd|\bcost/i;
+
+// A generated tool id can contain the letters "usd" or "cost" by chance.
+test("the billing row check distinguishes cost words from parts of an id", () => {
+  assert.doesNotMatch("1:paid:tool_123_rtusd8qiox#1", COST_WORDS);
+  assert.doesNotMatch("1:paid:tool_123_xcost9#1", COST_WORDS);
+  for (const text of ["Cost: 1", "charged 1 USD.", "paid $1", "costs 1", "costly", "Costing", "USD0.06"]) assert.match(text, COST_WORDS);
+});
 
 /** A run's billing rows (its usage row and each paid tool's charge row), read through GET /runs/{id}/timeline from a server
  *  started with `options`: one fal job at $0.03 an image, two images. */
@@ -37,9 +44,9 @@ test("with no-cost-words on, a run's usage row and its paid tool's charge row sa
   const priced = await billingRows(t, {});
   const unpriced = await billingRows(t, { noCostWords: true });
   // Off: the words every server writes.
-  assert.deepEqual(priced.map((row) => row.summary), ["Tool cost: fal charged $0.0600 for mcp:fal/run_model", "Cost: $0.0624 over 2 model requests and 1 paid tool call"]);
+  assert.deepEqual(priced.map((row) => row.summary), ["Tool cost: fal charged $0.0600 for mcp:fal/run_model", "Cost: $0.0624 over 2 model requests and 1 metered tool call"]);
   // On: what was counted and who charged for what, no figure.
-  assert.deepEqual(unpriced.map((row) => row.summary), ["mcp:fal/run_model via fal", "2 model requests and 1 paid tool call"]);
+  assert.deepEqual(unpriced.map((row) => row.summary), ["mcp:fal/run_model via fal", "2 model requests and 1 metered tool call"]);
   for (const row of unpriced) {
     for (const [field, value] of Object.entries(row)) {
       if (typeof value === "string") assert.doesNotMatch(value, COST_WORDS, `${row.kind} row's ${field}`);
@@ -52,9 +59,9 @@ test("the renderer with costWords false: the usage row says what it counted, a p
   const entries = [user("go"), custom(REQUEST_STARTED, {}), assistant([{ type: "text", text: "one" }], 0, { usage: { input: 10, output: 5, cost: { total: 0.01 } } }), custom(TOOL_COST, { tool: "monid:apollo/people/match", charged_by: "monid", usd: 0.026, call: "c1" })];
   const words = (options) => timelineOf(entries, { settled: true, ended: true, ...options }).filter((row) => row.usage).map((row) => [row.kind, row.summary, row.usage]);
   const off = words({});
-  assert.deepEqual(off.map(([, summary]) => summary), ["Tool cost: monid charged $0.0260 for monid:apollo/people/match", "Cost: $0.0360 over 1 model request and 1 paid tool call"]);
+  assert.deepEqual(off.map(([, summary]) => summary), ["Tool cost: monid charged $0.0260 for monid:apollo/people/match", "Cost: $0.0360 over 1 model request and 1 metered tool call"]);
   const on = words({ costWords: false });
-  assert.deepEqual(on.map(([, summary]) => summary), ["monid:apollo/people/match via monid", "1 model request and 1 paid tool call"]);
+  assert.deepEqual(on.map(([, summary]) => summary), ["monid:apollo/people/match via monid", "1 model request and 1 metered tool call"]);
   assert.deepEqual(on.map(([kind, , usage]) => [kind, usage]), off.map(([kind, , usage]) => [kind, usage]));
 });
 

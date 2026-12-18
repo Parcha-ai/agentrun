@@ -67,14 +67,20 @@ test("agents list rides out a server restarting for 90 s: sent again by time, ne
   assert.ok(gaps(server.requests).every((gap) => gap >= 5_000 - SLACK), `each try waited the server's 5 s: ${gaps(server.requests)}`);
 });
 
-test("a start with --idempotency-key rides out a restart under its key; one without is sent once and fails", { timeout: 60_000 }, async (t) => {
+test("a start rides out a restart under its key, --idempotency-key's or one made for it; a write with no key is sent once and fails", { timeout: 60_000 }, async (t) => {
   t.after(fastClock(SPEED));
   const accepted = () => [202, { run_id: "r1", status: "queued" }];
-  const unkeyed = await restarting(t, 90_000, accepted);
-  const once = await cli(["runs", "start", "a1", "--body", BODY, "--base-url", unkeyed.base]);
+  const unkeyed = await restarting(t, 90_000, () => [201, { agent_id: "a1" }]);
+  const once = await cli(["agents", "create", "--body", "{}", "--base-url", unkeyed.base]);
   assert.notEqual(once.code, 0);
   assert.match(once.err, /server_unavailable/);
-  assert.equal(unkeyed.requests.length, 1, "a start with no key is sent once");
+  assert.equal(unkeyed.requests.length, 1, "a write with no key is sent once");
+  const made = await restarting(t, 90_000, accepted);
+  const started = await cli(["runs", "start", "a1", "--body", BODY, "--base-url", made.base]);
+  assert.equal(started.code, 0, started.err);
+  const key = made.requests[0].key;
+  assert.match(key ?? "", /^[0-9a-f-]{36}$/, "runs start made a key of its own");
+  assert.ok(made.requests.length > 1 && made.requests.every((r) => r.key === key), "every try carried the one key it made");
   const server = await restarting(t, 90_000, accepted);
   const keyed = await cli(["runs", "start", "a1", "--body", BODY, "--idempotency-key", "k1", "--base-url", server.base]);
   assert.equal(keyed.code, 0, keyed.err);

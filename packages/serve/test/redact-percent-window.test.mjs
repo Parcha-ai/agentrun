@@ -1,4 +1,4 @@
-// A held value the redactor finds in every spelling it knows (learn/secrets.ts redactSecrets: as written, JSON-escaped,
+// A held value the redactor finds in every spelling it knows (redact/secrets.ts redactSecrets: as written, JSON-escaped,
 // base64, hex, percent-encoded) is found whole only when all of it is read. The readers that read a head of a long text
 // (key-refusal.ts redacted, redactedLive) read room for the value's widest spelling past what they show. Percent-encoded,
 // a character outside ASCII is three UTF-8 bytes, each written %XX: nine characters for one of the value's. A long held

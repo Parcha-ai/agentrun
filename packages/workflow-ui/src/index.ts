@@ -19,3 +19,4 @@ export { agentKindWords, isDecisionWorkflow, workflowShape } from "./lib/workflo
 export { kindWithModel, ranOnWords } from "./lib/nodeModel";
 export { mcpCallTool } from "./lib/mcpTool";
 export { httpHref } from "./lib/safeUrl";
+export { workflowLabels, type WorkflowLabels } from "./labels";

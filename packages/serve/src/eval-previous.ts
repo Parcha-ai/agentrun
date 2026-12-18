@@ -122,7 +122,7 @@ export async function seedPrevious(store: Store, fixture: PreviousFixture, { age
     // The firing that started it, as the trigger's history keeps one: recorded settled (no engine drives it), then started
     // with its run, which moves the trigger's last run to it.
     await store.triggers.record(triggerId, [{ key, by: "schedule", nominalAt: Math.floor(startedAt / 1000) * 1000, status: "skipped" }]);
-    await store.triggers.settle(triggerId, key, { status: "started", runId }, { reset: true });
+    await store.triggers.settle(triggerId, key, { status: "started", runId, from: "skipped" }, { reset: true });
     const carried = carriedFields(result.outputSchema ?? (revision.body as { outputSchema?: unknown }).outputSchema);
     seeded.push({ runId, ...(carried ? { carried } : {}) });
   }

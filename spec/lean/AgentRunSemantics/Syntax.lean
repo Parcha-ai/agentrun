@@ -99,7 +99,10 @@ inductive Node where
   | parallel (label : String) (branches : List Node)
   | loop (label : String) (body : Node) («until» : Pred) (maxIters : Nat)
   | escalate (label : String) (when : Pred) (kind stage summary : String)
+  /-- `choicesFrom` is the template, as written, whose value is the judge's question map when it takes its questions
+  from state. -/
   | judge (label : String) (state : Tmpl) (out : String) (as : String) (requires : List Path)
+      (choicesFrom : Option Tmpl)
   | pick (label : String) (itemsPath : Path) (describe : String) (allowNone : Bool)
       (state : Option Tmpl) (as : String) (requires : List Path)
   /-- `questions` is the number of questions in `out` (for the per-request question guard). -/
@@ -130,7 +133,7 @@ def Node.asField : Node → Option String
   | .code _ as => as
   | .gen _ _ _ as _ _ _ => as
   | .map _ _ _ as _ _ _ => some as
-  | .judge _ _ _ as _ => some as
+  | .judge _ _ _ as _ _ => some as
   | .pick _ _ _ _ _ as _ => some as
   | .sift _ _ _ _ _ _ as _ => some as
   | .route _ _ _ _ as _ | .routeValue _ _ _ _ as _ => as

@@ -72,8 +72,8 @@ test("a harness module adds a harness as one entry, outside a test runner too: t
 
   assert.equal(resolveHarness("acme", env).record, "loop", "the module's runner");
   assert.equal(resolveHarness("acme", {}), undefined, "a server without the module runs none");
-  assert.equal(resolveHarness("codex", env), RUNNER_HARNESSES.codex, "a built-in's runner is its own");
-  assert.equal(resolveHarness("codex", {}), RUNNER_HARNESSES.codex);
+  assert.equal(RUNNER_HARNESSES.codex, undefined, "a native CLI has no second runner-table constructor");
+  assert.equal(resolveHarness("codex", env), resolveHarness("codex", {}), "a built-in's runner is its table entry");
 });
 
 test("a harness module's new entry is whole: one missing a member the table reads is refused, naming the module, the id and the members", async (t) => {

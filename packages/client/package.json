@@ -38,6 +38,14 @@
       "types": "./dist/codex.d.ts",
       "default": "./dist/codex.js"
     },
+    "./computers": {
+      "types": "./dist/held.d.ts",
+      "default": "./dist/held.js"
+    },
+    "./computers/testing": {
+      "types": "./dist/held-testing.d.ts",
+      "default": "./dist/held-testing.js"
+    },
     "./package.json": "./package.json",
     "./workflows": {
       "types": "./dist/workflows.d.ts",

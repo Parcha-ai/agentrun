@@ -1,6 +1,6 @@
 // The guarded direct fetch: one page through the injected public-host guard. A refusal or a failure is a Page with ok
 // false, never a throw. With no guard nothing is fetched.
-import { type Guard, type GuardOptions, isRefused } from "../guard.js";
+import { type Guard, type GuardOptions, isRefused, notTextOf } from "../guard.js";
 import { askedUrl, clip, linksWithin, PAGE_MAX_BYTES, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, TITLE_CAP, textOf, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "../page.js";
 import { defineProvider, type ProviderRun } from "../provider.js";
 import { bare, type Failure, type FailureClass } from "../search.js";
@@ -41,6 +41,10 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
     const page = read ?? { title: "", text: answer.body, links: linksOf(answer.body) };
     // The guard's cap, which the direct fetch never lowers: pi-browser's PUBLIC_MAX_BYTES, PAGE_MAX_BYTES here.
     const cut = answer.cut ? { cut_bytes: PAGE_MAX_BYTES } : {};
+    // A body whose host reset the connection before closing it, with nothing else to say where it ends: what came is
+    // kept, and the page says it may end early. Its length is not known to be the page's.
+    const reset = answer.reset ? { cut_reset: true as const } : {};
+    const whole = !answer.cut && !answer.reset;
     return {
       ok: true,
       url: clip(withoutCredentials(answer.url), URL_MAX),
@@ -48,9 +52,10 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
       title: clip(page.title, TITLE_CAP),
       // A body cut at the cap: its text is the page's start, its length not the page's, and readPage's html_chars, the
       // length of what it was handed, not the page's either.
-      ...textOf(page.text, !read?.truncated && !answer.cut),
-      ...(read?.truncated && !answer.cut ? { html_chars: read.html_chars! } : {}),
+      ...textOf(page.text, !read?.truncated && whole),
+      ...(read?.truncated && whole ? { html_chars: read.html_chars! } : {}),
       ...cut,
+      ...reset,
       ...(read?.converted === "text" ? { converted: "text" as const } : {}),
       ...linksWithin(page.links),
       // The reader resolved only the page's first links (pi-browser's readPage caps): links_omitted counts within those.
@@ -59,6 +64,9 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
   } catch (error) {
     // Never a URL's user name or password: an error may quote a URL whole (undici's refusal of one does).
     const message = withoutUserinfo((error as Error)?.message ?? String(error));
+    // A body that is not text, by the guard's typed fact: its code names what a run can do with it (webFetchText).
+    const notText = notTextOf(error);
+    if (notText) return failed("refused", "NOT_TEXT", { refused: message, refused_code: notText.pdf ? "pdf" : "not_text" });
     if (isRefused(error)) return failed("refused", "GUARD", { refused: message });
     // Typed as every provider types a thrown failure (thrownFailure); the page says what the error said, whole.
     return failed("infra", thrownFailure(error, { who: "the direct fetch", what: "fetch", signal: options.signal }).failure.code, { error: message });

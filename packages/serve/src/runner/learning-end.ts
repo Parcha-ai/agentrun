@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
+import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
 import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
 import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
@@ -34,7 +35,7 @@ import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Probl
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
-import { completedRun, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
+import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
@@ -43,7 +44,7 @@ import { draftDryRunApart } from "../learn/dry-run-apart.js";
 import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, frontMatter, held as heldReadme, isHeld, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
-import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
+import { excerptShown, MIN_SECRET, redactSecrets } from "../redact/secrets.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { META_TOOLS } from "../meta-tool-names.js";
 import { type CompileSkip, holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";
@@ -58,9 +59,11 @@ import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadli
 import { getMcpServer } from "../mcp-store.js";
 import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
-import { isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
+import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
+import { reflectRanges } from "./end-of-run.js";
+import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, cliModelWorked, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -119,6 +122,28 @@ async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "ju
   return [{ rule: "host_unjudged", path, detail: `the host could not check ${what}: ${verdict.unjudged}` }];
 }
 
+/** What the end-of-run step reads of a run's cost (reflect-hook.ts ReflectDeps facts), over `entries` (every conversation
+ *  of its journal, in log order) and its `submissions`. Its spend so far by the one rule its end stores its cost by
+ *  (metrics.ts runCostOf, as the store view reads an ended run's): its booking, so the job's cost kept is the figure the
+ *  end stores when no turn follows it, and what a turn after it spent is that figure less the job's. Never the Timeline's
+ *  usage row: it reads pi's answers, and pi answers a compaction's summary with no answer of its own (its cost rides on
+ *  the next answer), so each one read there as a request cut with no answer, unknown. A cut request still unknown in the
+ *  booking (a pi retry's earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend:
+ *  the job's and the compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it
+ *  ends. `open`: its requests still out (admitted, not booked yet), an unknown cost the step waits on, as it may still
+ *  land. `apart`: while the round's compile turn is open (its end not written yet), the booking told apart at the turn's
+ *  first entry (end-of-run.ts reflectRanges, metrics.ts runCostApart); none for a CLI's model work that booked no model
+ *  request at all (runCostOf's `unbooked` rule: its requests went past its model proxy), of which no side can be told. A
+ *  CLI run whose requests are booked is told apart as any run is. */
+export function stepCostOf(entries: readonly EntryLike[], submissions: Parameters<typeof reflectRanges>[0]): { costUsd: number | null; open: number; apart?: CostApart } {
+  const unbooked = isCliRecord(entries) && cliModelWorked(entries);
+  const booked = runCostOf(entries, { unbooked });
+  const newest = reflectRanges(submissions, entries).at(-1);
+  const unread = unbooked && bookedSpend(entries, "model").requests === 0;
+  const apart = newest && newest.until === undefined && !unread ? runCostApart(entries, newest.from) : undefined;
+  return { costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries), ...(apart ? { apart } : {}) };
+}
+
 /** The end-of-run step for a run launched with `launch`: undefined when its launch records no learning start (a run that
  *  does not learn is asked nothing and keeps nothing), else the reflect hook over the run's store. */
 export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndOfRunTurn | undefined {
@@ -137,16 +162,9 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // compile turn, held only by its learning's runaway bound (learning-work.ts learningCeilingOf, which its requests'
     // admissions read: adapter-loop.ts, sdk-loop.ts). A person's stop comes to the hook as its `cut`.
     facts: async (runId) => {
-      const entries = await runEntries(deps.store, runId, BACKGROUND_CONTEXT);
-      // The run's spend so far by the one rule its end stores its cost by (metrics.ts runCostOf, as the store view reads
-      // an ended run's): its booking, so the job's cost kept here is the figure the end stores when no turn follows it, and
-      // what a turn after it spent is that figure less the job's. Never the Timeline's usage row: it reads pi's answers,
-      // and pi answers a compaction's summary with no answer of its own (its cost rides on the next answer), so each one
-      // read there as a request cut with no answer, unknown. A cut request still unknown in the booking (a pi retry's
-      // earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend: the job's and the
-      // compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it ends.
-      const booked = runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
-      return { learns: true, costUsd: booked.atMost > 0 ? null : booked.usd };
+      const journal = deps.store.readJournal(runId);
+      const [entries, submissions] = await Promise.all([journalEntries(journal, BACKGROUND_CONTEXT).then(inLogOrder), journalSubmissions(journal, BACKGROUND_CONTEXT)]);
+      return { learns: true, ...stepCostOf(entries, submissions) };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),
@@ -162,7 +180,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
       compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string; skipped?: (why: CompileSkip) => void }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
-      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
+      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, { ...input, round }),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
       compileStarts: ({ runId, until }: { runId: string; until: number }) => noteLearningDeadline(deps.store.settings, runId, until),
@@ -497,18 +515,25 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   if (problems.length) return refused(problems);
   // With learning.repick on, what is committed is the draft with its answer's re-pick reading the run's pages on its
   // second pass (learn/repick.ts), through the same checks and dry run, so the digest that serves is the doc the
-  // promotion check replays. A re-pick the rewrite does not reach, or a rewrite they refuse (one past CAPS.file even on
-  // one line), leaves the draft as compiled, which the log says (the latter by rule alone).
+  // promotion check replays. The host's marker is not counted against CAPS.file (check.ts unmarkedBytes): the cap bounds
+  // what the compile model wrote. A re-pick the rewrite does not reach, or a rewrite they refuse, leaves the draft as
+  // compiled, which the log and the compile's record (`repick`) say (the latter by rule alone).
   let text = json;
+  let said: DraftRepick | undefined;
   const doc: unknown = repick?.repick ? JSON.parse(json) : undefined;
   const site = repickSiteOf(doc);
   const rewritten = repick?.repick ? repickRewrite(doc, site, repick.repick_max_chars) : undefined;
-  if (site && repick?.repick && !rewritten) deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  if (site && repick?.repick && !rewritten) {
+    said = { outcome: "unreached" };
+    deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  }
   if (rewritten) {
     const marked = workflowText(rewritten);
     const again = marked === json ? [] : await checked(marked);
-    if (!again.length) text = marked;
-    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
+    const rules = [...new Set(again.map((problem) => problem.rule))];
+    said = rules.length ? { outcome: "refused", rules } : { outcome: "rewritten" };
+    if (!rules.length) text = marked;
+    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${rules.join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
   // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
@@ -524,6 +549,7 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     errors: [],
     kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
+    ...(said ? { repick: said } : {}),
   };
 }
 
@@ -583,14 +609,17 @@ async function loopOfRun(store: Store, runId: string) {
   return loopOf(await learningOfRun(store, runId));
 }
 
-/** A rewritten workflow.json's text: indented as JSON.stringify indents, or on one line when only that fits CAPS.file. */
+/** A rewritten workflow.json's text: indented as JSON.stringify indents when that fits CAPS.file, else on one line (the
+ *  checks measure it without the host's marker, check.ts unmarkedBytes: the draft's own bytes on one line). */
 const workflowText = (doc: unknown): string => {
   const text = `${JSON.stringify(doc, null, 2)}\n`;
   return Buffer.byteLength(text) <= CAPS.file ? text : `${JSON.stringify(doc)}\n`;
 };
 
-/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per run. */
-export const draftFailedDigest = (runId: string): string => createHash("sha256").update(`draft-failed\n${runId}`).digest("hex").slice(0, 16);
+/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per `(runId, round)`
+ *  (round 1 keeps the unrounded digest for existing records; a reopened run's later round namespaces by round so it
+ *  neither collides with round 1's record nor is ignored as round 1's stop proposal in reviseAskedOf). */
+export const draftFailedDigest = (runId: string, round = 1): string => createHash("sha256").update(round > 1 ? `draft-failed\n${runId}\n${round}` : `draft-failed\n${runId}`).digest("hex").slice(0, 16);
 
 /** Compile once: run `runId`'s compile turn whose drafts all failed their checks is the compile's attempt, kept as a
  *  promotion record of the shape a check's stop has (runner/promotion.ts stopUnchecked): a hold with nothing checked,
@@ -598,15 +627,15 @@ export const draftFailedDigest = (runId: string): string => createHash("sha256")
  *  does (the agent's next due run compiles once more: learn/compile.ts newCompileAttempt); a recompile's (a revision of
  *  a held workflow, or a new one after a first compile's failed drafts) stops (compileStoppedOf, heldNamesOf): nothing
  *  compiles it again. A revision of a connected agent's hold on give-backs is no recompile (runner/promotion.ts
- *  reviseAttemptOf). One record per run (its digest is the run's, and the record is the run's: its purge takes it, and
- *  one written after that purge writes nothing), written once: a claim that ends the run again writes none. */
-export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }): Promise<void> {
+ *  reviseAttemptOf). One record per `(runId, round)` (its digest is the round's, and the record is the run's: its purge
+ *  takes it, and one written after that purge writes nothing), written once: a claim that ends the round again writes none. */
+export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[]; round?: number }): Promise<void> {
   try {
     const records = await promotionsOf(deps.store.learning, input.agentId);
     const attempt = input.compile.mode === "revise" ? reviseAttemptOf(records, input.compile.held) : newCompileAttempt(records);
     const { compile_after, agree_min, alone_min } = await loopOfRun(deps.store, input.runId);
     const workflow = input.compile.mode === "revise" ? input.compile.workflow : input.workflow;
-    const digest = draftFailedDigest(input.runId);
+    const digest = draftFailedDigest(input.runId, input.round ?? 1);
     const failed = input.errors.join("; ").slice(0, CHECK_TEXT_MAX) || "no draft passed";
     const reason = `${DRAFT_FAILED}: ${failed}. ${attempt === 2 ? `It was the recompile, so it stops: ${STOP_RESTARTS}` : "It is not promoted; the next due run compiles it once more"}`;
     const check = { compile_after, agree_min, alone_min, attempt, n: 0, agreed: 0, alone: 0, agent_agreed: 0, of: [], ...(attempt === 2 ? { stopped: true as const } : {}) };
@@ -671,14 +700,46 @@ const compiledOf = (kept: LearningProposal | undefined) => (kept?.proposal as { 
 /** Whether hold `held` was asked its one revise since `from` (the hold's time, or the stop a restart counts from): a run
  *  whose kept learning since names the held digest as the one it revised, whatever came of it. A draft that failed since,
  *  not stopped (only a revise of a connected agent's hold on give-backs: reviseAttemptOf), asks once more: counted from
- *  it, its own run's kept learning (written after its record, at the run's end) not counted. Undefined when the agent's
+ *  it, its own run's kept learning (written after its record, at the run's end) not counted. Likewise, when restarting
+ *  from a failed-draft stop (`from === stop.at`), that stop run's own kept learning (written milliseconds after its stop
+ *  record, at the run's end) is excluded so it never deadlocks the restart with `revise_asked`. Undefined when the agent's
  *  kept learning can't be read. */
 async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, records: readonly PromotionRecord[], held: PromotionRecord, from: string): Promise<boolean | undefined> {
   const failed = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && !one.check?.stopped && !(one.at < from));
+  const stopped = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && Boolean(one.check?.stopped) && one.at === from);
   const since = Date.parse(failed?.at ?? from);
   const kept = await store.learning.proposals(agentId, { limit: HELD_ASKED_READ }).catch(() => undefined);
   if (!kept) return undefined;
-  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && draftFailedDigest(one.runId) !== failed?.digest);
+  const ownProposalOf = async (rec: PromotionRecord | undefined): Promise<{ runId: string; round: number } | "unreadable" | undefined> => {
+    if (!rec) return undefined;
+    const at = Date.parse(rec.at);
+    const matching = kept.filter((one) => !(one.createdAt < at) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest);
+    const exact = matching.find((one) => draftFailedDigest(one.runId, one.round) === rec.digest);
+    if (exact) return { runId: exact.runId, round: exact.round };
+    // Legacy pre-round-namespacing failed-draft records used draftFailedDigest(runId) for round 2+ too: exclude only
+    // the earliest matching proposal of that run at/after the record, and only if no earlier round of that run already
+    // produced the stop proposal outside the HELD_ASKED_READ window (so a reopened follow-up round still counts as asked).
+    let legacy: { runId: string; round: number } | undefined;
+    for (const one of matching) {
+      if (draftFailedDigest(one.runId) !== rec.digest) continue;
+      if (!legacy || one.round < legacy.round) legacy = { runId: one.runId, round: one.round };
+    }
+    if (!legacy) return undefined;
+    for (let r = 1; r < legacy.round; r++) {
+      let prior: LearningProposal | undefined;
+      try {
+        prior = await store.learning.proposal(legacy.runId, r);
+      } catch {
+        return "unreadable";
+      }
+      if (prior && !(prior.createdAt < at) && compiledOf(prior)?.workflow === held.workflow && compiledOf(prior)?.held === held.digest) return undefined;
+    }
+    return legacy;
+  };
+  const checked = await Promise.all([ownProposalOf(failed), ownProposalOf(stopped)]);
+  if (checked.includes("unreadable")) return undefined;
+  const ignored = checked.filter((one): one is { runId: string; round: number } => typeof one === "object" && one !== undefined);
+  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignored.some((skip) => skip.runId === one.runId && skip.round === one.round));
 }
 
 /** The revision of main a revise is asked of for a run of this job (compileAskOf): of `active` (main's active workflows
@@ -918,7 +979,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
-  const traces = (await Promise.all(done.slice(0, COMPILE_TRACES).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
+  const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
     if (one === undefined) return false;
     if (!holds(one)) return true;
     leftOut.traces += 1;
@@ -977,7 +1038,7 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
     const catalog = sdkDraftTools(launch.sdk.workflow_tools);
     return { ...catalog, ...shaped, workflowAdapters: launch.sdk.workflow_adapters ?? [], manifest: launch.sdk.workflow_tools, described: sdkDescribed(launch.sdk.workflow_tools.filter(tool => catalog.tools.includes(tool.name))) };
   }
-  const [{ learnedDraftTools }, { permissionFrom }, { loadToolSettings }] = await Promise.all([import("../tools.js"), import("../tool-gate.js"), import("../tool-plane.js")]);
+  const [{ learnedDraftTools }, { permissionFrom }, { loadToolSettings }, { expandMcpGrants }] = await Promise.all([import("../tools.js"), import("../tool-gate.js"), import("../tool-plane.js"), import("../mcp-gateway.js")]);
   // The server's settings from the one store, as the run's gate reads them: a stored row that does not read carries
   // SETTINGS_UNREAD, which permissionFrom honours (no ask is lifted over a deny the row may hold).
   const server = (await loadToolSettings(deps.store)).settings;
@@ -985,7 +1046,7 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
   const approvals = body.approvals === "never" ? "never" : "ask";
   // `deniedBy`: where each deny was set (the agent's tool settings, the server's, a default), which a refused draft's
   // words name.
-  const { tools, gated, deniedBy } = learnedDraftTools(body.tools ?? [], (name) => permissionFrom(name, server as never, agent, approvals).permission, undefined, (name) => permissionFrom(name, server as never, agent, approvals).from, { mcp: true, approvers: await readApprovers(deps.store.settings) });
+  const { tools, gated, deniedBy } = learnedDraftTools(expandMcpGrants(body.tools ?? [], (revision as { mcpPin?: McpPin | null }).mcpPin ?? undefined), (name) => permissionFrom(name, server as never, agent, approvals).permission, undefined, (name) => permissionFrom(name, server as never, agent, approvals).from, { mcp: true, approvers: await readApprovers(deps.store.settings) });
   // A draft's decision nodes (LS-07): the host's decision providers, each held to the gate by its bare id as the run's
   // gate holds it (tool-plane.ts DECISION_PROVIDER_KEYS); deny alone refuses one.
   const providers = await deps.decisionProviders?.();

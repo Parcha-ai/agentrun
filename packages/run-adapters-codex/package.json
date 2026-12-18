@@ -26,6 +26,10 @@
       "types": "./dist/facts.d.ts",
       "default": "./dist/facts.js"
     },
+    "./host-jail": {
+      "types": "./dist/host-jail.d.ts",
+      "default": "./dist/host-jail.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -47,7 +51,7 @@
     "@parcha/agentrun-kernel": "0.1.0-beta.83"
   },
   "peerDependencies": {
-    "@openai/codex": "0.164.0"
+    "@openai/codex": "0.174.0"
   },
   "peerDependenciesMeta": {
     "@openai/codex": {
@@ -55,7 +59,7 @@
     }
   },
   "devDependencies": {
-    "@openai/codex": "0.164.0",
+    "@openai/codex": "0.174.0",
     "@parcha/agentrun-dsl": "0.1.0-beta.83"
   },
   "repository": {

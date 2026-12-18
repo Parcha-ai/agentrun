@@ -12,7 +12,8 @@
 // other. The runner's claim reads them from the store and lays them on the claim's own environment
 // (runner/claim-secrets.ts claimSecrets), the `ToolHost.env` its tools and providers read (parallelKeyOf,
 // decisionProvidersIn, web-run.ts jevWebOf), a fresh object per claim, so no run sees another's. The run's shell is
-// never given it (workspace/hands.ts shellEnv is fixed). On the OpenRouter route the Jev key is also the model
+// never given it (workspace/hands.ts shellEnv is fixed; the one variable set a command is handed beside it is the run's
+// operator GitHub token, runner/operator-github.ts, never a decision key). On the OpenRouter route the Jev key is also the model
 // gateway's key, which the claim holds for its model nodes.
 import { pathToFileURL } from "node:url";
 import { httpsBase } from "@parcha/agentrun-computer";
@@ -20,7 +21,7 @@ import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
 import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
 import { openRouterApp } from "@parcha/agentrun-kernel/host";
 import { JEV_MODEL } from "@parcha/agentrun-web";
-import { WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
+import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
 import { gatewayBase } from "./provider.js";
@@ -50,7 +51,9 @@ export const FAUX_OPENROUTER_ENV = "AGENTRUN_SERVE_FAUX_OPENROUTER";
 /** One decision provider as capabilities lists it: whether this server runs it, when not why, what to know when it
  *  runs in a way the operator should hear of, and the models a node may name on it here (`models`, where it runs and
  *  some are known: openrouter's are laid on at each answer, from the catalog the server last read). */
-export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[] };
+/** `closed`: true, beside `models`, when they are the only models the provider takes (parallel's); absent where they are
+ *  suggestions. */
+export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[]; closed?: boolean };
 /** The models a node may name on Jev by TypeSafe's names: the alias of its latest, the version AgentRun's own web
  *  decisions pin (JEV_MODEL), and the preview alias. Not a closed list: Jev takes any model TypeSafe serves. */
 export const JEV_MODELS: readonly string[] = ["jev-latest", JEV_MODEL, "jev-preview"];
@@ -115,6 +118,12 @@ export function jevGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
 /** How this server reaches Jev, when it does: on a key it holds (jevKey: TypeSafe's, then OpenRouter's), else through its
  *  model gateway on each run's own model key ("gateway"). TypeSafe's key, set, always wins. */
 export const jevRoute = (env: NodeJS.ProcessEnv): "typesafe" | "openrouter" | "gateway" | undefined => jevKey(env)?.route ?? (jevGatewayBase(env) ? "gateway" : undefined);
+
+/** The server's configured route for operator-paid page checks. A gateway can rank on a run key only. */
+export function pageGuardStatus(env: NodeJS.ProcessEnv) {
+  const { mode } = pageGuardFrom(env);
+  return { mode, route: !webJevOff(env) && isSet(env[JEV_KEY_ENV]) ? "direct" : "unavailable" } as const;
+}
 
 /** Where a claim's environment holds the run's own model key for Jev on the gateway route: a reader, asked at each
  *  request, never the key itself (claim-secrets.ts layJevRunKey lays it). A symbol, so no spawn, no JSON and no list of
@@ -215,18 +224,27 @@ export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean
  *  sends TypeSafe (a search: its objective and each result's URL, title, snippet and published date; a fetch given an objective: the
  *  page's text and the objective); off by AGENTRUN_WEB_JEV_OFF; off with only an OpenRouter key (the web decider runs
  *  on TypeSafe's route alone). Nothing with no Jev key at all. */
-export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetch" = "web_search"): string | undefined {
+export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetch" | "browser" = "web_search"): string | undefined {
   if (webJevOff(env)) return `Jev off (${WEB_JEV_OFF_ENV})`;
   const route = jevRoute(env);
+  const status = pageGuardStatus(env);
+  const guards = status.mode !== "off" && status.route === "direct";
+  if (tool === "browser") {
+    return guards ? `Each browser read or snapshot can send its URL and up to four windows of 16,000 characters each (64,000 total) of redacted content to TypeSafe for Jev (${JEV_MODEL}) at the operator's expense. The same check applies to text and JSON results from run scripts only in gate mode.` : undefined;
+  }
+  const guard = status.mode === "gate"
+    ? `Jev (${JEV_MODEL}) checks the URL, title and returned text and links or selected chunks in windows of up to 16,000 characters with TypeSafe at the operator's expense`
+    : `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
+  const plain = guards ? guard : "a fetch without an objective sends TypeSafe nothing";
   if (route === "typesafe") {
     return tool === "web_search"
       ? `Jev (${JEV_MODEL}) ranks results against the objective, or the query when none is given; each search sends that and each result's URL, title, snippet and published date to TypeSafe, billed per request on the server's TypeSafe key`
-      : `a fetch given an objective sends the page's text and the objective to TypeSafe for Jev (${JEV_MODEL}) to pick its chunks, billed per request on the server's TypeSafe key; a fetch with none sends TypeSafe nothing`;
+      : `a fetch given an objective sends the page's text and the objective to TypeSafe for Jev (${JEV_MODEL}) to pick its chunks, billed per request on the server's TypeSafe key; ${plain}`;
   }
   if (route === "gateway") {
     return tool === "web_search"
       ? `Jev (${JEV_MODEL}) ranks results against the objective, or the query when none is given; each search sends that and each result's URL, title, snippet and published date to TypeSafe through the model gateway, billed per request on the run's own model key; a run with no model key of its own gets its results unranked`
-      : `a fetch given an objective sends the page's text and the objective to TypeSafe through the model gateway for Jev (${JEV_MODEL}) to pick its chunks, billed per request on the run's own model key; a fetch with none, or a run with no model key of its own, sends TypeSafe nothing`;
+      : `a fetch given an objective sends the page's text and the objective to TypeSafe through the model gateway for Jev (${JEV_MODEL}) to pick its chunks, billed per request on the run's own model key; ${plain}; a run with no model key of its own sends TypeSafe nothing`;
   }
   return route === "openrouter" ? "Jev off: no TypeSafe key" : undefined;
 }
@@ -288,7 +306,7 @@ export function decisionsOf(env: NodeJS.ProcessEnv): DecisionOffer[] {
   const jevModels = { models: [...JEV_MODELS] };
   const jev: DecisionOffer = route === "typesafe" ? { id: "jev", available: true, ...jevModels } : route === "openrouter" ? { id: "jev", available: true, note: jevGatewayNote(env) } : route === "gateway" ? { id: "jev", available: true, note: jevGatewayRouteNote(env), ...jevModels } : { id: "jev", available: false, reason: jevMissing };
   const parallelOn = parallelRoute(env);
-  const parallel: DecisionOffer = parallelOn === "parallel" ? { id: "parallel", available: true, route: "parallel", models: [...PARALLEL_MODELS] } : parallelOn === "openrouter" ? { id: "parallel", available: true, route: "openrouter", note: parallelNote(env), models: [...PARALLEL_MODELS] } : { id: "parallel", available: false, reason: parallelMissing };
+  const parallel: DecisionOffer = parallelOn === "parallel" ? { id: "parallel", available: true, route: "parallel", models: [...PARALLEL_MODELS], closed: true } : parallelOn === "openrouter" ? { id: "parallel", available: true, route: "openrouter", note: parallelNote(env), models: [...PARALLEL_MODELS], closed: true } : { id: "parallel", available: false, reason: parallelMissing };
   const openrouter: DecisionOffer = openRouterKeyEnv(env) ? { id: "openrouter", available: true, note: openrouterNote(env) } : { id: "openrouter", available: false, reason: openrouterMissing };
   return [jev, parallel, openrouter];
 }
@@ -359,6 +377,14 @@ export async function decisionProvidersIn(env: NodeJS.ProcessEnv): Promise<Decis
   return decisionProvidersFrom(decisionKeysOf(env), env);
 }
 
+/** The decision providers a run on `env` can actually invoke during compile/replay: identical to `decisionProvidersIn`,
+ *  except when Jev is only reachable via the model-gateway pass-through (`jevRoute(env) === "gateway"`) and the run
+ *  carries no per-run model key (`!hasRunKey`). In that case gateway Jev rejects every decision node at runtime
+ *  (`jevNoRunKey`), so omitting it keeps run-end compilation from authoring dead-on-arrival decision nodes. */
+export async function runnableDecisionProvidersIn(env: NodeJS.ProcessEnv, hasRunKey: boolean): Promise<DecisionRegistry | undefined> {
+  return decisionProvidersFrom(decisionKeysOf(env), env, hasRunKey);
+}
+
 /** A run's decision providers by id, the one a node that names none is asked, and who each one's requests are charged to
  *  (`chargedBy`, by provider id): the account whose key its route sends them on, the name a run's allowance for it is kept
  *  under, so a decision draws that allowance before the pool. */
@@ -367,7 +393,7 @@ export type DecisionRegistry = { providers: Record<string, DecisionProvider>; de
 /** The decision providers on the keys `handed` (by name), with each provider's faux fetch read from `env` under --faux: Jev
  *  (TypeSafe's or OpenRouter's route), Parallel (its own API or OpenRouter), and OpenRouter's Decisions models. Undefined
  *  when `handed` names no provider key. */
-async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv): Promise<DecisionRegistry | undefined> {
+async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv, allowGatewayJev = true): Promise<DecisionRegistry | undefined> {
   const providers: Record<string, DecisionProvider> = {};
   const chargedBy: Record<string, string> = {};
   // TypeSafe's SDK reads TYPESAFE_BASE_URL from the process's environment when given no base, and sends the key there:
@@ -378,7 +404,7 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = jevProvider({ ...jev, ...(faux ? { fetch: faux } : {}) });
     chargedBy.jev = "provider" in jev ? "openrouter" : "typesafe";
-  } else if (jevGatewayBase(env) !== undefined) {
+  } else if (allowGatewayJev && jevGatewayBase(env) !== undefined) {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = gatewayJevProvider(jevProvider, jevGatewayBase(env)!, jevRunKeyOf(env), faux);

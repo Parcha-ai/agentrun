@@ -361,12 +361,25 @@ levels, default model and console address. The other tools:
 | `runs_files` | The files it wrote; with `path`, one file's text. |
 | `runs_respond` | Answers a run's question (`content`), or follows up after it completed or was stopped (a fresh turn with its history). |
 | `runs_cancel` | Ends a run for good: it takes no more messages (`409 not_continuable`); go on in a new run. |
-| `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, and why each other one can't (its key to save, say). |
+| `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, why each other one can't, and `unconfigured`: the ones with no keys here. |
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
+| `computers_push` | Unpacks a tar of your code into a folder on the computer (`tar_base64`, or an https `url`); the same files again answer `unchanged`. |
+| `computers_volumes` | The named volumes a start's `volumes` made, and which computers mount each. |
+| `computers_volume_delete` | Deletes a named volume and its files, once no computer mounts it. |
+| `computers_port` | Opens a `port` a program on the computer listens on (a model server) through the provider's own tunnel: its `url` and `auth`, a header every request sends. The header's value is a credential. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
+| `computers_search` | The typed `computers` API a `computers_code` script calls, with each computer tool's full docs. |
+| `computers_code` | Runs a script over the computer tools in one call (`computers.start`, `computers.call`, `computers.release`...): start, fan commands out with `Promise.all`, release, return a summary. Only its output comes back. |
+| `disks_list` | Shows the workspace's disk and each agent's folder. Make the disk with `agentrun fs setup` or `POST /v2/workspace/disk`. |
+| `disks_files` | Lists `desk/` and `agents/`, or one folder given as `under` (such as `wt/<pane>`). Check `truncated`. |
+| `disks_read` | Reads a `path` from the disk's root. For text over 64 KiB or a binary file, download the whole file at `url` with the token. |
+| `disks_write` | Creates or replaces a file at `path` under `desk/` or `agents/<agent>/` with the UTF-8 text in `content`. The whole MCP request must fit in 1 MiB. |
+| `disks_delete` | Deletes one file at `path` under `desk/` or `agents/<agent>/`. |
+| `disks_search` | The typed `disks` API a `disks_code` script calls, with each disk tool's full docs. |
+| `disks_code` | Runs a script over the disk tools in one call (`disks.files`, `disks.read`, `disks.write`...): read or write many files with `Promise.all`, return a summary. |
 
 A refusal comes back as a tool error holding the server's `error`: `code`, `message`, and for a `422` each field to fix.
 
@@ -376,8 +389,8 @@ For a machine of your own (a sandbox to build or test in, a desktop, a phone), w
 of the server, so any provider whose keys are saved serves one (a Modal, Daytona or E2B sandbox, a GPU one too) on a
 laptop server as well; files go in and out through `computers_call` (`files.write`, `files.read`):
 
-1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks means no provider's keys are
-   saved here: each `skipped` row says which key; tell the person, never guess one.
+1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks with the providers in
+   `unconfigured` means no provider's keys are saved here: tell the person, never guess one.
 2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
    `isolation` only when the work needs them, and `cpus` with `memory_gb`, at least that much, or `size`, one of a
    pick's `sizes` by name, when it needs a bigger machine). It waits until one is up and answers its `id`; `tried` says what came of
@@ -392,6 +405,21 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
    nothing for 60 s) and read its output.
 4. `computers_release` with `{"id": "..."}` once you are done. It is billed until then.
 
+Or all of it in one `computers_code` call (`computers_search` shows the API, typed):
+
+```js
+const box = await computers.start({ kind: "sandbox" });
+try {
+  const runs = await Promise.all(["nproc", "free -m", "df -h /", "uname -a"].map((cmd) =>
+    computers.call({ id: box.id, method: "exec.run", params: { argv: ["sh", "-c", cmd] } })));
+  return runs.map((one) => one.value.stdout.trim());
+} finally {
+  await computers.release({ id: box.id });
+}
+```
+
+A script has about 50 s; its answer names any computer it left held.
+
 The CLI calls the same routes (`GET /v2/computers/providers`, `POST /v2/computers/held` and the rest): `agentrun
 computers providers --kind sandbox`, `agentrun computers start --kind sandbox --idempotency-key <key>`, `agentrun
 computers call <id> --body '{"method":"exec.run","params":{"argv":["uname","-a"],"timeoutMs":10000}}'` (the route
@@ -399,6 +427,13 @@ takes `timeoutMs` as given: name one), `agentrun computers exec <id> --body '{"a
 computers list` and `agentrun computers release <id>`.
 
 ## 4. Create an agent
+
+Read this build's shared creation workflow at `/skills/agentrun-create/SKILL.md` and its
+`references/coding-agent.md`, or resolve the installed CLI's pinned copy with
+`agentrun skill read --name agentrun-create`. Keep the returned common revision for the task, including the chosen
+use-case skill. It guides templates and custom agents on this server; the local/self-hosted adapter uses the native
+API below, with no partner-claim step. A remote address alone never selects the hosted adapter. Use the shared flow
+for the guided choices and explicit review before writing, and these native operations to carry out that choice.
 
 Look for one first with `agents_list` and inspect the server's templates through `GET /v2/templates` or the
 matching Node CLI's `template list`. A template's entry there lists everything an apply needs: its parameters, secrets,
@@ -468,5 +503,42 @@ For everything the MCP tools do not cover (tool keys, triggers, webhooks, files,
 - A refusal that says `restart the server with AGENTRUN_...`: a start-time switch is off (an MCP server or a webhook
   receiver on this machine, the hosts a computer may reach). No API call sets it. `/v2/capabilities` `switches` lists
   each and its value; set the variable and start the server again, the `=1` ones only on a machine you alone use.
-- `429 rate_limited` from `runs_start`: the server is at its most runs at once. Start it again when one ends.
+- `429 rate_limited` from `runs_start`: the server is at its most runs at once (`error.details.limit`). On this
+  machine's server that is its own setting: start it again when one ends. On AgentRun cloud it is the plan's, and
+  the refusal says how to raise it: see At a limit below.
 - Keep the server on the loopback address. Started with `--listen` on another one, put TLS in front of it.
+
+## At a limit
+
+On AgentRun cloud a start, or a message to a run, can be refused for the plan's limit or the workspace's balance. The
+error says which (`details` below is its `error.details`), and `error.message` says it in words for the person:
+
+- `429 rate_limited`, `details.reason` `concurrency_limit_exceeded`: the plan's runs at once (`details.limit`;
+  `details.in_flight` are running now).
+- `429 rate_limited`, `details.reason` `agentrun_rate_limited`: the plan's runs in a window (`details.limit` in
+  `details.window_seconds`).
+- `402 insufficient_credits`: the balance does not cover the run (`details.balance_usd`; `details.shortfall_usd` when
+  the run's cap is more than the balance).
+- `403 forbidden`, `details.reason` `entitlement_required`: the workspace has never been funded.
+
+A refusal a top-up lifts names the plan the caller is on (`details.tier`), what the next plan gives
+(`details.next_tier`: its `name`, its runs at once `limit`, and `auto_topup_min_usd`, the least auto top-up that
+reaches it; `runs_limit` and `window_seconds` for a limit per window), and the Console page where the person turns auto
+top-up on or adds funds (`details.top_up_url`, also `error.next_action.url`; `details.add_funds_url` where one payment
+of that amount does it).
+
+When this happens while you fan out runs, stop starting new ones at the first refusal: never retry in a loop. Keep the
+runs already started. Tell the person their plan and what the next one unlocks, for example "Your plan runs 3 at once;
+auto top-up of $25 or more runs up to 10", and open `details.top_up_url` for them, or give it to them when you cannot
+open a browser. The payment happens on that page, in their own session: never ask for a card number, bank details or a
+wallet key in chat, and leave `details.reload` to a payment tool the person connected and approves. When to start the
+rest depends on the refusal:
+
+- `concurrency_limit_exceeded`: once runs end.
+- `agentrun_rate_limited`: a run ending frees nothing in the window. Wait `error.retry_after_ms` (else
+  `details.window_seconds`) before the next start.
+- `402` or `403`: once the person says the workspace is funded.
+
+A refusal with no `details.next_tier` is one a top-up would not raise: the caller is on the paid plan already, or the
+limit is a job owner's (`details.counted_for` `owner`) or set for this account (`details.limit_source`). Start the rest
+as the list above says, or point the person at `details.contact` when it is there.

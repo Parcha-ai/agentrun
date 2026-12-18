@@ -51,8 +51,12 @@ export type Learning = {
   state: LearningState; reason: LearningReason | null; detail: string | null; at: string;
   problems?: Problem[]; merged?: string;
   /** Once its end-of-run step asked its compile turn: when its job's answer was final, and what the run had cost by then
-   *  (null when unknown); once that turn ended, what the turn itself cost (null when unknown). */
-  answered_at?: string; job_cost_usd?: number | null; look_back_usd?: number | null;
+   *  (null when unknown); once that turn ended, what the turn itself cost (null when unknown). `look_back_pending`: that
+   *  cost unknown only because a request of the run was still out when the step read it; the run's ledger settles it from
+   *  the run's cost at its end once known (learn/ledger.ts lookBackSettledOf). `job_pending`: the job's cost unknown only
+   *  because a request of the job was still out past the step's wait, the turn's own cost known; the run's ledger settles
+   *  it as the run's cost at its end less the turn's (learn/ledger.ts jobSettledOf). */
+  answered_at?: string; job_cost_usd?: number | null; look_back_usd?: number | null; look_back_pending?: true; job_pending?: true;
   /** A merge's workflow draft, by name and the path of its workflow.json; `pending` when it waits for a person's OK
    *  (`status: pending` in its README.md), and no run is given it until approved. */
   workflows?: LearnedFile[];
@@ -117,17 +121,18 @@ export function compileKept(value: unknown): LearningCompile | undefined {
 }
 /** A compile turn's record (learn/compile.ts CompiledRecord): `digest`, the kept draft's; `promoted`, read from the agent's
  *  promotion records when the run's learning is read, absent while undecided. `stopped`: `learning_bound`, refused at
- *  learning's runaway bound (learn/compile.ts CompiledRecord). */
-export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound" };
+ *  learning's runaway bound (learn/compile.ts CompiledRecord). `repick`: what learning.repick made of the kept draft
+ *  (learn/compile.ts DraftRepick). */
+export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound"; repick?: { outcome: "rewritten" | "unreached" } | { outcome: "refused"; rules: string[] } };
 /** A workflow draft a merge added or changed. */
 export type LearnedFile = { file: string; name: string; pending?: true };
 
 /** What a text or a name that leaves shows of the host's secrets now: none (secretsShown). */
 export type Shown = { text: (text: string) => string; name: (name: string) => string; holds: (text: string) => boolean };
-/** What a name holding a secret reads: learn/secrets.ts redactSecrets' mark, the name's whole, never a part of it. */
+/** What a name holding a secret reads: redact/secrets.ts redactSecrets' mark, the name's whole, never a part of it. */
 const REDACTED = "[redacted]";
 /** The host's secrets as a reader cuts them: a text holding a value or a shape is cut of it (whole when long:
- *  learn/secrets.ts redactLearned, a bank's numbers too), and a file's name holding one reads REDACTED whole; any other
+ *  redact/secrets.ts redactLearned, a bank's numbers too), and a file's name holding one reads REDACTED whole; any other
  *  text or name is shown as it is. A text served has no loopback address (key-refusal.ts withoutLoopbackAddresses): the
  *  host's own, never a person's. `local`: kept, for what a run itself is given (its # Learned section), where an address
  *  on the run's own machine is the owner's to give. */

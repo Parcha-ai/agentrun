@@ -1,5 +1,6 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
 import type { ArchilTakeOver } from "./mount-archil.js";
+import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -28,6 +29,10 @@ export interface ComputerOwner {
 export interface ComputerClaim {
 	run: string;
 	epoch: number;
+	/** When the run was made (RUN_START_LABEL's value: serve's run row's started_at), where the caller's runs carry one: a
+	 *  run id freed and made again is a run of another start, whose claims an earlier start's epoch never fences. Absent:
+	 *  the run has none, and a computer taken under the claim carries none. */
+	start?: number;
 }
 
 export interface ComputerSpec {
@@ -66,6 +71,50 @@ export interface ComputerSpec {
 	 * not declare in words before a vendor call; a provider that declares no gpu refuses any.
 	 */
 	gpu?: GpuSpec;
+	/**
+	 * Named volumes of the provider's account, by the absolute path each is mounted at: made where the account has none
+	 * of that name, and kept when the computer ends (deleteVolume deletes one). check() refuses them (checkVolumes) on a
+	 * provider that declares no volumes.
+	 */
+	volumes?: Record<string, string>;
+}
+
+/** A volume's name, as every provider that declares volumes takes it: a letter or digit, then letters, digits, dots,
+ *  underscores and dashes, 63 at most (Modal's object names are under 64 of these). */
+export const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+/** The most volumes one computer mounts. */
+export const MAX_VOLUMES = 8;
+/** Where no volume is mounted: the system's own trees, and the run's folder. */
+const VOLUME_BARRED = ["/proc", "/sys", "/dev", "/boot", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/usr", "/run", "/var/run", "/workspace"];
+
+/**
+ * The one volumes rule every provider's check() shares, with no vendor call: none given is no refusal; given, an object
+ * of at most MAX_VOLUMES absolute, normal paths (no `.` or `..` part, no `//`, not `/`, outside VOLUME_BARRED, and not
+ * `home`, the computer's home, or a folder above it: one inside it is fine) to names VOLUME_NAME takes, `maxName`
+ * characters at most (63, VOLUME_NAME's own, by default; a caller that names them at the provider with a prefix of its
+ * own takes fewer), no name twice and no path inside another; a provider that declares no volumes refuses any.
+ */
+export function checkVolumes(volumes: unknown, { volumes: offered }: Pick<ComputerCapabilities, "volumes">, home: string, maxName = 63): Refusal[] {
+	if (volumes === undefined) return [];
+	const refuse = (message: string): Refusal[] => [{ field: "volumes", message }];
+	if (offered === undefined) return refuse("this provider keeps no named volumes: ask a provider that declares volumes (capabilities().volumes)");
+	if (typeof volumes !== "object" || volumes === null || Array.isArray(volumes)) return refuse("volumes maps each absolute path to the name of the volume mounted there");
+	const entries = Object.entries(volumes as Record<string, unknown>);
+	if (entries.length === 0 || entries.length > MAX_VOLUMES) return refuse(`volumes mounts 1 to ${MAX_VOLUMES} volumes`);
+	const names = new Set<string>();
+	for (const [path, name] of entries) {
+		const parts = path.split("/").slice(1);
+		if (!path.startsWith("/") || path === "/" || parts.some((part) => part === "" || part === "." || part === "..") || path.includes("\0")) return refuse(`volume path ${JSON.stringify(path)} is not an absolute path with no empty, . or .. part, other than /`);
+		const under = (root: string) => path === root || path.startsWith(`${root}/`);
+		const barred = VOLUME_BARRED.find(under) ?? (path === home || home.startsWith(`${path}/`) ? home : undefined);
+		if (barred !== undefined) return refuse(`volume path ${JSON.stringify(path)} is ${barred === home ? `the computer's home ${home}, or above it` : `under ${barred}`}, where no volume is mounted`);
+		if (typeof name !== "string" || !VOLUME_NAME.test(name) || name.length > maxName) return refuse(`volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, ${maxName} at most`);
+		if (names.has(name)) return refuse(`volume ${name} is mounted twice: one path for each volume`);
+		names.add(name);
+		const outer = entries.find(([other]) => other !== path && path.startsWith(`${other}/`));
+		if (outer !== undefined) return refuse(`volume path ${JSON.stringify(path)} is inside ${JSON.stringify(outer[0])}, another volume's`);
+	}
+	return [];
 }
 
 /** A computer's GPUs: one type, and how many of it. */
@@ -227,6 +276,10 @@ export interface ComputerCapabilities {
 	vendorAgentPorts?: number[];
 	/** The GPUs spec.gpu may ask for. Absent: none, and check() refuses any spec.gpu. */
 	gpu?: GpuCapability;
+	/** Present when spec.volumes is taken: the account's named volumes, made when missing and kept past the computer
+	 *  (deleteVolume). `via`: what they are, in words. Absent: check() refuses any spec.volumes. `refused`: a server's
+	 *  alone, never a descriptor's or a provider's own (dialVolumes: its machines dial it), why none is taken there. */
+	volumes?: { via: string; refused?: string };
 	/** With kind browser: what its sessions offer beyond the protocol, which spec.browser asks for. */
 	browser?: BrowserFeatures;
 }
@@ -451,6 +504,16 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/**
+ * How the vendor guards a port's URL (ComputerProvider.port): "provider_token", the vendor's own token, sent with every
+ * request as the header `header` whose value is `value`. A request without it is refused at the vendor's edge (401)
+ * and never reaches the computer. No provider opens a port with no guard.
+ */
+export type PortAuth = { readonly type: "provider_token"; readonly header: string; readonly value: string };
+
+/** A port of a computer's programs, open through the vendor's tunnel: its HTTPS URL and how it is guarded. */
+export type PortOpen = { readonly url: string; readonly auth: PortAuth };
+
 /** A bulk recovery list can ignore foreign names and nonterminal run hashes before reading any guest. */
 export type BulkRecoveryFilter = { serverId: string; runHashes: ReadonlySet<string> };
 
@@ -468,8 +531,12 @@ export interface KeyChoice {
  * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
+	/** One launch's server-selected offer. Never supplied by the computer program. */
+	choice?: CapacityChoice;
 	requestId: string;
 	mark?: CreateMark;
+	/** A change in the vendor's boot phase, for the run timeline. */
+	onProgress?: (words: string) => void;
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
@@ -520,7 +587,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
 
 /**
  * release's context: with a claim (a provider that declares persistence), a delete of an agent's computer is that claim's
- * alone: done only while the computer still carries exactly the claim's run and epoch and no attach or detach holds it,
+ * alone: done only while the computer still carries exactly the claim's run, epoch and start (RUN_START_LABEL, or none
+ * for a claim with none) and no attach or detach holds it,
  * else refused in words (fenced, or busy) with the computer as it was. So a claim that made the computer and lost it
  * deletes it only where no later claim has taken it. A provider with no persistence has no agent's computer to fence.
  */
@@ -542,7 +610,38 @@ export interface ComputerConnection {
 	cdp?: { url: string };
 }
 
+export interface AvailabilityContext {
+	signal: AbortSignal;
+	deadline: number;
+	cpus?: number;
+	memoryGb?: number;
+	size?: string;
+}
+
+export interface AvailabilityRow {
+	type: string;
+	/** False for a vendor offer the adapter cannot launch. Omitted means startable. */
+	startable?: boolean;
+	gpu?: GpuSpec;
+	aliases?: string[];
+	cpus?: number;
+	memory_gb?: number;
+	arch?: "amd64" | "arm64";
+	/** null means unknown. Only a successful check can report an empty list. */
+	regions_with_capacity: string[] | null;
+	usd_per_hour?: number;
+	billing?: string;
+	observed_at?: string;
+}
+
+export interface CapacityChoice {
+	row: AvailabilityRow;
+	expires: number;
+}
+
 export interface ComputerProvider {
+	/** A read-only observation, never a reservation. */
+	available?(context: AvailabilityContext): Promise<AvailabilityRow[]>;
 	readonly id: string;
 	readonly version: string;
 	capabilities(): ComputerCapabilities;
@@ -555,9 +654,10 @@ export interface ComputerProvider {
 	/**
 	 * Finds one computer this provider made, by its id or by labels, with the spec read back from it; none or several is
 	 * an error in words. With context.claim (a provider that declares persistence): the agent's computer is brought back
-	 * (started, when detached) and taken under the claim, so it carries the claim's run and epoch labels. A claim of the
-	 * same run below the epoch the computer carries is refused as fenced, and a claim on a run's computer (no owner) is
-	 * refused; neither changes anything.
+	 * (started, when detached) and taken under the claim, so it carries the claim's run and epoch labels, and its start's
+	 * (RUN_START_LABEL, none where the claim has none). A claim of the same run and start below the epoch the computer
+	 * carries is refused as fenced (one of another start is another run's, and takes it), and a claim on a run's computer
+	 * (no owner) is refused; neither changes anything.
 	 */
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */
@@ -589,6 +689,14 @@ export interface ComputerProvider {
 	extend?(ref: ComputerRef, ttlMs: number, context?: CallContext): Promise<Result<{ deadline: Date }>>;
 	/** A URL that shows the screen live, the vendor's own. Optional. */
 	stream?(ref: ComputerRef, options?: { viewOnly?: boolean }, context?: CallContext): Promise<Result<{ url: string; expiresAt?: Date }>>;
+	/**
+	 * Opens `port` of the computer's programs to the internet through the vendor's own tunnel (PortOpen): its URL and how
+	 * the vendor guards it. Nothing passes through the caller: a request goes from the client to the vendor's edge to the
+	 * computer. Opening a port already open answers it again. The port closes with the computer; there is no other close.
+	 * A security boundary: whoever holds the URL and its auth reaches the program on the port. Optional: a provider
+	 * declares it in its descriptor (ProviderDescriptor.ports), and one without it opens none.
+	 */
+	port?(ref: ComputerRef, port: number, context?: CallContext): Promise<Result<PortOpen>>;
 	/**
 	 * The computer's live view, for the runner's viewer (src/screen-watch.ts): frames to handlers.frame, each acked
 	 * before the next; input() and close() on what it answers. Every computerd provider and the phone answer it through
@@ -628,4 +736,22 @@ export interface ComputerProvider {
 	 * optional for every other.
 	 */
 	prepareImage?(context?: CallContext & { onWait?: (making: "build" | "pull", tag: string) => void }): Promise<Result<string>>;
+	/**
+	 * Deletes the account's volume `name` (spec.volumes), its files with it: ok with whether there was one (a name the
+	 * account has none of is ok, deleted false). The vendor's refusal of a volume still mounted is an error in words.
+	 * A provider that declares volumes has it.
+	 */
+	deleteVolume?(name: string, context?: CallContext): Promise<Result<{ deleted: boolean }>>;
+	/**
+	 * Builds a caller's image from `image` (image-spec.ts: FROM a registry ref, the env, each step) at the vendor, and
+	 * answers the image a create starts from (spec.image): the same spec answers the same image, built once (the vendor
+	 * keeps it by its digest's name, or dedups it by its definition). `onProgress` is told the build's progress in words,
+	 * where the vendor reads it out. A provider whose descriptor's images.builds is true has it.
+	 */
+	buildImage?(image: ImageSpec, context?: CallContext & { onProgress?: (words: string) => void }): Promise<Result<string>>;
+	/** Why buildImage builds no spec here (no builder, or machines that dial this server), in words; undefined where it
+	 *  does. No vendor call: what a caller holding a pin of an earlier build reads before it starts from that pin. */
+	buildRefusal?(): string | undefined;
+	/** Whether the vendor still holds `image`, one buildImage answered: false where it is gone. Where buildImage is. */
+	hasImage?(image: string, context?: CallContext): Promise<Result<boolean>>;
 }

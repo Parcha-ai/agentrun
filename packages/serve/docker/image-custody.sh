@@ -98,7 +98,7 @@ if [ -n "$two" ]; then
   done
   net="--network $name-net"
   store_kind=postgres
-  store="postgres://agentrun:$canary-store@$name-pg:5432/agentrun"
+  store="postgres://agentrun:${canary}-store@$name-pg:5432/agentrun"
 fi
 # Names and canaries have no spaces, so the -e arguments go as one word list.
 secrets=
@@ -116,6 +116,10 @@ for n in $names; do
     # A whsec_ secret the server takes (a 32-byte key: 43 base64url characters) that still holds its canary, and the hook's
     # URL it needs beside it (a port nothing answers: no trigger fires here).
     AGENTRUN_LAUNCH_HOOK_SECRET) value="whsec_$(printf '%-43s' "$canary-$i" | tr ' ' k)"; secrets="$secrets -e AGENTRUN_LAUNCH_HOOK_URL=http://127.0.0.1:9/firings" ;; # key-gate: loopback-rule the hook URL the server needs beside its secret, a port nothing answers inside its container
+    # The same for the email hook: a whsec_ secret holding its canary, and the URL it needs beside it.
+    AGENTRUN_EMAIL_HOOK_SECRET) value="whsec_$(printf '%-43s' "$canary-$i" | tr ' ' k)"; secrets="$secrets -e AGENTRUN_EMAIL_HOOK_URL=http://127.0.0.1:9/mail" ;; # key-gate: loopback-rule the email hook URL the server needs beside its secret, a port nothing answers inside its container
+    # The same for the outbound webhook the operator sets: a whsec_ secret holding its canary, and the URL it needs beside it.
+    AGENTRUN_WEBHOOK_SECRET) value="whsec_$(printf '%-43s' "$canary-$i" | tr ' ' k)"; secrets="$secrets -e AGENTRUN_WEBHOOK_URL=http://127.0.0.1:9/messages" ;; # key-gate: loopback-rule the webhook URL the server needs beside its secret, a port nothing answers inside its container
     *) value="$canary-$i" ;;
   esac
   secrets="$secrets -e $n=$value"
@@ -143,6 +147,7 @@ if [ "$shape" = runner-beside ]; then
   dk exec -d $secrets "$name" "$launcher" -- node "$root/dist/cli.js" runner --data /data --faux "$faux"
 fi
 say "$image, $shape"
+dk exec -i "$name" node --input-type=module - <"$here/pane-account-check.mjs"
 rc=0
 # The check holds a run's turn and prints HELD <its pid>; then the scan reads every process for a canary, as root with
 # CAP_SYS_PTRACE (the server's user reads none of them), and the check lets the turn go.

@@ -9,6 +9,10 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { applyGoose, GOOSE_BETAS, gooseProxy, goosePolicy, gooseUsage, limitGooseOutput } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 
+// Every request here comes from this test's own process, never Goose's: the peer check (PEER_CHECK_ENV), which enforces
+// by default, is off in this file (goose-proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const MODEL = 'claude-sonnet-5-5';
 const PROVIDER_KEY = 'provider-key-the-agent-never-holds';
 const BETA = [...GOOSE_BETAS][0];

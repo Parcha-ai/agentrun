@@ -562,6 +562,7 @@ class LocalWorkspace implements Workspace {
   }
 
   async exec(argv: readonly string[], options: ExecOptions): Promise<ExecResult> {
+    if (options.mounts !== undefined && Object.keys(options.mounts).length > 0) throw new WorkspaceError("REFUSED", "a folder of this machine mounts no other folder for an exec: nothing ran");
     if (!Array.isArray(argv) || argv.length === 0 || !argv.every((arg) => typeof arg === "string" && !arg.includes("\0")) || argv[0] === "") {
       throw new WorkspaceError("REFUSED", "exec takes argv: a program and its arguments, strings with no NUL");
     }
@@ -706,7 +707,8 @@ export const localWorkspace = (root: string, options: LocalWorkspaceOptions = {}
 const narrowed = new WeakMap<Workspace, Workspace>();
 
 /** `outer`, a Workspace over `inner`'s files that refuses more than `inner` does, known to localFolderOf as `inner`'s
- *  folder. Its one caller that writes there by path (the browser's downloads, under downloads/) keeps to that folder. */
+ *  folder. Its one caller (the browser's downloads, under downloads/) writes there through the Workspace's own calls,
+ *  never by path. */
 export function narrowing(outer: Workspace, inner: Workspace): Workspace {
   narrowed.set(outer, inner);
   return outer;

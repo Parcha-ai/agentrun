@@ -16,5 +16,8 @@ export const DROPS_CURSOR: unique symbol = Symbol("dropsCursor");
  *  so a read made ahead waits for one, and its chunk lands on another core than the one that reads it. */
 export const NO_READ_AHEAD: unique symbol = Symbol("noReadAhead");
 
+/** Home totals take JSONL records once their terminating newline arrives. */
+export const REQUIRE_NEWLINE: unique symbol = Symbol("requireNewline");
+
 /** ReadOptions with this package's own options. */
-export type InternalReadOptions = ReadOptions & { [DROPS_CURSOR]?: boolean; [NO_READ_AHEAD]?: boolean };
+export type InternalReadOptions = ReadOptions & { [DROPS_CURSOR]?: boolean; [NO_READ_AHEAD]?: boolean; [REQUIRE_NEWLINE]?: boolean };

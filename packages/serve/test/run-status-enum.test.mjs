@@ -116,6 +116,17 @@ test("the TypeScript client shares the wire status sets", async () => {
   assert.deepEqual(problems.sort(), []);
 });
 
+test("the client graph completion helper stays identical to the DSL owner", async () => {
+  const [{ graphFinished: owner }, { graphFinished: client }] = await Promise.all([
+    import("@parcha/agentrun-dsl/graph"),
+    import("@parcha/agentrun-client/run-status"),
+  ]);
+  const ended = "2026-12-10T00:00:00.000Z";
+  for (const status of ["queued", "working", "paused", "input_required", "completed", "failed", "cancelled", "stopped", "escalated"]) {
+    for (const endedAt of [null, ended]) assert.equal(client(status, endedAt), owner(status, endedAt), `${status}/${endedAt ?? "live"}`);
+  }
+});
+
 test("the CLI and Python client use the same terminal and person-wait members", async () => {
   const { TERMINAL, PERSON_WAIT } = await import("@parcha/agentrun-client/run-status");
   const readers = [
@@ -160,7 +171,7 @@ test("the console guard detects exact status equality chains", () => {
   ]);
 });
 
-test("only the console run status module imports from the client", async () => {
+test("the console imports the two client leaves only through their own shims", async () => {
   const clientRoot = fileURLToPath(new URL("../../client", import.meta.url));
   const { config } = ts.readConfigFile(join(consoleRoot, "tsconfig.json"), ts.sys.readFile);
   const { options } = ts.parseJsonConfigFileContent(config, ts.sys, consoleRoot);
@@ -180,5 +191,14 @@ test("only the console run status module imports from the client", async () => {
       }
     }
   }
-  assert.deepEqual(imports, [`${consoleStatusModule}: ../../../../packages/client/src/run-status`]);
+  assert.deepEqual(imports.sort(), [
+    `${join("src", "lib", "restart-policy.ts")}: ../../../../packages/client/src/restart-policy`,
+    `${consoleStatusModule}: ../../../../packages/client/src/run-status`,
+  ]);
+});
+
+test("the shared restart policy imports nothing", async () => {
+  const source = await readFile(new URL("../../client/src/restart-policy.ts", import.meta.url), "utf8");
+  const { importedFiles, referencedFiles, typeReferenceDirectives } = ts.preProcessFile(source, true, true);
+  assert.deepEqual([...importedFiles, ...referencedFiles, ...typeReferenceDirectives].map((file) => file.fileName), []);
 });

@@ -1,5 +1,6 @@
 import { browserFailure, type BrowserFailure } from "./failures.js";
 import type { EffectObserver } from "./effects.js";
+import type { SendWatch } from "./sends.js";
 import type { AttachTarget, BrowserConfig, BrowserProvider, Geo, HandoffOutcome, ProviderCaps, ReleaseReason, SentEffect, SessionRecord, SessionSpec, SessionsState } from "./host.js";
 import { isLeaseTransition, type LeaseState } from "./lease.js";
 import { startSpent } from "./usage.js";
@@ -24,8 +25,21 @@ export async function settledWithin(work: Promise<unknown>, ms: number): Promise
 export async function closeDriver(driver: BrowserDriver): Promise<void> {
   await settledWithin(driver.close(), DRIVER_CLOSE_MS);
 }
-export type DriverOptions = { batchTimeoutMs: number };
-export type DriverFactory<D extends BrowserDriver = BrowserDriver> = (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions) => Promise<D>;
+export type DriverOptions = {
+  batchTimeoutMs: number;
+  /** Called as the driver starts each action that puts the agent's input into the page (a click, a key, typing, a fill, a
+   *  select), and its answer as that action ends: the host's send watch (sends.ts) counts what the action sends. A driver
+   *  that never calls it has no sends counted. */
+  input?: () => () => void;
+};
+export interface DriverFactory<D extends BrowserDriver = BrowserDriver> {
+  (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions): Promise<D>;
+  /** Its drivers run no code, and take scroll, wait and back beside the other actions. The factory says it of itself, and
+   *  `run`'s schema, the tool text and the prompt section follow from it. */
+  readonly actionsOnly?: true;
+}
+/** What a driver factory says of its drivers: the one mark the model-facing text reads. */
+export type DriverMark = Pick<DriverFactory, "actionsOnly">;
 
 export class BrowserFailureError extends Error {
   override name = "BrowserFailureError";
@@ -51,6 +65,9 @@ export type AttachedSession<D> = {
   cuts?: Array<NonNullable<SessionRecord["pendingEffect"]>>;
   recorded: boolean;
   effects: Pick<EffectObserver, "record" | "flush" | "holding"> | null;
+  /** The session's send watch, where the host counts what its browser sends (BrowserExtensionOptions.sends): what it
+   *  refused is told to the model. */
+  sends?: Pick<SendWatch, "settled" | "told"> | null;
   downloads: BrowserProvider["downloads"] | null;
   fence: number;
   /** The session this one replaced after a release the model did not ask for (idle, close): by what and when (null while

@@ -65,3 +65,14 @@ test("a tool's name where calls are counted: its registered one in plain words, 
   assert.deepEqual(["web_fetch", "read", "run", "browser_release", "submit"].map(nameOf), ["Fetch web pages", "Read files", "Open or act on a page in the browser", "Release the browser session", "Submit the answer"]);
   assert.equal(nameOf("a_tool_nobody_registered"), "a_tool_nobody_registered");
 });
+
+test("search outcomes only parse possible JSON objects, including after JSON whitespace", (t) => {
+  const parse = t.mock.method(JSON, "parse");
+  const failed = (text) => callFailed("web_search", { text, isError: false });
+  const plain = ["Search results\n{\"error\":\"quoted\"}", " \n\t", "null", "42", '"result"', '[{"error":"item"}]'];
+  for (const text of plain) assert.equal(failed(text), false);
+  assert.equal(parse.mock.callCount(), 0);
+  assert.equal(failed(' \t\r\n{"error":"unavailable"}'), true);
+  assert.equal(failed('{"error":"incomplete"'), false);
+  assert.equal(failed('\u00a0{"error":"not JSON whitespace"}'), false);
+});

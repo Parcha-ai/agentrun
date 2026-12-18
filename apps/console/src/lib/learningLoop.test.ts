@@ -65,8 +65,6 @@ describe("a revision's standing and numbers", () => {
   it("says serving, held, replaying or not decided", () => {
     expect([standingOf(record({}), { serving: "a".repeat(16) }).word, standingOf(record({})).word, standingOf(record({ decided: "hold" })).word, standingOf(record({ decided: "replaying" })).word, standingOf(undefined).word]).toEqual(["Serving", "Served", "Held", "Replaying", "Not decided"]);
   });
-  // Review on #2654: the money rule (serve learning-cost.ts) stops a serving revision from running first without a
-  // promotion record; the cost read says so (`needs_revision`), and the standing follows it.
   it("says Stopped for the champion the money rule stopped, from the cost read's needs_revision", () => {
     const cost = { workflows: [{ workflow: "sort-invoice", digest: "a".repeat(16), state: "needs_revision" }, { workflow: "file-invoice", digest: "c".repeat(16), state: "serving" }] } as unknown as LearningCost;
     expect(stoppedOf(cost, "sort-invoice")).toBe("a".repeat(16));
@@ -190,9 +188,8 @@ describe("the story", () => {
     ]);
     expect(stages[4]!.detail).toBe("of 3 runs it ran first");
   });
-  // A cleared check says what happened (it passed the agreement check: N of M agreed, against its bar), never "at the
-  // same accuracy" (#3064 review: an 80% bar is no equal accuracy); else the ratio alone and why agreement is not claimed.
-  // A ratio whose runs' cost isn't all known is no ratio: the sentence says why.
+  // A cleared check names the number of agreements and the bar those agreements met.
+  // The ratio alone does not claim equal accuracy. With incomplete cost data, the story explains why it has no ratio.
   const took = { takeover: { n: 2, run_id: "r2" }, before: { runs: 18, mean_usd: 0.89 }, after: { runs: 59, mean_usd: 0.127 }, hand_backs: { ran: 59, back: 3, cut: 0 } };
   const cheaper = (over: Partial<LearningCost["summary"]>) => storyOf({ ...base, corrections: 3, runs: 80, cost: cost({ ...took, ...over }) }).find((s) => s.key === "cheaper")!;
   const passed = (agreed: number, alone: number, n = alone) => ({ n, workflow_pct: Math.round((agreed / alone) * 1000) / 10, agent_pct: 100, cleared: true, agreed, alone, agree_min: 0.8 });
@@ -223,7 +220,6 @@ describe("the story", () => {
     const stage = storyOf({ ...base, corrections: 3, runs: 80, promotions, cost: cost({ ...took, times_cheaper: 7 }) }).find((s) => s.key === "cheaper")!;
     expect([stage.value, stage.detail]).toEqual(["7.0x cheaper", "agreement not claimed: it was held. Its check: 15 of 17 agreed (bar 80%)"]);
   });
-  // #3681 review: a revision held by its own first check (never promoted) has that check on its hold record.
   it("a revision held by its own check: that check's agreement, never 'no check yet'", () => {
     const check = { n: 20, alone: 16, agreed: 11, alone_min: 0.7, agree_min: 0.8, attempt: 1 };
     const promotions = [

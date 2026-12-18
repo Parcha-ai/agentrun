@@ -291,13 +291,51 @@ const ROOT_ONLY_SCRIPT = [
 	"done",
 ].join("\n");
 
+/**
+ * volumes: [u, paths...]. Each named volume's mount made the computer user's (u, uid:gid), as root: a provider mounts a
+ * volume root's, and every program on the computer runs as u. Only the mount's own folder: what is in it keeps its
+ * owners (what u wrote is u's already). A path that is not a folder refuses. A link is followed: Modal's gVisor
+ * sandboxes (its GPU ones) mount a volume as a link to /__modal/volumes/<id>. That link is the vendor's, read before
+ * anything of the create's has run in the machine, so it is never one a program of the computer's user made.
+ */
+const VOLUMES_SCRIPT = [
+	"# agentrun-computer: volumes",
+	ROOT,
+	"u=$1; shift",
+	'for v in "$@"; do',
+	'\t[ -d "$v" ] || { echo "the volume at $v is not a folder"; exit 6; }',
+	'\t$p chown "$u" "$v" || { echo "the volume at $v was not made the computer user\'s ($(ls -ldn "$v" 2>&1))"; exit 5; }',
+	"done",
+].join("\n");
+
+/** The command that makes each of `paths` (named volumes' mounts) user `user`'s (uid:gid), as root. */
+export const volumesCommand = (user: string, paths: readonly string[]): string[] => argvOf(VOLUMES_SCRIPT, [user, ...paths]);
+
 /** The sockets the sockets script closed, from its `closed <path>` lines. */
 export function closedSocketsOf(output: string): string[] {
 	return output.split("\n").flatMap((line) => (line.startsWith("closed ") ? [line.slice("closed ".length).trim()] : []));
 }
 
+/**
+ * port-out: [d, port, socket, uid]. The machine's side of a port (computerd port-out, daemon/internal/portrelay), as
+ * root or through passwordless sudo, in the machine's own network, where the vendor's tunnel ends: it checks the
+ * computer's side serves the socket as uid, listens on the port and leaves its relay running, and ends.
+ */
+const PORT_OUT_SCRIPT = ["# agentrun-computer: port-out", ROOT, 'exec $p "$1" port-out --port "$2" --socket "$3" --uid "$4"'].join("\n");
+
+/**
+ * A port's two relays (daemon/internal/portrelay), meeting at a socket in the daemon's socket directory, the computer's
+ * user's: `in`, the computer's side, as process.start runs it (the user, in the programs' own network); `out`, the
+ * machine's side, as root runs it (PORT_OUT_SCRIPT).
+ */
+export function portCommands(port: number, uid: string, loopback = false): { readonly in: string[]; readonly out: string[] } {
+	const socket = `${SOCKET_DIR}/port-${port}.sock`;
+	const script = loopback ? `${PORT_OUT_SCRIPT} --loopback` : PORT_OUT_SCRIPT;
+	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(script, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
+}
+
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
-const LOG_SCRIPT = ["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
+const LOG_SCRIPT =["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 
 /**
  * verify: [d, e, n, k, u]. A machine started from a baked image (one with the daemon already at d, put there by install
@@ -680,7 +718,7 @@ export const PID_WRAPPER = ["sh", "-c", `${PID_ECHO} >&2; exec "$@"`, "sh"];
  * So it ignores SIGHUP and SIGPIPE and writes nowhere, and never leaves what it stopped stopped. (A SIGKILL mid-walk
  * still can: nothing in the walk outlives it.)
  */
-export const PID_KILL = [
+const PID_WALK = [
 	'trap "" HUP PIPE',
 	"exec </dev/null >/dev/null 2>&1",
 	"pid=$1 start=$2",
@@ -701,8 +739,19 @@ export const PID_KILL = [
 	'\t\tall="$all$p " new="$new $p"; kill -STOP "$p" 2>/dev/null',
 	"\tdone",
 	"done",
-	"kill -KILL $all 2>/dev/null",
-	"exit 0",
+];
+
+export const PID_KILL = [...PID_WALK, "kill -KILL $all 2>/dev/null", "exit 0"].join("\n");
+
+// A bulk kill can succeed for just one of its targets. Check every remaining
+// member, allowing for children that exited before the signal.
+const CHECKED_PID_KILL = [
+	...PID_WALK,
+	"failed=0",
+	"for p in $all; do",
+	'\tkill -KILL "$p" 2>/dev/null || [ ! -e "/proc/$p/stat" ] || failed=1',
+	"done",
+	'exit "$failed"',
 ].join("\n");
 
 /** A process's pid and start time, from PID_WRAPPER's line. */
@@ -712,7 +761,7 @@ export interface PidOf {
 }
 
 /** The argv that kills a process started under PID_WRAPPER, and every process under it, while its pid has that start time. */
-export const pidKill = ({ pid, start }: PidOf): string[] => ["sh", "-c", PID_KILL, "sh", pid, start];
+export const pidKill = ({ pid, start }: PidOf, checked = false): string[] => ["sh", "-c", checked ? CHECKED_PID_KILL : PID_KILL, "sh", pid, start];
 
 /** What pidLine and pidStderr answer: the pid and start time once the line ends, waited for at most ms. */
 export type PidWithin = (ms: number) => Promise<PidOf | undefined>;

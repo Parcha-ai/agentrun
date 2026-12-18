@@ -11,7 +11,7 @@
 // here answers that its test is not available. No key is ever in an answer: each value is scrubbed from the provider's
 // words, and the words this module adds name keys only by their names.
 import { type ComputerProvider, PROVIDERS, type ProviderEntry, providerFor, SDK_MISSING } from "@parcha/agentrun-computer";
-import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
+import { MIN_SECRET, valueMatcher } from "./redact/secrets.js";
 import { keyShaped } from "./secret-name.js";
 import { hostEnvOf } from "./workspace/computer-providers.js";
 

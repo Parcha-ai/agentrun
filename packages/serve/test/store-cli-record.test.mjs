@@ -1,5 +1,5 @@
 // A CLI harness's run (claude-agent, codex, opencode: record "loop") viewed over the one store. The runner's adapter loop
-// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (adapter-loop.ts
+// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (runner/loop/cli-record.ts
 // openCliRecord), not pi's own entries. The store readers render that record as the pi-shaped entries the timeline renderer
 // reads, so the run reads the same rows, words and final answer as a pi run of the same conversation. These tests pin that
 // equivalence, the end status and output of a call, and that a pi run is untouched.
@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { storeOn, T0 } from "./store-helpers.mjs";
+import { ANSWER_IS_REPORT, storeOn, T0 } from "./store-helpers.mjs";
 
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 
@@ -69,7 +69,7 @@ test("a claude-agent run reads the same rows and final answer over the store as 
   // The run read's final answer is the last model message. Its model worked with no request booked (this record has no
   // runner.request or runner.turn), so its cost reads unknown from its usage row, never a total its booking can't show.
   const view = await viewOverStore(store, "cli", deps);
-  assert.deepEqual(view.result, { output: null, final_answer: "There are two files." });
+  assert.deepEqual(view.result, { output: null, final_answer: "There are two files.", artifact: ANSWER_IS_REPORT });
   assert.equal(view.status, "completed");
   assert.deepEqual(view.cost, { usd: null, basis: "unpriced", charge_state: null, cap_usd: null, so_far_usd: 0, unpriced: 1 });
 });
@@ -228,6 +228,28 @@ const paidSession = (convId, skId, reqId, turnId, { name = "mcp:fake/paid", call
   { type: "entry", value: { id: turnId, conversationId: convId, kind: "runner.turn", data: { turn: 1, usd, ...turn } } },
 ];
 
+test("a CLI timeline counts one batch call with an independent cost for each job", async (t) => {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store);
+  const j = store.journal(claim);
+  const tool = "fal.submit_jobs";
+  const name = "mcp:fal/submit_jobs";
+  const conversationId = await j.mintId();
+  await commitWrites(j, [
+    { type: "conversation", value: { id: ROOT } },
+    entry(await j.mintId(), "agentrun.call.start", { callId: "c1", tool: name, input: {} }),
+    entry(await j.mintId(), "agentrun.call.end", { callId: "c1", status: "done", output: "submitted" }),
+    ...paidSession(conversationId, await j.mintId(), await j.mintId(), await j.mintId(), { name, tool, chargedBy: "fal", usd: 0.03 }),
+    { type: "entry", value: { id: await j.mintId(), conversationId, kind: "runner.request", data: { turn: 2, model: "paid:" + name, call: "c1", tool, heldUsd: 3, charged_by: "fal" } } },
+    { type: "entry", value: { id: await j.mintId(), conversationId, kind: "runner.turn", data: { turn: 2, usd: null } } },
+  ], context);
+  const rows = await runTimeline(store, "run-1", context, { settled: true });
+  const usage = rows.find((row) => row.kind === "usage");
+  assert.match(usage.summary, /1 metered tool call\b/);
+  assert.equal(usage.usage.so_far_usd, 0.03);
+  assert.equal(usage.usage.unpriced, 2, "one unmetered CLI model and one unknown job");
+});
+
 test("a pi run's paid MCP charge renders a Tool cost row under its call, from the paid-tools session", async (t) => {
   const { store } = await storeOn(t);
   const claim = await claimed(store, { harness: "pi", runId: "run-1" });
@@ -329,7 +351,7 @@ test("a claude-agent run's paid MCP charge renders a Tool cost row under its cal
   // unknown, the paid call's charge the part known.
   const usage = rows.filter((x) => x.kind === "usage");
   assert.equal(usage.length, 1);
-  assert.deepEqual([usage[0].usage, usage[0].summary], [{ usd: null, requests: 0, so_far_usd: 0.05, unpriced: 1 }, "Cost so far: unknown, its model's requests were not metered and 1 paid tool call"]);
+  assert.deepEqual([usage[0].usage, usage[0].summary], [{ usd: null, requests: 0, so_far_usd: 0.05, unpriced: 1 }, "Cost so far: unknown, its model's requests were not metered and 1 metered tool call"]);
 });
 
 test("an ended CLI run that left a request unanswered serves its Timeline cost unknown, with the known part: never a known total", async (t) => {
@@ -388,7 +410,7 @@ test("a workflow whose only bookings are decisions has a graph model-node cost o
     { type: "entry", value: { id: turn, conversationId: dec, kind: "runner.turn", data: { turn: 1, usd: 0.01 } } },
   ], context);
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Decided.", costUsd: 0.01, endedAt: T0 + 9 });
-  const facts = { kind: "workflow", status: "completed", agentId: "agent-w", revision: "rev-w", createdAt: new Date(T0).toISOString(), endedAt: new Date(T0 + 9).toISOString(), unshown: false };
+  const facts = { kind: "workflow", status: "completed", pause: { requested: "none", applied: "running" }, agentId: "agent-w", revision: "rev-w", createdAt: new Date(T0).toISOString(), endedAt: new Date(T0 + 9).toISOString(), unshown: false };
   const graph = await runGraphView(store, "run-w", { env: {}, runWorkspace: async () => null, runFacts: async () => facts, withheld: async () => false, cutValues: async () => ({ values: [] }), context });
   // No receipt here, so the graph's total is its model-node part alone: 0, never the decisions' $0.01 again.
   assert.equal(graph.totals.cost_usd, 0, `the graph's model-node cost leaves the decisions out: ${JSON.stringify(graph.totals)}`);
@@ -396,8 +418,8 @@ test("a workflow whose only bookings are decisions has a graph model-node cost o
 
 /** A run on `harness` that made two model requests at $0.01 each and one call to an MCP tool with no price (the gateway's
  *  agentrun.tool_unmetered on the root), as pi writes it or as a CLI harness's record and booking do; ended unless
- *  `running`. */
-async function unmeteredRun(t, harness, { running = false, stopped = false, aggregate = false } = {}) {
+ *  `running`; with `unpriced`, a CLI harness's second request has no price. */
+async function unmeteredRun(t, harness, { running = false, stopped = false, aggregate = false, unpriced = false } = {}) {
   const { store } = await storeOn(t);
   const claim = await claimed(store, { harness, runId: "run-1" });
   const j = store.journal(claim);
@@ -424,7 +446,7 @@ async function unmeteredRun(t, harness, { running = false, stopped = false, aggr
       unmetered,
       entry(await j.mintId(), "agentrun.call.end", { callId: "c1", status: "done", output: "ok" }),
       { type: "entry", value: { id: req2, conversationId: conv, kind: "runner.request", data: { turn: 2, model: "gpt-test", heldUsd: 0.02, ...(aggregate ? { aggregate: true } : {}) } } },
-      { type: "entry", value: { id: turn2, conversationId: conv, kind: "runner.turn", data: { turn: 2, usd: 0.01 } } },
+      { type: "entry", value: { id: turn2, conversationId: conv, kind: "runner.turn", data: { turn: 2, usd: unpriced ? null : 0.01 } } },
       entry(await j.mintId(), "agentrun.message", { role: "model", text: "Done." }),
     ], context);
   }
@@ -465,5 +487,18 @@ for (const harness of ["codex", "claude-agent"]) {
   test(`a native ${harness} aggregate keeps unknown request count and unmetered tool coverage in the ended usage row`, async (t) => {
     const ended = [[{ usd: 0.02, requests: null, not_metered: 1 }, "Cost: $0.0200; native model request count unavailable; 1 tool call not metered"]];
     assert.deepEqual(await usageRowsOf(await unmeteredRun(t, harness, { aggregate: true })), [ended, ended]);
+  });
+}
+
+for (const harness of ["codex", "claude-agent"]) {
+  test(`a native ${harness} aggregate with a request not priced says its known part and the count unavailable, with no stray comma`, async (t) => {
+    const rows = await usageRowsOf(await unmeteredRun(t, harness, { aggregate: true, unpriced: true }));
+    assert.equal(rows.length, 2);
+    for (const view of rows) {
+      assert.equal(view.length, 1, "one usage row");
+      const [[usage, summary]] = view;
+      assert.equal(usage.usd, null);
+      assert.equal(summary, "Cost: $0.0100 known, 1 not priced; native model request count unavailable; 1 tool call not metered");
+    }
   });
 }

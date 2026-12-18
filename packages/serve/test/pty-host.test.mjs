@@ -263,7 +263,9 @@ test("terminals by id: new starts another with the asked resume, an id attaches 
   await c.sees("resume=none");
   assert.ok(!c.screen.includes("conv-42"));
   const d = await viewer(h, { pty: "t999" });
-  assert.match((await d.control("error")).message, /no terminal t999/);
+  const missing = await d.control("error");
+  assert.match(missing.message, /no terminal t999/);
+  assert.equal(missing.code, "no_terminal", "said in a form a client reads where the close's code is lost");
   await d.until((s) => s.closed, "the close");
   assert.equal(d.closed.code, 4404);
   const e = await viewer(h, { pty: "new", resume: "$(rm -rf /)" });
@@ -293,6 +295,17 @@ test("a viewer whose socket falls behind by more than the bound is let go, and t
   const next = await viewer(h);
   await next.control("ready");
   await next.sees("0123456789abcdef");
+});
+
+test("an account stop failure reaches the pane loop and still closes the viewer", async (t) => {
+  const h = await startPtyHost({
+    program: async () => sh("echo READY; exec sleep 30"),
+    stopProcesses: async () => { throw new Error("account stop failed"); },
+  });
+  const v = await viewer(h);
+  await v.until((s) => s.screen.includes("READY"), "the terminal started");
+  await assert.rejects(h.stop(), /account stop failed/);
+  await v.until((s) => s.closed, "the viewer closed");
 });
 
 test("the stop ends a CLI that ignores TERM, and what it started, with KILL; lets every viewer go; and listens no more", async (t) => {

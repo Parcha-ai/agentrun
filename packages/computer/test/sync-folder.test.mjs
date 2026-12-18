@@ -306,6 +306,34 @@ test("a directory gone since the listing (its own files.list says not_found) is 
 	assert.deepEqual(sink.calls, [["mkdir", "d"], ["remove", "d/a", "file"], ["remove", "d", "dir"]]);
 });
 
+test("a sync of many new directories files each changed file under its tree by its own path: never every directory against every file", async () => {
+	// 3000 new directories of 5 files each (18,000 entries, under the cap), none read (the client answers files.list alone):
+	// the sync's own work is what is counted. Matched each against each, its path tests ran about 90 million times, on the
+	// runner's event loop, where they held the claims' renewals for seconds.
+	const entries = [];
+	for (let d = 0; d < 3000; d++) {
+		entries.push(dir(`d${d}`));
+		for (let f = 0; f < 5; f++) entries.push(file(`d${d}/f${f}`));
+	}
+	const sync = new FolderSync(listing(() => ({ entries, truncated: false })), fakeSink());
+	sync.adopt([]);
+	const realStartsWith = String.prototype.startsWith;
+	let tests = 0;
+	String.prototype.startsWith = function (...args) {
+		tests++;
+		return realStartsWith.apply(this, args);
+	};
+	let synced;
+	try {
+		synced = await sync.sync();
+	} finally {
+		String.prototype.startsWith = realStartsWith;
+	}
+	assert.equal(synced.ok, false, "no tree was read");
+	assert.match(synced.error.message, /^3000 of the folder's changes did not land/);
+	assert.ok(tests <= 10 * entries.length, `${tests} path tests for ${entries.length} entries`);
+});
+
 test("a listing past the entry cap fails as its pages come, never held whole", async () => {
 	const page = { entries: Array.from({ length: 1000 }, (_, i) => file(`f${i}`)), truncated: true };
 	const client = listing(() => page);

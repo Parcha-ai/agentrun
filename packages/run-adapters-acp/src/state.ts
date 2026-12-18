@@ -26,6 +26,11 @@
 //    so and the mirror stops: from then on a resume gives the agent no store, and it starts fresh with the conversation
 //    so far (the adapter's path for an agent that cannot load its session). The journal stays bounded whatever the turns.
 //  - The next process's HOME gets the newest record of each path back, before the agent starts.
+//  - A host whose agent comes back on many claims of one run (a pane, parked and woken, or moved by a redeploy) marks
+//    each claim's start with a base record (STATE_BASE): the budget and a drop count from the newest base, and a reader
+//    that asks for the last good set (stateFiles' `lastGood`) gets the files as of the newest take before a drop, never
+//    nothing. Its whole journal is bounded by a ceiling of its own (`runBudget`): past it the mirror stops for the run's
+//    life, and says so once. Without a base the budget is the session's whole, as above.
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
@@ -41,8 +46,14 @@ export type StateRecord = Readonly<Record<string, unknown>>;
 interface PieceRecord { piece: string; data: string }
 /** A file: its path in HOME, its sha256, and its pieces in order; or that it was deleted. */
 type FileRecord = { path: string; sha256: string; pieces: string[]; deleted?: undefined } | { path: string; deleted: true };
-/** The mirror passed its budget: `bytes` its records would have held, past `limit`. No file is restored after it. */
-interface DroppedRecord { dropped: true; bytes: number; limit: number }
+/** The mirror passed its budget: `bytes` its records would have held, past `limit`. No file is restored after it, but for
+ *  a reader that asks for the last good set. `run`: the ceiling of the run's whole journal (`runBudget`), which no base
+ *  lifts. */
+interface DroppedRecord { dropped: true; bytes: number; limit: number; run?: true }
+/** A claim's start (a pane's): the budget and a drop count from the newest one. */
+interface BaseRecord { base: true }
+/** The record a host appends at a claim's start, before the claim's mirror is made (StateMirror counts from it). */
+export const STATE_BASE: StateRecord = Object.freeze({ base: true } satisfies BaseRecord);
 
 /** A file the mirror never takes: its name says it holds a credential. */
 export const CREDENTIAL_FILE = /(^|[._-])(credentials?|tokens?|auth|secrets?|keyring|keychain|cookies?)([._-]|$)|\.(pem|key|p12)$/i;
@@ -61,6 +72,13 @@ export const SQLITE_PIECE = 16 * 1024;
 /** The most bytes a session's mirror records hold: a quarter of the run channel's frame (32 MiB), so a resume that reads
  *  them back always fits. */
 export const STATE_BUDGET = 8 * 1024 * 1024;
+/** What the run is told when its mirror passes the ceiling of the run's whole journal (`limit` bytes). */
+export const stateCeilingPassed = (limit: number): string =>
+  `The agent's session state passed this run's ${Number((limit / (1024 * 1024)).toFixed(2))} MiB of records, so it is kept no more: what the conversation does from here won't come back after the run parks or moves to another runner (a redeploy).`;
+/** What the run is told when a claim's mirror (a base's) passes its budget (`limit` bytes): the files come back as of its
+ *  last take before. */
+export const stateClaimPassed = (limit: number): string =>
+  `The agent's session state passed ${Number((limit / (1024 * 1024)).toFixed(2))} MiB since this runner took the run up, so it is kept no more until the run parks: if it parks or moves to another runner (a redeploy), the conversation comes back as it was before this point.`;
 /** What the run is told when its mirror passes its budget (`limit` bytes, STATE_BUDGET unless a test's). */
 export const stateBudgetPassed = (limit = STATE_BUDGET): string =>
   `The agent's session state passed ${Number((limit / (1024 * 1024)).toFixed(2))} MiB, so a resume starts it fresh with the conversation so far.`;
@@ -70,6 +88,9 @@ const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const sizeOf = (record: unknown) => Buffer.byteLength(JSON.stringify(record));
 const isPiece = (record: unknown): record is PieceRecord => typeof (record as PieceRecord)?.piece === "string" && typeof (record as PieceRecord).data === "string";
 const isDropped = (record: unknown): record is DroppedRecord => (record as DroppedRecord)?.dropped === true;
+const isBase = (record: unknown): record is BaseRecord => (record as BaseRecord)?.base === true;
+/** The records since the newest base (all of them, when there is none). */
+const sinceBase = (records: readonly unknown[]): readonly unknown[] => records.slice(records.findLastIndex(isBase) + 1);
 /** SQLite's shared-memory index beside a WAL store: built again from the WAL at open, never mirrored. */
 const SHARED_MEMORY = /-shm$/;
 /** A SQLite store's WAL, beside its store (`X-wal` beside `X`). */
@@ -257,15 +278,18 @@ function foldFiles(records: readonly unknown[]): Map<string, { sha256: string; p
   return out;
 }
 
-/** Whether the records say the mirror passed its budget: then they restore nothing. */
-export const stateDropped = (records: readonly StateRecord[]): boolean => records.some(isDropped);
+/** Whether the records say the mirror passed its budget: then they restore nothing (but the last good set, when asked).
+ *  Counted from the newest base; the run's ceiling, wherever it was passed. */
+export const stateDropped = (records: readonly StateRecord[]): boolean =>
+  sinceBase(records).some(isDropped) || records.some((record) => isDropped(record) && record.run === true);
 
 /** The files the records give back, by their path in HOME: the newest record of each, made whole from its pieces. None
- *  once the mirror passed its budget (its newest takes were never written). A file a piece of which is missing, or
- *  whose bytes do not match its sha256, is left out: never a file the agent did not write. */
-export function stateFiles(records: readonly StateRecord[]): Map<string, Buffer> {
+ *  once the mirror passed its budget (its newest takes were never written), unless `lastGood`: then the files as of the
+ *  newest take the journal holds, each take written whole or not at all, so the set is one the agent had. A file a
+ *  piece of which is missing, or whose bytes do not match its sha256, is left out: never a file the agent did not write. */
+export function stateFiles(records: readonly StateRecord[], { lastGood = false }: { readonly lastGood?: boolean } = {}): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
-  if (stateDropped(records)) return out;
+  if (!lastGood && stateDropped(records)) return out;
   const pieces = new Map<string, string>();
   for (const record of records) if (isPiece(record)) pieces.set(record.piece, record.data);
   for (const [path, record] of foldFiles(records)) {
@@ -278,9 +302,9 @@ export function stateFiles(records: readonly StateRecord[]): Map<string, Buffer>
   return out;
 }
 
-/** Write the mirrored files back into `home`. */
-export function restoreState(home: string, records: readonly StateRecord[]): void {
-  for (const [path, bytes] of stateFiles(records)) {
+/** Write the mirrored files back into `home` (`lastGood`: as stateFiles'). */
+export function restoreState(home: string, records: readonly StateRecord[], options: { readonly lastGood?: boolean } = {}): void {
+  for (const [path, bytes] of stateFiles(records, options)) {
     const file = join(home, ...path.split("/"));
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(file, bytes, { mode: 0o600 });
@@ -292,8 +316,10 @@ export class StateMirror {
   private known = new Map<string, string>();
   /** The pieces the session's records hold already. */
   private readonly pieces = new Set<string>();
-  /** The bytes the session's mirror records hold. */
+  /** The bytes the session's mirror records hold since the newest base. */
   private spent = 0;
+  /** The bytes all of the records hold, every base's included: held to `runBudget`. */
+  private runSpent = 0;
   /** The mirror passed its budget: it takes nothing more. */
   private dropped: boolean;
   /** Each store's last fold (foldSqlite), by the sha256 of the pair it was made from: a pair unchanged since is not
@@ -311,12 +337,16 @@ export class StateMirror {
     /** Says to the run, in words, that the mirror passed its budget (once, when it does). */
     private readonly say: (words: string) => void = () => {},
     private readonly budget = STATE_BUDGET,
+    /** The most bytes the records may hold across every base (a pane's run, claim after claim). None: no ceiling past
+     *  `budget`, which then holds the whole of them when there is no base. */
+    private readonly runBudget?: number,
   ) {
     this.dropped = stateDropped(records);
     for (const record of records) {
-      this.spent += sizeOf(record);
+      this.runSpent += sizeOf(record);
       if (isPiece(record)) this.pieces.add(record.piece);
     }
+    for (const record of sinceBase(records)) this.spent += sizeOf(record);
     for (const [path, record] of foldFiles(records)) this.known.set(path, record.sha256);
   }
 
@@ -411,17 +441,30 @@ export class StateMirror {
     }
     if (records.length === 0) return 0;
     const bytes = records.reduce((sum, record) => sum + sizeOf(record), 0);
+    if (this.runBudget !== undefined && this.runSpent + bytes > this.runBudget) {
+      const dropped: DroppedRecord = { dropped: true, bytes: this.runSpent + bytes, limit: this.runBudget, run: true };
+      journal.append(stream, dropped);
+      this.spent += sizeOf(dropped);
+      this.runSpent += sizeOf(dropped);
+      this.dropped = true;
+      this.log("acp: the agent's session state passed the ceiling of the run's records; it is mirrored no more for the run's life", { bytes: dropped.bytes, limit: this.runBudget });
+      this.say(stateCeilingPassed(this.runBudget));
+      return 1;
+    }
     if (this.spent + bytes > this.budget) {
       const dropped: DroppedRecord = { dropped: true, bytes: this.spent + bytes, limit: this.budget };
       journal.append(stream, dropped);
       this.spent += sizeOf(dropped);
+      this.runSpent += sizeOf(dropped);
       this.dropped = true;
-      this.log("acp: the agent's session state passed the mirror's budget; it is mirrored no more, and a resume starts fresh", { bytes: dropped.bytes, limit: this.budget });
-      this.say(stateBudgetPassed(this.budget));
+      // With a ceiling (a pane's run, claim after claim), a reader takes the last good set back (stateFiles' lastGood).
+      this.log(this.runBudget === undefined ? "acp: the agent's session state passed the mirror's budget; it is mirrored no more, and a resume starts fresh" : "acp: the agent's session state passed the claim's budget; it is mirrored no more until the next claim, which gets the last good set", { bytes: dropped.bytes, limit: this.budget });
+      this.say(this.runBudget === undefined ? stateBudgetPassed(this.budget) : stateClaimPassed(this.budget));
       return 1;
     }
     for (const record of records) journal.append(stream, record);
     this.spent += bytes;
+    this.runSpent += bytes;
     for (const piece of pieces) this.pieces.add(piece);
     this.known = known;
     return records.length;

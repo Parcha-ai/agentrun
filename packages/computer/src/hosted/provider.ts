@@ -15,14 +15,15 @@ import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
-import { mountsOf, syncs } from "../descriptor.js";
+import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
+import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
+import { EPOCH_LABEL, epochOf, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -47,12 +48,14 @@ import {
 	SYNC_LABELS,
 	syncingClient,
 } from "../mount-archil.js";
+import { type EntryLease, type OrgoLedger, type OrgoLedgerEntry, orgoMemoryLedger, ownerHashOfLabels, ownerReadBack, renewEntry, settleEntry, takeEntry } from "../orgo-names.js";
 import {
 	type AttachedComputer,
 	type AttachContext,
 	type BulkRecoveryFilter,
 	type CallContext,
 	type ComputerCapabilities,
+	type ComputerClaim,
 	type ComputerConnection,
 	type ComputerInfo,
 	type ComputerProvider,
@@ -64,16 +67,20 @@ import {
 	type CreateMark,
 	checkGpu,
 	checkTenure,
+	checkVolumes,
 	marked,
+	ownerProblem,
 	type NetworkPolicy,
 	type NetworkSpec,
+	type PortOpen,
 	type Refusal,
 	type ReleaseContext,
 	type ReleaseHow,
 	runLifetimeMs,
+	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
-import { type ComputerError, failFor, ok, type Result } from "../result.js";
+import { type ComputerError, failAs, failFor, ok, type Result } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
 import { waitUntil } from "../wait.js";
@@ -97,8 +104,10 @@ import {
 	INSTALL_REFUSED,
 	installerOf,
 	NOT_HELD,
+	portCommands,
 	READY_DONE,
 	START_REFUSED,
+	volumesCommand,
 } from "./scripts.js";
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
@@ -244,6 +253,8 @@ export interface HostedTimeouts {
 }
 
 export interface HostedOptions {
+	/** For a host that keeps an agent's computer: its current claim and detach time, shared across provider instances. */
+	ledger?: OrgoLedger;
 	/** desktop: an X server started through the daemon; linux (default): no screen. */
 	kind?: "desktop" | "linux";
 	/** The display and its X server, for kind desktop. Default Xvfb on :0, 1280x800. */
@@ -330,7 +341,13 @@ export const IMAGE_LABEL = `${COMPUTER_LABEL}.image`;
 export const MAX_LABEL = `${COMPUTER_LABEL}.max-deadline`;
 /** A GPU computer's GPUs, type:count: a retry and attach read them here, so no vendor need read them back. */
 export const GPU_LABEL = `${COMPUTER_LABEL}.gpu`;
-const NAME = /^computer-[0-9a-f]{12}$/;
+/** A computer's named volumes (ComputerSpec.volumes): a hash of its map, so a retry of its request held to other volumes,
+ *  or none, is refused rather than handed the computer that mounts these. Absent for none. */
+export const VOLUMES_LABEL = `${COMPUTER_LABEL}.volumes`;
+/** The hash VOLUMES_LABEL records: sha256 over the map's paths and names, sorted by path, cut to 16 hex. */
+const volumesHash = (volumes: Readonly<Record<string, string>>): string =>
+	createHash("sha256").update(JSON.stringify(Object.entries(volumes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))).digest("hex").slice(0, 16);
+const NAME =/^computer-[0-9a-f]{12}$/;
 const MACHINE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
@@ -410,8 +427,14 @@ const STAGING = "/tmp/agentrun-computerd-";
 const DEFAULT_PROBE_TARGETS = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443", "1.1.1.1:53/udp", "[2606:4700:4700::1111]:53/udp"];
 /** A probe target: host:port, over TCP, or host:port/udp, a DNS query over UDP. */
 const TARGET = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}(?:\/udp)?$/;
+const OWNER_KEYS = new Set([OWNER_LABEL, OWNER_SERVER_LABEL, IDLE_TTL_LABEL]);
+const CLAIM_KEYS = new Set([RUN_LABEL, EPOCH_LABEL, RUN_START_LABEL]);
+/** Init requires an end. A pause can outlast any run deadline, so init must outlive the host's repeating pause
+ *  timer too: the host bounds each stretch running and the janitor applies the owner's idle TTL while detached. */
+const OWNED_DEADLINE = "9999-12-31T23:59:59.000Z";
+
 /** The spec's fields the adapter passes on or holds itself: a size goes in the request, for the host's check to refuse. */
-const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb"]);
+const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb", "volumes"]);
 
 const policyWords = (policy: NetworkPolicy) => (typeof policy === "string" ? policy : "other" in policy ? policy.other : JSON.stringify(policy));
 /** What makes a computer's labels smaller, in words: the list only where its network is one. */
@@ -466,10 +489,13 @@ function specUserOf(value: unknown): string | undefined {
 	return uid <= MAX_ID && gid <= MAX_ID ? `${uid}:${gid}` : undefined;
 }
 
-/** The GPUs a machine's GPU_LABEL records (type:count), as a spec's gpu field; none where it records none. */
-function gpuOf(written: string | undefined): { gpu?: { type: string; count: number } } {
-	const at = written?.lastIndexOf(":") ?? -1;
-	if (written === undefined || at < 1) return {};
+/** Keep the GPU as requested, even when the vendor names a more specific model.
+ * A machine without the create label can still report its assigned resources. */
+function gpuOf(machine: Machine): Pick<ComputerSpec, "gpu"> {
+	const written = machine.labels[GPU_LABEL];
+	if (written === undefined) return machine.resources?.gpu ? { gpu: machine.resources.gpu } : {};
+	const at = written.lastIndexOf(":");
+	if (at < 1) return {};
 	const count = Number(written.slice(at + 1));
 	return isWhole(count) ? { gpu: { type: written.slice(0, at), count } } : {};
 }
@@ -494,6 +520,7 @@ interface Made extends DaemonRead {
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
+type Port = (ref: ComputerRef, port: number, context?: CallContext) => Promise<Result<PortOpen>>;
 
 /** One connection held by leases (shared): closed once every lease is closed, or by its own close. */
 type Shared = { lease(): ComputerConnection; close(): Promise<void> };
@@ -509,10 +536,14 @@ export class HostedProvider implements ComputerProvider {
 	/** The vendor's machines, for the live sweep (conformance/sweep.ts); nothing else reaches past the provider to them. */
 	readonly host: MachineHost;
 	readonly extend?: Extend;
+	readonly port?: Port;
 	/** The host's descriptor's configuration of this provider's kind: its groups and GPUs. */
 	readonly #configuration: KindCapabilities;
 	readonly #label: string;
+	readonly #ledger: OrgoLedger | undefined;
 	readonly #fail: ReturnType<typeof failFor>;
+	/** `error` in new words, as #fail names this provider, keeping the status its vendor answered with (failAs). */
+	readonly #failAs = (error: ComputerError, message: string): Result<never> => failAs({ ...error, vendor: error.vendor ?? this.id }, message);
 	readonly #daemonPath: string;
 	readonly #kind: "desktop" | "linux";
 	readonly #desktop: Required<DesktopOptions> | undefined;
@@ -596,6 +627,8 @@ export class HostedProvider implements ComputerProvider {
 		if (configuration === undefined) throw new Error(`${label} offers no ${kind} computer`);
 		this.id = id;
 		this.host = host;
+		if (host.facts.keeps === "pause" && !this.#parks) throw new Error('keeping a computer needs parks "pause" and both pause and resume');
+		this.#ledger = host.facts.keeps === "pause" ? options.ledger ?? orgoMemoryLedger() : undefined;
 		this.#configuration = configuration;
 		this.#label = label;
 		this.#fail = failFor(id);
@@ -645,6 +678,9 @@ export class HostedProvider implements ComputerProvider {
 		if (host.facts.labels?.runServerInName) this.listForBulkRecovery = (filter, { signal } = {}) => this.#list({}, signal, filter);
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
+		// A port where the vendor has a tunnel with a guard, as its descriptor declares: the two agree, or nothing is made.
+		if ((host.descriptor.ports !== undefined) !== (typeof host.port === "function")) throw new Error(`${label}'s descriptor ${host.descriptor.ports === undefined ? "declares no ports, and its host opens them" : "declares ports, and its host opens none"}: the two agree`);
+		if (host.port) this.port = (ref, port, context) => this.#port(ref, port, context?.signal);
 		const { bake = {} } = options;
 		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs }, not ${JSON.stringify(bake)}`);
 		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
@@ -664,7 +700,7 @@ export class HostedProvider implements ComputerProvider {
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
 	capabilities(): ComputerCapabilities {
 		const { facts, descriptor } = this.host;
-		const { gpu } = this.#configuration;
+		const { gpu, volumes } = this.#configuration;
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
@@ -679,6 +715,7 @@ export class HostedProvider implements ComputerProvider {
 			daemon: facts.daemon,
 			groups: [...this.#configuration.groups],
 			maxLifetimeMs: this.#maxLifetimeMs,
+			...(this.#ledger ? { persistence: { keepsState: true, resume: true } } : {}),
 			...(this.#parks ? { release: ["stop", "delete"] as Array<"stop" | "delete">, parks: "pause" as const } : { release: ["delete"] as Array<"stop" | "delete"> }),
 			// A synced folder is derived for this configuration alone (descriptor.ts syncs), whatever the descriptor's list
 			// says: a dial machine takes one too, its /workspace made by the box image's agentrun-dial.
@@ -686,6 +723,9 @@ export class HostedProvider implements ComputerProvider {
 			vendorAgentPorts: [...facts.vendorAgentPorts],
 			...(gpu === undefined ? {} : { gpu: structuredClone(gpu) }),
 			...(facts.user === undefined ? {} : { user: [...facts.user] }),
+			// The account's named volumes, where the configuration declares them and the host can delete one; none on dial,
+			// whose machines run nothing as root to make a mount the computer user's (check refuses them in words).
+			...(volumes === undefined || this.host.deleteVolume === undefined || this.#dialing ? {} : { volumes: { ...volumes } }),
 		};
 	}
 
@@ -727,17 +767,21 @@ export class HostedProvider implements ComputerProvider {
 		}
 		if (typeof image !== "string" || image === "" || image.includes("\0")) refuse("image", `an image is required: the name of ${a(label)} image`);
 		refusals.push(...checkTenure(given, capabilities, label));
+		if (this.#ledger && given.owner !== undefined && mount !== undefined) refuse("mount", "an agent's computer outlives the run: it cannot keep a run's folder between claims");
 		// Only the forms the descriptor declares, each one this computer enforces; any other is refused, never widened.
 		const networkProblem = networkRefusal(label, capabilities.network, network);
 		if (networkProblem) refuse("network", networkProblem);
 		const entries = labels === undefined ? [] : typeof labels === "object" && labels !== null && !Array.isArray(labels) ? Object.entries(labels) : undefined;
 		const bad = entries === undefined ? "labels must map names to strings" : entries.map(([key, value]) => labelProblem(key, value)).find(Boolean);
 		if (bad) refuse("labels", bad);
+		else if (this.#ledger && entries?.some(([key]) => OWNER_KEYS.has(key))) refuse("labels", "the provider labels the computer with its owner: give spec.owner instead");
 		else if (typeof image === "string" && (!archil || ["disk", "region", "folder"].every((key) => typeof (mount as Record<string, unknown>)[key] === "string"))) {
 			const over = this.#labelsOver(given as unknown as ComputerSpec);
 			if (over) refuse(archil && over.bytes ? "mount" : "labels", over.why);
 		}
 		refusals.push(...checkGpu(given.gpu, capabilities, mount));
+		if (given.volumes !== undefined && this.#dialing && this.#configuration.volumes !== undefined) refuse("volumes", dialVolumesRefusal(this.host.descriptor));
+		else refusals.push(...checkVolumes(given.volumes, capabilities, WORK));
 		for (const [field, value] of Object.entries(given)) {
 			if (SPEC_FIELDS.has(field) || (field === "user" && this.#takesUser) || value === undefined) continue;
 			if (field === "pids") refuse(field, `${a(label)} computer has the size of its image: name an image of the size you need, not ${field}`);
@@ -762,8 +806,8 @@ export class HostedProvider implements ComputerProvider {
 	#dialed(): { attach: string; daemon: string; dial: HostedDial } | { problem: string; lacks: "relay" | "public_url" } {
 		if (this.#dial === undefined) {
 			// No dial: a runner in a process of its own (serve's runner subcommand, the image's server-and-runner) that relays
-			// no socket. The fixes are the ones a paired computer's refusal names (serve's workspace/attached-computers.ts
-			// RELAY_FIX, then ONE_PROCESS_FIX).
+			// no socket. The remedies match the paired-computer refusal in packages/serve/src/workspace/attached-computers.ts
+			// (RELAY_FIX, then ONE_PROCESS_FIX).
 			return {
 				problem: `${this.#label} machines dial in to this server, and this runner runs in a process of its own and relays no machine's socket: give the runner AGENTRUN_PUBLIC_URL (this server's public address), or start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)`,
 				lacks: "relay",
@@ -855,7 +899,7 @@ export class HostedProvider implements ComputerProvider {
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
-			const fit = this.#stored(required, name);
+			const fit = this.#stored(labels[RUN_START_LABEL] === undefined ? required : labels, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -914,7 +958,7 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				try {
-					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
 				}
@@ -967,10 +1011,12 @@ export class HostedProvider implements ComputerProvider {
 		const differ = Object.entries(asked)
 			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
-			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || packedRoom(this.host) === undefined)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || spec.labels?.[RUN_START_LABEL] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
+		// Named volumes asked for none find a computer that mounts some too: the loop above reads only what was asked.
+		if (asked[VOLUMES_LABEL] === undefined && labels[VOLUMES_LABEL] !== undefined) differ.push(`volumes: asked none, ${seen} ${show(labels[VOLUMES_LABEL])}`);
 		return differ;
 	}
 
@@ -979,7 +1025,7 @@ export class HostedProvider implements ComputerProvider {
 	 * On a host whose names are unique (HostFacts.uniqueNames) the first try lists nothing: the vendor's refusal of a
 	 * name it holds is the check, and this runs again with taken, which lists.
 	 */
-	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark, choice?: CreateContext["choice"], onProgress?: CreateContext["onProgress"]): Promise<Result<CreatedComputer>> {
 		const unique = this.host.facts.uniqueNames === true;
 		let at = performance.now();
 		if (unique && taken === undefined) {
@@ -1004,7 +1050,7 @@ export class HostedProvider implements ComputerProvider {
 			if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
 			if (taken) return taken;
 		}
-		const launched = await this.#launch(spec, name, signal, mark);
+		const launched = await this.#launch(spec, name, signal, mark, choice, onProgress);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
 		if (this.#beside(spec)) return this.#createBeside(spec, name, ref, made, signal, mark);
@@ -1040,7 +1086,7 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return this.#answer(spec, ref, made, prepared.value, given, wire);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
 	}
 
 	/**
@@ -1128,14 +1174,30 @@ export class HostedProvider implements ComputerProvider {
 			return this.#abandon(ref, prepared.error, signal);
 		}
 		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
-		return this.#answer(spec, ref, made, prepared.value, given, wire);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
 	}
 
 	/**
 	 * A create's answer once its machine passed and no other of its request is kept: the listing's check started, the
 	 * tripwire read once its probe ends, and the image baked for the creates after it.
 	 */
-	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined): Result<CreatedComputer> {
+	async #answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal): Promise<Result<CreatedComputer>> {
+		// Only the create that made this machine writes its first claim. A retry must never put it back.
+		if (spec.owner && this.#ledger) {
+			// A detach closes the probe's bridge. Finish the tripwire before another claim can take or pause the
+			// computer, lest that close fail the probe and delete the agent's computer under its new holder.
+			if (wire) {
+				const checked = await this.#tripwire(ref, wire);
+				if (!checked.ok) return checked;
+				wire = undefined;
+			}
+			if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
+			try {
+				await this.#ledger.put({ id: ref.id, labels: made.labels });
+			} catch (error) {
+				return this.#abandon(ref, { code: "vendor", message: `the ledger of agents' computers could not be written: ${words(error)}` });
+			}
+		}
 		this.#checkListed(ref, made.labels, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
@@ -1231,7 +1293,8 @@ export class HostedProvider implements ComputerProvider {
 			if (machine.state === "running") {
 				const differ = this.#labelDiffer(spec, name, machine.labels, "read back");
 				if (differ.length > 0) return this.#fail("exists", otherSpecWords(name, "was made", differ));
-				const attached = await this.#attached(machine, signal);
+				const attached = await this.#attached(machine, signal, undefined, true);
+				if (spec.owner && !attached.ok && attached.error.code === "exists") return attached;
 				// The image, an Archil mount and the GPUs are in the labels; the user and the network are read back. No vendor
 				// shows a drift in a size.
 				const drift = attached.ok ? readBackDiffer({ ...spec, network: networkOfForm(formOf(spec.network)) as NetworkSpec, user: this.#userOf(spec) }, attached.value.spec, ["user", "network", "gpu"]) : [];
@@ -1264,21 +1327,23 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	#labelsOf(spec: ComputerSpec, name: string, deadline: string, maxDeadline: string): Record<string, string> {
 		const network = formOf(spec.network);
+		const owner = this.#ledger && spec.owner !== undefined && ownerProblem(spec.owner) === undefined ? spec.owner : undefined;
 		return {
 			...spec.labels,
 			[COMPUTER_LABEL]: "1",
 			[NAME_LABEL]: name,
-			[DEADLINE_LABEL]: deadline,
+			...(owner ? ownerLabels(owner) : { [DEADLINE_LABEL]: deadline }),
 			[IMAGE_LABEL]: spec.image,
-			...(this.host.extend ? { [MAX_LABEL]: maxDeadline } : {}),
+			...(this.host.extend && !owner ? { [MAX_LABEL]: maxDeadline } : {}),
 			...(network === "" ? {} : { [NETWORK_LABEL]: network }),
 			...(spec.mount?.kind === "archil" ? archilLabels(spec.mount) : spec.mount?.kind === "sync" ? SYNC_LABELS : {}),
 			...(typeof spec.gpu?.type === "string" && typeof spec.gpu.count === "number" ? { [GPU_LABEL]: `${spec.gpu.type}:${spec.gpu.count}` } : {}),
+			...(spec.volumes !== undefined && Object.keys(spec.volumes).length > 0 ? { [VOLUMES_LABEL]: volumesHash(spec.volumes) } : {}),
 		};
 	}
 
 	/** Everything create does up to the vendor's answer: the daemon read, the machine made, by its request. */
-	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
+	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark, choice?: CreateContext["choice"], onProgress?: CreateContext["onProgress"]): Promise<Result<{ ref: ComputerRef; made: Made }>> {
 		const at = performance.now();
 		let read: DaemonRead;
 		try {
@@ -1290,13 +1355,14 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "daemon_read", at);
 		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#label} was called`);
 		const now = Date.now();
-		const lifetimeMs = runLifetimeMs(spec);
-		const deadline = new Date(now + lifetimeMs).toISOString();
-		const maxDeadline = new Date(now + this.#maxLifetimeMs).toISOString();
+		const kept = spec.owner !== undefined;
+		const lifetimeMs = kept ? this.#maxLifetimeMs : runLifetimeMs(spec);
+		const deadline = kept ? OWNED_DEADLINE : new Date(now + lifetimeMs).toISOString();
+		const maxDeadline = kept ? OWNED_DEADLINE : new Date(now + this.#maxLifetimeMs).toISOString();
 		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
 		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
 		let stored = this.#stored(labels, name);
-		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined) {
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined && labels[RUN_START_LABEL] === undefined) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
 			labels = required;
 			stored = this.#stored(labels, name);
@@ -1338,10 +1404,12 @@ export class HostedProvider implements ComputerProvider {
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		const request: MachineRequest = {
+			...(choice ? { choice } : {}),
 			name,
 			image: image ?? spec.image,
 			labels: stored.labels,
 			lifetimeMs,
+			...(kept ? { kept: true } : {}),
 			backstopAt,
 			// The machine has egress where its tools' network is open or a list, which init's proxy holds to the public
 			// internet (./network.ts), and where an Archil computer's root reaches Archil. Its tools' none is init's own
@@ -1350,6 +1418,7 @@ export class HostedProvider implements ComputerProvider {
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
+			...(spec.volumes === undefined ? {} : { volumes: { ...spec.volumes } }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
 			...(this.#takesUser && spec.user !== undefined ? { user } : {}),
@@ -1359,9 +1428,13 @@ export class HostedProvider implements ComputerProvider {
 		const sent = performance.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
-		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs }), createMs, signal, (made) =>
+		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
+		let progress = onProgress;
+		const report = (words: string) => { if (!signal?.aborted) progress?.(words); };
+		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs, ...(onProgress ? { onProgress: report } : {}) }), createMs, signal, (made) =>
 			made.ok ? this.#kill(made.value.id) : mayHaveMade(made.error.code) ? this.#deleteNamed(name, nameAsk(this.host, spec)) : undefined,
 		);
+		progress = undefined;
 		marked(mark, "create", sent);
 		if (!created.ok) {
 			// A machine of this create's that lands after this never dials: its token goes with the create.
@@ -1376,7 +1449,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!mayHaveMade(code)) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
-			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
+			return this.#failAs(created.error, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
@@ -1388,12 +1461,12 @@ export class HostedProvider implements ComputerProvider {
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
 	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
-	 * seed has no GPU); or where the provider bakes nothing. A build's key holds its entrypoint's sha256 too: another
-	 * baked-start is another image.
+	 * seed has no GPU); one with volumes, which a warm machine made before it was asked for has none of; or where the
+	 * provider bakes nothing. A build's key holds its entrypoint's sha256 too: another baked-start is another image.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
-		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
+		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined || spec.volumes !== undefined) return undefined;
 		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? []), ...(this.#built === undefined ? [] : [`built ${this.#built.sha256}`])]);
 	}
 
@@ -1413,7 +1486,44 @@ export class HostedProvider implements ComputerProvider {
 		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, read.sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, read);
-		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+		return baked.ok ? ok(baked.image) : this.#failAs(baked.error, baked.error.message);
+	}
+
+	/**
+	 * The provider contract's buildImage: the host's (MachineHost.buildImage) under the spec's digest's name
+	 * (builtImageName), within BAKE_BUILD_MS; its progress said on onProgress. unsupported where the host builds none, or
+	 * where its machines dial this server: a built image holds no agentrun-dial, so its machine would never dial.
+	 */
+	async buildImage(image: ImageSpec, { signal, onProgress }: CallContext & { onProgress?: (words: string) => void } = {}): Promise<Result<string>> {
+		const build = this.host.buildImage;
+		const refused = this.buildRefusal();
+		if (build === undefined || refused !== undefined) return this.#fail("unsupported", refused ?? `${this.#label} builds no image from a spec`);
+		const issues = imageSpecIssues(image, "image");
+		if (issues.length > 0) return this.#fail("invalid", issues.map(({ message }) => message).join("; "));
+		const name = builtImageName(image);
+		const say = (words: string) => {
+			try {
+				onProgress?.(words);
+			} catch {
+				// A listener that throws is no failure of the build's.
+			}
+		};
+		return this.#call(`the build of the image ${name} (FROM ${image.from})`, (ctx) => build.call(this.host, image, name, say, ctx), BAKE_BUILD_MS, signal);
+	}
+
+	/** The provider contract's buildRefusal: none where the host builds and its machines are exec'd; a machine that dials
+	 *  this server takes the box image's agentrun-dial, which an image built from a spec lacks. */
+	buildRefusal(): string | undefined {
+		if (this.host.buildImage === undefined) return `${this.#label} builds no image from a spec`;
+		if (this.host.facts.connect === "dial") return `${this.#label} computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone`;
+		return undefined;
+	}
+
+	/** The provider contract's hasImage: the host's (MachineHost.hasImage), within requestMs; unsupported where it has none. */
+	async hasImage(image: string, { signal }: CallContext = {}): Promise<Result<boolean>> {
+		const has = this.host.hasImage;
+		if (has === undefined) return this.#fail("unsupported", `${this.#label} can't say whether it holds an image`);
+		return this.#call(`the read of the image ${image}`, (ctx) => has.call(this.host, image, ctx), this.#timeouts.requestMs, signal);
 	}
 
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
@@ -1601,7 +1711,7 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#fail(error.code, `the computer ${ref.name} ${after}: ${error.message}`);
+		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
 	}
 
 	/**
@@ -1698,6 +1808,14 @@ export class HostedProvider implements ComputerProvider {
 		if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const gpu = spec.gpu !== undefined;
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
+		// Named volumes mount root's: each made the computer user's before anything of the create's runs as it.
+		if (spec.volumes !== undefined) {
+			at = performance.now();
+			const owned = await runToExit(this.host, ref.id, volumesCommand(user, Object.keys(spec.volumes)), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `making the volumes ${user}'s in ${ref.name}` });
+			marked(mark, "volumes", at);
+			if (!owned.ok) return owned;
+			if (owned.value.exitCode !== 0) return this.#fail("refused", `making the volumes the computer user's failed (exit ${owned.value.exitCode}): ${`${owned.value.stdout} ${owned.value.stderr}`.trim().slice(0, 300)}`);
+		}
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
@@ -1718,7 +1836,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL], startedAt: spec.labels?.[RUN_START_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -1766,7 +1884,7 @@ export class HostedProvider implements ComputerProvider {
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		marked(mark, "upload", at);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		if (!uploaded.ok) return this.#failAs(uploaded.error, `the daemon's upload was refused: ${uploaded.error.message}`);
 		return ok(undefined);
 	}
 
@@ -2074,7 +2192,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId, startedAt }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined; startedAt?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
 		// A computer of the same folder holds it with or without the view at /ws.
 		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
 			const { view: _view, ...bare } = mount;
@@ -2090,7 +2208,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: async () => {
@@ -2477,6 +2595,7 @@ export class HostedProvider implements ComputerProvider {
 		const say = (note: string) => this.#onNote?.({ computer: ref.name, note: `${what}; ${note}` });
 		if (!read.ok) return say(`a read by its id failed (${read.error.message}), so it is kept: list() and a retry read it by its id`);
 		const machine = read.value !== undefined && ours(read.value.labels, ref.name) ? read.value : undefined;
+		if (machine?.parked && this.#ledger && machine.labels[OWNER_LABEL] !== undefined) return say("a read by its id finds the agent's computer paused, so it is kept");
 		if (machine?.state === "running") return say("a read by its id finds it running with its labels, so it is kept: the vendor's listing trails its create, and list() and a retry read the computer by its id until the listing shows it");
 		// The check ends here; the entry stays until the delete is confirmed, so a delete that fails leaves the computer
 		// where list(), and so a sweep, read it by its id (until a read finds it gone, or release deletes it).
@@ -2605,7 +2724,7 @@ export class HostedProvider implements ComputerProvider {
 		return this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`);
 	}
 
-	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal }: AttachContext = {}): Promise<Result<AttachedComputer>> {
+	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim }: AttachContext = {}): Promise<Result<AttachedComputer>> {
 		const given = (typeof ref === "object" && ref !== null ? ref : {}) as { id?: unknown; labels?: unknown };
 		if ((given.id === undefined) === (given.labels === undefined)) return this.#fail("invalid", "attach takes { id } or { labels }, one of them");
 		if (given.id !== undefined) {
@@ -2614,7 +2733,7 @@ export class HostedProvider implements ComputerProvider {
 			const found = await this.#get(id, signal);
 			if (!found.ok) return found;
 			if (found.value === undefined || !ours(found.value.labels)) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
-			return this.#attached(found.value, signal);
+			return this.#attached(found.value, signal, claim);
 		}
 		const problem = filterProblem(given.labels);
 		if (problem) return this.#fail("invalid", problem);
@@ -2627,20 +2746,87 @@ export class HostedProvider implements ComputerProvider {
 		if (listed.value.length > 1) return this.#fail("invalid", `${listed.value.length} computers match the labels ${text}: ${listed.value.map((info) => info.ref.name).join(", ")}`);
 		const found = await this.#own((listed.value[0] as ComputerInfo).ref, signal);
 		if (!found.ok) return found;
-		return this.#attached(found.value, signal);
+		return this.#attached(found.value, signal, claim);
+	}
+
+	/**
+	 * The host keeps the labels create gave it. The claim and detach time can change, so the server's ledger keeps
+	 * those, under the same swap as Orgo's. Take it before touching the machine, even for a delete under a claim:
+	 * a stale delete must leave the later holder's connections and create request alone too.
+	 */
+	async #holding<T>(machine: Machine, how: "attach" | "detach" | "delete", claim: ComputerClaim | undefined, work: (lease: EntryLease) => Promise<Result<T>>): Promise<Result<T>> {
+		const ref = { id: machine.id, name: machine.labels[NAME_LABEL] as string };
+		const ledger = this.#ledger!;
+		const owner = ownerHashOfLabels(machine.labels);
+		if (!owner) return this.#fail("refused", `${ref.name} has no readable owner: only an agent's own computer takes this request`);
+		const doing = { attach: "being attached", detach: "being detached", delete: "being deleted" }[how];
+		const taken = await takeEntry(ledger, ref, owner, claim, doing, { only: how === "delete" });
+		if (!taken.ok) return this.#fail(taken.error.code, taken.error.message);
+		const lease = taken.value;
+		const done = ownerHashOfLabels(lease.entry.labels) === owner && lease.entry.labels[NAME_LABEL] === ref.name
+			? await work(lease)
+			: this.#fail("refused", `${ref.name}'s owner or name does not match its ledger entry`);
+		if (done.ok && how === "delete") {
+			await this.#forget(ref);
+			return done;
+		}
+		const settled = await settleEntry(ledger, ref, lease, (entry) => {
+			if (!done.ok) return entry;
+			if (how === "detach") return { ...entry, detachedAt: entry.detachedAt ?? new Date().toISOString() };
+			const { detachedAt: _held, ...held } = entry;
+			return held;
+		});
+		if (settled.ok) return done;
+		return done.ok ? this.#fail(settled.error.code, settled.error.message) : this.#failAs(done.error, `${done.error.message}; and ${settled.error.message}`);
+	}
+
+	/** The host no longer has it: a leftover entry cannot bring it back or make it appear in a listing. */
+	async #forget(ref: ComputerRef): Promise<void> {
+		try {
+			await this.#ledger!.remove(ref.id);
+		} catch (error) {
+			this.#onNote?.({ computer: ref.name, note: `its ledger entry could not be removed: ${words(error)}` });
+		}
+	}
+
+	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false): Promise<Result<AttachedComputer>> {
+		if (!this.#ledger || read.labels[OWNER_LABEL] === undefined) {
+			if (this.#ledger && claim) return this.#fail("refused", `${read.labels[NAME_LABEL]} is a run's computer: no other run takes it under a claim`);
+			return this.#checked(read, signal);
+		}
+		const ref = { id: read.id, name: read.labels[NAME_LABEL] as string };
+		return this.#holding(read, "attach", claim, async (lease) => {
+			// A detach could have finished between the lookup and taking the entry.
+			const now = await this.#own(ref, signal);
+			if (!now.ok) return now;
+			const machine = now.value;
+			// A retry of create must not wake a detached machine or return one another claim took since create.
+			if (retry && (machine.state !== "running" || lease.entry.detachedAt !== undefined || [...CLAIM_KEYS].some((key) => lease.entry.labels[key] !== read.labels[key]))) {
+				return this.#fail("exists", endedWords(ref.name));
+			}
+			const woke = machine.state === "stopped" && machine.parked;
+			if (!woke && machine.state !== "running") return this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`);
+			const attached = await this.#checked(machine, signal, lease, !retry);
+			if (attached.ok || !woke) return attached;
+			// A failed attach that woke it leaves it paused again, even on abort, while this attach still holds it.
+			const renewed = await renewEntry(this.#ledger!, ref, lease, "being paused after a failed attach");
+			if (!renewed.ok) return this.#fail(renewed.error.code, renewed.error.message);
+			const parked = await this.#park(ref);
+			return parked.ok ? attached : this.#fail(attached.error.code, `${attached.error.message}; pausing it again failed: ${parked.error.message}`);
+		});
 	}
 
 	/**
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #attached(read: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
+	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false): Promise<Result<AttachedComputer>> {
 		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
 		// its deadline, which is the janitor's to end.
 		let machine = read;
 		if (machine.state === "stopped" && machine.parked && this.#parks && ours(machine.labels)) {
 			const ends = deadlineOf(machine);
-			if (ends === undefined || ends.getTime() <= Date.now()) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
+			if (!lease && (ends === undefined || ends.getTime() <= Date.now())) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
 			const resumed = await this.#resumed(machine, signal);
 			if (!resumed.ok) return resumed;
 			machine = resumed.value;
@@ -2648,14 +2834,24 @@ export class HostedProvider implements ComputerProvider {
 		const name = machine.labels[NAME_LABEL] as string;
 		const ref = { id: machine.id, name };
 		const found: string[] = [];
+		const owner = lease && ownerOf(machine.labels);
+		if (owner && (!owner.ok || !owner.value || ownerHashOfLabels(lease.entry.labels) !== ownerHashOfLabels(machine.labels))) return this.#fail("refused", `${name}'s owner does not match its ledger entry`);
+		if (lease && refresh && this.host.backstop) {
+			const at = new Date(Date.now() + this.#maxLifetimeMs + BACKSTOP_MARGIN_MS).toISOString();
+			const moved = await this.#call(`the backstop of ${name}`, (ctx) => this.host.backstop!(machine.id, at, ctx), this.#timeouts.requestMs, signal);
+			if (!moved.ok) return moved;
+		}
 		const deadline = deadlineOf(machine);
-		if (deadline === undefined) found.push(`deadline: the label ${DEADLINE_LABEL} reads ${show(machine.labels[DEADLINE_LABEL])}, not the ISO time create writes`);
+		if (!lease && deadline === undefined) found.push(`deadline: the label ${DEADLINE_LABEL} reads ${show(machine.labels[DEADLINE_LABEL])}, not the ISO time create writes`);
 		const folder = recordedFolder(machine.labels);
 		// Its tools' network as create recorded it, read from inside (#checkInside: the probe, and the proxy's policy):
 		// no vendor's read of it is taken.
 		const network = networkOfForm(machine.labels[NETWORK_LABEL]);
 		const image = machine.labels[IMAGE_LABEL] ?? "";
-		const spec = { image, lifetimeMs: 1, network, labels: callerLabels(machine.labels) } as ComputerSpec;
+		const labels = callerLabels(machine.labels);
+		if (lease) for (const key of OWNER_KEYS) delete labels[key];
+		const gpu = gpuOf(machine);
+		const spec = { image, ...gpu, ...(owner ? { owner: owner.value } : { lifetimeMs: 1 }), network, labels } as ComputerSpec;
 		found.push(...this.check(spec).map(({ field, message }) => `${field}: ${message}, read back from the computer`));
 		let kind: AttachedComputer["spec"]["kind"];
 		let notes: string[] = [];
@@ -2695,10 +2891,10 @@ export class HostedProvider implements ComputerProvider {
 				user: (this.#takesUser ? user : undefined) ?? `${this.#uid}:${this.#gid}`,
 				network,
 				workdir: WORK,
-				...(deadline === undefined ? {} : { deadline }),
+				...(owner ? { owner: owner.value } : { deadline }),
 				...(kind === undefined ? {} : { kind }),
 				...(mount === undefined ? {} : { mount }),
-				...gpuOf(machine.labels[GPU_LABEL]),
+				...gpu,
 			},
 			...(notes.length > 0 ? { notes } : {}),
 		});
@@ -2708,6 +2904,18 @@ export class HostedProvider implements ComputerProvider {
 	 * Settings' test: one list by the adapter's label, its computers counted as the listing reads them (no get of each),
 	 * which makes nothing; a refused key is unauthorized, a vendor not reached unreachable, the message never carrying a key.
 	 */
+	/** The account's volume `name` deleted through the host (MachineHost.deleteVolume), within requestMs: whether there
+	 *  was one. A provider whose configuration declares no volumes, or whose host deletes none, refuses as unsupported; a
+	 *  name no volume has, as invalid. On dial too, which mounts none (capabilities()): the delete is the account's API
+	 *  alone, so a volume made while this server was on exec still goes. */
+	async deleteVolume(name: string, { signal }: CallContext = {}): Promise<Result<{ deleted: boolean }>> {
+		const host = this.host;
+		if (this.#configuration.volumes === undefined || host.deleteVolume === undefined) return this.#fail("unsupported", `${a(this.#label)} computer keeps no named volumes`);
+		if (!VOLUME_NAME.test(name)) return this.#fail("invalid", `volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
+		const deleted = await this.#call(`${this.#label}'s delete of volume ${name}`, (ctx) => host.deleteVolume!(name, ctx), this.#timeouts.requestMs, signal);
+		return deleted.ok ? ok({ deleted: deleted.value }) : deleted;
+	}
+
 	async testConnection({ signal }: CallContext = {}): Promise<Result<{ detail: string }>> {
 		const listed = await listedBy(this.host, "the listing", { [COMPUTER_LABEL]: "1" }, this.#timeouts.listMs, signal);
 		const counted = (machine: Machine) => ours(machine.labels) && alive(machine.state);
@@ -2730,26 +2938,53 @@ export class HostedProvider implements ComputerProvider {
 		if (problem) return this.#fail("invalid", problem);
 		const { listMs, requestMs } = this.#timeouts;
 		const wanted = { ...labels, [COMPUTER_LABEL]: "1", ...(recovery ? { [RUN_SERVER_LABEL]: recovery.serverId } : {}) };
-		const listed = await foundBy(this.host, "the listing", wanted, this.#timeouts, signal, undefined, recovery);
+		// The claim on an agent's computer can differ from its first. Filter those labels after the ledger read.
+		const fixed = this.#ledger ? Object.fromEntries(Object.entries(wanted).filter(([key]) => !CLAIM_KEYS.has(key))) : wanted;
+		const candidate = this.#ledger && Object.keys(wanted).some((key) => CLAIM_KEYS.has(key))
+			? (machine: Pick<Machine, "labels">) => machine.labels[OWNER_LABEL] !== undefined || carries(machine, wanted)
+			: undefined;
+		const listed = await foundBy(this.host, "the listing", fixed, this.#timeouts, signal, undefined, recovery, candidate);
 		if (!listed.ok) return listed.error.code === "timeout" ? this.#fail("timeout", `list did not finish within ${seconds(listMs)}: ${listed.error.message}`) : listed;
 		const shown = new Set(listed.value.map(({ id }) => id));
-		const kept = recovery ? [] : [...this.#keptUnlisted].filter(([, entry]) => !shown.has(entry.id) && carries(entry, wanted));
+		const kept = recovery ? [] : [...this.#keptUnlisted].filter(([, entry]) => !shown.has(entry.id) && carries(entry, fixed) && (!candidate || candidate(entry)));
 		const reads = await Promise.all(kept.map(async ([name, { id }]) => ({ ref: { id, name }, read: await readMachine(this.host, id, requestMs, signal) })));
 		const machines = [...listed.value];
 		for (const { ref, read } of reads) {
 			if (!read.ok) return read;
 			// A read that finds it gone, or its id another name's, lets it go: no later list() reads it again (#keptOf).
 			if (read.value === undefined || !ours(read.value.labels, ref.name) || !alive(read.value.state)) this.#unkeep(ref);
-			else if (carries(read.value, wanted)) machines.push(read.value);
+			else if (carries(read.value, fixed)) machines.push(read.value);
+		}
+		// One ledger read for all owners. Never fall back to the original claim if the entry is gone.
+		let entries: Map<string, OrgoLedgerEntry> | undefined;
+		if (this.#ledger && machines.some((m) => m.labels[OWNER_LABEL] !== undefined)) {
+			try {
+				entries = new Map((await this.#ledger.list()).map((entry) => [entry.id, entry]));
+			} catch (error) {
+				return this.#fail("vendor", `the ledger of agents' computers could not be read: ${words(error)}`);
+			}
 		}
 		const infos: ComputerInfo[] = [];
 		for (const machine of machines) {
 			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped")) continue;
+			const labels = { ...machine.labels };
+			const owned = entries !== undefined && labels[OWNER_LABEL] !== undefined;
+			const entry = owned ? entries?.get(machine.id) : undefined;
+			if (owned) {
+				for (const key of CLAIM_KEYS) {
+					const value = entry?.labels[key];
+					if (value === undefined) delete labels[key];
+					else labels[key] = value;
+				}
+			}
+			if (candidate && !carries({ labels }, wanted)) continue;
+			const detachedAt = isoOf(entry?.detachedAt);
 			// list runs nothing in a computer: a computer's mount is the one its label records, under its epoch label.
 			const folder = recordedFolder(machine.labels);
 			infos.push({
 				ref: { id: machine.id, name: machine.labels[NAME_LABEL] as string },
-				labels: { ...machine.labels },
+				labels,
+				...(owned ? { owned: true, ...ownerReadBack(labels), ...(detachedAt ? { detachedAt } : {}) } : {}),
 				deadline: deadlineOf(machine),
 				state: machine.state,
 				network: networkOfForm(machine.labels[NETWORK_LABEL]),
@@ -2859,6 +3094,58 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
+	 * A port of the computer's programs, opened through the vendor's tunnel (ComputerProvider.port). The programs run in a
+	 * network of their own (init --own-network) and the tunnel ends in the machine's, so two relays carry the port across
+	 * (computerd port-in and port-out, daemon/internal/portrelay): port-in through the daemon (process.start, as the
+	 * computer's user, in the programs' network), then port-out as root through the vendor's exec, which waits for
+	 * port-in and leaves its relay listening on the port; then the vendor's tunnel to it (MachineHost.port). Each step is
+	 * idempotent, so a port opened again answers its tunnel again. A port something else in the machine listens on (the
+	 * vendor's own service) is refused: only the relay is ever handed a tunnel. A machine that dials this server takes no
+	 * root command, so it opens none. The relays and the tunnel end with the machine.
+	 */
+	async #port(ref: ComputerRef, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+		const problem = this.#refProblem(ref);
+		if (problem) return this.#fail("invalid", problem);
+		if (!isWhole(port) || port < 1 || port > 65_535) return this.#fail("invalid", `port is a whole number from 1 to 65535, not ${show(port)}`);
+		if (this.#dialing) return this.#fail("unsupported", `${ref.name} dials this server, so no root command reaches it, and no port of it is carried out to ${this.#label}'s tunnel`);
+		const found = await this.#own(ref, signal);
+		if (!found.ok) return found;
+		if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running`);
+		const opened = await this.#open(ref, signal);
+		if (!opened.ok) return this.#fail(opened.error.code, `the daemon in ${ref.name} was not reached to open port ${port}: ${opened.error.message}`);
+		let relays: ReturnType<typeof portCommands>;
+		try {
+			// port-in runs as the daemon's user, which a host that takes a spec's user makes the spec's: port-out is told the
+			// uid the daemon's own probe reads, never this provider's default, and never root's.
+			const read = await this.#probe(opened.value, ref.name, signal, []);
+			if (!read.ok) return this.#fail(read.error.code, `the user port ${port}'s relay in ${ref.name} runs as was not read: ${read.error.message}`);
+			if (read.value.uid === 0) return this.#fail("refused", `the daemon in ${ref.name} reads back as root, so no port of it is carried out`);
+			// Check every open, even if both relays are already running. The root side sees a different
+			// network (and its own listener), so run the check beside the program, without dialing it.
+			const ms = this.#timeouts.probeMs;
+			const check = await opened.value.client.call("exec.run", { argv: [DAEMON_IN_COMPUTER, "probe", "--listening", String(port)], timeoutMs: ms }, { signal: bounded(ms + CALL_SLACK_MS, signal) });
+			if (!check.ok) return this.#failAs(check.error, `Could not verify the listener on port ${port}: ${check.error.message}`);
+			if (check.value.timedOut) return this.#fail("timeout", `Could not verify the listener on port ${port} before the check timed out.`);
+			if (check.value.exitCode === 3) return this.#fail("refused", `Nothing is listening on port ${port}. Start the server first.`);
+			if (check.value.exitCode !== 0) {
+				const detail = Buffer.from(check.value.stderr, "base64").toString("utf8").trim().slice(0, 300);
+				return this.#fail("refused", `Could not verify the listener on port ${port} (exit ${check.value.exitCode})${detail ? ": " + detail : "."}`);
+			}
+			relays = portCommands(port, String(read.value.uid), this.host.facts.loopbackPortRelay);
+			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
+			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
+		} finally {
+			await opened.value.close();
+		}
+		const out = await runToExit(this.host, ref.id, relays.out, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `port ${port}'s relay out of ${ref.name}` });
+		if (!out.ok) return out;
+		if (out.value.exitCode !== 0) return this.#fail("refused", `port ${port} of ${ref.name} was not carried out to ${this.#label}'s tunnel (exit ${out.value.exitCode}): ${(out.value.stderr.trim() || out.value.stdout.trim()).slice(-500) || "it said nothing"}`);
+		const open = this.host.port!.bind(this.host);
+		const tunnel = await this.#call(`${this.#label}'s tunnel to port ${port} of ${ref.name}`, (ctx) => open(ref.id, port, ctx), this.#timeouts.requestMs, signal);
+		return tunnel.ok ? tunnel : this.#fail(tunnel.error.code, `${this.#label} gave no tunnel to port ${port} of ${ref.name}: ${tunnel.error.message}`);
+	}
+
+	/**
 	 * delete reads the machine back to check it is this provider's, then deletes it, both never signalled, so a release
 	 * after an abort, or one aborted during the read, still sends the delete; it is idempotent: one the vendor no longer
 	 * has is ok. The vendor answers a delete before the machine is gone, so release then waits (#settle) until get
@@ -2866,17 +3153,26 @@ export class HostedProvider implements ComputerProvider {
 	 * Archil computer lets go of the run's folder first (archilRelease: the final sync through computerd, then checkin as
 	 * root); the delete runs whatever that answers. A folder not let go cleanly loses nothing (every call that changed it
 	 * synced, and the next claim revokes the hold), so it is said through onNote, and the release succeeds once the
-	 * machine is gone. A computer here is deleted, never stopped: release stop is refused in words.
+	 * machine is gone. Where the host parks by pause, stop parks a run's computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
+		if (this.#ledger && (how === "detach" || how === "stop")) {
+			const found = await this.#own(ref, signal);
+			if (!found.ok) return found;
+			if (found.value.labels[OWNER_LABEL] !== undefined) return this.#holding(found.value, "detach", undefined, () => this.#park(ref, signal));
+			if (how === "detach") return this.#fail("refused", `${ref.name} is a run's computer: it can be parked with stop, never detached`);
+			return this.#pause(ref, found.value, signal);
+		}
 		if (how === "detach") return this.#fail("unsupported", `the ${this.#label} provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete`);
 		if (how === "stop") return this.#parks ? this.#park(ref, signal) : this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
-		this.#unkeep(ref);
-		// Create's connection, where one is still kept for this computer, goes with it, whatever the read below answers.
-		this.#closeKept(ref.id, ref.name);
+		const claimed = this.#ledger && claim !== undefined;
+		if (!claimed) {
+			this.#unkeep(ref);
+			this.#closeKept(ref.id, ref.name);
+		}
 		const found = await this.#get(ref.id);
 		if (!found.ok) return found;
 		if (found.value === undefined) {
@@ -2885,8 +3181,23 @@ export class HostedProvider implements ComputerProvider {
 			return ok(undefined);
 		}
 		if (!ours(found.value.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
+		if (claimed) {
+			const machine = found.value;
+			if (machine.labels[OWNER_LABEL] === undefined) return this.#fail("refused", `${ref.name} is a run's computer: only an agent's own computer is deleted under a claim`);
+			return this.#holding(machine, "delete", claim, () => {
+				this.#unkeep(ref);
+				this.#closeKept(ref.id, ref.name);
+				return this.#delete(ref, machine, signal);
+			});
+		}
+		const done = await this.#delete(ref, found.value, signal);
+		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
+		return done;
+	}
+
+	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
 		this.#end(ref.name);
-		const { letGo, gone: done } = await this.#remove(ref, found.value, signal);
+		const { letGo, gone: done } = await this.#remove(ref, machine, signal);
 		if (letGo.ok) return done;
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
@@ -2905,6 +3216,11 @@ export class HostedProvider implements ComputerProvider {
 		const machine = found.value;
 		if (machine === undefined) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id})`);
 		if (!ours(machine.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
+		return this.#pause(ref, machine, signal);
+	}
+
+	async #pause(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
@@ -2985,8 +3301,9 @@ function nameAsk(host: MachineHost, spec: ComputerSpec): Record<string, string> 
 	const run = spec.labels?.[RUN_LABEL];
 	const epoch = spec.labels?.[EPOCH_LABEL];
 	const server = spec.labels?.[RUN_SERVER_LABEL];
+	const start = spec.labels?.[RUN_START_LABEL];
 	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string"
-		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) }
+		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) }
 		: undefined;
 }
 
@@ -3037,12 +3354,14 @@ const carries = (machine: Pick<Machine, "labels">, labels: Record<string, string
 /**
  * The listing finds, get answers (MachineHost.list): the machines the host's listing by labels names, each read now by
  * readMachine, within requestMs. One the vendor no longer has (not found) is dropped, and so is one whose get carries
- * not every label. A get that fails fails the whole listing. `also`: as listedBy's.
+ * not every label. A get that fails fails the whole listing. `also`: as listedBy's. `candidate` narrows the reads
+ * when a filter names a claim: another run's computer can never match, an agent's may have changed hands.
  */
-export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>, recovery?: BulkRecoveryFilter): Promise<Result<Machine[]>> {
+export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>, recovery?: BulkRecoveryFilter, candidate?: (machine: Machine) => boolean): Promise<Result<Machine[]>> {
 	const listed = await listedBy(host, what, labels, listMs, signal, also, recovery);
 	if (!listed.ok) return listed;
-	const reads = await Promise.all(listed.value.map(({ id }) => readMachine(host, id, requestMs, signal)));
+	const machines = candidate ? listed.value.filter(candidate) : listed.value;
+	const reads = await Promise.all(machines.map(({ id }) => readMachine(host, id, requestMs, signal)));
 	const found: Machine[] = [];
 	for (const read of reads) {
 		if (!read.ok) return read;

@@ -682,6 +682,39 @@ test("an API-only PATCH of a trigger: `enabled` alone; off always; on only for a
   assert.deepEqual(reasons("schedule", true, { enabled: true, name: "x", catchup_window_s: 0 }), ["name:not_allowed", "catchup_window_s:not_allowed"]);
 });
 
+test("an API-only PATCH of a trigger in a workspace: any field; a new source or target held to what a make takes, on the trigger as it would be; on as the server's own token turns it on; no words name a server setting", () => {
+  const edit = (body, kind, hooked, target = "start_run") => apiOnlyTriggerEdit(body, kind, hooked, target, true);
+  const reasons = (...args) => edit(...args).map((one) => `${one.field}:${one.reason}`);
+  const startRun = { kind: "start_run", agent_id: "agt_1", input: { content: "Answer." } };
+  for (const kind of SOURCE_KINDS) {
+    const makes = kind === "schedule" || kind === "feed" || kind === "webhook";
+    // A name, caps and a catch-up window change on any trigger, hook or not, as they make it no other trigger.
+    for (const hooked of [true, false]) assert.deepEqual(reasons({ name: "renamed", max_active_runs: 2, catchup_window_s: 0 }, kind, hooked), [], `${kind} renamed, hooked ${hooked}`);
+    // A new source or target: the trigger as it would be, as a make in the workspace takes it (apiOnlyTriggerMade).
+    for (const body of [{ source: { kind } }, { target: startRun }, { source: { kind }, target: startRun, enabled: true }]) {
+      assert.deepEqual(reasons(body, kind, true), makes ? [] : ["source.kind:not_an_option"], `${kind} ${JSON.stringify(body)}, hooked`);
+      assert.deepEqual(reasons(body, kind, false), [makes ? `source.kind:${NOT_SET_UP}` : "source.kind:not_an_option"], `${kind} ${JSON.stringify(body)}, no hook`);
+    }
+    assert.deepEqual(reasons({ target: { ...startRun, kind: "message_run" } }, kind, true), makes ? ["target.kind:not_an_option"] : ["source.kind:not_an_option", "target.kind:not_an_option"], `${kind} aimed at a run`);
+    // A source with no kind is the trigger's own kind (the trigger's checks refuse the rest).
+    assert.deepEqual(reasons({ source: {} }, kind, true), makes ? [] : ["source.kind:not_an_option"], `${kind} source with no kind`);
+    // On: as the server's own token turns it on, on the trigger as it stands.
+    assert.deepEqual(reasons({ enabled: true }, kind, true), makes ? [] : ["enabled:not_an_option"], `${kind} on, hooked`);
+    assert.deepEqual(reasons({ enabled: true }, kind, false), [makes ? `enabled:${NOT_SET_UP}` : "enabled:not_an_option"], `${kind} on, no hook`);
+    assert.deepEqual(reasons({ enabled: true, name: "x" }, kind, true, "message_run"), ["enabled:not_an_option"], `${kind} messaging a run, on`);
+    // Aimed back at an agent, a trigger that messaged a run may be on.
+    assert.deepEqual(reasons({ enabled: true, target: startRun }, kind, true, "message_run"), makes ? [] : ["source.kind:not_an_option"], `${kind} aimed back at an agent`);
+    assert.deepEqual([reasons({ enabled: false }, kind, false), reasons({ enabled: false }, kind, true, "message_run")], [[], []], `${kind} turned off`);
+  }
+  // No refusal, scoped or not, names a server setting: the backend's people read them.
+  const said = [];
+  for (const kind of SOURCE_KINDS) for (const hooked of [true, false]) for (const target of ["start_run", "message_run"]) {
+    for (const body of [{ enabled: true }, { name: "x", enabled: true }, { source: { kind }, target: { kind: target } }]) said.push(...edit(body, kind, hooked, target), ...apiOnlyTriggerEdit(body, kind, hooked, target));
+  }
+  assert.ok(said.length > 0, "the positive control: refusals were made");
+  assert.deepEqual(said.filter((one) => /AGENTRUN_[A-Z_]+/.test(one.message)).map((one) => one.message), []);
+});
+
 /** A schedule `agent` has from before the profile (made while the server was the whole server) whose firings message run
  *  `runId`: the apply never makes one (a template names no run), and a firing of it never goes to the launch hook. */
 const messagingSchedule = (server, agent, runId, enabled) => server.store.triggers.create({ id: "trg_nudge", agentId: agent, name: "nudge", enabled, source: { kind: "schedule", cron: "*/10 * * * *", timezone: "UTC" }, target: { kind: "message_run", run_id: runId, input: { content: "Again." } }, nextAt: enabled ? Date.parse("2026-06-01T08:10:00Z") : null, catchupWindowS: 0 });

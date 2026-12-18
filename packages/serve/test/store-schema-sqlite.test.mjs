@@ -32,11 +32,12 @@ for (const need of SQLITE_RUNNER_NEEDS) {
   test(`a file of this version without ${need.table}.${need.columns.join(", ")}: store-schema says the runner waits, as its open refuses it`, async (t) => {
     const dir = await serverMade(t);
     // An earlier build of this version left the file without the column; without the runners table (its relay was in
-    // runner_relays then), hand_backs, run_attempts, the learning ledger or learning_saves, which the server makes at its start.
+    // runner_relays then), hand_backs, run_attempts, the learning ledger, learning_saves or computer_owed, which the server
+    // makes at its start.
     const db = new DatabaseSync(join(dir, STORE_FILE));
     // A run_attempts of this version without its death column (run_attempts.died) keeps the table, its column dropped.
     const columnOnly = need.table === "run_attempts" && !need.columns.includes("run_id");
-    if (need.columns.includes("host") || (["hand_backs", "run_attempts", "learning_ledger", "learning_spend", "learning_saves"].includes(need.table) && !columnOnly)) db.exec(`DROP TABLE ${need.table}`);
+    if (need.columns.includes("host") || (["hand_backs", "run_attempts", "learning_ledger", "learning_spend", "learning_saves", "computer_owed"].includes(need.table) && !columnOnly)) db.exec(`DROP TABLE ${need.table}`);
     else for (const column of need.columns) {
       for (const { name } of db.prepare(`SELECT name FROM pragma_index_list('${need.table}')`).all()) {
         if (db.prepare(`SELECT 1 FROM pragma_index_info('${name}') WHERE name = ?`).get(column) && !name.startsWith("sqlite_autoindex")) db.exec(`DROP INDEX "${name}"`);
@@ -92,7 +93,7 @@ test("on SQLite, a runner waits only for a version its server upgrades in place 
     return [report.server, report.runner];
   };
   assert.deepEqual([...SQLITE_UPGRADES], Array.from({ length: SCHEMA_VERSION - OLDEST_UPGRADED }, (_, i) => OLDEST_UPGRADED + i), "every version from OLDEST_UPGRADED to the one before this build's");
-  assert.deepEqual([OLDEST_UPGRADED, SCHEMA_VERSION], [11, 19], "11 is still upgraded, and 18 (the workflow journals' keys joined by NUL) is in the window");
+  assert.deepEqual([OLDEST_UPGRADED, SCHEMA_VERSION], [11, 20], "11 through 19 can be upgraded in place");
   assert.deepEqual(verdict(10), ["refuses", "refused"], "10: no in-place upgrade, so neither waits on it");
   for (const version of SQLITE_UPGRADES) assert.deepEqual(verdict(version), ["migrates", "waits"], String(version));
   assert.deepEqual(verdict(SCHEMA_VERSION), ["opens", "opens"]);
@@ -100,15 +101,14 @@ test("on SQLite, a runner waits only for a version its server upgrades in place 
   assert.deepEqual(verdict(null), ["sets up", "refused"]);
 });
 
-// The steps the last four versions take, in order: a 15 store's ledger keeps each row's epoch, which ledgerUpgrade
+// The steps the last five versions take, in order: a 15 store's ledger keeps each row's epoch, which ledgerUpgrade
 // drops (writing 16); then learningRowsUpgrade makes the learning rows and writes 17; then splitUpgrade writes 18, the
 // mark that reopened runs' rows are recorded again added at the same open (and set by its backfill); then
 // effectKeyUpgrade rewrites the workflow journals' keys and writes 19 (store-effect-key-upgrade.test.mjs holds what it
-// rewrites). A 16 store takes the last three steps, a 17 store the last two, an 18 store the last alone. A runner of this
-// build waits on each until its server has brought it to this version.
-const STEPS = { 15: "the ledger's epoch dropped, then the learning rows made, then the split's mark, then the journals' keys", 16: "the learning rows made, then the split's mark, then the journals' keys", 17: "the split's mark, then the journals' keys", 18: "the journals' keys" };
-for (const from of [15, 16, 17, 18]) test(`a store at version ${from} comes to ${SCHEMA_VERSION} at its server's open, never at a runner's: ${STEPS[from]}`, async (t) => {
-  assert.equal(SCHEMA_VERSION, 19);
+// rewrites). The step from 19 to 20 adds the learning checks. A runner waits for the server to finish.
+const STEPS = { 15: "ledger epoch, learning rows, split mark, journal keys and learning checks", 16: "learning rows, split mark, journal keys and learning checks", 17: "split mark, journal keys and learning checks", 18: "journal keys and learning checks", 19: "learning checks" };
+for (const from of [15, 16, 17, 18, 19]) test(`a store at version ${from} comes to ${SCHEMA_VERSION} at its server's open, never at a runner's: ${STEPS[from]}`, async (t) => {
+  assert.equal(SCHEMA_VERSION, 20);
   const dir = await serverMade(t);
   const file = join(dir, STORE_FILE);
   const db = new DatabaseSync(file);
@@ -122,7 +122,7 @@ for (const from of [15, 16, 17, 18]) test(`a store at version ${from} comes to $
   await (await openSqliteStore({ dataDir: dir, role: "server" })).close();
   const after = new DatabaseSync(file, { readOnly: true });
   t.after(() => after.close());
-  assert.equal(after.prepare("SELECT schema_version AS v FROM store_meta").get().v, SCHEMA_VERSION, "the journals' keys step ran last: it writes 19 after the split's 18");
+  assert.equal(after.prepare("SELECT schema_version AS v FROM store_meta").get().v, SCHEMA_VERSION, "the learning checks write 20 after the journal keys step");
   assert.equal(after.prepare("SELECT ledger_rerecorded AS split FROM store_meta").get().split, 1, "the mark added, then set by the open's backfill");
   const tables = new Set(after.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
   assert.deepEqual(["learning_saves", "learning_items", "learning_records"].filter((table) => !tables.has(table)), [], "the learning rows are made");

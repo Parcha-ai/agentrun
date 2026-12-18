@@ -2,6 +2,7 @@
 // the runner and its tools in a sandbox, attached from the person's machine; and the server's switch for the experiment.
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import type { Revision } from "./agent-rows.js";
 import type { ComputerKind } from "./computer-setting.js";
 import type { InputIssue } from "./errors.js";
 import type { AttachCli } from "./store/store.js";
@@ -37,6 +38,15 @@ export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: 
 /** The harness a pane of `cli` runs (PANE_HARNESS). */
 export const paneHarnessOf = (cli: AttachCli): string => PANE_HARNESS[cli];
 
+/** The revision a pane's launch model is resolved on (model.ts runModelRef, once, at its start). A Codex pane on an agent
+ *  of another harness whose revision names no model takes Codex's own default, as a codex agent's would (AGENT_MODEL_CODEX,
+ *  else AGENT_MODEL): its session is Codex, and a host's codex-only default is set for Codex. A model the revision names
+ *  is kept, and every other pane keeps its agent's harness's default (a pi agent's in an agy pane). */
+export function paneModelRevision<R extends Revision>(revision: R, pane: string | undefined): R {
+  if (pane !== CODEX_CLI || revision.kind !== "agentic" || revision.body.model !== undefined || revision.body.harness === codexFacts.id) return revision;
+  return { ...revision, body: { ...revision.body, harness: codexFacts.id } };
+}
+
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI, AGY_CLI];
 
@@ -64,8 +74,8 @@ export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): st
 /** A run create body's `pane`, each issue: the experiment on, a CLI a pane runs, no hold (a pane's sandbox is made when
  *  its session first runs a command, never held), and nothing a pane never applies. Its session works in the agent's
  *  workspace, where uploads are never put (`file_ids`), and its one budget is its cap, every model request priced at its
- *  worst case (`limits`, `cap_pricing`) with no wrap-up a ceiling would pay for (`ceiling_usd`). Each is refused here, at
- *  the start, rather than taken and ignored; with no `limits` at the start, a raise adds none either. */
+ *  worst case (`limits`, `cap_pricing`). A ceiling bounds raises of that cap. The common run body check validates
+ *  `ceiling_usd` beside `max_cost_usd` (run-limits.ts ceilingIssues). */
 export function paneIssues(body: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): InputIssue[] {
   if (body.pane === undefined) return [];
   if (env[CODEX_TUI_FLAG] !== "1") return [{ field: "pane", reason: "not_allowed", message: "pane is an experiment this server has off" }];
@@ -77,7 +87,6 @@ export function paneIssues(body: Record<string, unknown>, env: NodeJS.ProcessEnv
   }
   if (body.limits !== undefined) issues.push({ field: "limits", reason: "not_an_option", message: "a pane's one budget is its cap: its model requests are judged by max_cost_usd alone, so allowances, rates and a split would be ignored", fix: "Remove limits, and send max_cost_usd." });
   if (body.cap_pricing !== undefined) issues.push({ field: "cap_pricing", reason: "not_an_option", message: "a pane prices every model request at its worst case", fix: "Remove cap_pricing." });
-  if (body.ceiling_usd !== undefined) issues.push({ field: "ceiling_usd", reason: "not_an_option", message: "a pane has no wrap-up for a ceiling to pay for: its requests stop at its cap", fix: "Remove ceiling_usd." });
   return issues;
 }
 

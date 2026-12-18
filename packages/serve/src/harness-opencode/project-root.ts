@@ -1,14 +1,8 @@
 // OpenCode's working directory for one drive: a folder of the drive's own, OpenCode's project root. Written for AgentRun.
 //
-// The pinned build (1.19.5) reads config from every folder between its working directory and its project's root, whatever
-// OPENCODE_DISABLE_PROJECT_CONFIG says: its v2 loader walks up for `.opencode/` and `opencode.json(c)` and stops at the
-// project's root (core/src/config.ts:177-184), and imports into its own process every plugin they name or hold
-// (core/src/config/plugin/external.ts: `.opencode/{plugin,plugins}/*.{js,ts}`, and each `plugin` entry). Its other walks,
-// for instructions, skills and the v1 config's paths, stop there too (core/src/instruction-context.ts:42-50,
-// opencode/src/skill/index.ts:197, opencode/src/config/paths.ts:16-34). That root is the top of the git repository found by
-// walking up from the working directory for a `.git` (core/src/git.ts:184-200, core/src/project.ts:110-121), and "/" when
-// there is none. Nothing else sets it: no switch or variable of the build's (core/src/flag/flag.ts) names a project root
-// or stops a walk.
+// OpenCode 1.19.5 discovers project configuration, plugins, instructions and skills between its working directory and
+// the Git root. OPENCODE_DISABLE_PROJECT_CONFIG alone leaves these searches in place. Without a Git root, the search can
+// reach the filesystem root.
 //
 // So each drive runs OpenCode in a folder made for it alone (layProjectRoot): a fresh name no one else knows (mkdtemp,
 // 0700) in the session's own folder, with an empty repository laid in it. OpenCode's project is that folder, and none of
@@ -25,7 +19,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, w
 import { dirname, join } from "node:path";
 import { confined, type ConfineChild } from "./host/server.js";
 
-/** What OpenCode reads config from in a folder (core/src/config.ts:142, :181). */
+/** Names the pinned OpenCode reads as configuration in a project directory. */
 export const CONFIG_NAMES: readonly string[] = [".opencode", "opencode.json", "opencode.jsonc"];
 /** How long git may take to answer the check. */
 const CHECK_MS = 30_000;

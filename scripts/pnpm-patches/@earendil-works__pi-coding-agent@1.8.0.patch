@@ -1,0 +1,82 @@
+diff --git a/dist/core/tools/edit-diff.js b/dist/core/tools/edit-diff.js
+index 485f6adb1ac1df504cd9b8a752792f326002912b..076c699938acb0cc9af6dcd8ea643d6501294bbb 100644
+--- a/dist/core/tools/edit-diff.js
++++ b/dist/core/tools/edit-diff.js
+@@ -444,6 +444,52 @@ function formatDisplayDiff(parts, oldStartLine, newStartLine, lineNumWidth, cont
+  * aligns a change within its window as it would over the whole file.
+  */
+ const DIFF_WINDOW_MARGIN_LINES = 32;
++/**
++ * The time every diff of one edit may take together. jsdiff's line diff grows with the square of the changed lines
++ * (an edit that changes every other line of a 10,000-line file takes 29 s across its two diffs, before the write),
++ * and it runs on the thread that serves the run. A window whose diff runs past it is shown and patched as one replacement: the patch
++ * is still exact, only not minimal.
++ */
++const EDIT_DIFF_BUDGET_MS = 2000;
++/** One window as a single change: all of its old lines removed, then all of its new lines added. */
++function wholeWindowChanges(oldText, newText) {
++    const parts = [];
++    if (oldText)
++        parts.push({ value: oldText, removed: true, added: false, count: countLines(oldText) });
++    if (newText)
++        parts.push({ value: newText, added: true, removed: false, count: countLines(newText) });
++    return parts;
++}
++/** The lines of `text`, as jsdiff's patches hold them, and whether the last one ends without a line feed. */
++function patchLines(text) {
++    if (!text)
++        return { lines: [], open: false };
++    const lines = text.split("\n");
++    const open = lines[lines.length - 1] !== "";
++    if (!open)
++        lines.pop();
++    return { lines, open };
++}
++/** One window as a single hunk that replaces every old line with every new one, in jsdiff's structuredPatch shape. */
++function wholeWindowHunk(oldText, newText) {
++    const old = patchLines(oldText);
++    const now = patchLines(newText);
++    const lines = old.lines.map((line) => `-${line}`);
++    if (old.open)
++        lines.push("\\ No newline at end of file");
++    for (const line of now.lines)
++        lines.push(`+${line}`);
++    if (now.open)
++        lines.push("\\ No newline at end of file");
++    return {
++        // As structuredPatch's: 1-based, with formatPatch moving a side that has no lines to the line before it.
++        oldStart: 1,
++        oldLines: old.lines.length,
++        newStart: 1,
++        newLines: now.lines.length,
++        lines,
++    };
++}
+ /**
+  * Diff an edit only around its replacements, so time and memory follow the size of the change instead of
+  * the file. The result matches generateDiffString and generateUnifiedPatch over the whole contents, except
+@@ -455,10 +501,14 @@ export function generateEditDiff(path, baseContent, newContent, replacements, co
+     const output = [];
+     const hunks = [];
+     let firstChangedLine;
++    const deadline = Date.now() + EDIT_DIFF_BUDGET_MS;
++    const left = () => Math.max(0, deadline - Date.now());
+     for (const window of getDiffWindows(baseContent, replacements)) {
+         const oldText = baseContent.slice(window.oldStart, window.oldEnd);
+         const newText = newContent.slice(window.newStart, window.newEnd);
+-        const shown = formatDisplayDiff(Diff.diffLines(oldText, newText), window.oldLine + 1, window.newLine + 1, lineNumWidth, contextLines);
++        // jsdiff answers undefined when its timeout ends the diff first.
++        const changes = Diff.diffLines(oldText, newText, { timeout: left() });
++        const shown = formatDisplayDiff(changes ?? wholeWindowChanges(oldText, newText), window.oldLine + 1, window.newLine + 1, lineNumWidth, contextLines);
+         firstChangedLine ??= shown.firstChangedLine;
+         // Both windows around a run of unchanged lines mark it as skipped; the whole-file diff shows one marker.
+         if (output.at(-1) === skipMarker && shown.output[0] === skipMarker)
+@@ -466,7 +516,7 @@ export function generateEditDiff(path, baseContent, newContent, replacements, co
+         // A loop, not push(...lines): spreading a replacement of many lines overflows the call stack.
+         for (const line of shown.output)
+             output.push(line);
+-        const patch = Diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: contextLines });
++        const patch = (changes && Diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: contextLines, timeout: left() })) ?? { hunks: [wholeWindowHunk(oldText, newText)] };
+         for (const hunk of patch.hunks) {
+             hunks.push({ ...hunk, oldStart: hunk.oldStart + window.oldLine, newStart: hunk.newStart + window.newLine });
+         }

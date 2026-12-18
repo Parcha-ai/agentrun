@@ -232,3 +232,27 @@ test("the published tool settings schema names each decision provider's key, all
     assert.deepEqual(schema.properties[id]?.properties.permission.enum, ["allow", "deny"], id);
   }
 });
+
+test("a learned workflow's paid decision that answers as the call is stopped is recorded once paid: a rerun never asks or pays for it again", async (t) => {
+  const { registry, sent } = await providers(t);
+  // The call is stopped (a park, a cap raise) the moment the decision is settled: it answered and was paid.
+  const stop = new AbortController();
+  const book = booking();
+  const settle = book.settle;
+  book.settle = async (id, how) => { const out = await settle(id, how); stop.abort(); return out; };
+  // The nested call's memo as a served one keeps it (runner/adapters/pi.ts): read; else run, and the first answer stored wins.
+  const memo = new Map();
+  const nested = {
+    memo: async (key, value) => { if (memo.has(key)) return memo.get(key); const v = typeof value === "function" ? await value() : value; if (!memo.has(key)) memo.set(key, v); return memo.get(key); },
+    call: async () => { throw new Error("no MCP call here"); },
+  };
+  const flow = learned(judgeFlow());
+  const run = runOf(flow, { providers: registry, book, pause: async () => {} });
+  // Stopped, the call ends however the stop ends it (a throw of the stop, here): what matters is what it recorded.
+  await runLearned(run, flow, { claim: "Six times seven is 42." }, stop.signal, undefined, [], nested).catch(() => undefined);
+  assert.equal(sent(), 1, "the decision was sent once");
+  const again = await runLearned(run, flow, { claim: "Six times seven is 42." }, undefined, undefined, [], nested);
+  assert.equal(again.isError, false, again.text);
+  assert.deepEqual(JSON.parse(again.text), { right: true });
+  assert.equal(sent(), 1, "the rerun asked nothing: the paid decision was recorded");
+});

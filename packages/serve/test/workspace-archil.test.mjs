@@ -15,6 +15,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { archilDisk, archilWorkspace, layOwnSkills, localWorkspace, READ_MAX, runFolder, runKey } from "../dist/workspace/index.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { APPEND_MAX } from "../dist/workspace/archil.js";
+import { INLINE_STDIN_MAX } from "../dist/workspace/archil-exec.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { PATH, suite } from "./workspace-conformance.mjs";
 
@@ -154,7 +155,10 @@ test("archil: the spill and staged stdin live outside the run's folder: list and
     seenDuring.push((await workspace.list("")).map((e) => e.name), (await workspace.grep("needle")).matches.map((m) => m.path));
     return answer;
   };
-  await workspace.exec(["bash", "-c", "cat; echo needle >&2"], { env: ENV, stdin: Buffer.from("needle in\n"), timeoutMs: 10_000 });
+  // A stdin past INLINE_STDIN_MAX is staged in exec-out.
+  const big = Buffer.concat([Buffer.from("needle in\n"), Buffer.alloc(INLINE_STDIN_MAX, 0x61)]);
+  const ran = await workspace.exec(["bash", "-c", "wc -c; echo needle >&2"], { env: ENV, stdin: big, timeoutMs: 10_000 });
+  assert.equal(text(ran.stdout).trim(), String(big.length), "the staged stdin whole");
   assert.ok(seenDuring[0] >= 2, `the spill was in exec-out while the call answered (${seenDuring[0]} files)`);
   assert.deepEqual(seenDuring.slice(1), [["note.txt"], ["note.txt"]], "list and grep meet only the run's own files");
   assert.ok(disk.calls.some((call) => call.op === "putObject" && under(call.key, OUT) && call.key.endsWith(".in")), "stdin is staged in exec-out");
@@ -168,6 +172,37 @@ test("archil: the spill and staged stdin live outside the run's folder: list and
   disk.exec = async (request) => { await exec(request); throw Object.assign(new Error("the answer was lost"), { status: 502 }); };
   await refused(workspace.exec(["bash", "-c", "echo x"], { env: ENV, stdin: Buffer.from("in"), timeoutMs: 10_000 }), "UNAVAILABLE");
   assert.deepEqual(left(), [], "an error: nothing left");
+});
+
+test("archil: a stdin of INLINE_STDIN_MAX bytes or less rides in the exec's line and never reaches the disk, which other clients of it may read; its bytes arrive whole", async () => {
+  const { disk, workspace } = fresh();
+  const header = Buffer.from(`Authorization: Basic ${Buffer.from(`x-access-token:ghs_${"T".repeat(36)}`).toString("base64")}\n`);
+  const onDisk = [];
+  const exec = disk.exec.bind(disk);
+  disk.exec = async (request) => {
+    onDisk.push(...[...disk.files.entries()].filter(([, body]) => Buffer.from(body).includes(header.subarray(0, 40))).map(([key]) => key));
+    return exec(request);
+  };
+  const read = await workspace.exec(["sh", "-c", "IFS= read -r line; printf '%s' \"$line\""], { env: ENV, stdin: header, timeoutMs: 10_000 });
+  assert.equal(text(read.stdout), header.toString().trimEnd(), "the program read its stdin");
+  assert.deepEqual(onDisk, [], "no file of the disk held it while the exec ran");
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "nothing was staged");
+  const every = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+  const binary = await workspace.exec(["od", "-An", "-tx1", "-v"], { env: ENV, stdin: every, timeoutMs: 10_000 });
+  assert.equal(text(binary.stdout).replace(/\s+/g, ""), every.toString("hex"), "every byte value, whole");
+  const edge = await workspace.exec(["wc", "-c"], { env: ENV, stdin: Buffer.alloc(INLINE_STDIN_MAX, 0x62), timeoutMs: 10_000 });
+  assert.equal(text(edge.stdout).trim(), String(INLINE_STDIN_MAX));
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), `${INLINE_STDIN_MAX} bytes are still carried inline`);
+  // A secret one byte past the line's cap is refused, never staged; the same bytes with no secret flag are staged.
+  const over = Buffer.alloc(INLINE_STDIN_MAX + 1, 0x63);
+  const execs = disk.calls.filter((call) => call.op === "exec").length;
+  await refused(workspace.exec(["wc", "-c"], { env: ENV, stdin: over, secretStdin: true, timeoutMs: 10_000 }), "REFUSED");
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "a secret is never staged");
+  assert.equal(disk.calls.filter((call) => call.op === "exec").length, execs, "nothing ran");
+  const staged = await workspace.exec(["wc", "-c"], { env: ENV, stdin: over, timeoutMs: 10_000 });
+  assert.equal(text(staged.stdout).trim(), String(over.length));
+  assert.ok(disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "no secret: staged as before");
+  disk.exec = exec;
 });
 
 test("archil: sweep() clears what a killed exec left in exec-out, and nothing in the run's folder", async () => {
@@ -571,7 +606,8 @@ test("archil: grep maps to the disk's grep: sorted, its stop reasons, a file as 
   assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: "notes/sub/*.md" })).matches.map((m) => m.path), ["notes/sub/a.md"]);
   assert.deepEqual((await workspace.grep("needle", { path: "notes/b.md" })).matches, [{ path: "notes/b.md", line: 1, text: "needle b" }]);
   const greps = disk.calls.filter((call) => call.op === "grep");
-  assert.deepEqual(greps.at(-1).directory, `${ROOT}/notes`);
+  assert.deepEqual(greps.at(-1).directory, ROOT, "the run's root is mounted");
+  assert.deepEqual(greps.at(-1).within, "notes", "the folder searched, inside it");
   assert.deepEqual(greps.at(-1).recursive, false);
   assert.deepEqual(greps.at(-1).globs, ["b.md"]);
   assert.ok(greps.every((call) => call.maxDurationSeconds >= 1 && call.maxDurationSeconds <= 10), "the deadline, in whole seconds, under the port's 10 s");
@@ -581,6 +617,55 @@ test("archil: grep maps to the disk's grep: sorted, its stop reasons, a file as 
   assert.equal(disk.calls.length, before, "a pattern ripgrep cannot run is refused here, before any call");
   disk.grep = async () => ({ matches: [], stoppedReason: "incomplete" });
   await refused(workspace.grep("needle"), "UNAVAILABLE");
+});
+
+test("archil: a glob tested here (a file's name, a path glob under a path) costs one pass, and one over 256 characters is refused before any call", async () => {
+  // The model writes the glob, and these two are tested on serve's own thread: a backtracking regex of `*a`s against a
+  // long name held the event loop for minutes.
+  const { disk, workspace } = fresh();
+  const name = "a".repeat(40);
+  await workspace.write(`notes/${name}`, "needle\n");
+  const many = "*a".repeat(20);
+  const started = performance.now();
+  assert.deepEqual((await workspace.grep("needle", { path: `notes/${name}`, glob: `${many}*b` })).matches, []);
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${many}*b` })).matches, []);
+  const took = performance.now() - started;
+  assert.ok(took < 5000, `two greps took ${Math.round(took)} ms`);
+  assert.deepEqual((await workspace.grep("needle", { path: `notes/${name}`, glob: many })).matches.map((m) => m.path), [`notes/${name}`]);
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${many}` })).matches.map((m) => m.path), [`notes/${name}`]);
+  const calls = disk.calls.length;
+  await assert.rejects(workspace.grep("needle", { glob: "a".repeat(257) }), (error) => {
+    assert.equal(error.code, "REFUSED");
+    assert.equal(error.message, "grep's glob is 257 characters; at most 256");
+    return true;
+  });
+  assert.equal(disk.calls.length, calls, "refused before the disk is called");
+  await assert.rejects(workspace.grep("needle", { path: "d\ne" }), (error) => error.code === "REFUSED" && /holds a line break/.test(error.message));
+  assert.equal(disk.calls.length, calls, "a path with a line break is refused before the disk is called");
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${"*".repeat(250)}` })).matches.map((m) => m.path), [`notes/${name}`], "256 and under are taken");
+});
+
+test("archil: a grep's glob tests of many matched files leave serve's event loop turning", async () => {
+  // A long glob with a "/" under a path, against 900 files with long paths: each test takes milliseconds, and they once
+  // ran one per match, back to back.
+  const { disk, workspace } = fresh();
+  const deep = `${"a".repeat(240)}/${"a".repeat(240)}`;
+  for (let i = 0; i < 900; i++) disk.files.set(`${ROOT}/notes/${deep}/a${i}`, Buffer.from("needle\n"));
+  const glob = `notes/${"**/*a?".repeat(41)}zz`;
+  assert.ok(glob.length <= 256);
+  let widest = 0;
+  let at = performance.now();
+  const ticker = setInterval(() => { const now = performance.now(); widest = Math.max(widest, now - at); at = now; }, 5);
+  const started = performance.now();
+  try {
+    const answer = await workspace.grep("needle", { path: "notes", glob, timeMs: 10_000 });
+    assert.deepEqual(answer.matches, []);
+  } finally {
+    // The gap still open when grep answered counts too: a loop held to the end never lets the ticker see it.
+    widest = Math.max(widest, performance.now() - at);
+    clearInterval(ticker);
+  }
+  assert.ok(widest < 750, `the event loop waited ${Math.round(widest)} ms at once (the whole grep took ${Math.round(performance.now() - started)} ms)`);
 });
 
 test("archil: a workspace made without a region and a disk token refuses mountSpec and attach in words; nothing is called", async () => {

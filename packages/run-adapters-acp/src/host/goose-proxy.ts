@@ -320,6 +320,8 @@ export interface GooseProvider {
   auth?: "x-api-key" | "bearer";
   /** Headers sent with every model request (a gateway's spend tags): Goose can neither set nor override them. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface GooseProxyOptions {
@@ -349,14 +351,15 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+      ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
       onFiltered: (message) => session.halt(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => session.halt(new Error(message)),
       // The key is in Goose's environment, which every process of its user can read: the proxy checks that it comes from
-      // the Goose process (admit), never from its children. Logged only, unless the host's environment asks to enforce it
-      // (PEER_CHECK_ENV).
+      // the Goose process (admit), never from its children. Enforced, unless the host's environment asks for log only or
+      // off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
     return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };

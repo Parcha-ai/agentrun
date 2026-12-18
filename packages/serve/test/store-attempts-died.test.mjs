@@ -134,7 +134,11 @@ function statementsSent(t) {
 const checkValidated = async (sql, name = "run_attempts_died_check") => (await sql.query("SELECT convalidated FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = current_schema() AND c.conname = $1", [name])).rows.map((row) => row.convalidated);
 
 test("the server validates only the checks a migration names (VALIDATED_AT_OPEN, 0041's run_attempts_died_check): a constraint left NOT VALID on purpose is never validated or warned on", postgresOnly("validateChecks"), async (t) => {
-  assert.deepEqual(VALIDATED_AT_OPEN, [{ table: "run_attempts", name: "run_attempts_died_check" }, { table: "run_attempts", name: "run_attempts_fault_check" }]);
+  assert.deepEqual(VALIDATED_AT_OPEN, [
+    { table: "run_attempts", name: "run_attempts_died_check" },
+    { table: "run_attempts", name: "run_attempts_fault_check" },
+    { table: "runners", name: "runners_relay_pair" },
+  ]);
   const schema = await freshSchema();
   const sql = await client(schema);
   t.after(async () => {
@@ -152,6 +156,13 @@ test("the server validates only the checks a migration names (VALIDATED_AT_OPEN,
   assert.deepEqual(await validateChecks(sql, schema), [], "validateChecks on its own: nothing named is left, nothing else is touched");
   assert.deepEqual(await checkValidated(sql, "runs_kept_not_valid"), [false]);
 });
+
+// A later concurrent index validates 0041 before building. Set up a pending check explicitly.
+async function leaveDiedUnvalidated(sql) {
+  await sql.query("ALTER TABLE run_attempts DROP CONSTRAINT run_attempts_died_check");
+  await sql.query("ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_died_check CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')) NOT VALID");
+  assert.deepEqual(await checkValidated(sql), [false]);
+}
 
 test("0041's check is validated on the server's own migrating connection, as the schema's owner, and never on a runner's (row writes only, a statement timeout)", postgresOnly("who validates"), async (t) => {
   const schema = await freshSchema();
@@ -174,7 +185,7 @@ test("0041's check is validated on the server's own migrating connection, as the
   const sent = statementsSent(t);
   const server = await openPostgresStore({ url: owner.url, schema });
   undo.push(() => server.close());
-  const migrated = sent.filter((one) => one.text.startsWith("INSERT INTO schema_migrations") && one.first === 41);
+  const migrated = sent.filter((one) => one.text.startsWith(`INSERT INTO ${schema}.schema_migrations (`) && one.first === 41);
   const validated = sent.filter((one) => /VALIDATE CONSTRAINT "run_attempts_died_check"/.test(one.text));
   assert.equal(migrated.length, 1, "the server's open applied 0041");
   assert.equal(validated.length, 1, "and validated its check once");
@@ -183,8 +194,7 @@ test("0041's check is validated on the server's own migrating connection, as the
   assert.deepEqual(await checkValidated(asOwner), [true]);
 
   // A runner opens on the runners' role and validates nothing, even with the check left NOT VALID.
-  await asOwner.query("ALTER TABLE run_attempts DROP CONSTRAINT run_attempts_died_check");
-  await asOwner.query("ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_died_check CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')) NOT VALID");
+  await leaveDiedUnvalidated(asOwner);
   const before = sent.length;
   const runner = await openPostgresStore({ url: runtime.url, schema, role: "runner" });
   undo.push(() => runner.close());
@@ -210,9 +220,8 @@ test("a server whose role does not own run_attempts (42501) opens: 0041's check 
   const other = await roleFor(undo, admin, "oth");
   await admin.query(`CREATE SCHEMA ${schema} AUTHORIZATION ${owner.name}`);
   const asOwner = await clientAs(undo, owner.url, schema);
-  // Every migration applied, 0041's check left NOT VALID by it: the server's open has nothing left to migrate (a later
-  // one's ALTER of run_attempts would need its owner too), only checks to validate.
   await migrate(asOwner, schema, Date.now(), migrationsIn());
+  await leaveDiedUnvalidated(asOwner);
   // run_attempts handed to another role; the server's keeps its row writes on it.
   await admin.query(`ALTER TABLE ${schema}.run_attempts OWNER TO ${other.name}`);
   await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.run_attempts TO ${owner.name}`);
@@ -235,9 +244,8 @@ test("a VALIDATE whose lock is not granted within lock_timeout is one warning na
     await sql.end();
     await dropSchema(schema);
   });
-  // Every migration applied, 0041's check left NOT VALID by it: the server's open has nothing left to migrate (a later
-  // one's ALTER of run_attempts would wait on the lock below too), only checks to validate.
   await migrate(sql, schema, Date.now(), migrationsIn());
+  await leaveDiedUnvalidated(sql);
   // SHARE UPDATE EXCLUSIVE, VALIDATE's own lock, which no row write waits on, held by another session.
   await holder.query("BEGIN");
   await holder.query("LOCK TABLE run_attempts IN SHARE UPDATE EXCLUSIVE MODE");

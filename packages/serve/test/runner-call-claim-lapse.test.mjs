@@ -1,8 +1,9 @@
 // A workflow call node's effect cut by a lapsed claim, on the store's own clock (never by load): the engine admits a call
 // node's effect before it dispatches it, and a claim that lapses while the call is in flight leaves it admitted and unknown.
-// The next claim's resume reads it so and will not repeat it (dsl recovery/driver.ts FROZEN_EFFECT_UNKNOWN: "it will not
-// be repeated"): the run ends failed in those words, the call is never sent twice, and nothing is booked twice. This is
-// the custody rule a load-cut claim meets too (#1186's "failed at call-0", the flake this pins whatever caused it).
+// The call is `llm`, which serve declares a read (read-tools.ts): it changed nothing outside the run, so the next claim's
+// resume retracts its admission in the run's journal (an `effect_retracted` note) and sends it again, rather than refusing
+// it until reconciled (FROZEN_EFFECT_UNKNOWN, which a write still meets). The run completes; the lost request still counts
+// at its hold, once, beside the cost of the one sent again. A load-cut claim meets the same (#1186's "failed at call-0").
 //
 // Through the real loop: two runners on one store file and one injected clock. Runner A claims the run and its call's
 // request is held at the origin; the clock moves past A's lease (A renews on a long interval, so it never renews here);
@@ -35,14 +36,14 @@ const oneCall = {
 };
 const sse = (events) => new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 
-test("a call node's effect cut by a lapsed claim: the next claim reads it unknown and will not repeat it; the run fails in those words, the call sent once, nothing booked twice", { timeout: 150_000 }, async (t) => {
+test("an llm call node's effect cut by a lapsed claim: the next claim retracts the read and sends it again, the run completes, the lost request booked once at its hold", { timeout: 150_000 }, async (t) => {
   const clock = { now: T0 };
   const { store: server, file } = await storeOn(t, { clock });
   const { store: storeA } = await storeOn(t, { clock, file, role: "runner" });
   const { store: storeB } = await storeOn(t, { clock, file, role: "runner" });
   await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow: oneCall, tools: ["llm"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
-  // The origin: the call's request is held until released; each request counted.
+  // The origin: the first request (runner A's) is held until released, a later one answered at once; each counted.
   let sent = 0;
   let arrived;
   const reached = new Promise((resolve) => (arrived = resolve));
@@ -51,7 +52,7 @@ test("a call node's effect cut by a lapsed claim: the next claim reads it unknow
   const fetch = async (_url, init = {}) => {
     sent += 1;
     arrived();
-    await released;
+    if (sent === 1) await released;
     const body = JSON.parse(String(init.body ?? "{}"));
     return sse([
       { type: "message_start", message: { id: "m", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
@@ -89,15 +90,16 @@ test("a call node's effect cut by a lapsed claim: the next claim reads it unknow
   // Each close is bounded on its own, well inside the test's timeout: a loop that ignores the close's stop holds it to the end of its
   // window (the lease less its margin, 59 s with this lease), and the failure then names the runner whose close it was.
   await within(closeA(), "runner A's close (its claim lapsed, its call answered after the run ended)", 20_000);
-  await within(closeB(), "runner B's close (the run it resumed has failed)", 20_000);
-  // What the store holds at rest (its file on SQLite, its rows on Postgres): the engine's words for the cut effect.
+  await within(closeB(), "runner B's close (the run it resumed has ended)", 20_000);
+  // What the store holds at rest (its file on SQLite, its rows on Postgres): the read's retraction, and no unknown effect.
   const text = (await storeAtRest(file)).map(([, bytes]) => Buffer.from(bytes).toString("utf8")).join("\n");
-  assert.equal(row.state, "failed", `the resumed run fails at the unknown call: ${JSON.stringify({ state: row.state, summary: row.summary, epoch: row.epoch })}`);
-  assert.ok(text.includes("FROZEN_EFFECT_UNKNOWN"), "in the engine's own words: the effect is unknown and will not be repeated");
-  assert.equal(sent, 1, "the call was sent once, never repeated by the next claim");
-  // Its request was sent and its answer lost with A's claim: it counts at its hold (the model's output ceiling at its
-  // price), as a sent request whose outcome is unknown does, never $0 and never twice. A hold is the most the run can
-  // have cost, never its cost: costUsd reads null and costAtMostUsd carries the hold.
+  assert.equal(row.state, "ended", `the resumed run completes: ${JSON.stringify({ state: row.state, summary: row.summary, epoch: row.epoch })}`);
+  assert.ok(text.includes("effect_retracted"), "the run's journal notes the read it took back");
+  assert.ok(!text.includes("FROZEN_EFFECT_UNKNOWN"), "the read is never refused as an unknown effect");
+  assert.equal(sent, 2, "the read was sent again by the next claim, once");
+  // A's request was sent and its answer lost with A's claim: it counts at its hold (the model's output ceiling at its
+  // price), as a sent request whose outcome is unknown does, never $0 and never twice; B's counts at its cost (10 output
+  // tokens at $100 a million). A hold is the most the run can have cost, never its cost: costUsd reads null.
   assert.equal(row.costUsd, null, `a hold is never read as the run's cost: ${row.costUsd}`);
-  assert.equal(eight(row.costAtMostUsd ?? 0), eight(REQUEST_HOLD), `booked once, at the lost request's hold: ${row.costAtMostUsd}`);
+  assert.equal(eight(row.costAtMostUsd ?? 0), eight(REQUEST_HOLD + (10 * 100) / 1e6), `the lost request at its hold, once, and the one sent again at its cost: ${row.costAtMostUsd}`);
 });

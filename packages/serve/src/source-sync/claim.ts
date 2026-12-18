@@ -27,7 +27,7 @@ export async function verifyPlacedProject(store: Store, run: RunRow, revision: R
  * beside them unless an authored skill took that name, and the run's read answers a path there from them. A moved run
  * reads its skills on demand, so its prompt names each by its SKILL.md alone. A file or folder there the lay makes
  * afresh gets the snapshot's mode again, as the seed gave it (workspace.ts runModes): a script stays executable. */
-export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, work: Workspace, options: SourceWorkspaceOptions, computer?: string): Promise<SkillTexts> {
+export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, work: Workspace, options: SourceWorkspaceOptions, computer?: string, browser?: boolean): Promise<SkillTexts> {
   const reader = await sourceSnapshotReader(store, run.agentId, options);
   let snapshot: SourceSnapshot;
   try { snapshot = await readSourceSnapshot(reader.workspace, launch.sourceProject!.digest); } finally { await reader.end(); }
@@ -38,7 +38,7 @@ export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, 
   // Its folders too, so one with no file in it (a skill's output/) is laid, and listed, as the seed made it.
   const folders = [...skills].filter(([path, entry]) => entry.type === "directory" && path !== "").map(([path]) => path);
   const modes: SkillModes = { has: path => skills.has(path), set: paths => runModes(reader.mode, options, run.agentId, run.id)(work, paths.map(path => skills.get(path)!)) };
-  return layOwnSkills(work, Object.fromEntries(files), { computer, modes, folders });
+  return layOwnSkills(work, Object.fromEntries(files), { computer, ...(browser ? { browser } : {}), modes, folders });
 }
 
 /** A skill file as its text when its bytes are UTF-8, and as its bytes when they are not (an image, a binary asset). */

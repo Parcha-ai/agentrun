@@ -21,7 +21,7 @@ const KEY = randomBytes(32);
 const viewer = (tag) => {
   const id = randomBytes(16).toString("base64url");
   const token = randomBytes(32).toString("base64url");
-  return { id, token, tag, row: { session: { tag }, liveView: { fullscreen: `http://127.0.0.1:45123/v/${id}#t=${token}` } } };
+  return { id, token, tag, row: { session: { tag, resourceId: tag }, liveView: { fullscreen: `http://127.0.0.1:45123/v/${id}#t=${token}` } } };
 };
 /** Every file under `dir`, path and bytes. */
 const filesUnder = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -47,7 +47,7 @@ async function runnerRun(t) {
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
   const root = join(dir, "runs", "run-1");
   await mkdir(root, { recursive: true });
-  const seam = { put: (handover) => putLiveViewer(store, KEY, claim, handover), drop: (tag) => dropLiveViewer(store, claim, tag) };
+  const seam = { put: (handover) => putLiveViewer(store, KEY, claim, handover), drop: (receipt) => dropLiveViewer(store, claim, receipt) };
   return { store, clock, file, dir, claim, root, seam };
 }
 
@@ -58,7 +58,7 @@ test("on the runner path the browser's hand-over goes to the store under the run
   const b = viewer("ar-run-1-2");
   await handed.changed(a.row, "created");
   r.clock.now += 10;
-  await handed.reopened(b.tag, b.row.liveView.fullscreen);
+  await handed.reopened(b.tag, b.tag, b.row.liveView.fullscreen);
   assert.deepEqual((await readLiveViewers(r.store, KEY, "run-1")).map(({ id, token, tag }) => ({ id, token, tag })), [b, a].map(({ id, token, tag }) => ({ id, token, tag })));
   assert.equal(existsSync(join(r.root, "browser-live")), false, "nothing in the run's directory");
   // A session with no viewer, or a vendor's own URL, hands nothing over.
@@ -78,7 +78,7 @@ test("without the seam no viewer is handed over and nothing is written in the ru
   const handed = sessionHandovers(undefined);
   const a = viewer("ar-run-1-1");
   await handed.changed(a.row, "created");
-  await handed.reopened(a.tag, a.row.liveView.fullscreen);
+  await handed.reopened(a.tag, a.tag, a.row.liveView.fullscreen);
   assert.deepEqual(filesUnder(r.root).filter(([, bytes]) => bytes.includes(a.token)).map(([path]) => path), [], "no file holds the viewer's token");
   assert.equal(existsSync(join(r.root, "browser-live")), false, "no hand-over directory in the run's folder");
   assert.deepEqual(await rawRows(r.file), [], "and nothing in the store");

@@ -7,10 +7,13 @@
 // the runner holds asked over the channel: the run's journal (the runner's, behind its fence), the store's reads of the
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
-// the channel closes under it (its runner gone).
+// the channel closes under it (its runner gone). A stop signal sent to it (SIGTERM, SIGINT, SIGHUP) ends nothing: its
+// runner ends it (ignoredStops).
 // First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads. Its
 // start's `--import` (childArgv) runs it sooner, before this module's graph is read, and before a split bundle's chunks.
 import "./run-child-oom.js";
+// Then this package's undici as the global dispatcher, before anything calls out (run-dispatcher.ts).
+import "./run-dispatcher.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
@@ -20,10 +23,13 @@ import { runProcessRedactor } from "./redact.js";
 import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
 import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
+import { liveTick } from "./run-child-live.js";
 import { registerRunErrors } from "./run-errors.js";
+import { surviveClosedPipes } from "../closed-pipes.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
+import { askBrowserSendDayVia } from "../browser-sends.js";
 import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { startSecretlint } from "../secret-cut.js";
@@ -40,6 +46,25 @@ startSecretlint();
 const LIVE_POLL_MS = 200;
 
 registerRunErrors();
+// Its stdout and stderr are its runner's (inherited): a reader of them gone (a machine stopping takes its log reader
+// with it) loses the lines written after, never this process and the turn it runs.
+surviveClosedPipes();
+
+/** The stop signals this process says it was sent and runs on through. A platform that stops a machine may signal every
+ *  process on it, not only the runner. The runner's stop drains: a turn in flight finishes within its drain, and the
+ *  runner ends this process itself after (its channel closed, then SIGKILL), or the channel's close ends it if the
+ *  runner is gone. Node's default end on these would cut the turn at once, a model request in flight with it, and hand
+ *  it back to be paid for again. Only this process holds on: a tool it started, or a harness's CLI, ends as the signal
+ *  says. Each is said once. */
+const ignoredStops = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
+const saidStops = new Set<string>();
+for (const name of ignoredStops) {
+  process.on(name, () => {
+    if (saidStops.has(name)) return;
+    saidStops.add(name);
+    process.stderr.write(`agentrun-serve run: the run's process (pid ${process.pid}) was sent ${name}: it runs on, and its runner ends it\n`);
+  });
+}
 
 const socket = new Socket({ fd: 4, readable: true, writable: true });
 const channel = new Channel(socket, {
@@ -60,6 +85,8 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // web_fetch's budget of new pages from one host is the runner's to keep (fetch-budget.ts): it counts this run and its
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
+// A browser send's day count is the runner's to keep (browser-sends.ts): it reads the run's account and day limit itself.
+askBrowserSendDayVia((at, back) => channel.call("runner", "browserSendDay", [at, back]));
 
 /** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
  *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */
@@ -148,27 +175,16 @@ channel.expose("loop", async (method, args) => {
       loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
-      let last = "";
-      const poll = setInterval(() => {
-        let state: HeldState | undefined;
-        try {
-          state = read?.();
-        } catch {
-          state = undefined;
-        }
-        const keeps = loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true;
-        let said: string;
-        try {
-          said = JSON.stringify([state ?? null, keeps]);
-        } catch {
-          return;
-        }
-        if (said === last) return;
-        last = said;
-        channel.post("runner", "live", [state, keeps]);
-      }, LIVE_POLL_MS);
+      const poll = setInterval(
+        liveTick(channel, () => read?.(), () => loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true),
+        LIVE_POLL_MS,
+      );
       try {
-        return await startAnswer(loop.start(init.claim), () => refusal);
+        const end = await startAnswer(loop.start(init.claim), () => refusal);
+        // An end's repair crosses the channel as what its end wrote unknown, never its read of the metrics: this process
+        // ends with its run, so its runner reads the cost again from the journal and says the metrics stay unknown.
+        if ("endRepair" in end && end.endRepair?.metricsRead) return { ...end, endRepair: { cost: end.endRepair.cost, metrics: end.endRepair.metrics } };
+        return end;
       } finally {
         clearInterval(poll);
       }

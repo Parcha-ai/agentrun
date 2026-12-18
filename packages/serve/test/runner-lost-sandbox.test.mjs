@@ -19,7 +19,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer, serverIdOf } = await import("../dist/workspace/index.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { callComputer } = await import("../dist/computer-channel.js");
@@ -131,7 +131,7 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);
     runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   };
@@ -141,7 +141,9 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
   }, `the run is released ${states.join(" or ")}`);
   const summaries = async () => (await runTimeline(server, RUN, ctx)).map((row) => row.summary);
   const served = () => viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
-  return { server, docker, start, settled, summaries, served };
+  // A claim's create request is its server's, its run's start and its run's, then its epoch (claimRequestId).
+  const whose = async () => `${await serverIdOf(server)}:${(await server.runs.get(RUN)).startedAt}:${RUN}`;
+  return { server, docker, start, settled, summaries, served, whose };
 }
 
 const WRITE = { call: "write", args: { path: "notes.txt", content: "kept across sandboxes" } };
@@ -164,7 +166,8 @@ test("a sandbox its provider deletes mid-call: that call fails, the next starts 
   const row = await run.settled(["ended"]);
   assert.equal(row.state, "ended", "the run completes");
   assert.deepEqual(run.docker.made, ["c1", "c2"], "one new sandbox, made once");
-  assert.deepEqual(run.docker.requests, [`${RUN}#1`, `${RUN}#1#lost-1`], "the new one's create is the claim's own request: a retry of it under this epoch finds it");
+  const whose = await run.whose();
+  assert.deepEqual(run.docker.requests, [`${whose}#1`, `${whose}#1#lost-1`], "the new one's create is the claim's own request: a retry of it under this epoch finds it");
   const results = toolResults(requests);
   assert.deepEqual(results.map((one) => one.error), [false, true, false], "the write, the read the loss cut, the read on the new sandbox");
   assert.match(results[1].text, /Docker refused the sandbox, or no longer has it\. Try again, and a new one starts\./, "the cut read says why, in serve's words");
@@ -194,15 +197,30 @@ test("a new sandbox its provider refuses for capacity: the call that needed it f
   assert.deepEqual(results.map((one) => one.error), [false, true, true, false], "the read the loss cut, the read whose new sandbox was refused, the read on the new sandbox");
   assert.match(results[2].text, /the computer provider is at capacity; try again shortly or choose another computer/, results[2].text);
   assert.match(results[3].text, /kept across sandboxes/, "the next call started the new sandbox, which mounts the run's folder");
-  assert.equal(run.docker.requests[0], `${RUN}#1`);
+  const whose = await run.whose();
+  assert.equal(run.docker.requests[0], `${whose}#1`);
   assert.ok(run.docker.requests.length >= 3, JSON.stringify(run.docker.requests));
-  assert.deepEqual(new Set(run.docker.requests.slice(1)), new Set([`${RUN}#1#lost-1`]), "a refused create counts for nothing: the next one is sent again under the same request");
+  assert.deepEqual(new Set(run.docker.requests.slice(1)), new Set([`${whose}#1#lost-1`]), "a refused create counts for nothing: the next one is sent again under the same request");
   assert.deepEqual(run.docker.made, ["c1", "c2"]);
   const served = await run.served();
   assert.equal(served.status, "completed");
   assert.equal(served.error, null);
   for (const said of [JSON.stringify(results), JSON.stringify(await run.summaries()), JSON.stringify(served)]) assert.doesNotMatch(said, /Total memory|daytona\.io|organization/, "nothing of the vendor's body reaches the model, the Timeline or the run read");
   assert.ok(logged.some((line) => line.includes(RUN) && line.includes(vendor)), `the server's log keeps the vendor's words with the run: ${JSON.stringify(logged)}`);
+});
+
+// The provider list's last start (provider-last-start.ts): a lost sandbox made again is a start of its provider's, so one
+// it refuses is the provider's last start, though the claim's first sandbox started.
+test("a lost sandbox's new one its provider refuses is kept as the provider's last start, failed in the server's words", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t);
+  run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
+  run.docker.createAnswer = (made) => (made >= 1 ? { ok: false, error: { code: "limit", message: "Total memory limit exceeded" } } : undefined);
+  const requests = [];
+  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }], requests));
+  await run.settled(["ended"]);
+  assert.deepEqual(toolResults(requests).map((one) => one.error), [false, true, true], "the read the loss cut, the read whose new sandbox was refused");
+  const kept = await run.server.settings.get("computer.last_start.docker");
+  assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Docker could not start a sandbox computer: the computer provider is at capacity; try again shortly or choose another computer.", class: "capacity" }, JSON.stringify(kept));
 });
 
 /** A hosted provider's answer once its vendor deleted the machine (the computer package's deletedSaid), as Daytona's was. */

@@ -94,6 +94,25 @@ test("a lost claim's hold-only step is given back by the next claim, while a cut
   near(cut.figures?.spentUsd, 0.05, "its figures: the cut request at its hold, the reserve none");
 });
 
+test("a lost claim's reserve (a call's hold its own model request takes over) is given back by the next claim, while a paid call cut beside it books at its hold", async () => {
+  const store = memorySessionStore();
+  const run = capOf(store, 1);
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  // An llm call node's hold: nothing goes under it (its model request is written after it is given back).
+  await tools.admit({ id: "llm-0#1", name: "the m answer", holdUsd: 0.3, basis: "m's worst price", call: "llm-0", reserve: true });
+  // A paid call whose request may have gone: cut with no answer, it counts at its hold.
+  await tools.admit({ id: "search-0#1", name: "a search", holdUsd: 0.2, basis: "the search fee", call: "search-0", chargedBy: "parallel" });
+  const records = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data);
+  assert.deepEqual(records.map((r) => r.reserve), [true, undefined], "the reserve's record says so; the paid call's does not");
+  // The claim is lost with both open. The next claim gives the reserve back and books the paid call cut at its hold.
+  const tools2 = await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION));
+  const turns = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+  assert.deepEqual(turns.filter((t) => t.turn === 1), [{ turn: 1, usd: 0, givenBack: true }], "the reserve given back, never booked as cut");
+  assert.equal(turns.filter((t) => t.turn === 2).length, 1, `the paid call booked once, cut: ${JSON.stringify(turns)}`);
+  assert.notEqual(turns.find((t) => t.turn === 2)?.givenBack, true, "the paid call is never given back");
+  near(tools2.spentUsd(), 0.2, "the run's spend: the cut paid call at its hold, the reserve none");
+});
+
 test("a ref names one booking: a second admit of it, on this claim or a later one, books nothing", async () => {
   const store = memorySessionStore();
   const tools = await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION));

@@ -301,6 +301,15 @@ theorem promptState_error (label : String) (s : State) (st : Option Tmpl) (e : E
     simp only [promptState] at h
     split at h <;> simp at h
 
+theorem choicesOk_error (label : String) (s : State) (cf : Option Tmpl) (e : Err)
+    (h : choicesOk label s cf = .error e) : ∀ l a p hp, e ≠ .required l a p hp := by
+  intro l a p hp he; subst he
+  cases cf with
+  | none => simp [choicesOk] at h
+  | some t =>
+    simp only [choicesOk] at h
+    split at h <;> simp at h
+
 theorem evalPred_error (O : Oracle) (ctx : Ctx) (s : State) (pr : Pred) (e : Err)
     (h : evalPred O ctx s pr = .error e) : ∀ l a p hp, e ≠ .required l a p hp := by
   intro l a p hp he; subst he
@@ -399,12 +408,14 @@ theorem covers_child (s : State) (input : List (String × Tmpl)) (ci : List (Str
   simp only [State.keys]; rw [interpFields_keys s input ci h]; exact hk
 
 set_option hygiene false in
-/-- Discharge `rest` failures that are never `required` (promptState errors, adapters, engine). -/
+/-- Discharge `rest` failures that are never `required` (promptState and choicesOk errors, adapters, engine). -/
 macro "rest_not_required" : tactic => `(tactic| (
   intro l a p hp h
   repeat' split at h
   all_goals (try (simp at h; done))
-  all_goals exact promptState_error _ _ _ _ (by assumption) l a p hp (by simp_all)))
+  all_goals first
+    | exact promptState_error _ _ _ _ (by assumption) l a p hp (by simp_all)
+    | exact choicesOk_error _ _ _ _ (by assumption) l a p hp (by simp_all)))
 
 set_option hygiene false in
 /-- `Covers` after a step that sets its keys: old keys persist, new keys are present. -/
@@ -555,7 +566,7 @@ theorem req_sound (O : Oracle) (hO : ∀ id, O.schemaOk id none = false) :
         · simp at h
         · simp only [Prod.mk.injEq, Outcome.ok.injEq] at h; obtain ⟨rfl, -⟩ := h
           simpa [walk] using hc
-  | .judge label st out as requires, path, addr, lp, env, s, herr, hc => by
+  | .judge label st out as requires cf, path, addr, lp, env, s, herr, hc => by
     simp only [walk, List.append_eq_nil_iff] at herr
     refine ⟨fun l a p h => ?_, fun s' ev h => ?_⟩
     · simp only [eval] at h

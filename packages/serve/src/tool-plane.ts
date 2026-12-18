@@ -3,7 +3,7 @@
 // agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) Firecrawl on its
 // key where the server holds one (env or saved, which then bills it), else Parallel where the server holds its key; (3)
 // the keyless fallback: Firecrawl's public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts),
-// with Exa's (providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
+// with Exa's (packages/web/src/providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
 // A keyed provider's web_fetch has the guarded direct fetch behind it. Both tools' `auto` order is one table,
 // DEFAULT_WEB_ORDER. Through Firecrawl web_fetch sends each URL to a third party, and its
 // `why` says so; a URL the public-host guard refuses never goes (web-fetch.ts). The native search, a harness's own
@@ -27,7 +27,7 @@ import { META_TOOLS } from "./meta-tool-names.js";
 import { blurbOf, isAskable, isTableTool, tableTools } from "./tool-list.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { decisionKeysOf, jevWebWhy, PARALLEL_KEY_ENV } from "./decisions.js";
-import { webJevOff } from "./env-switch.js";
+import { pageGuardFrom, webJevOff } from "./env-switch.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import type { InputIssue } from "./errors.js";
 import type { Settings } from "./store/index.js";
@@ -121,7 +121,7 @@ export const DECISION_PROVIDER_KEYS: readonly string[] = ["jev", "parallel", "op
 export const isSettingsKey = (name: string): boolean => parseToolName(name) !== undefined && (isTableTool(name) || SERVE_OWN_TOOLS.includes(name) || KIND_KEYS.includes(name) || DECISION_PROVIDER_KEYS.includes(name) || isCatalogName(name));
 /** One tool's settings: its provider (a capability that has a choice), its permission, and an MCP tool's pin (the
  *  arguments its calls must carry, tool-gate.ts pinRefusal). */
-export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown; /** fal's models, an agent's own only (fal-gateway-models.ts): the ids its fal tool may make a job on. The shape before, {id: price}, still reads for its ids; its prices are never used (a job's price is the operator's, or fal's own). */ models?: readonly string[] | Readonly<Record<string, number>> };
+export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown; /** fal's models, an agent's own only (fal-gateway-models.ts): the ids its fal tool may make a job on. The shape before, {id: price}, still reads for its ids; its prices are never used (a job's price is the operator's, or fal's own). */ models?: readonly string[] | Readonly<Record<string, number>>; /** fal held to its listed models, an agent's own only (fal-gateway.ts falToolOf): on the model gateway too, no catalog lookup of another model. Kept only when true. */ only_listed?: true };
 /** The longest pinned string. */
 export const MAX_PIN_TEXT = 1024;
 /** A pinned argument's name: a top-level argument of the tool, as MCP tools name theirs. */
@@ -206,14 +206,42 @@ export type ResolveInput = {
   /** The same for web_fetch (jevWebWhy's "web_fetch"): what a fetch the run's own Web serves sends TypeSafe, said after
    *  its why. None: no Jev key, nothing to say. */
   jevFetchWhy?: string;
+  jevBrowserWhy?: string;
 };
 
 /** Whether a harness's own search, `native` in its facts (the provider's search tool, through its proxy), has per-use fees
- *  a spend cap cannot reserve yet; `live` (the harness's own, booked per call) sends a request with no input bound. */
-const cappedOwn = (id: string, label: string, mode: "native" | "live"): { id: string; why: string } =>
+ *  a spend cap cannot reserve yet; `live` (the harness's own, booked per call) sends a request with no input bound.
+ *  `capped`: the cap is all that keeps it off, so a pick of native searches on a priced provider instead (cappedSearch). */
+const cappedOwn = (id: string, label: string, mode: "native" | "live"): { id: string; why: string; capped: true } =>
   mode === "native"
-    ? { id: `${id} under a spend cap: ${label}'s own search has per-use fees a spend cap cannot reserve yet, so web_search works under a cap through the default provider, auto`, why: `under a spend cap ${label}'s own search is not offered, since a cap cannot reserve its per-use fees yet` }
-    : { id: `${id} under a spend cap`, why: `under a spend cap ${label}'s own search is not offered, since its request has no input bound` };
+    ? { id: `${id} under a spend cap: ${label}'s own search has per-use fees a spend cap cannot reserve yet`, why: `under a spend cap ${label}'s own search is not offered, since a cap cannot reserve its per-use fees yet`, capped: true }
+    : { id: `${id} under a spend cap`, why: `under a spend cap ${label}'s own search is not offered, since its request has no input bound`, capped: true };
+
+/** The providers a capped run's pick of native searches on instead (cappedSearch), in DEFAULT_WEB_ORDER's order: those
+ *  on a key the server holds, each request at its list price, held and booked by the run's cap. Never a keyless one: a
+ *  pick of native never sends a query to a free third party. Never under the server's native ceiling either: there, a
+ *  capped run's web_search is unavailable (ceilingKeepsNative). */
+const PRICED_SEARCH: readonly AutoWeb[] = ["firecrawl", "parallel"];
+
+/** An agent's own pick of native search, under no ceiling, on a run whose cap is all that keeps the native one off
+ *  (noNative's `capped`): the first priced provider the server holds a key for (PRICED_SEARCH), so a capped run keeps
+ *  web_search; with none, unavailable, saying so in words the run's tools_left_out carries. */
+function cappedSearch(input: ResolveInput, without: { id: string; why: string }): { resolves: Resolution; why: string } {
+  const priced = PRICED_SEARCH.find((id) => keyedBy(id, input).held);
+  if (priced === undefined) {
+    const either = `${keyNeeded([FIRECRAWL_KEY_ENV])}; or ${keyNeeded([PARALLEL_KEY_ENV])}`;
+    return { resolves: `unavailable: no native search for ${without.id}, and no priced search to use instead: it needs ${either}`, why: `${without.why}, and there is no priced search to use instead: it needs ${either}` };
+  }
+  const words = keyedBy(priced, input).words;
+  return { resolves: priced, why: `native picked; ${without.why}, so it searches with ${priced === "firecrawl" ? `Firecrawl's search on ${words}` : `Parallel's search on ${words}`}, each request at its list price, held by the cap` };
+}
+
+/** A capped run under the server's native ceiling whose native search the cap keeps off: unavailable, never a search
+ *  past the ceiling in its place, in words the run check's refusal and the run's tools_left_out carry. */
+const ceilingKeepsNative = (without: { id: string; why: string }): { resolves: Resolution; why: string } => ({
+  resolves: `unavailable: no native search for ${without.id}, and the server's setting, native, is a ceiling: no other search is used in its place`,
+  why: `${without.why}, and the server's setting, native, is a ceiling: no other search is used in its place`,
+});
 
 /** `harness`'s facts on `env`'s owner table, as a ResolveInput carries them (a stand-in keeps the facts of the harness it
  *  stands in for, harness-table.ts); undefined for one that has none. */
@@ -229,7 +257,7 @@ export const ownSearchViaOpenRouter = (env: NodeJS.ProcessEnv, harness: string, 
 /** Why a run of `input` has no native search, where it has none: `id`, as the unavailable text names it, and `why`, the
  *  same in a sentence (capabilities' `why`); `reason`, what a pick of native is also told, where `id` alone does not say
  *  it. */
-function noNative(input: ResolveInput): { id: string; why: string; reason?: string } | undefined {
+function noNative(input: ResolveInput): { id: string; why: string; reason?: string; capped?: true } | undefined {
   // Native, where there is one: a harness's own (its facts' webSearch), else pi's, which asks Anthropic's or OpenAI's. A
   // harness's own search goes with its request on its wire, except on OpenRouter (which runs no harness's own search, nor
   // counts its searches), on a model the route translates onto its wire (wires.ts routed: the route asks that model, which
@@ -280,7 +308,10 @@ const searchesOwn = (resolves: string, facts: AdapterFacts | undefined): boolean
  *  on, still sees a kernel fetch's page or a native pi search's results: web-run.ts jevWebOf). Under one, an
  *  agent's pick that would send anywhere but the ceiling's own resolves as the server's setting does: a keyless third
  *  party (Firecrawl, Exa), Parallel even when the agent names it, and under `off` a native search even when the agent
- *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. */
+ *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. A cap never routes a
+ *  query past the native ceiling: where the cap keeps the native search off, web_search is unavailable under it
+ *  (ceilingKeepsNative); only an agent's own pick of native, under no ceiling, searches on a priced provider instead
+ *  (cappedSearch). */
 const CEILINGS: Partial<Record<Pickable, readonly string[]>> = { web_fetch: [DIRECT_FETCH], web_search: ["native", "off"] };
 /** The ceiling a claim holds each capability to where the server's tool settings could not be read: the strictest that
  *  leaves the run a tool (claimPlane). */
@@ -313,6 +344,7 @@ const ceilingOver = (capability: Pickable, pick: string | undefined, choice: str
 export function explainCapability(capability: Pickable, input: ResolveInput): { resolves: Resolution; why: string } {
   const said = ceilinged(capability, input);
   if (capability === "web_search" && input.jevWhy && searchesOwn(said.resolves, input.facts)) return { ...said, why: `${said.why}; ${input.jevWhy}` };
+  if (capability === "browser" && input.jevBrowserWhy && isVendor(said.resolves)) return { ...said, why: `${said.why}; ${input.jevBrowserWhy}` };
   if (capability === "web_fetch" && input.jevFetchWhy && WEB_RUNS.web_fetch.includes(said.resolves)) return { ...said, why: `${said.why}; ${input.jevFetchWhy}` };
   return said;
 }
@@ -350,6 +382,9 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   // wait for a person, so it is unavailable; pi's is a tool of the run's, which the gate holds.
   const without = noNative(input);
   if (chosen === "native") {
+    // Under a cap: the server's native, a ceiling (CEILINGS), sends no query anywhere else, so it is unavailable and
+    // says why; an agent's own pick of native, under no ceiling, searches on a priced provider (cappedSearch).
+    if (without?.capped) return input.pick === "native" ? ceilingKeepsNative(without) : cappedSearch(input, without);
     if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}${without.reason ? `: ${without.reason}` : ""}` };
     return input.permission === "ask" && input.facts !== undefined ? { resolves: NATIVE_ASKS, why: "native search cannot wait for an approval: it runs inside the harness's CLI" } : { resolves: "native", why: nativeWhy(input) };
   }
@@ -467,7 +502,8 @@ const served = (env: NodeJS.ProcessEnv) => {
   const firecrawlKey = Boolean(env[FIRECRAWL_KEY_ENV]?.trim());
   const jevWhy = jevWebWhy(env, "web_search");
   const jevFetchWhy = jevWebWhy(env, "web_fetch");
-  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
+  const jevBrowserWhy = jevWebWhy(env, "browser");
+  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}), ...(jevBrowserWhy ? { jevBrowserWhy } : {}) };
 };
 
 /** Each pickable capability on each harness under the server's `settings` and an agent's `overrides`, on `model`
@@ -500,7 +536,7 @@ const picked = (name: Pickable, settings: ToolSettingsMap, overrides: ToolSettin
 export type Plane = Partial<Record<Pickable, Resolution>> & { model?: string; jev?: "off" };
 /** The facts of a pinned revision its run's tools resolve from. */
 /** `approvals`: the revision's, kept only when "never" (the agent runs unattended: an ask is an allow, never over a deny). */
-export type Tooling = { harness?: string; tools: readonly string[]; model?: string; overrides?: ToolSettingsMap; workflow?: true; approvals?: "never" };
+export type Tooling = { browserComputer?: true; harness?: string; tools: readonly string[]; model?: string; overrides?: ToolSettingsMap; workflow?: true; approvals?: "never" };
 
 /** The run's process's description of its tools' providers: JSON of its Plane. */
 export const TOOL_PLANE_ENV = "AGENTRUN_SERVE_TOOL_PLANE";
@@ -525,15 +561,18 @@ export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: Too
   // The model a search through its provider's hosted search asks (hosted-search.ts): pi's own web_search, and on
   // another harness, whose agent searches with its own tool, a learned workflow's call node (learned-workflow.ts).
   if (plane.web_search === "native" && model) plane.model = model;
-  // The agent's own Jev off (agentJevOff) holds on a plane with a web tool, as the server's switch does.
-  return withJevSwitch(plane, env, agentJevOff(tooling.overrides) && (plane.web_search !== undefined || plane.web_fetch !== undefined));
+  // Browser computers supply reads even on a plane with no explicit browser tool.
+  const off = agentJevOff(tooling.overrides) || webJevOff(env);
+  return withJevSwitch(plane, env, off && (tooling.browserComputer === true || hasPageTools(plane)));
 }
+
+const hasPageTools = (plane: Plane) => plane.web_search !== undefined || plane.web_fetch !== undefined || plane.browser !== undefined;
 
 /** `plane` with Jev's switch: `jev: "off"` where `keptOff` (the plane was made with it off) or where `env` has the switch
  *  on (AGENTRUN_WEB_JEV_OFF) and the plane has a web tool; else no `jev` field. */
 function withJevSwitch(plane: Plane, env: NodeJS.ProcessEnv, keptOff = false): Plane {
   const { jev: _was, ...rest } = plane;
-  return keptOff || (webJevOff(env) && (rest.web_search !== undefined || rest.web_fetch !== undefined)) ? { ...rest, jev: "off" } : rest;
+  return keptOff || (webJevOff(env) && hasPageTools(rest)) ? { ...rest, jev: "off" } : rest;
 }
 
 /** A run's kept Plane at a later launch: as it was (its Jev off kept, and added where `env` has the switch), but Parallel, or the browser's vendor, where the server no longer
@@ -657,9 +696,11 @@ const WEB_RUNS: Readonly<Record<"web_search" | "web_fetch", readonly string[]>> 
  *  launch, planeFor) nor in `env` (AGENTRUN_WEB_JEV_OFF: a runner's own switch adds "off", never removes it).
  *  web_fetch always is where it runs; web_search is where it resolves to Parallel or a keyless provider, or to native
  *  where that is the model provider's hosted search (pi's), never a harness's own search inside its CLI (codex's,
- *  claude-agent's: its facts' webSearch), where no Jev call can happen. */
-export const handsJevWeb = (plane: Plane, env: NodeJS.ProcessEnv, harness: string | undefined): boolean =>
-  plane.jev !== "off" && !webJevOff(env) && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? ""));
+ *  claude-agent's: its facts' webSearch), where no Jev call can happen. Browser tools and browser computers also
+ *  use the run's Web when the page guard is enabled. */
+export const handsJevWeb = (plane: Plane, env: NodeJS.ProcessEnv, harness: string | undefined, browserComputer = false): boolean =>
+  plane.jev !== "off" && !webJevOff(env) && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? "")
+    || ((browserComputer || isVendor(plane.browser)) && pageGuardFrom(env).mode !== "off"));
 
 /** The issues of `value` as a settings map, its fields under `at` (none: a body's own): each settings key (a tool of the
  *  table, a catalog tool, an MCP server's wildcard) to `{provider?, permission?}`, a provider only for a capability that
@@ -671,7 +712,7 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
   return Object.entries(value).flatMap(([name, setting]): InputIssue[] => {
     const pickable = Object.hasOwn(PROVIDERS, name);
     if (!isSettingsKey(name)) return [{ field: field(name), reason: "not_allowed", message: `Tool settings are kept for this server's tools (${[...tableTools(), ...SERVE_OWN_TOOLS, ...KIND_KEYS, ...DECISION_PROVIDER_KEYS].join(", ")}), catalog tools (mcp:<server>/<tool>, monid:<provider>/<endpoint>) and a group's tools (mcp:<server>/*, monid:<provider>/*); ${name} is none of them.` }];
-    if (!isPlain(setting)) return [{ field: field(name), reason: "wrong_type", message: `${field(name)} is an object, {${pickable ? "provider, " : ""}permission${isMcpName(name) ? ", pin" : ""}${layer === "agent" && name === "bash" ? ", policy" : ""}${layer === "agent" && JEV_TOOLS.includes(name) ? ", jev" : ""}${layer === "agent" && name === FAL_TOOL ? ", models" : ""}}` }];
+    if (!isPlain(setting)) return [{ field: field(name), reason: "wrong_type", message: `${field(name)} is an object, {${pickable ? "provider, " : ""}permission${isMcpName(name) ? ", pin" : ""}${layer === "agent" && name === "bash" ? ", policy" : ""}${layer === "agent" && JEV_TOOLS.includes(name) ? ", jev" : ""}${layer === "agent" && name === FAL_TOOL ? ", models, only_listed" : ""}}` }];
     return Object.entries(setting).flatMap(([key, given]): InputIssue[] => {
       if (key === "pin") return pinIssues(given, field(name, key), name);
       // bash's policy (bash-read-only.ts): an agent's own, on bash's key only, as what its commands may do is the agent's.
@@ -694,6 +735,11 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
       if (key === "models") {
         if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal's models are set on fal in an agent's own tool settings (definition.tool_settings.fal.models), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
         return falModelsIssues(given, field(name, key));
+      }
+      // fal held to its listed models (fal-gateway.ts falToolOf): an agent's own, on fal only. true, or left out.
+      if (key === "only_listed") {
+        if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal is held to its listed models on fal in an agent's own tool settings (definition.tool_settings.fal.only_listed), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
+        return given === true ? [] : [{ field: field(name, key), reason: "not_an_option", message: `${field(name, key)} is true: the fal tool makes jobs on the listed models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there` }];
       }
       // An MCP tool's file setting (filed-tool.ts): an agent's own, on the tool's own key only, set as bash's policy is.
       if (key === "file") {
@@ -723,7 +769,7 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
   });
 }
 
-/** `map` as a revision body keeps it: each tool's provider, permission, pin, policy, scope, jev, file setting and fal's models as written (never a stand-in's internal
+/** `map` as a revision body keeps it: each tool's provider, permission, pin, policy, scope, jev, file setting and fal's models and only_listed as written (never a stand-in's internal
  *  marks), tools, fields and a pin's arguments sorted, and a tool with none of them gone. The one form, so two
  *  revisions whose settings say the same (a pin's arguments in another order) are the same text, and so one revision
  *  where its id is the body's digest (the store keeps the body as given: store/sqlite/store.ts). */
@@ -731,7 +777,7 @@ export function canonicalToolSettings(map: ToolSettingsMap): ToolSettingsMap {
   const sorted = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]!]));
   return sorted(Object.fromEntries(Object.entries(map).flatMap(([name, setting]) => {
     if (!setting) return [];
-    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.models ? { models: Array.isArray(setting.models) ? [...(setting.models as readonly string[])].sort() : sorted(setting.models as Readonly<Record<string, number>>) } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
+    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.models ? { models: Array.isArray(setting.models) ? [...(setting.models as readonly string[])].sort() : sorted(setting.models as Readonly<Record<string, number>>) } : {}), ...(setting.only_listed === true ? { only_listed: true as const } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
     return Object.keys(kept).length ? [[name, kept]] : [];
   })));
 }

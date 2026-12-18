@@ -51,7 +51,9 @@ for (const runtime of ['claude-code', 'codex']) {
     const { api, data, store, baseUrl } = await serve(t, { faux: undefined, harnesses: false });
     localOrigin = new URL(baseUrl).origin;
     assert.deepEqual((await api('GET', '/settings/chatgpt')).body, { state: 'signed_out' });
-    await putSealedKey(store, sealKey, CHATGPT_PLAN_ROW, JSON.stringify({ v: 1, state: 'signed_in', credential, models: ['gpt-6.1-sol'] }));
+    // A sign-in as this version writes it once its models are listed (listedAt): a row with no list time is listed
+    // again at a read, and this test allows no request but the sign-out's.
+    await putSealedKey(store, sealKey, CHATGPT_PLAN_ROW, JSON.stringify({ v: 1, state: 'signed_in', credential, models: ['gpt-6.1-sol'], listedAt: Date.now() }));
     assert.equal((await api('GET', '/settings/chatgpt')).body.state, 'signed_in');
     const managed = (await api('GET', '/capabilities')).body.models;
     assert.equal(managed.ready, true);

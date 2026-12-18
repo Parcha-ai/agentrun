@@ -3,18 +3,18 @@
 // request body's properties in the served document. A route with a closed JSON body whose handler checks it some other
 // way is in UNTIED, with how.
 
-/** The launch secrets a run's start and a message take beside their own fields (server.ts handedLaunchSecrets), taken
+/** The launch secrets a run's start and a message take beside their own fields (routes/run-launch-secrets.ts handedLaunchSecrets), taken
  *  off the body before its fields are checked. */
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
-/** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
+/** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
+export const RUN_FIELDS = ["input", "host_scope", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program", "github"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at"] as const;
+export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
@@ -26,13 +26,17 @@ const NONE = [] as const;
 /** An SDK or CLI learning run's event batch (sdk/runs.ts events). */
 const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
+/** A media launch carries only the program, its input and the backend's ordinary run and spending fields. */
+export const MEDIA_REQUIRED = ["run_id", "input", "media_program", "model_key", "max_cost_usd"] as const;
+
 export const BODY_FIELDS = {
+  createMediaRun: [...MEDIA_REQUIRED, "host_scope", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
-  createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision"), ...HANDED_SECRET_FIELDS],
+  createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision" && field !== "mcp_grants"), ...HANDED_SECRET_FIELDS],
   // A host's message for a firing (trigger_firing), as createRun's run for one.
   sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   raiseRunCap: ["max_cost_usd", "limits", "ceiling_usd"],
@@ -50,10 +54,12 @@ export const BODY_FIELDS = {
   callRunComputer: ["method", "params"],
   releaseRunComputer: NONE,
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
-  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait"],
+  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait", "name", "limits"],
   callHeldComputer: ["method", "params"],
   // A command in the background on a held computer (computer-exec.ts execParams).
   execHeldComputer: ["argv", "cwd", "env"],
+  // A port of a held computer through its provider's tunnel (computer-ports.ts portOf).
+  openHeldComputerPort: ["port"],
   putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
   saveToolKey: ["values"],
   saveHarnessKey: ["value"],
@@ -91,6 +97,11 @@ export const BODY_FIELDS = {
   sdkRunEvents: SDK_EVENTS_FIELDS,
   cliLearningEvents: SDK_EVENTS_FIELDS,
   applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
+  // A fal job's price (fal-quote.ts falQuoteBody).
+  quoteFalJob: ["endpoint", "input", "price"],
+  // A backend's script and a call's answer (remote-script.ts).
+  startScript: ["code", "language", "ms", "binding", "calls"],
+  answerScript: ["n", "ok", "value", "message", "images"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its

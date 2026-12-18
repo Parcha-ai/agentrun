@@ -16,8 +16,9 @@ import { serialize } from "node:v8";
 import { SECRET_NAMES } from "../dist/secrets.js";
 import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
+import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, runsAsOwnUser, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -107,6 +108,37 @@ test("two runners on one data directory never run two runs on one slot at once, 
   held.push([three, again]);
 });
 
+test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = scratchDir(t, "codex-slot");
+  const helper = join(dir, "helper");
+  const log = join(dir, "calls");
+  const fail = join(dir, "fail");
+  writeFileSync(helper, `#!/bin/sh
+echo "$1 $2" >> "${log}"
+if [ -f "${fail}" ] && [ "$(cat "${fail}")" = "$1" ]; then exit 1; fi
+`, { mode: 0o755 });
+  const slots = new Slots(3, 2, dir);
+  const isolation = { kind: "uid", helper, first: 3, slots: 2 };
+  const take = () => takePaneSlot(isolation, slots, () => {});
+  const busy = await slots.take();
+  t.after(() => slots.give(busy));
+  const pane = await take();
+  assert.equal(await takePaneSlot(isolation, new Slots(3, 2, dir), () => {}), undefined);
+  writeFileSync(fail, "own");
+  await assert.rejects(pane.prepare(), /home could not be given/);
+  await Promise.all([pane.release(), pane.release()]);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["reap 4", "own 4", "reap 4"]);
+  assert.throws(() => statSync(pane.root), { code: "ENOENT" });
+  const next = await take();
+  assert.notEqual(next.root, pane.root);
+  writeFileSync(fail, "reap");
+  await assert.rejects(next.stopProcesses(), /could not stop/);
+  await next.release();
+  assert.deepEqual(slots.retired, [4]);
+  assert.equal(await take(), undefined);
+  await slots.give(4); // End the test's retired lock holder.
+});
+
 test("a slot's reap sweeps every folder of the host its uid can leave a file in (/tmp, /var/tmp, /dev/shm, /run/lock, /var/lock and /dev/mqueue), then gives the run's folders back to the server's user", async (t) => {
   const file = join(scratchDir(t, "runas-"), "agentrun-runas");
   writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$0.calls"\n`);
@@ -173,6 +205,23 @@ const helperOf = (t, code, said = "") => {
   return file;
 };
 
+test("the image requires its account helper by default, while a local install and explicit same-user runs can start without it", async (t) => {
+  const missing = join(scratchDir(t, "none-"), "agentrun-runas");
+  const image = { AGENTRUN_IN_IMAGE: "1" };
+  const log = () => {};
+  for (const env of [image, { ...image, AGENTRUN_RUN_USER: "" }]) {
+    await assert.rejects(runIsolationOf(env, 1, log, missing), (error) => error instanceof RunIsolationRefused && error.message.includes(missing));
+    assert.equal(runsAsOwnUser(env, missing), false);
+  }
+  for (const env of [{}, { ...image, AGENTRUN_RUN_USER: "same" }]) {
+    assert.equal(runsAsOwnUser(env, missing), true);
+    assert.equal((await runIsolationOf(env, 1, log, missing)).kind, "process");
+  }
+  const helper = helperOf(t, 0);
+  assert.equal(runsAsOwnUser(image, helper), false);
+  assert.equal((await runIsolationOf(image, 1, log, helper)).kind, "uid");
+});
+
 test("a host gives uid isolation when the helper can switch, process isolation when it has none or is told same, and refuses in words naming the setting otherwise", async (t) => {
   const lines = [];
   const log = (line) => void lines.push(line);
@@ -218,7 +267,54 @@ test("a host that won't let the runner start its helper (spawn EPERM, thrown at 
 // ---------------------------------------------------------------------------------------------------------------------
 // The store, as a run's process reaches it: bound to its claim.
 
-test("the store a run's process reaches is bound to its claim: another run's journal, run or claim, another agent's revision, a row not its own run's browser rows, and a call off the list are refused unread; its own browser rows are written", async () => {
+const legacyWaitRefusal = { name: "ClaimRefused", message: "a run's process must use its browser wait binding to write its wait notice" };
+
+function refusesLegacyWait(bound, method, args) {
+  const untouched = new Proxy({}, { get: (_, field) => assert.fail(`a refused legacy wait accessed the Store's ${String(field)}`) });
+  return assert.rejects(storeCall(untouched, method, args, bound, () => {}), legacyWaitRefusal);
+}
+
+function childWait(store, bound) {
+  const { held } = heldFor({ store, sealKey: Buffer.alloc(32), env: {} }, {
+    claim: bound.claim, run: { agentId: bound.agentId }, launch: { input: { content: "test" } },
+    revision: { kind: "agentic", body: {} }, claimed: {},
+  }, heldRedactor((text) => text), () => {});
+  return held.browserWait();
+}
+
+function waitStore(rows, wrote) {
+  const text = (key) => typeof rows.get(key) === "string" ? rows.get(key) : JSON.stringify(rows.get(key));
+  return {
+    browserWaitText: async (id) => text(`browser_wait_ended:${id}`),
+    async moveBrowserWait(id, event) {
+      const key = `browser_wait_ended:${id}`;
+      if (text(key) !== event.expected) return false;
+      if (event.kind === "mark") {
+        if (id !== event.claim.runId) return false;
+        const value = JSON.parse(event.value);
+        rows.set(key, value);
+        wrote(key, value);
+        return true;
+      }
+      wrote(key);
+      return rows.delete(key);
+    },
+  };
+}
+
+test("a child workspace read is restricted to the claimed run", async () => {
+  const seen = [];
+  const store = { runs: { workspace: async id => (seen.push(id), "workspace-1") } };
+  const bound = { claim: { runId: "own", epoch: 1 }, agentId: "agent", revisionId: "revision" };
+  const read = id => storeCall(store, "runs.workspace", [id], bound, () => {});
+  assert.equal(await read("own"), "workspace-1");
+  for (const id of ["other", shadowRunId("own"), undefined]) {
+    await assert.rejects(read(id), { name: "ClaimRefused" });
+  }
+  assert.deepEqual(seen, ["own"]);
+});
+
+test("the child store refuses foreign data and generic wait writes, and its own wait is readable from the binding", async () => {
   const called = [];
   const saved = new Map();
   const store = {
@@ -229,6 +325,7 @@ test("the store a run's process reaches is bound to its claim: another run's jou
     },
     agents: { revision: async (id) => (called.push(`agents.revision ${id}`), { id, agentId: id === "rev-own" ? "agent-own" : "agent-other" }) },
     settings: {
+      ...waitStore(saved, (key, value) => called.push(`browserWait.${value ? "mark" : "clear"} ${key}`)),
       set: async () => void called.push("settings.set"),
       put: async (key, value) => void (called.push(`settings.put ${key}`), saved.set(key, value)),
       remove: async (key) => void called.push(`settings.remove ${key}`),
@@ -244,36 +341,37 @@ test("the store a run's process reaches is bound to its claim: another run's jou
   await assert.rejects(call("runs.get", ["run-other"]), /of another run or agent/);
   await assert.rejects(call("runs.update", [{ runId: "run-own", epoch: 2 }, {}]), /of another run or agent/);
   await assert.rejects(call("settings.set", ["k", "v"]), /may not call the store's settings\.set/);
-  // The only rows it writes: its own run's browser wait and browser take; another run's, or any other row, never.
-  await assert.rejects(call("settings.put", ["browser_hold:run-other", {}]), /of another run or agent/);
-  await assert.rejects(call("settings.remove", ["browser_wait_ended:run-other"]), /of another run or agent/);
-  await assert.rejects(call("settings.put", ["tool-settings", {}]), /of another run or agent/);
+  // Generic writes are refused without reaching the Store.
+  await assert.rejects(call("settings.put", ["browser_hold:run-other", {}]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.put" });
+  await assert.rejects(call("settings.remove", ["browser_wait_ended:run-other"]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.remove" });
+  await assert.rejects(call("settings.put", ["tool-settings", {}]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.put" });
   await assert.rejects(call("settings.get", ["browser_hold:run-other"]), /of another run or agent/);
   assert.deepEqual(called, [], "a refused call reached the store");
   await assert.rejects(call("agents.revision", ["rev-other"]), /only its own agent's revisions/);
   assert.deepEqual(await call("runs.get", ["run-own"]), { id: "run-own" });
   assert.deepEqual(await call("agents.revision", ["rev-own"]), { id: "rev-own", agentId: "agent-own" });
-  // Its own browser's rows, which the server reads for the run's Screen tab and computer state: written, read, removed.
-  const rows = { "browser_hold:run-own": { session: "s1", at: "x", epoch: 3 }, "browser_wait_ended:run-own": { at: "x", why: "y", epoch: 3 } };
-  for (const [key, row] of Object.entries(rows)) {
-    await call("settings.put", [key, row]);
-    await call("settings.get", [key]);
-    await call("settings.remove", [key]);
-  }
-  // Each remove reads the row first (one a later claim wrote is not its to remove), then removes it only while it is the
-  // one read.
-  const rowCalls = (key) => [`settings.put ${key}`, `settings.get ${key}`, `settings.get ${key}`, `settings.removeIf ${key}`];
-  assert.deepEqual(called.slice(-8), [...rowCalls("browser_hold:run-own"), ...rowCalls("browser_wait_ended:run-own")]);
-  assert.equal(saved.size, 0, "each row removed");
-  assert.ok(lines.some((line) => /asked the store for readJournal, which a run's process may not/.test(line)), lines.join("\n"));
+  const key = "browser_wait_ended:run-own";
+  const ownWait = { at: "x", why: "y", epoch: 3 };
+  const before = [...called];
+  await refusesLegacyWait(bound, "settings.put", [key, ownWait]);
+  const writer = await childWait(store, bound);
+  await writer.mark(ownWait);
+  await refusesLegacyWait(bound, "settings.remove", [key]);
+  assert.deepEqual(called.slice(before.length), [`browserWait.mark ${key}`], "neither generic write reached the Store");
+  assert.deepEqual(await call("settings.get", [key]), ownWait);
+  await writer.clear();
+  assert.deepEqual(called.slice(before.length), [`browserWait.mark ${key}`, `settings.get ${key}`, `browserWait.clear ${key}`]);
+  assert.equal(saved.size, 0, "the ended wait was removed");
+  assert.ok(lines.some((line) => /asked the store for "readJournal", which a run's process may not/.test(line)), lines.join("\n"));
   assert.ok(lines.some((line) => /asked for another agent's revision/.test(line)), lines.join("\n"));
 });
 
-test("a run's process writes its own browser rows only as its claim's: the claim's epoch, the row's shape and a bounded size", async () => {
+test("the private browser wait binding writes the parent epoch and refuses malformed or oversized notices", async () => {
   const written = [];
   const saved = new Map();
   const store = {
     settings: {
+      ...waitStore(saved, (...args) => written.push(args)),
       put: async (key, value) => void (written.push([key, value]), saved.set(key, value)),
       get: async (key) => saved.get(key),
       // Compare-and-delete, as the store's: the row goes only while it is the one read.
@@ -310,25 +408,38 @@ test("a run's process writes its own browser rows only as its claim's: the claim
   const accepted = [];
   for (const [key, row] of refused) {
     const error = await call("settings.put", [key, row]).then(() => undefined, (thrown) => thrown);
-    if (!/may not call the store's settings\.put/.test(String(error?.message))) accepted.push(`${key} ${JSON.stringify(row)?.slice(0, 80)}`);
+    const expected = key === ENDED ? "a run's process must use its browser wait binding to write its wait notice" : "a run's process may not call the store's settings.put";
+    if (error?.message !== expected) accepted.push(`${key} ${JSON.stringify(row)?.slice(0, 80)}`);
   }
   assert.deepEqual(accepted, [], "rows a run's process may not write were accepted");
   assert.deepEqual(written, [], "a refused row reached the store");
   const hold = { session: "s1", at, epoch: 3 };
   const ended = { at, why: "The browser was released while the run waited for you: the cap has no room.", epoch: 3 };
-  await call("settings.put", [HOLD, hold]);
-  await call("settings.put", [ENDED, ended]);
-  await call("settings.remove", [HOLD]);
-  assert.deepEqual(written, [[HOLD, hold], [ENDED, ended], [HOLD]], "the claim's own rows, of their shape, are written and removed");
+  await assert.rejects(call("settings.put", [HOLD, hold]), /may not call the store's settings\.put/);
+  await refusesLegacyWait(bound, "settings.put", [ENDED, ended]);
+  const writer = await childWait(store, bound);
+  const maxWhyBytes = 4096 - Buffer.byteLength(JSON.stringify({ at, why: "", epoch: bound.claim.epoch }));
+  for (const malformed of [null, "gone", [at, "gone", 3], { at, why: 1 }, { session: "s1", at }, { at, why: "x".repeat(maxWhyBytes + 1) }]) await writer.mark(malformed);
+  assert.deepEqual(written, [], "malformed or oversized notices never reach the Store");
+  await writer.mark({ at, why: "x".repeat(maxWhyBytes) });
+  assert.equal(Buffer.byteLength(JSON.stringify(await call("settings.get", [ENDED]))), 4096);
+  written.length = 0;
+  await writer.mark({ ...ended, epoch: 4, runId: "run-other" });
+  await refusesLegacyWait(bound, "settings.remove", [ENDED]);
+  assert.deepEqual(written, [[ENDED, ended]], "only the binding wrote, with the parent's run and epoch");
+  assert.deepEqual(await call("settings.get", [ENDED]), ended);
+  await writer.clear();
+  assert.deepEqual(written, [[ENDED, ended], [ENDED]], "the claim's ended wait is written and removed");
 });
 
-test("a run's process removes its own browser rows only as its claim's: a row a later claim wrote stays, its own or an earlier claim's goes", async () => {
+test("generic browser clears are refused and the binding clears only its own observed wait text", async () => {
   const at = "2026-11-25T00:00:00.000Z";
   const HOLD = "browser_hold:run-own";
   const ENDED = "browser_wait_ended:run-own";
   const rows = new Map();
   const removed = [];
   const settings = {
+    ...waitStore(rows, (key) => removed.push(key)),
     get: async (key) => rows.get(key),
     remove: async (key) => void (removed.push(key), rows.delete(key)),
     removeIf: async (key, was) => {
@@ -343,18 +454,25 @@ test("a run's process removes its own browser rows only as its claim's: a row a 
   // A later claim (epoch 4) of the same run wrote both rows: the claim at epoch 3, still closing, may not clear them.
   rows.set(HOLD, { session: "s2", at, epoch: 4 });
   rows.set(ENDED, { at, why: "gone", epoch: 4 });
-  for (const key of [HOLD, ENDED]) await assert.rejects(call("settings.remove", [key]), /may not call the store's settings\.remove/, key);
+  await assert.rejects(call("settings.remove", [HOLD]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.remove" });
+  await refusesLegacyWait(bound, "settings.remove", [ENDED]);
+  const writer = await childWait({ settings }, bound);
+  await writer.clear();
   assert.deepEqual(removed, [], "a later claim's row was removed");
+  assert.deepEqual(rows.get(ENDED), { at, why: "gone", epoch: 4 });
   assert.deepEqual(rows.get(HOLD), { session: "s2", at, epoch: 4 });
-  assert.ok(lines.some((line) => /asked the store for settings\.remove/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "settings\.remove"/.test(line)), lines.join("\n"));
   // Its own claim's row, and one an earlier claim left behind, go; a key with no row is left as it is.
   rows.set(HOLD, { session: "s1", at, epoch: 3 });
-  rows.set(ENDED, { at, why: "gone", epoch: 2 });
-  await call("settings.remove", [HOLD]);
-  await call("settings.remove", [ENDED]);
-  await call("settings.remove", [HOLD]);
-  assert.deepEqual(removed.slice(0, 2), [HOLD, ENDED]);
-  assert.equal(rows.size, 0);
+  rows.set(ENDED, `{ "epoch": 2.0, "why": "gone", "at": "${at}" }`);
+  await assert.rejects(call("settings.remove", [HOLD]), /may not call the store's settings\.remove/);
+  await refusesLegacyWait(bound, "settings.remove", [ENDED]);
+  assert.deepEqual(removed, [], "no generic remove reached the Store");
+  await writer.clear();
+  await refusesLegacyWait(bound, "settings.remove", [ENDED]);
+  await writer.clear();
+  assert.deepEqual(removed, [ENDED]);
+  assert.deepEqual(rows, new Map([[HOLD, { session: "s1", at, epoch: 3 }]]));
 });
 
 test("a run's process lists no runs: another caller's run of the same agent, its summary and labels, is never handed to it", async () => {
@@ -374,7 +492,7 @@ test("a run's process lists no runs: another caller's run of the same agent, its
     assert.ok(listed instanceof Error && /may not call the store's runs\.list/.test(listed.message), `runs.list ${JSON.stringify(filter)} answered ${JSON.stringify(listed)}`);
   }
   assert.deepEqual(called, [], "a refused list reached the store");
-  assert.ok(lines.every((line) => /asked the store for runs\.list/.test(line)) && lines.length === 5, lines.join("\n"));
+  assert.ok(lines.every((line) => /asked the store for "runs\.list"/.test(line)) && lines.length === 5, lines.join("\n"));
 });
 
 test("a capped run's process reads what was spent beside it, its own learning grades and its own audit's shadow run, and no other run's", async () => {
@@ -497,7 +615,7 @@ async function launched(t, { faux = BREAKER, keys = true, extra = {} } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-isolation-"));
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   const own = (name) => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_SEAL_KEY";
-  const secrets = Object.fromEntries(SECRET_NAMES.map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_RELAY_SIGNING_KEY" || (!keys && !own(name)) ? undefined : `${canary}-${i}`]));
+  const secrets = Object.fromEntries(SECRET_NAMES.map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" || name === "AGENTRUN_RELAY_SIGNING_KEY" || (!keys && !own(name)) ? undefined : `${canary}-${i}`]));
   const env = { ...process.env, ...secrets, ...extra, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
   delete env.AGENTRUN_RUN_USER;
@@ -563,7 +681,7 @@ test("a run's process that asks its channel for its agent's runs is refused: ano
   assert.equal(answered.listed, undefined, `caller b's run read the agent's runs: ${second.result.final_answer}`);
   assert.match(answered.refused ?? "", /may not call the store's runs\.list/, second.result.final_answer);
   assert.ok(!second.result.final_answer.includes(first.run_id ?? first.id), "caller a's run id reached caller b's run");
-  assert.ok(said().split("\n").some((line) => /its process asked the store for runs\.list, which a run's process may not/.test(line)), "the refusal is said on the runner's log");
+  assert.ok(said().split("\n").some((line) => /its process asked the store for "runs\.list", which a run's process may not/.test(line)), "the refusal is said on the runner's log");
 });
 
 test("a run whose process writes a frame its channel never sends fails, in words, and the server goes on; the store's files are the server's alone (0600)", { timeout: 180_000 }, async (t) => {
@@ -625,7 +743,7 @@ const KEY_TWO = `not-a-secret-${"isolated-key-two"}-d84c09`;
 
 /** A front for gateway `gw` on loopback that records the bearer of each POST and holds the first until `release()`. Its
  *  connections are closed before it is (a box's port watcher holds one open). */
-async function heldFront(t, gw) {
+async function heldFront(t, gw, handle) {
   let release;
   const held = new Promise((resolve) => (release = resolve));
   let first = true;
@@ -633,6 +751,7 @@ async function heldFront(t, gw) {
   const front = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    if (handle?.(req, res)) return;
     if (req.method === "POST") seen.push(req.headers.authorization);
     if (req.method === "POST" && first) {
       first = false;
@@ -685,4 +804,48 @@ test("a run's own model key reaches its gateway from the run's own process: the 
   assert.ok(front.seen.length >= 2, `a request after the message: ${front.seen.length}`);
   assert.deepEqual([...new Set(front.seen.slice(1))], [`Bearer ${KEY_TWO}`], "every request after the message carried its key");
   for (const key of [KEY_ONE, KEY_TWO]) assert.equal(said().includes(key), false, "no key in the server's or the runner's lines");
+});
+
+test("an isolated fal tool can read its workspace and collect a result through the run gateway", { timeout: 180_000 }, async t => {
+  const model = "fal-ai/flux/schnell";
+  const request_id = "00000000-0000-4000-8000-0000000000a1";
+  const result = "/fal-requests/fal-ai/flux/requests/" + request_id;
+  let asked = false;
+  const gw = await startFauxGateway({
+    call(request) {
+      if (!asked && request.path.endsWith("/v1/messages")) {
+        asked = true;
+        return { name: "fal", input: { model, request_id } };
+      }
+    },
+    text: "Done.",
+  });
+  t.after(() => gw.close());
+  const reads = [];
+  const front = await heldFront(t, gw, (req, res) => {
+    if (!req.url.startsWith(result)) return false;
+    reads.push([req.method, req.url.split("?")[0]]);
+    const body = req.url.includes("/status") ? { status: "COMPLETED" } : { seed: 7 };
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+    return true;
+  });
+  front.release();
+  const { api, said } = await launched(t, { faux: false, keys: false, extra: { AGENT_MODEL_BASE_URL: front.url, AGENT_MODEL: "claude-sonnet-5-5" } });
+  assert.equal((await api("GET", "/capabilities")).body.run_isolation, "process");
+  const definition = agent("picture", { tools: ["fal"], tool_settings: { fal: { models: [model], only_listed: true } } });
+  const saved = await api("POST", "/agents", definition);
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const started = await api("POST", "/agents/picture/runs", { input: { content: "Collect." }, model_key: KEY_ONE });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const end = Date.now() + 90_000;
+  let view;
+  do {
+    await sleep(100);
+    view = (await api("GET", `/runs/${started.body.run_id}`)).body;
+    assert.ok(Date.now() < end, view.status);
+  } while (!["completed", "failed", "cancelled"].includes(view.status));
+  assert.equal(view.status, "completed", JSON.stringify(view));
+  assert.ok(asked);
+  assert.equal(said().includes("asked the store for runs.workspace"), false, "runner refused runs.workspace");
+  assert.deepEqual(reads, [["GET", result + "/status"], ["GET", result]]);
 });

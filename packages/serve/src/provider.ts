@@ -150,9 +150,12 @@ export function anthropicModelId(model: ModelRef): string {
  *  calling Anthropic itself; `origin` and `credential` are never read (no proxy, no key). */
 /** `headers`: what each request on serve's own gateway carries beside its key (request-metadata.ts: the run, turn and
  *  attempt it was made for, as LiteLLM's spend-logs metadata); none on any other endpoint. */
+/** `gateway`: `litellm` where serve's gateway is LiteLLM by the host's configuration (AGENT_MODEL_GATEWAY_KIND): the
+ *  harness's proxy then counts what was seen of a stop on it, a stop before the first token included (run-adapters
+ *  proxy.ts gatewayKeepsNoStop), as LiteLLM keeps no record of a stream its client stopped. */
 /** `fetch`: the route's own, for a model it translates onto the wire (routedProvider): the harness's proxy forwards
  *  with it, to `origin` (ROUTE_ORIGIN), and nothing goes to the network but what the route sends. */
-export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: (credential: string) => Promise<void>; login?: RunLogin; headers?: Readonly<Record<string, string>>; fetch?: typeof fetch };
+export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: (credential: string) => Promise<void>; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
 
 /** The provider of a held run its model kept from running at its create (run-launch.ts hold.refused), on pi and on every
  *  CLI harness's proxy: its model's route chooses no model and reads no key, so a host with no key for its model still
@@ -190,10 +193,13 @@ function routedProvider(env: NodeJS.ProcessEnv, wire: ProxyWire, model: ModelRef
   return { origin: ROUTE_ORIGIN, credential: () => "model-route", auth: "x-api-key", modelId: wireId, priceModel: model, fetch: sent };
 }
 
-/** `env`'s gateway headers (gatewayHeadersOf), as a Provider's optional field. */
-const onGateway = (env: NodeJS.ProcessEnv): { headers?: Readonly<Record<string, string>> } => {
+/** The env naming what serve's gateway is: `litellm`, a LiteLLM gateway. Any other value, or none, says nothing. */
+export const GATEWAY_KIND_ENV = "AGENT_MODEL_GATEWAY_KIND";
+
+/** `env`'s gateway headers (gatewayHeadersOf) and the gateway's kind (GATEWAY_KIND_ENV), as a Provider's optional fields. */
+const onGateway = (env: NodeJS.ProcessEnv): Pick<Provider, "headers" | "gateway"> => {
   const headers = gatewayHeadersOf(env);
-  return headers ? { headers } : {};
+  return { ...(headers ? { headers } : {}), ...(env[GATEWAY_KIND_ENV] === "litellm" ? { gateway: "litellm" as const } : {}) };
 };
 
 /** OpenRouter's key, read per request, refused by name where it is not set. */
@@ -209,6 +215,14 @@ const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => (
 /** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
 const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;
 
+/** The id the route sends `model` on, on Gemini's API, where the route translates it there (a Gemini model OpenRouter
+ *  serves): the bare one (gemini-4-neon for google/gemini-4-neon), as Gemini's path segment holds no slash. Undefined for
+ *  any other model. providerFor sends on it, and a run's usage (run-usage.ts upstreamOf) reads a request booked under it
+ *  as the launch's own model. */
+export function routedGeminiId(model: ModelRef): string | undefined {
+  return routed("gemini-generate", model) && OPENROUTER_GEMINI.test(model.modelId) ? model.modelId.slice(model.modelId.lastIndexOf("/") + 1) : undefined;
+}
+
 /** How a caller's proxy forwards: `forwardsRoute`, with the provider's own `fetch` (a pane's proxy does), so a model the
  *  route translates onto the wire runs for it whatever its harness's table entry says (harnessRuns). */
 export type ProviderAsk = { readonly forwardsRoute?: boolean };
@@ -223,10 +237,11 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   // the route's fetch; its id on the wire is the bare one (gemini-4-neon), as Gemini's path segment holds no slash.
   if (wire === "gemini-generate") {
     if (!env.AGENT_MODEL_BASE_URL && routed(wire, model)) {
-      if (!OPENROUTER_GEMINI.test(model.modelId)) throw new HarnessUnavailable(`${who} runs Gemini models; through OpenRouter that is google/gemini-..., and the run's model is ${named}.`);
+      const wireId = routedGeminiId(model);
+      if (wireId === undefined) throw new HarnessUnavailable(`${who} runs Gemini models; through OpenRouter that is google/gemini-..., and the run's model is ${named}.`);
       if (!(ask.forwardsRoute === true || harnessRuns(env, named, who))) throw new HarnessUnavailable(`${who} doesn't forward AgentRun's model route, so it can't run ${named}: it runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
       openRouterKey(env, who, named);
-      return routedProvider(env, wire, model, model.modelId.slice(model.modelId.lastIndexOf("/") + 1));
+      return routedProvider(env, wire, model, wireId);
     }
     if (!env.AGENT_MODEL_BASE_URL) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
     if (model.provider !== MODEL_PROVIDER) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway; the run's model is ${named}.`);

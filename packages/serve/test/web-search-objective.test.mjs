@@ -98,6 +98,10 @@ test("the timeline names a search by its first query, else its objective, else i
   assert.equal(labelOf("web_search", { objective: OBJECTIVE, queries: ["widgets delaware", "widgets file"] }), 'Searched the web for "widgets delaware"', "the first query");
   assert.equal(labelOf("web_search", { objective: "Where Widgets, Inc. is registered" }), 'Searched the web for "Where Widgets, Inc. is registered"', "the objective where no query is given");
   assert.equal(labelOf("web_search", { query: "acme anvils" }), 'Searched the web for "acme anvils"', "a query alone as before");
+  // A provider's own search that opened a page, or looked for words on one (Codex's webSearch openPage, findInPage).
+  assert.equal(labelOf("web_search", { url: "https://www.statice.is/publications/news-archive/inhabitants/" }), "Opened www.statice.is/publications/news-archive/inhabitants/", "an opened page");
+  assert.equal(labelOf("web_search", { url: "https://www.statice.is/population", pattern: "Reykjavik" }), 'Looked for "Reykjavik" on www.statice.is/population', "words looked for on a page");
+  assert.equal(labelOf("web_search", {}), "Searched the web", "nothing said: as before");
   assert.equal(inputPreview({ objective: OBJECTIVE, queries: ["widgets delaware"] }, 200), OBJECTIVE, "a search's preview is its objective");
   assert.equal(inputPreview({ url: "https://registry.example/widgets", objective: OBJECTIVE }, 200), "https://registry.example/widgets", "a fetch's preview is its url, its objective or none");
 });
