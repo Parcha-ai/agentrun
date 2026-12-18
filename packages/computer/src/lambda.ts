@@ -22,8 +22,9 @@ import { vendorSdk } from "./vendor-sdk.js";
 export interface LambdaOptions extends HostedOptions {
 	apiKey: string;
 	apiUrl?: string;
-	/** The owning runner finished draining. Close local resources and stop
-	 * waiting for a terminated machine to disappear, never skip termination. */
+	/** The drain expired. Stop waiting for deletion, but still send the terminate request. */
+	stopConfirming?: AbortSignal;
+	/** The runner has finished with its claims, including their last folder sync. */
 	shutdown?: AbortSignal;
 	secrets?: ProviderSecrets;
 	ssh2?: Ssh2Module;
@@ -96,6 +97,7 @@ export function capacity(types: Catalog, gpu: GpuSpec, exclude?: string, need?: 
 }
 
 const AGENT = "agentrun.agent";
+const accountKey = (id: string) => "lambda-account-" + hash(id);
 const leaseKey = (id: string) => "lambda-" + id;
 const pinGone = "this Lambda computer's SSH pin is gone from this server; release it";
 
@@ -177,6 +179,7 @@ class LambdaHost implements MachineHost {
 	readonly facts: HostFacts = { daemon: "child", isolation: "vm", lifetime: "janitor", maxLifetimeMs: 86_400_000, arch: "amd64", vendorAgentPorts: [22], loopbackPortRelay: true };
 	readonly #ssh: SshExec;
 	readonly #url: string;
+	readonly #account: string;
 	readonly #slots: Slots;
 	readonly #now: () => number;
 	readonly #sleep: NonNullable<LambdaOptions["sleep"]>;
@@ -194,7 +197,8 @@ class LambdaHost implements MachineHost {
 		this.#url = httpsBase(options.apiUrl ?? "https://cloud.lambda.ai/api/v1", "Lambda Cloud API");
 		this.#now = options.now ?? Date.now;
 		this.#sleep = options.sleep ?? ((ms, signal) => sleep(ms, undefined, { signal }));
-		this.#slots = slotsFor(this.#now, hash(this.#url + options.apiKey));
+		this.#account = hash(JSON.stringify([this.#url, options.apiKey]));
+		this.#slots = slotsFor(this.#now, this.#account);
 		this.#ssh = new SshExec({
 			ssh2: options.ssh2, pinned: true, sudo: true,
 			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)?.hostKey! }),
@@ -334,6 +338,10 @@ class LambdaHost implements MachineHost {
 		const phases = { booting: "Lambda is still booting", active: "Setting up the active Lambda instance", waiting: "Waiting for Lambda to become active" };
 		let phase: keyof typeof phases | undefined;
 		try {
+			// An absent id is meaningful only with the launch credential. Keep its
+			// fingerprint in the sealed store before a claim can start billing.
+			if (await secrets.putIfAbsent(accountKey(id), this.#account) !== this.#account)
+				throw new HostError("refused", "Lambda returned an instance id recorded under a different account");
 			for (;;) {
 				const read = await this.#read(id, left());
 				const machine = read?.machine;
@@ -411,6 +419,9 @@ class LambdaHost implements MachineHost {
 
 	// get also hides foreign or unrecognizable rows. Only the id's own 404 or terminated status is proof.
 	async confirmGone(id: string, ctx: HostCall) {
+		// A rotated credential or a missing record proves nothing, even on a 404.
+		if (await this.#options.secrets.get(accountKey(id)) !== this.#account)
+			throw new HostError("refused", "Cannot confirm termination without the Lambda launch credential and its stored fingerprint");
 		return (await this.#read(id, ctx))?.gone === true;
 	}
 
@@ -560,10 +571,10 @@ class LambdaHost implements MachineHost {
 // never change the daemon selected by an x86 launch, even while waiting for SSH.
 export class LambdaProvider extends HostedProvider {
 	readonly #arm: HostedProvider;
-	readonly #shutdown: AbortSignal | undefined;
-	constructor(private readonly machines: LambdaHost, options: HostedOptions & Pick<LambdaOptions, "shutdown">) {
+	readonly #stopConfirming: AbortSignal | undefined;
+	constructor(private readonly machines: LambdaHost, options: HostedOptions & Pick<LambdaOptions, "stopConfirming">) {
 		super(machines, options);
-		this.#shutdown = options.shutdown;
+		this.#stopConfirming = options.stopConfirming;
 		const arm: MachineHost = {
 			descriptor: LAMBDA, facts: { ...machines.facts, arch: "arm64" },
 			create: machines.create.bind(machines), get: machines.get.bind(machines), list: machines.list.bind(machines),
@@ -613,9 +624,9 @@ export class LambdaProvider extends HostedProvider {
 	override release(...args: Parameters<HostedProvider["release"]>) {
 		// Hosted delete always checks ownership and sends the terminate request.
 		// Only the subsequent wait for two absent reads is cancellable here.
-		if (this.#shutdown && args[1] === "delete") {
+		if (this.#stopConfirming && args[1] === "delete") {
 			const signal = args[2]?.signal;
-			args[2] = { ...args[2], signal: signal ? AbortSignal.any([signal, this.#shutdown]) : this.#shutdown };
+			args[2] = { ...args[2], signal: signal ? AbortSignal.any([signal, this.#stopConfirming]) : this.#stopConfirming };
 		}
 		return this.hostFor(this.machines.gpu(args[0].id)) === this.host ? super.release(...args) : this.#arm.release(...args);
 	}

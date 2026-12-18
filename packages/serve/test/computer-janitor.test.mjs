@@ -1517,23 +1517,44 @@ test("a run reclaimed while absence is checked keeps its interval open", async (
   assert.equal((await store.computerIntervals.forRun(first.runId))[0].endedAt, null);
 });
 
-test("an inconclusive page of interval checks leaves a turn for later ids", async (t) => {
+test("one sweep checks all pages of terminal intervals, even past an inconclusive first page", async (t) => {
   const server = await sweptStore(t);
   const boxes = provider("boxes", []);
   const reads = [];
   boxes.made.confirmGone = async id => {
     reads.push(id);
-    return { ok: true, value: id === "last" };
+    return { ok: true, value: id >= "08" };
   };
-  for (const providerId of [..."abcdefgh", "last"]) await server.computerIntervals.opened({
+  const ids = Array.from({ length: 64 }, (_, i) => String(i).padStart(2, "0"));
+  for (const providerId of ids) await server.computerIntervals.opened({
     runId: "run-over", provider: "boxes", providerId, kind: "sandbox", startedAt: START,
     gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null,
   });
-  const cursor = { state: 0, before: {} };
-  const pass = () => sweepServerComputers({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => NOW }, undefined, cursor);
-  await pass();
-  assert.deepEqual(reads, [..."abcdefgh"]);
-  await pass();
-  assert.deepEqual(reads, [..."abcdefgh", "last"]);
-  assert.equal((await server.computerIntervals.forRun("run-over")).at(-1).endedAt, NOW);
+  await sweepServerComputers({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => NOW });
+  assert.deepEqual(reads, ids);
+  assert.deepEqual((await server.computerIntervals.forRun("run-over")).map(row => row.endedAt), ids.map(id => id >= "08" ? NOW : null));
+});
+
+test("closing the janitor cuts a pending confirmation even when the provider ignores cancellation", async (t) => {
+  const server = await sweptStore(t);
+  await server.computerIntervals.opened({
+    runId: "run-over", provider: "boxes", providerId: "one", kind: "sandbox", startedAt: START,
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null,
+  });
+  const boxes = provider("boxes", []);
+  const began = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  boxes.made.confirmGone = async (_id, { signal }) => {
+    began.resolve(signal);
+    return waiting.promise;
+  };
+  const janitor = startJanitor({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), env: {}, log() {}, now: () => NOW });
+  t.after(() => janitor.close());
+  const signal = await began.promise;
+  await janitor.close();
+  await janitor.first;
+  assert.equal(signal.aborted, true);
+  waiting.resolve({ ok: true, value: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await server.computerIntervals.forRun("run-over"))[0].endedAt, null);
 });

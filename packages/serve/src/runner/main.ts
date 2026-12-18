@@ -70,7 +70,7 @@ import { sweepEndedScratch } from "./scratch-sweep.js";
 import { removingWorkflowTemp, sweepEndedWorkflowTemp } from "./workflow-temp.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
-import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
+import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerOptions, type RunnerEvent, type RunnerMemory } from "./runner.js";
 import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
@@ -207,13 +207,18 @@ export { runEnv };
 export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}) => {
   // Per runner, including the providers made for its end-of-run cleanup. A
   // provider created during shutdown must see the already aborted signal too.
+  const confirmations = new AbortController();
   const shutdown = new AbortController();
   const load = own.load ?? providerFor;
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
   const computers = computerDepsFrom({ env, store, sealKey, openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own,
-    load: (id, options) => load(id, { ...options, shutdown: shutdown.signal }),
+    load: (id, options) => load(id, { ...options, stopConfirming: confirmations.signal, shutdown: shutdown.signal }),
   });
-  return { ...computers, stopComputers: () => shutdown.abort() };
+  const stopComputers: RunnerOptions["stopComputers"] = stage => {
+    confirmations.abort();
+    if (stage === "all") shutdown.abort();
+  };
+  return { ...computers, stopComputers };
 };
 
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
@@ -291,7 +296,7 @@ export function runnerLoopback(env: NodeJS.ProcessEnv): { readonly own: readonly
 }
 
 /** A runner's loop factory with the run's computers it composed and the runs' environment: what the janitor sweeps with. */
-export type RunnerParts = { readonly stopComputers?: () => void; readonly createLoop: LoopFactory; readonly computers: ComputerDeps; readonly env: NodeJS.ProcessEnv };
+export type RunnerParts = { readonly stopComputers?: RunnerOptions["stopComputers"]; readonly createLoop: LoopFactory; readonly computers: ComputerDeps; readonly env: NodeJS.ProcessEnv };
 
 /** Where runner `name` writes its heartbeat in `dataDir`. */
 export const heartbeatFile = (dataDir: string, name: string): string => join(dataDir, `runner-${name.replace(/[^A-Za-z0-9._:-]/g, "_")}.alive`);

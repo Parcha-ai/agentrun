@@ -94,7 +94,6 @@ const SCOPED_PROVIDER_MS = 30_000;
 const SCOPED_RUNS = 2;
 const SCOPED_RUN_PAGE = 8;
 const INTERVAL_BATCH = 8;
-const INTERVAL_PASS_MS = 30_000;
 const UNUSED_DISK_BATCH = 16;
 const UNUSED_DISK_TTL_MS = 7 * 24 * 60 * 60_000;
 
@@ -500,22 +499,29 @@ async function confirmIntervals(
   const intervals = deps.store.computerIntervals;
   if (!intervals?.pendingEnds || signal?.aborted) return;
   const after = cursor.intervals ??= new Map();
-  const result = await bounded(Math.min(deps.providerMs ?? INTERVAL_PASS_MS, INTERVAL_PASS_MS), signal, async cut => {
-    const rows = await intervals.pendingEnds(id, after.get(id) ?? "", INTERVAL_BATCH);
+  // The page size bounds each store read. All pages share one provider
+  // budget, including rate-limit waits. Only an interrupted pass needs a cursor.
+  const result = await bounded(deps.providerMs ?? JANITOR_PROVIDER_MS, signal, async cut => {
     let failed = 0;
-    for (const row of rows) {
-      if (cut.aborted) break;
-      after.set(id, row.providerId);
-      try {
-        const found = await confirm(row.providerId, { signal: cut });
+    while (!cut.aborted) {
+      const rows = await intervals.pendingEnds(id, after.get(id) ?? "", INTERVAL_BATCH);
+      for (const row of rows) {
         if (cut.aborted) break;
-        if (!found.ok) failed++;
-        else if (found.value === true) await intervals.ended(id, row.providerId, (deps.now ?? Date.now)(), row);
-      } catch {
-        failed++;
+        after.set(id, row.providerId);
+        try {
+          const found = await confirm(row.providerId, { signal: cut });
+          if (cut.aborted) break;
+          if (!found.ok) failed++;
+          else if (found.value === true) await intervals.ended(id, row.providerId, (deps.now ?? Date.now)(), row);
+        } catch {
+          failed++;
+        }
+      }
+      if (rows.length < INTERVAL_BATCH) {
+        if (!cut.aborted) after.delete(id);
+        break;
       }
     }
-    if (!cut.aborted && rows.length < INTERVAL_BATCH) after.delete(id);
     return failed ? fail("refused", `${failed} interval checks failed`) : ok(undefined);
   });
   if (!result.ok && !signal?.aborted) deps.log?.(`the computer janitor left ${id} intervals for another sweep: ${result.error.message}`);

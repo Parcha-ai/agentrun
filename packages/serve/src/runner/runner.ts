@@ -240,9 +240,9 @@ export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "e
 export { lostTooOftenWords } from "./lost-too-often.js";
 
 export interface RunnerOptions {
-  /** End local tunnels and vendor confirmation waits after the drain, including
-   *  claims already ending. A provider must still send its delete. */
-  stopComputers?: () => void;
+  /** Stop waiting for delete confirmation after the drain. Live claims still
+   *  need their connections to sync and delete before the runner closes them. */
+  stopComputers?: (stage: "confirmations" | "all") => void;
   store: RunnerStore;
   createLoop: LoopFactory;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
@@ -2617,7 +2617,7 @@ export function startRunner(options: RunnerOptions): Runner {
         clearTimeout(bound);
       }
       shutdown.endDrain();
-      options.stopComputers?.();
+      options.stopComputers?.("confirmations");
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
       if (going.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: going.length, left: going.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
@@ -2672,6 +2672,7 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of live) if (!held.fence.state.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
       for (const held of runs.values()) advance(held.fence, { type: "invalidate" });
       stopTimers();
+      options.stopComputers?.("all");
       // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume):
       // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them
       // no later than the end of its window (stopBy).
@@ -2687,7 +2688,7 @@ export function startRunner(options: RunnerOptions): Runner {
     },
     kill() {
       shutdown.kill();
-      options.stopComputers?.();
+      options.stopComputers?.("all");
       stopTimers();
       repairs.stop();
       // A crash says nothing more: its word goes stale, as a dead runner's does.

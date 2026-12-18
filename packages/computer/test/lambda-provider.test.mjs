@@ -263,14 +263,15 @@ for (const recorded of [true, false]) {
 }
 
 
-test("only SSH material reaches the store, and a restarted connect and attach select the actual instance architecture", async (t) => {
+test("the store holds SSH material and a launch fingerprint, and a restarted connect and attach select the actual instance architecture", async (t) => {
 	const f = fakeLambda();
 	const saved = [];
 	const put = f.options.secrets.putIfAbsent;
 	f.options.secrets.putIfAbsent = (name, value) => { saved.push([name, value]); return put(name, value); };
 	const { id } = await (await create(f.options)).host.create(req, ctx);
-	assert.equal(saved.length, 2);
-	assert.match(saved.find(([key]) => key !== "lambda-login")[1], /^SHA256:[A-Za-z0-9+/]{43}$/);
+	assert.equal(saved.length, 3);
+	assert.match(saved.find(([key]) => key.startsWith("lambda-account-"))[1], /^[a-f0-9]{64}$/);
+	assert.match(saved.find(([key]) => /^lambda-[a-f0-9]{64}$/.test(key))[1], /^SHA256:[A-Za-z0-9+/]{43}$/);
 	for (const method of ["connect", "attach"]) {
 		t.mock.method(HostedProvider.prototype, method, async function () { return this.host.facts.arch; });
 	}
@@ -566,7 +567,8 @@ test("runner shutdown drops a remaining relay and SSH session without deleting a
 test("only a missing instance or that id terminated proves a Lambda interval ended", async () => {
 	const f = fakeLambda();
 	const provider = await create(f.options);
-	f.instances.push({ id: "1", status: "active" });
+	await provider.host.create(req, ctx);
+	f.instances[0].tags = [];
 	for (const status of ["active", "terminating", "unknown", "terminated"]) {
 		f.instances[0].status = status;
 		const read = await provider.confirmGone("1");
@@ -581,4 +583,18 @@ test("only a missing instance or that id terminated proves a Lambda interval end
 		assert.ok(!read.ok || !read.value, "a mismatched or failed read proves nothing");
 	}
 	assert.deepEqual(f.killed, []);
+});
+
+test("a Lambda interval cannot be closed by a different account's 404 or without the launch record", async () => {
+	const f = fakeLambda();
+	const { id } = await (await create(f.options)).host.create(req, ctx);
+	f.instances.length = 0;
+	f.reads.length = 0;
+	for (const change of [{ apiKey: "not-a-secret" }, { apiUrl: "https://other.example.test" }, { secrets: fakeLambda().options.secrets }]) {
+		const read = await (await create({ ...f.options, ...change })).confirmGone(id);
+		assert.equal(read.error?.code, "refused", "the launch account cannot be verified");
+	}
+	assert.equal(f.reads.length, 0);
+	assert.deepEqual(await (await create(f.options)).confirmGone(id), { ok: true, value: true });
+	assert.equal(f.reads.length, 1);
 });

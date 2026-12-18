@@ -2568,6 +2568,11 @@ prevents connecting to the computer. Release it and start another. The janitor c
 requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
 and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
 
+If the runner stops while waiting for confirmation, the janitor checks the instance ID directly.
+It compares the current API endpoint and credential with a fingerprint saved at launch.
+A changed credential or missing fingerprint leaves the usage interval open, even if the current
+account reports that the ID is absent.
+
 ## Agent37
 
 ```ts
