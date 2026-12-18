@@ -509,6 +509,110 @@ for (const order of ["end first", "end first, the amend queued"]) {
   });
 }
 
+/** The release margin the end's two waits share in the rows below: no other timer of theirs is armed with it. */
+const END_MARGIN_MS = 6_789;
+
+// A run's end waits for its claim's ledger when it asks (LoopDeps.ledgerSettled) and again in its end commit, the two
+// sharing one margin of waiting (endLedgerWaits). An amend waiting on the run's process is not waited for by the ask, nor
+// the change queued behind it. When the end's reads (its patch, its late stop) outlast the margin and the amend then ends
+// through a commit of the process that is not the end's, the queued change's write is asked only then: the end commit's
+// wait still has the margin the ask did not use, and the write lands under the claim before the end fences it.
+test("a write an amend lets go after the end's ask still has the end's margin at its commit, though the end's reads outlasted it", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const lines = [];
+  // B's receipt write, held until the end commit's wait arms its bound (below).
+  const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
+  t.after(() => gate.open());
+  const side = claimSide(t, gated, first, lines, { ledgerFlushMs: END_MARGIN_MS });
+  // The monotonic clock the two waits read: moved by the test alone.
+  let clock = 0;
+  const waits = host.endLedgerWaits(END_MARGIN_MS, (boundMs) => side.ledger.flush(boundMs), () => clock);
+  const journal = host.journalTarget(store.journal(first), heldRedactor((text) => text), () => undefined, undefined, () => waits.forCommit());
+  const cap = await journalCap(journal);
+  const booking = side.ledger.over(cap.paid);
+  await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await booking.settle(A, null, { awaitingCharge: { key: A } });
+  await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+  assert.equal(await side.ledger.flush(5_000), true);
+  // A's report amended: the amend waits on the process, its charge record held there.
+  cap.charge.held = true;
+  const amending = booking.amend(A, () => 1.5).then((usd) => ({ usd }), (error) => ({ error: String(error?.message ?? error) }));
+  await cap.charge.asked;
+  // B's receipt remembered, its change queued behind the amend.
+  const remembering = booking.rememberCharge("B", { key: "B" }).then(() => true, (error) => String(error?.message ?? error));
+  // The end's ask: neither the amend nor B behind it is waited for.
+  assert.equal(await waits.settled(), true);
+  // The end's reads outlast the margin.
+  clock += END_MARGIN_MS + 1;
+  // The amend's charge lands through the process's commit (not the end's), which lets B's change go: its write is held.
+  cap.charge.let();
+  assert.deepEqual(await amending, { usd: 1.5 });
+  await gate.reached;
+  // The end commit's wait lets B's write go once it arms a bound of more than nothing.
+  const realSetTimeout = globalThis.setTimeout;
+  const bounds = [];
+  const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+    bounds.push(ms);
+    if (ms > 0) gate.open();
+    return realSetTimeout(fn, ms, ...rest);
+  });
+  t.after(() => timers.mock.restore());
+  const end = await journal("mintId", []);
+  await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+  const ended = await journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
+  timers.mock.restore();
+  assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], `the end commit's wait had the margin the ask left: ${JSON.stringify(bounds)}`);
+  assert.equal(bounds[0], END_MARGIN_MS, "the ask took none of it, the end's reads none either");
+  assert.equal(ended.result.kind, "stored");
+  // The runner's row is what the flush waits for: B's receipt is in it, written under the claim before the end fenced it.
+  assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "B's receipt in the runner's row before the end fenced the claim");
+  assert.equal((await store.runs.get(RUN)).state, "ended");
+  // The process's own record of it the flush does not wait for (as in the queued amend rows above): it lands before the
+  // end commit, or is refused under it and nothing of it is written. Either way the runner keeps the receipt.
+  const remembered = await remembering;
+  if (remembered !== true) assert.match(remembered, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
+  assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered === true, "and nothing of it is written when refused");
+});
+
+test("an end's commit has what its ask's wait left of the margin, once: a retried commit, or one no ask came before, has the whole margin", async () => {
+  let clock = 0;
+  const bounds = [];
+  /** Each flush takes `takes.shift()` of the clock (0 when none is given); `held`, a flush that has not answered yet. */
+  const takes = [];
+  let held;
+  const waits = host.endLedgerWaits(1_000, async (boundMs) => {
+    bounds.push(boundMs);
+    if (held) await held;
+    clock += takes.shift() ?? 0;
+    return true;
+  }, () => clock);
+  // No ask before it: the whole margin.
+  await waits.forCommit();
+  // An ask whose wait took 400, then the end's reads 5 000: the commit has 600 of the margin.
+  takes.push(400);
+  await waits.settled();
+  clock += 5_000;
+  await waits.forCommit();
+  // A retried end commit: the end's share is spent, the margin is whole again.
+  await waits.forCommit();
+  // An ask cut at the margin: nothing left for its commit.
+  takes.push(1_000);
+  await waits.settled();
+  await waits.forCommit();
+  // An ask whose wait has not answered when its commit comes: what has passed since it began is spent.
+  let answer;
+  held = new Promise((resolve) => (answer = resolve));
+  const asking = waits.settled();
+  clock += 300;
+  held = undefined;
+  await waits.forCommit();
+  answer();
+  await asking;
+  assert.deepEqual(bounds, [1_000, 1_000, 600, 1_000, 1_000, 0, 1_000, 700]);
+});
+
 // A hang guard: a release that waited with no bound would never answer.
 test("a claim's release waits no longer than its bound for a write that never answers: said, and the next claim counts the step at its hold", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
