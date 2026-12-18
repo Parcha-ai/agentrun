@@ -82,14 +82,14 @@ async function working(t) {
       assert.equal(gate.mock.callCount(), 1);
       return [open, landing, await runRead(id, "")];
     },
-    async tool() {
+    async tool(tool = "lookup") {
       const conversation = ++next;
       await append([
         { type: "conversation", value: { id: conversation } },
         entry(1, "agentrun.session.key", { key: TOOL_SESSION, conversation }),
       ]);
       return (turn, usd, replay = false) => append([
-        ...(replay ? [] : [entry(conversation, "runner.request", { turn, model: "paid:lookup", heldUsd: 0.5 })]),
+        ...(replay ? [] : [entry(conversation, "runner.request", { turn, model: "paid:" + tool, tool, paid: true, heldUsd: 0.5 })]),
         entry(conversation, "runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }),
       ]);
     },
@@ -238,3 +238,17 @@ test("a replayed tool booking cannot take spend from the tokens meter", async t 
   await book(2, 0.2);
   assert.deepEqual(await run.check(0.5), { tokens: 0.1, tools: 0.4 });
 });
+
+for (const [tool, meter] of [["compute", "compute_time"], ["lookup", "tools"]]) {
+  test("a replayed " + tool + " booking adds no token spend before the first model booking", async t => {
+    const run = await working(t);
+    const book = await run.tool(tool);
+    await book(1, 0.2);
+    assert.deepEqual(await run.check(0.2), { tokens: 0, [meter]: 0.2 });
+    await book(1, 0.2, true);
+    assert.deepEqual(await run.check(0.2), { tokens: 0, [meter]: 0.2 });
+    await run.request(1);
+    await run.book(1, 0.1);
+    assert.deepEqual(await run.check(0.3), { tokens: 0.1, [meter]: 0.2 });
+  });
+}
