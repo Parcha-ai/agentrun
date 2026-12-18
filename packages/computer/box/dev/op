@@ -4,14 +4,17 @@
 # the pinned release from 1Password's own download host over https and runs it only once three checks pass: the zip's
 # SHA-256 and the op binary's SHA-256 are the ones pinned here, and gpgv finds op.sig, the detached signature in the
 # zip, a good signature by 1Password's code-signing key (embedded below, its fingerprint pinned), from a key that has
-# neither expired nor been revoked. Then op goes into a folder of the user's, $HOME/.local/share/agentrun-op/v<version>,
-# beside a stamp written only after those checks. Every call after that runs it from there when op is a regular file,
-# the stamp names the pinned sum, and op's size is the one the stamp recorded; anything else (a folder or a link where
-# op should be, too) is replaced by a fresh download, checked again. The size is the cheap check, not a second hash:
-# only the user can write that folder, and that user could rewrite the stamp or this script's PATH just as well. A
-# failed check removes the download, says which check failed, and runs nothing. The first call needs egress to
-# cache.agilebits.com, and tries once. It holds no account and no token: signing in is op's own business, with whatever
-# the run gives it.
+# neither expired nor been revoked. Then op and op.sig go into a folder of the user's,
+# $HOME/.local/share/agentrun-op/v<version>, and after them a stamp naming what was checked: "gpg" after gpgv's check,
+# "sha256" where gpgv was missing and the pinned sums alone were. Every call after that runs op from there when it is a
+# regular file, the stamp names the pinned sum, and op's size is the one the stamp recorded. A "sha256" stamp, where
+# gpgv is there now, has op checked against op.sig first, under the same rules: a good one makes the stamp "gpg", a bad
+# one sets op, op.sig and the stamp aside and runs nothing. Anything else (a folder or a link where op should be, too)
+# is replaced by a fresh download, checked again. Each entry is put by renaming a checked copy over its path, so racing
+# calls each find a whole one. The size is the cheap check, not a second hash: only the user can write that folder, and
+# that user could rewrite the stamp or this script's PATH just as well. A failed check removes the download, says which
+# check failed, and runs nothing. The first call needs egress to cache.agilebits.com, and tries once. It holds no
+# account and no token: signing in is op's own business, with whatever the run gives it.
 set -eu
 
 # The release, pinned for each architecture: the sums of 1Password's zip and of the op inside it, read from the
@@ -82,37 +85,15 @@ case "$OP_VERSION:$zip_sum:$sum" in *TODO-pin*) say "the 1Password CLI's version
 
 dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"
 stamp="$dir/op.verified"
-if [ -f "$dir/op" ] && [ ! -L "$dir/op" ] && [ -x "$dir/op" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$sum $(wc -c <"$dir/op" | tr -d ' ')" ]; then
-	exec "$dir/op" "$@"
-fi
+part= new= new_sig= new_stamp= aside=
+trap 'rm -rf "$part" "$new" "$new_sig" "$new_stamp" "$aside"' EXIT
+trap 'exit 1' HUP INT TERM
 
-for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
-part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
-new= new_stamp= aside=
-trap 'rm -rf "$part" "$new" "$new_stamp" "$aside"' EXIT
-url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
-say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
-curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
-	say "the download failed: the 1Password CLI needs egress to cache.agilebits.com, once, to cache it (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"
-	exit 1
-}
-got=$(sha256sum "$part/op.zip" | cut -c1-64)
-[ "$got" = "$zip_sum" ] || { say "the download reads sha256 $got, not the pinned $zip_sum, so it was removed and nothing runs"; exit 1; }
-unzip -q -o "$part/op.zip" op op.sig -d "$part/unpacked" || { say "the download holds no op and op.sig, so it was removed and nothing runs"; exit 1; }
-got=$(sha256sum "$part/unpacked/op" | cut -c1-64)
-[ "$got" = "$sum" ] || { say "the op in the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
-if command -v gpgv >/dev/null; then
-	op_key >"$part/key.gpg"
-	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$part/unpacked/op.sig" "$part/unpacked/op" 2>/dev/null) || status=
-	# A GOODSIG, a VALIDSIG whose last field (the primary key's fingerprint) is the pinned one, and none of the lines gpgv
-	# still exits 0 beside: a signature by an expired or revoked key, an expired signature, or a bad or unchecked one.
-	why=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] (EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) .*/\1/p' | head -n 1)
-	if [ -n "$why" ] || ! printf '%s\n' "$status" | grep -q '^\[GNUPG:\] GOODSIG ' || ! printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$"; then
-		say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so the download was removed and nothing runs"
-		exit 1
-	fi
-else
-	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
+# What a call killed outright (no trap runs on KILL) leaves: entries staged or set aside in the folder, and download
+# folders, an hour old or more. Never op, op.sig or the stamp, and never what a call still running has made.
+if command -v find >/dev/null; then
+	[ ! -d "$dir" ] || find "$dir" -mindepth 1 -maxdepth 1 \( -name '.op.*' -o -name '.aside.*' \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+	find "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 -name 'agentrun-op.*' -user "$(id -u)" -mmin +60 -exec rm -rf {} + 2>/dev/null || true
 fi
 
 # put FILE PATH: FILE, staged in PATH's folder, renamed over PATH, so a call that reads PATH finds the old entry or the
@@ -130,15 +111,81 @@ put() {
 	done
 	mv -f -T "$1" "$2"
 }
+
+# put_stamp KIND: the stamp, put after op and op.sig, naming the check KIND (gpg or sha256), op's sum and op's size.
+put_stamp() {
+	new_stamp=$(mktemp "$dir/.op.verified.XXXXXX")
+	printf '%s %s %s\n' "$1" "$sum" "$(wc -c <"$dir/op" | tr -d ' ')" >"$new_stamp"
+	put "$new_stamp" "$stamp"
+}
+
+# signed OP SIG: whether SIG is a good signature of OP (a GOODSIG, and a VALIDSIG whose last field, the primary key's
+# fingerprint, is the pinned one) with none of the lines gpgv still exits 0 beside: a signature by an expired or revoked
+# key, an expired signature, or a bad or unchecked one. $why names such a line. $part holds the key and gpgv's home.
+signed() {
+	op_key >"$part/key.gpg"
+	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || status=
+	why=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] (EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) .*/\1/p' | head -n 1)
+	[ -z "$why" ] && printf '%s\n' "$status" | grep -q '^\[GNUPG:\] GOODSIG ' && printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$"
+}
+refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so $1 and nothing runs"; exit 1; }
+
+kind= stamped_sum= stamped_size=
+if [ -f "$dir/op" ] && [ ! -L "$dir/op" ] && [ -x "$dir/op" ] && [ -f "$stamp" ] && [ ! -L "$stamp" ]; then
+	read -r kind stamped_sum stamped_size <"$stamp" || true
+	[ "$stamped_sum $stamped_size" = "$sum $(wc -c <"$dir/op" | tr -d ' ')" ] || kind=
+fi
+case "$kind" in
+gpg) exec "$dir/op" "$@" ;;
+sha256)
+	command -v gpgv >/dev/null || exec "$dir/op" "$@"
+	if [ -f "$dir/op.sig" ] && [ ! -L "$dir/op.sig" ]; then
+		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+		if ! signed "$dir/op" "$dir/op.sig"; then
+			# The stamp first, so no call trusts op from here, then op and op.sig: the next call downloads again.
+			aside=$(mktemp -d "$dir/.aside.XXXXXX")
+			for x in op.verified op op.sig; do mv -T "$dir/$x" "$aside/$x" 2>/dev/null || true; done
+			refused "the cached op, op.sig and stamp were set aside"
+		fi
+		put_stamp gpg
+		rm -rf "$part"
+		trap - EXIT
+		exec "$dir/op" "$@"
+	fi
+	;;
+esac
+
+for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
+part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
+url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
+say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
+curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
+	say "the download failed: the 1Password CLI needs egress to cache.agilebits.com, once, to cache it (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"
+	exit 1
+}
+got=$(sha256sum "$part/op.zip" | cut -c1-64)
+[ "$got" = "$zip_sum" ] || { say "the download reads sha256 $got, not the pinned $zip_sum, so it was removed and nothing runs"; exit 1; }
+unzip -q -o "$part/op.zip" op op.sig -d "$part/unpacked" || { say "the download holds no op and op.sig, so it was removed and nothing runs"; exit 1; }
+got=$(sha256sum "$part/unpacked/op" | cut -c1-64)
+[ "$got" = "$sum" ] || { say "the op in the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
+checked=sha256
+if command -v gpgv >/dev/null; then
+	signed "$part/unpacked/op" "$part/unpacked/op.sig" || refused "the download was removed"
+	checked=gpg
+else
+	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
+fi
+
 mkdir -p "$dir"
 new=$(mktemp "$dir/.op.XXXXXX")
 cat "$part/unpacked/op" >"$new"
 chmod 0755 "$new"
 [ "$(sha256sum "$new" | cut -c1-64)" = "$sum" ] || { say "the copy of op in $dir does not read the pinned sha256, so nothing runs"; exit 1; }
-new_stamp=$(mktemp "$dir/.op.verified.XXXXXX")
-printf '%s %s\n' "$sum" "$(wc -c <"$new" | tr -d ' ')" >"$new_stamp"
+new_sig=$(mktemp "$dir/.op.sig.XXXXXX")
+cat "$part/unpacked/op.sig" >"$new_sig"
 put "$new" "$dir/op"
-put "$new_stamp" "$stamp"
+put "$new_sig" "$dir/op.sig"
+put_stamp "$checked"
 rm -rf "$part"
 trap - EXIT
 exec "$dir/op" "$@"
