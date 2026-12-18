@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+An open-egress pane's instruction files on the workspace disk (AGENTS.md, else CLAUDE.md) are cut with the run's redactor on more text than the 64 KiB a pane keeps: each is read up to 128 KiB, cut, and only then trimmed to 64 KiB, so a held value that runs past the limit is cut whole instead of kept in part. When the read fills those 128 KiB, its last word is left out before the cut, and so is a tail that is the start of a held value, as written or JSON-escaped, back to the last space inside that value; a whole held value at the end is left to the cut, which marks its place. Other panes read their instruction files as before.
+Separately, a learned workflow's check no longer waits on a run that keeps an egress this server does not read when that run came with an uploaded file: such a run is never an input, so with no other input the check is decided.
