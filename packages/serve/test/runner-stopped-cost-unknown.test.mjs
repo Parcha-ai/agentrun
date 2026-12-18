@@ -10,12 +10,19 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor, sessionSpendOf } from "@parcha/agentrun-kernel";
-import { journalEntries } from "../dist/runner/journal-reader.js";
-import { journalSessions } from "../dist/runner/sessions.js";
+import { spentFrom } from "../dist/cap.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
+import { bookedSpend } from "../dist/runner/metrics.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { timelineOf, REQUEST_STARTED, REQUEST_ENDED } from "../dist/timeline/index.js";
+import { STEADY, SONNET, quiet, specCap } from "./adapter-pi-cap-support.mjs";
+import { piAdapterSpec, closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { queue, stores, until } from "./runner-support.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
-
-const { bookedSpend } = await import("../dist/runner/metrics.js");
+import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const e = (conversationId, id, kind, data) => ({ conversationId, id, kind, data });
 const root = [e(1, 1, "agentrun.session.key", { key: "harness", conversation: 7 })];
@@ -69,8 +76,6 @@ test("a stop booked before its figure was marked (no `streamed`, no `atMost`) st
 // The usage row from a pi run's entries alone (timelineOf): a stopped request's end mark names what it was booked at
 // (`usd`, below its hold; `atMostUsd`, at it), and that figure is its cost, its end before or after pi's aborted entry, or
 // with no entry at all (stopped before anything streamed); with neither, it stays unknown.
-const { timelineOf, REQUEST_STARTED, REQUEST_ENDED } = await import("../dist/timeline/index.js");
-const { assistant, custom, user } = await import("./timeline-lib-support.mjs");
 const usageRow = (entries, settled = true) => timelineOf(entries, { settled }).find((row) => row.kind === "usage")?.usage;
 const started = () => custom(REQUEST_STARTED, {});
 const paidAnswer = () => assistant([{ type: "text", text: "done" }], 0, { usage: { input: 10, output: 5, cost: { total: 0.01 } } });
@@ -96,15 +101,16 @@ test("a stopped request booked at its hold prices it on the usage row as at most
 // The model port can price an interrupted answer even when no byte count
 // came back. A later reader needs the stop marker independently of how the
 // price was found. A person's stop and the next request are both billable.
-async function writeModels(store, claim, write) {
+async function writeModels(store, claim, write, key = "harness") {
   const harness = await Harness.open(store.journal(claim), { registry: createRegistry(), models: createModels() }, context);
   try {
-    const writer = await journalSessions(harness, context, store).open("harness");
+    const writer = await journalSessions(harness, context, store).open(key);
     const { models } = await modelPortFor(writer, {
       key: writer.key, beforeRequest: () => ({ holdUsd: 1, stoppedUsd: tokens => tokens / 10 }),
     });
     await write(async (usage, end) => {
       const ticket = await models.beforeRequest({ model: "m" });
+      if (usage.providerIds) await models.responded(usage.providerIds, ticket);
       await models.afterRequest({ input: 0, output: 0, cacheRead: 0, ...usage }, ticket, end);
     });
     await writer.sync();
@@ -177,4 +183,49 @@ for (const [name, streamedTokens, usd, mark] of [
   assert.equal(stop.bookedUsd, usd);
   assert.equal(stop[mark], true);
   assert.equal(stop.stopped, true);
+});
+
+test("a priced stop cannot replace an unresolved legacy hold even when the response ids match", async t => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner", { leaseMs: 60000 });
+  const providerIds = { "request-id": "first" };
+  await writeModels(store, claim, send => send({ usd: 0.4, providerIds }, { end: "stopped", streamedTokens: 4 }), "root");
+  const entries = await journalEntries(store.readJournal("run-1"), context);
+  const [key, request, response, receipt] = entries;
+  assert.deepEqual(entries.map(e => e.kind), ["agentrun.session.key", "runner.request", "runner.response", "runner.turn"]);
+  const terminal = { kind: "pi.assistant", conversationId: key.conversationId, model: [{
+    role: "assistant", stopReason: "error", content: [], timestamp: 0, usage: { cost: { total: 0.4 } },
+    errorMessage: "spend_cap_reached: the next model request was not sent. This is the provider's message.",
+    agentrunRequestOutcome: { kind: "answer" },
+  }] };
+  // Recreate the old, unidentified start between the booking and its response.
+  const start = { conversationId: key.conversationId, kind: REQUEST_STARTED, data: { heldUsd: 1 } };
+  const spend = turn => spentFrom([key, request, start, response, { ...receipt, data: turn }, terminal]
+    .map((entry, index) => ({ ...entry, id: index + 1 })));
+  assert.equal(spend({ turn: receipt.data.turn, usd: 0.4, bookedUsd: 0.4, providerIds }), 0.4);
+  assert.equal(spend({ ...receipt.data, stopped: true }), 1);
+  assert.equal(spend(receipt.data), 1);
+});
+
+test("after reclaim a priced stop is excluded from the typical answer cost", async t => {
+  const { server, runners: [store] } = await stores();
+  const id = "run-1";
+  await queue(server, id);
+  const first = await store.claim(id, "first", { leaseMs: 60000 });
+  await writeModels(store, first, send => send({ usd: 0.4 }, { end: "stopped", streamedTokens: 4 }), "root");
+  await store.release(first, { state: "running", cut: "drain" });
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet });
+  // With $0.10 left, the next request gets a wrap-up note. Only a completed
+  // answer in the sample can turn that first budget reminder into a wind-down.
+  const capUsd = 0.5;
+  const createLoop = createAdapterLoop((claim, run) => ({
+    ...spec(claim, run), cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => SONNET },
+  }));
+  const runner = startRunner({ store, createLoop, name: "next", ...STEADY });
+  t.after(async () => { await runner.close(); await closeOpenSessions(); });
+  await until(async () => (await server.runs.get(id)).state === "ended", "the successor answers", 30000);
+  const entries = await journalEntries(server.readJournal(id), context);
+  const notes = entries.filter(e => e.kind === "agentrun.cap_wrapup");
+  assert.deepEqual(notes.map(n => n.data.nonePriced), [true]);
 });
