@@ -3872,6 +3872,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
     const body = await bodyOf(req);
+    if (body.turn_rates !== undefined && !byHost(req)) {
+      throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
+    }
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {

@@ -1462,6 +1462,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1559,6 +1560,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1629,6 +1631,7 @@ export interface components {
       id: string;
       version: string;
     };
+    turn_rates?: Record<string, number>;
     labels?: Record<string, string>;
     limits?: {
       time_usd: number;

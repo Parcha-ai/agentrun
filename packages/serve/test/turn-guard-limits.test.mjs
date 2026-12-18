@@ -16,7 +16,7 @@ async function protectedRun(t, capUsd) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   await evidence(store, id, 19);
@@ -60,7 +60,7 @@ test("a late correction to an earlier turn's line counts once against the cap an
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30_000 });
   await store.runs.update(claim, { state: "ended", summary: "First answer." });
@@ -85,4 +85,22 @@ test("a late correction to an earlier turn's line counts once against the cap an
   assert.equal(read.guard_remaining_micros, 1_000_000_000 - 250_000);
   // The cap counts the corrected line once: $8 − $6 − $0.25, never $8 − $0.25 (dropped) nor $8 − $11.25 (twice).
   assert.equal(read.cap_remaining_micros, 8_000_000 - 6_000_000 - 250_000);
+});
+
+for (const cap of [0.3, 0.5]) test("a lost routed answer keeps the full reservation without reporting zero spend, cap " + cap, async t => {
+  const { api, store, claim } = await protectedRun(t, cap);
+  const sample = { runId: id, turnId: "one", claimEpoch: claim.epoch, observedThrough: "2100-01-01T00:00:00.000Z" };
+  await store.usageSnapshots.recordTimeSample({ ...sample, revision: 20, source: "compute_time", complete: true, lines: [] });
+  const lost = { sourceLineId: "routed", turnId: "one", meter: "tokens", provider: "openai", providerMicros: null,
+    model: "example", attempt: 1, billable: true, unit: "request", quantity: "1", basis: "unpriced" };
+  assert.equal(await store.usageSnapshots.recordSource({ ...sample, revision: 21, source: "journal", complete: false,
+    lines: [lost], unmatched: [], admissionJournal: { lines: [], reserved: 300000, overlap: { routed: 300000 } } }), "stored");
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const ledger = protectedLedger(store, claim, { turnRates: { "*": 1 }, maxCostUsd: cap });
+  await assert.rejects(ledger.over().admit({ id: "over", name: "tool", basis: "estimate", holdUsd: 0.21 }), { name: "UsageCutUnavailable" });
+  const { body } = await api("GET", "/runs/" + id);
+  assert.doesNotMatch(JSON.stringify(body), /spend_cap_reached|suggested_cap_usd|raise the cap/i);
+  assert.equal(body.turn_budget.turn_spent_micros, null);
+  assert.equal(body.turn_budget.cap_remaining_micros, cap === 0.3 ? 0 : 200000);
+  assert.equal(body.turn_budget.guard_remaining_micros, 999700000);
 });
