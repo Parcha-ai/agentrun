@@ -469,6 +469,16 @@ test("a computer's stretch admitted, held again or let go on the runner while th
     await renewedPaid.admit(stretch("compute:e2b#hold-2", 100));
     return 0;
   }, renewed), HELD);
+  // (b') Renewed under a new id while the runner's ledger also holds an unrelated $100 step: its read ($100) is that
+  // step's alone, so the new stretch is not taken off though the read covers $100.
+  const beside = stretchHolds();
+  const besidePaid = beside.over(openLedger());
+  await besidePaid.admit(stretch("compute:e2b#hold-1", 100));
+  assert.equal(await room(async () => {
+    await besidePaid.settle("compute:e2b#hold-1", 0, { givenBack: true });
+    await besidePaid.admit(stretch("compute:e2b#hold-2", 100));
+    return 100;
+  }, beside), HELD - 100);
   // (c) Held again under its own id at $40, that admit still out while the ledger reads its new figure: the $100 it held
   // before is not taken off, so the room holds at least the larger of the two (here both copies: $40 more, never less).
   const again = stretchHolds();
@@ -511,9 +521,24 @@ test("the process's own stretches are kept at what its ledger held, none for an 
   await less.heldBy(stretch("compute:e2b#hold-1", 100), admitted(40));
   assert.deepEqual(less.byProvider(), { e2b: 40 });
   assert.equal(await room({ heldUsd: 340, stretchUsd: less.byProvider() }), 1000 - 200 - 100 - 300);
-  // (3) The runner's held figure below nothing counts as nothing, never as room; one that isn't a number gives none.
-  for (const held of [-1, -0.000001]) assert.equal(await room({ heldUsd: 300, stretchUsd: {} }, async () => held), 1000 - 200 - 300, String(held));
-  for (const held of [Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(await room({ heldUsd: 300, stretchUsd: {} }, async () => held), 0, String(held));
+  // The same on a ledger it books over: $60 held for a $100 ask is kept at $60, so the process's $360 counts $300 beside
+  // the runner's $100, never $40 less.
+  const over = stretchHolds();
+  await over.over({ admit: async (request) => ({ id: request.id, booked: false, heldUsd: 60 }), settle: async () => 0 }).admit(stretch("compute:e2b#hold-1", 100));
+  assert.deepEqual(over.byProvider(), { e2b: 60 });
+  assert.equal(await room({ heldUsd: 360, stretchUsd: over.byProvider() }), 1000 - 200 - 100 - 300);
+  // and a runner's ledger that held less says so in `fitUsd`: kept at that.
+  const fit = stretchHolds();
+  await fit.over({ admit: async () => ({ fitUsd: 25 }), settle: async () => 0 }).admit(stretch("compute:e2b#hold-1", 100));
+  assert.deepEqual(fit.byProvider(), { e2b: 25 });
+  // (3) The runner's held figure below nothing counts as nothing, never as room, and nothing is taken off for its
+  // stretch then: the process's $100 and $300 count in full, though the runner's list still names its $100.
+  for (const held of [-1, -0.000001]) assert.equal(await room({ heldUsd: 400, stretchUsd: { e2b: 100 } }, async () => held), 1000 - 200 - 400, String(held));
+  for (const held of [-1, -0.000001]) assert.equal(await room({ heldUsd: 300, stretchUsd: {} }, async () => held), 1000 - 200 - 300, `${held}, no stretch`);
+  for (const held of [Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(await room({ heldUsd: 400, stretchUsd: { e2b: 100 } }, async () => held), 0, String(held));
+  // (4) Never more taken off than the runner's figure: it holds $30 of a $100 stretch it lists (a read between its
+  // ledger's and its list's), so $30 comes off the process's $400.
+  assert.equal(await room({ heldUsd: 400, stretchUsd: { e2b: 100 } }, async () => 30), 1000 - 200 - 30 - 370);
 });
 
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {

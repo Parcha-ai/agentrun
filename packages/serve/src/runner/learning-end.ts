@@ -340,20 +340,22 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
     else open.delete(request.id);
   };
   const closed = (id: string): void => void open.delete(id);
-  /** Admits `request` by `admit`, its stretch kept at what `heldOf` reads of the admission: cleared from the start (a
-   *  stretch held again is never read at its old figure meanwhile), so an admit that fails leaves none. */
-  const booked = async <A>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>, heldOf: (admission: A) => number): Promise<A> => {
+  /** Admits `request` by `admit`, its stretch kept at the least of what was asked and what the admission says was held
+   *  (a process's ledger answers `heldUsd`, a runner's `fitUsd` when it held less): cleared from the start (a stretch
+   *  held again is never read at its old figure meanwhile), so an admit that fails leaves none. */
+  const booked = async <A>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>): Promise<A> => {
     closed(request.id);
     const admission = await admit();
-    admitted(request, heldOf(admission));
+    const { heldUsd, fitUsd } = (admission ?? {}) as { heldUsd?: unknown; fitUsd?: unknown };
+    const stated = (usd: unknown): number => (typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : request.holdUsd);
+    admitted(request, Math.min(request.holdUsd, stated(heldUsd), stated(fitUsd)));
     return admission;
   };
   return {
     admitted,
     closed,
-    /** A run's process's admit (adapter-loop.ts): kept at what its ledger held (`heldUsd`), which may be less than asked. */
-    heldBy: <A extends { readonly heldUsd: number }>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>): Promise<A> =>
-      booked(request, admit, (admission) => admission.heldUsd),
+    /** Admits `request` by `admit` as `over` does on a ledger (adapter-loop.ts, whose ledger is read at each admit). */
+    heldBy: <A>(request: Parameters<PaidBooking["admit"]>[0], admit: () => Promise<A>): Promise<A> => booked(request, admit),
     snapshot: (): ReadonlyMap<string, Stretch> => new Map(open),
     /** What is open, by provider. */
     byProvider: (): Record<string, number> => {
@@ -362,8 +364,7 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
       return out;
     },
     over: (paid: PaidBooking): PaidBooking => Object.assign(Object.create(paid) as PaidBooking, {
-      // The runner's ledger holds a stretch at what it asks (it has no `least`).
-      admit: (request: Parameters<PaidBooking["admit"]>[0]) => booked(request, () => paid.admit(request), () => request.holdUsd),
+      admit: (request: Parameters<PaidBooking["admit"]>[0]) => booked(request, () => paid.admit(request)),
       settle: (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]) => {
         closed(id);
         return paid.settle(id, usd, options);
@@ -387,7 +388,8 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
  *  counted once, on the runner's, by taking off the process's what both hold open for its provider, never more than either
  *  holds, never below nothing. The runner's side of that is only what its ledger's read is sure to hold: the stretches
  *  open, unchanged, from before that read to after it (`runnerStretches`, stretchHolds snapshot; heldThroughout). One
- *  admitted, held again or let go meanwhile is counted in full on the process's side. Before it is handed, or where it
+ *  admitted, held again or let go meanwhile is counted in full on the process's side, and never more is taken off than
+ *  the runner's figure itself holds. Before it is handed, or where it
  *  can't be read: no room. */
 export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch> = () => new Map()): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
   let processHeld: (() => Promise<unknown>) | undefined;
@@ -402,9 +404,11 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
         if (theirs === null) return null;
         const mine = heldThroughout(before, runnerStretches());
         let both = 0;
+        // Never more taken off than the runner's own figure holds; one below nothing holds nothing, never room, and one
+        // that isn't a number leaves none (guardRoomOf).
+        const held = Math.max(0, own);
         for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
-        // The runner's figure below nothing holds nothing, never room; one that isn't a number leaves none (guardRoomOf).
-        return Math.max(0, own) + Math.max(0, theirs.heldUsd - both);
+        return held + Math.max(0, theirs.heldUsd - Math.min(both, held));
       },
     },
     hand: (openHolds) => {
