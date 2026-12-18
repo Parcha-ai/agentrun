@@ -49,7 +49,8 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
-import { Fenced, OperatorPricingUnreadable } from "./store/store.js";
+import { storeFault } from "./store/fault.js";
+import { Fenced, OperatorPricingUnreadable, StoreAwaitsServer } from "./store/store.js";
 import { decisionDigest, operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -1190,7 +1191,7 @@ export async function operatorExtra(store: Store, runId: string, entries?: reado
   operator ??= await operatorDecisions(store, runId);
   if (!operator) return;
   const unread = (cause: unknown): never => {
-    if (cause instanceof Fenced) throw cause;
+    if (cause instanceof Fenced || cause instanceof StoreAwaitsServer || storeFault(cause) === "transient") throw cause;
     throw new OperatorPricingUnreadable("Operator decision pricing was unreadable.", { cause });
   };
   const all = entries ?? (await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT).catch(unread)).entries as unknown as EntryLike[];
