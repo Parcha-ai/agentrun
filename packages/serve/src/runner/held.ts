@@ -244,10 +244,9 @@ export type HeldEmailSend = { readonly call_id: string; readonly to: readonly st
  *  ledger, and its learning room under the turn's guard counts it (learning-end.ts guardRoomOf). */
 export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<ProcessHolds | null> };
 
-/** What a run's process's ledger holds open (setProcessHolds): `heldUsd`, all of it as its cap reads it; `stretchUsd`, of
- *  that, its computers' stretches still open, by provider (learning-end.ts stretchHolds), which its runner's ledger holds
- *  too and counts once. */
-export type ProcessHolds = { readonly heldUsd: number; readonly stretchUsd: Readonly<Record<string, number>> };
+/** What a run's process's ledger holds open (setProcessHolds): `heldUsd`, all of it as its cap reads it, its computers'
+ *  stretches with the rest (learning-end.ts processRoomReads). Handed over the run's channel at its end step, never stored. */
+export type ProcessHolds = { readonly heldUsd: number };
 
 let current: Held | undefined;
 let processHolds: (() => ProcessHolds | null) | undefined;

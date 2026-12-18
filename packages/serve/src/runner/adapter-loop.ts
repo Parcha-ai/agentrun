@@ -12,7 +12,6 @@
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
 import { held as heldSeam, setProcessHolds } from "./held.js";
-import { stretchHolds } from "./learning-end.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -1548,8 +1547,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  note leaves them out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session
          *  withoutAbsorbed) and the cap's admission never counts them. */
         const absorbedOpen = { decisions: new Map<string, { usd: number; stays: boolean }>(), paid: new Map<string, { usd: number; stays: boolean }>() };
-        /** The computers' stretches its paid steps hold open, as the run's cap reads each hold (learning-end.ts stretchHolds). */
-        const stretches = stretchHolds((usd, provider) => capHoldOf(usd, provider));
         const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
         /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
          *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
@@ -1607,13 +1604,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             amend: (key, price) => specNow?.runCap?.drainReports
               ? reports.collect(() => amend(key, price)) : amend(key, price),
             admit: async (request) => {
-              // Its stretch kept at what was held (learning-end.ts stretchHolds heldBy).
-              const admission = await stretches.heldBy(request, async () => (await paidOf()).admit(request));
+              const admission = await (await paidOf()).admit(request);
               if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
               return admission;
             },
             settle: async (id, usd, options) => {
-              stretches.closed(id);
               const paid = await paidOf();
               absorbedOpen.paid.delete(id);
               const settled = await paid.settle(id, usd, options);
@@ -1639,8 +1634,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           judged: () => specSet,
         };
         // In a run's own process, its runner's learning room reads what this ledger's paid steps hold open (held.ts).
-        // Its computers' stretches apart, which its runner's ledger holds too (learning-end.ts processRoomReads).
-        if (heldSeam()) setProcessHolds(() => ({ heldUsd: ledger.paid.capHeldUsd(), stretchUsd: stretches.byProvider() }));
+        if (heldSeam()) setProcessHolds(() => ({ heldUsd: ledger.paid.capHeldUsd() }));
         const { phase, computerMade } = opening.bind(harness);
         phaseNow = phase;
         leftForNextTurn = false;
