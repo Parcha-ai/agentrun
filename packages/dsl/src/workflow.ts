@@ -11,6 +11,7 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
+import { codeOutputKeys } from "./code-output.js";
 import { stateReadChecks } from "./workflow-state-reads.js";
 import { interruptionOf, moveEffectAttempt, type EffectAttempt, type EffectAttemptEvent, type InterruptedAttempt } from "./workflow-effect-attempt.js";
 import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
@@ -678,8 +679,8 @@ const RETRY_ON_NAMES: readonly string[] = [...CALL_RETRY_CLASSES, ...EFFECT_FAIL
 export type ValidateWorkflowOptions = {
   executeCode?: boolean;
   /** The run's input, or only its keys: what the reachability checks (STATE_PATH_UNPRODUCED, STATE_PATH_EXCLUDED) start
-   *  from, and what they find is an error. Neither given, the input schema's `properties` stand in, and what they find is
-   *  a warning. */
+   *  from, and what they find is an error. Neither given, the input schema's `properties` stand in, and missing keys warn
+   *  unless the schema closes the set of keys. */
   input?: Record<string, unknown>;
   inputKeys?: string[];
   probeContext?: { references?: Record<string, string>; references_parsed?: Record<string, { header: string[]; rows: string[][] }> };
@@ -695,6 +696,12 @@ export type ValidateWorkflowOptions = {
 };
 
 export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[]; reserved?: ReservedName[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[]; reserved?: ReservedName[] } {
+  return checkDocument(workflow, opts, true);
+}
+
+// A stored document is checked before the run has supplied input keys or host patches.
+// That pass must not reject a possible host result or a state key supplied by a slice seed.
+function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undefined, authoring: boolean): ReturnType<typeof validateWorkflow> {
   const bounded = workflowDocumentError(workflow);
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
@@ -720,12 +727,11 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const ptrOf = (path: string): string => pointers.get(path) ?? "";
   const declaredInput = workflow.input && Object.hasOwn(workflow.schemas, workflow.input.schemaId)
     ? resolveSchemaForWorkflow(workflow, workflow.schemas[workflow.input.schemaId]) : undefined;
-  // With no input and no inputKeys, an input schema with properties names the keys a run starts with: they are "derived",
-  // and what the reachability checks find from them is a warning (`CODE at <pointer>: <message>`), never an error. An
-  // input schema that takes extra properties lets a real input carry a key it does not declare; a run's start checks its
-  // real input. Derived keys run no authored code: a code node is not probed, as without keys.
-  const derived = opts?.input === undefined && opts?.inputKeys === undefined && isRecord(declaredInput) && isRecord(declaredInput.properties);
-  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys ?? (derived ? Object.keys(declaredInput.properties as Record<string, unknown>) : undefined);
+  // Derived keys never cause a code probe. Only a closed schema rules out undeclared names.
+  const closed = isRecord(declaredInput) && declaredInput.additionalProperties === false && !declaredInput.patternProperties;
+  const derived = opts?.input === undefined && opts?.inputKeys === undefined && isRecord(declaredInput) && (closed || isRecord(declaredInput.properties));
+  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys ?? (derived ? Object.keys(declaredInput.properties ?? {}) : undefined);
+  let dynamicPatch = false;
   // `past` is set once the walk is inside or past a map or a loop, where these checks used to stop: what they find there
   // is a warning in every mode, never a refusal. `prior` holds what an enclosing loop's body writes: a later pass reads it.
   const reachability: { available: Set<string>; unknowable: boolean; past: boolean; prior: Set<string> } | null = inputKeys ? { available: new Set(inputKeys), unknowable: false, past: false, prior: new Set() } : null;
@@ -740,11 +746,11 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     for (const key of keys) { reachability.available.add(key); written.add(key); }
   };
   const derivedWarnings: string[] = [];
-  /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones or `past` a
+  /** A finding of the reachability checks: an error with the input keys given, a warning with open input schemas or `past` a
    *  map or a loop. The checks that never stopped at a map or a loop (an artifact's file, a predicate against a code
    *  node's shape, the output's required fields) pass `past` false and keep their severity. */
   const unreached = (code: ValidationCode, path: string, message: string, past = reachability?.past ?? false): void => {
-    if (derived || past) derivedWarnings.push(formatPointerWarning(code, path, message));
+    if (past || (derived && (!authoring || !closed || code !== "STATE_PATH_UNPRODUCED"))) derivedWarnings.push(formatPointerWarning(code, path, message));
     else fail(code, path, message);
   };
   // Closed, typed producers let us reject impossible nested paths without running
@@ -929,9 +935,10 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: a predicate names itself in its "predicate" field beside its own fields, e.g. {"predicate": "${keyed ?? "field_true"}", "path": "..."}${keyed ? `, not {"${keyed}": {...}}` : ""}`);
       return false;
     }
-    if (!pred || !PREDICATES.has(name)) { fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: unknown predicate "${name}"`); return false; }
+    const allowed = [...(within ? MECHANICAL_PREDICATE_NAMES : PREDICATES)].join(", ");
+    if (!pred || !PREDICATES.has(name)) { fail("PREDICATE_INVALID", ptrOf(path), `${path} (${label}): ${field}: unknown predicate "${name}". Choose one of ${allowed}`); return false; }
     if (within && !MECHANICAL_PREDICATE_NAMES.has(name)) {
-      fail("PREDICATE_INVALID", ptrOf(path), within === "poll" ? `${path} (${label}): ${field}: unknown predicate "${name}" (a poll reads a value, never asks a question)` : `${path} (${label}): ${field}: not takes only a mechanical predicate, not "${name}"`);
+      fail("PREDICATE_INVALID", ptrOf(path), within === "poll" ? `${path} (${label}): ${field}: unknown predicate "${name}" (a poll reads a value, never asks a question). Choose one of ${allowed}` : `${path} (${label}): ${field}: not takes only a mechanical predicate, not "${name}"`);
       return false;
     }
     const errors = predicateShapeErrors(pred as any);
@@ -993,6 +1000,13 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           else compileTransform(node.code);
         } catch (e: any) { fail("CODE_INVALID", ptrOf(path), `${path} (${node.label}): ${e?.message || e}`); }
         if (reachability) {
+          // Authoring only. At run time the host can supply runCode and afterNode patches.
+          // Keep those contracts and the existing checks for reads after code unchanged.
+          if (authoring && derived && workflow.output?.path) {
+            const names = node.as ? [node.as] : codeOutputKeys(node.code);
+            if (names) for (const key of names) written.add(key);
+            else dynamicPatch = true;
+          }
           const patches = probeCodePatches(node.code, { path, label: node.label });
           const keys = new Set(patches.flatMap((patch) => Object.keys(patch)));
           if (/\.\.\./.test(node.code)) for (const key of keys) spreadTaintedKeys.add(key);
@@ -1118,7 +1132,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           // The body reads its own writes from a later pass (`prior`); past the loop the state is what the body's walk leaves,
           // never a key only an earlier pass may have written. A body holding an unaliased code node writes keys no walk
           // knows: the check stops there, as before.
-          if (reachability && !bodyWrites) reachability.unknowable = true;
+          if (reachability && !bodyWrites) { reachability.unknowable = true; reachability.past = true; }
           const prior = reachability && bodyWrites ? reachability.prior : undefined;
           if (reachability && prior) { reachability.past = true; reachability.prior = new Set([...prior, ...bodyWrites!]); for (const key of bodyWrites!) typedOutputs.delete(key); }
           walk(node.body, `${path}.body`, `${ptr}/body`);
@@ -1179,7 +1193,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         const compiled = checkQuestionSchema(node.out, label, path);
         checkImages(node.images, label, path, [node.state, node.describe, typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : null]);
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
-        if (node.keep !== undefined) {
+        if (node.keep === undefined) {
+          derivedWarnings.push(formatPointerWarning("SIFT_KEEP_UNSET", ptr, `${path} (${label}) keeps every item. Set Keep to filter.`));
+        } else {
           const k = node.keep as { path?: unknown; gte?: unknown };
           if (!k || typeof k !== "object" || typeof k.path !== "string" || !k.path.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): keep.path must name a question id (or <id>.confidence)`);
           else if (compiled) {
@@ -1366,11 +1382,18 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   // An escalation ends a run before its output is read, so a workflow that may escalate is not held to what every path
   // writes: a route branch that escalates never writes the key its siblings do. Its output path still names an input key
   // or a key some node writes. A workflow whose nodes write no key at all can only end by escalating (a gate): it stands down.
-  if (reachability && !reachability.unknowable && workflow?.output?.path) {
+  if (reachability && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
-    const produced = mayEscalate ? reached(head) || written.has(head) || !written.size : reached(head);
-    if (!produced) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
-    else if (!mayEscalate) checkTypedPath(workflow.output.path, "output", "");
+    if (reachability.unknowable) {
+      if (authoring && derived && !reached(head) && !written.has(head)) {
+        if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
+        else unreached("STATE_PATH_UNPRODUCED", "", `output: no step writes "${head}". Save a result under that name or change the output path.`);
+      }
+    } else {
+      const produced = mayEscalate ? reached(head) || written.has(head) || !written.size : reached(head);
+      if (!produced) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
+      else if (!mayEscalate) checkTypedPath(workflow.output.path, "output", "");
+    }
   }
   // Output-completeness: when the node writing the output path is a probeable code node, its
   // probed shape must carry every REQUIRED key of the output schema. A required field added to
@@ -3199,7 +3222,7 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   // A host that executes code nodes itself never has them executed here, not even as validation probes.
   const executeCode = deps.runCode ? false : undefined;
   // A run takes a document already stored: a reserved name a save would refuse is a warning here, never a refusal.
-  const valid = validateWorkflow(workflow, { executeCode, reservedNames: "warn" });
+  const valid = checkDocument(workflow, { executeCode, reservedNames: "warn" }, false);
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   workflow = desugarWorkflow(workflow);
   if (workflow.input) {
@@ -3237,7 +3260,7 @@ export async function runWorkflowSlice(
   focus: { from: string; to?: string; seed?: Record<string, unknown> },
   deps: WorkflowDeps,
 ): Promise<{ status: "complete"; state: Record<string, unknown>; focus: { from: string; to: string } } | { status: "escalated"; state: Record<string, unknown>; escalation: Escalation }> {
-  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined, reservedNames: "warn" });
+  const valid = checkDocument(workflow, { executeCode: deps.runCode ? false : undefined, reservedNames: "warn" }, false);
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   const desugared = desugarWorkflow(workflow);
   const root = desugared.root.node === "chain" ? desugared.root.steps : [desugared.root];

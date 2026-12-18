@@ -204,3 +204,30 @@ test('wrapping a step in a chain, map and route keeps the inner and outer insert
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test('a named escalation owns a full card, branch, badge, condition and run status', async () => {
+  const gate = { node: 'escalate', label: 'Check item', when: { predicate: 'field_true', path: 'judge.question' } };
+  const graph = { nodes: [{ kind: 'chain', path: '/root' }, { kind: 'judge', label: 'judge', path: '/root/steps/0' },
+    { kind: 'escalate', label: gate.label, path }] };
+  const meta = views.metaOf({ root: { steps: [{ node: 'judge' }, gate] } }, graph);
+  const root = createRoot(host);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    for (const [status, word] of [['not-run', 'Not run'], ['done', 'passed'], ['escalated', 'escalated']]) {
+      const marks = { meta, status: { [path]: status }, diff: { added: [path] } };
+      await act(() => root.render(h(views.WorkflowGraph, { graph, marks })));
+      const card = host.querySelector(`g.card[data-path="${path}"]`);
+      assert.ok(card.querySelector('.box'));
+      assert.ok(card.querySelector('.exit-wire'));
+      assert.ok(card.matches('.who-exit'));
+      assert.equal(card.querySelector('.label').textContent, gate.label);
+      assert.equal(card.querySelector('.state').textContent, word);
+      assert.match(card.textContent, /Stops when judge.question is true/);
+      assert.ok(card.querySelector('.tag'));
+    }
+  } finally {
+    await act(() => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+  assert.match(legend({ graph, marks: { meta }, labels: { escalate: 'Escalar' } }), /Escalar/);
+});

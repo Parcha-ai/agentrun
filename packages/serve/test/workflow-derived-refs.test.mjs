@@ -48,3 +48,35 @@ test("a workflow whose steps read only declared keys and earlier writes has no r
   const checked = await api("POST", "/workflows/validate", { workflow: fixed, tools: ["llm"] });
   assert.deepEqual([checked.body.ok, checked.body.issues, checked.body.warnings ?? []], [true, [], []], JSON.stringify(checked.body));
 });
+
+test("a closed input makes a stale reference an error at check and save", async (t) => {
+  const { api } = await serve(t);
+  const workflow = renamed();
+  workflow.schemas.In.additionalProperties = false;
+  const checked = await api("POST", "/workflows/validate", { workflow, tools: ["llm"] });
+  assert.equal(checked.body.ok, false);
+  assert.equal(checked.body.issues[0].code, "STATE_PATH_UNPRODUCED");
+  assert.equal(checked.body.issues[0].path, "/root/steps/1");
+  const save = await api("POST", "/agents", flowAgent("stale", workflow, { tools: ["llm"] }));
+  assert.equal(save.status, 422, JSON.stringify(save.body));
+});
+
+test("a missing output behind parallel code steps blocks saving until a patch supplies it", async (t) => {
+  const { api } = await serve(t);
+  const workflow = renamed();
+  workflow.schemas.In.additionalProperties = false;
+  const first = { node: "code", label: "first", code: "s => ({ copy: s.question })" };
+  const last = { node: "code", label: "last", code: "s => ({ text: s.question })" };
+  workflow.root.steps = [{ node: "parallel", label: "pair", branches: [first, last] }];
+  const check = async () => (await api("POST", "/workflows/validate", { workflow })).body;
+  const save = async () => api("POST", "/agents", flowAgent("pair", workflow));
+  const broken = await check();
+  assert.equal(broken.ok, false);
+  assert.equal(broken.issues[0].code, "STATE_PATH_UNPRODUCED");
+  assert.match(broken.issues[0].message, /reply/);
+  assert.equal((await save()).status, 422);
+  last.code = "s => ({ reply: { text: s.question } })";
+  assert.equal((await check()).ok, true);
+  const saved = await save();
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+});

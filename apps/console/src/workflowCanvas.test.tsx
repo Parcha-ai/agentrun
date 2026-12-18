@@ -302,6 +302,7 @@ describe("the canvas: inserting from the palette", () => {
     const written = JSON.parse(text());
     const id = `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
     expect(written.root.steps[1]).toMatchObject({ node: kind, label: kind, out: id });
+    expect(written.root.steps[1].keep).toEqual(kind === "sift" ? { path: "question", gte: 0.5 } : undefined);
     expect(written.schemas).toEqual({ [id]: { type: "object", additionalProperties: false, required: ["question"], properties: { question: { type: "boolean" } } } });
     // The console's own check finds nothing on the fresh node, its out among it: the out names a schema that is there.
     expect(lintWorkflow(written).filter((issue) => issue.path.startsWith("/root/steps/1"))).toEqual([]);
