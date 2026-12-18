@@ -388,7 +388,7 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): 
 }
 
 /** What of `entries`' bookings a usage cut's journal proof `proof` covers, as the kernel's admission credits it
- *  (kernel/cap/port.ts): for each session it proves, the figures its requests in the proven prefix hold now, at `rateOf`
+ *  (run-adapters/src/kernel/cap/port.ts): for each session it proves, the figures its requests in the proven prefix hold now, at `rateOf`
  *  as bookedCapSpend reads them, never more than the proof's own amount. A booking amended down since the cut is credited
  *  at its figure now, never at what the cut saw. Sessions are named by the journal's session keys. */
 export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<Record<string, { through: number; rated: number }>> | undefined, rateOf?: RateOf): number {
