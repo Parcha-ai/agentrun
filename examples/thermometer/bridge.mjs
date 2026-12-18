@@ -1,7 +1,7 @@
 // Read a temperature in Fahrenheit per line. The sensor bridge can report events
 // and answer a presence check. It has no job, shell, file or actuator methods.
 import { randomBytes } from "node:crypto";
-import { constants, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync, closeSync, unlinkSync } from "node:fs";
+import { constants, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync, renameSync, closeSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -71,9 +71,21 @@ async function pair(file, address, computer) {
   console.error("Thermometer paired. Start stream to report readings.");
 }
 
+// A restarted producer must not silently send readings older than the service's cursor.
+function lastReport(file) {
+  const saved = lstatSync(file, { throwIfNoEntry: false });
+  if (!saved) return 0;
+  if (saved.isFile() && saved.size <= 16) {
+    const time = Number(readFileSync(file, { encoding: "utf8", flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) }));
+    if (Number.isSafeInteger(time) && time > 0) return time;
+  }
+  throw new Notice("Invalid last report time. Check the bridge state before restarting.");
+}
+
 // Presence is optional for delivery. Holding it while streaming lets the owner
 // see the active bridge. Stop immediately on disconnect, never queue readings.
-async function stream({ address, token }) {
+async function stream({ address, token }, cursor) {
+  let previous = lastReport(cursor);
   const socket = new WebSocket(address.replace(/^http/, "ws") + "/attach", "agentrun.computer.0.3", {
     headers: { Authorization: "Bearer " + token }, followRedirects: false,
     handshakeTimeout: 10000, maxPayload: 4096, perMessageDeflate: false,
@@ -117,7 +129,7 @@ async function stream({ address, token }) {
     // Readline can buffer complete lines while the previous POST is in flight.
     const arrivals = [];
     lines.on("line", () => arrivals.push(Date.now()));
-    let previous = 0, lastArrival = 0;
+    let lastArrival = previous;
     for await (const line of lines) {
       const arrival = arrivals.shift();
       // Keep tied samples in order using the next tick, never the end of a slow POST.
@@ -135,6 +147,10 @@ async function stream({ address, token }) {
       if (!/^-?\d{1,3}(?:\.\d{1,8})?$/.test(line) || value < -100 || value > 250) throw new Notice("Expected one temperature from -100 to 250 F.");
       presence.signal.throwIfAborted();
       const event = { id: randomBytes(16).toString("hex"), type: "sensor.reading", metric: "temperature", unit: "F", value, observed_at };
+      // Even a lost response can mean the server recorded the sample. Save the time before sending.
+      const next = cursor + "." + randomBytes(8).toString("hex");
+      writeFileSync(next, String(observed_at), { flag: "wx", mode: 0o600 });
+      renameSync(next, cursor);
       const signal = AbortSignal.any([presence.signal, AbortSignal.timeout(12000)]);
       const { firings } = await post(address + "/events", event, token, signal);
       presence.signal.throwIfAborted();
@@ -168,7 +184,7 @@ async function main([action, ...args]) {
   if (!saved.isFile() || saved.size > 4096 || (process.getuid && (saved.uid !== process.getuid() || saved.mode & 0o077))) throw new Notice("Expected a private pairing file.");
   const record = JSON.parse(readFileSync(file, { flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) }));
   if (record.computer !== computer || !validToken(record.token) || endpoint(record.address) !== record.address) throw new Notice("Unexpected pairing file.");
-  await stream(record);
+  await stream(record, file + ".time");
 }
 
 try { await main(process.argv.slice(2)); }

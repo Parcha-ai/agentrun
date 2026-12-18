@@ -22,7 +22,8 @@ folder, copy `bridge.mjs` there and install `ws@8.23.1`.
    the code, the service may have used it. Check Settings and revoke any incomplete
    pairing before requesting a new code.
 3. Create a device trigger on a deployed agent with a small spending limit.
-   Select the paired thermometer and `above: 85` in Fahrenheit. Give the job
+   Select the paired thermometer and `above: 85` in Fahrenheit. Set
+   `max_active_runs: 2` so the two sample jobs can overlap. Give the job
    a task such as “Report the room temperature in one sentence.” A job for
    each crossing can incur model costs. Leave device control off for this test.
 4. Run the six-line sample once. Watch job history as well as the bridge.
@@ -56,6 +57,11 @@ within the 5,000 event keys each trigger can retain for a day. Send diagnostics
 to standard error. Discard cached readings. The bridge timestamps each complete
 line as it arrives, even during a slow upload. It stops if a buffered reading
 is over two minutes old or the clock moves backwards.
+
+Run one bridge per pairing. The bridge saves the latest attempted timestamp
+beside the pairing file in a separate `.time` file before each upload. Keep
+the two files together. If the clock goes backwards between streams, correct
+it and wait until it passes the saved time before sending fresh measurements.
 
 The bridge waits for a ping from the service after admission before reading input.
 On disconnect it aborts a pending upload. An event may already have been accepted.

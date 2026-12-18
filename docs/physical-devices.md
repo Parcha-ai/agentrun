@@ -30,7 +30,7 @@ The virtual board accepts a fixed set of programs. Use hardware or a driver with
 ## Start a report
 
 1. Have the installation operator reserve one `thermometer.v1` device in your workspace. Configure the same grants on the server and runners. Pair the bridge using its own one-use code.
-2. Create one disabled temperature trigger on a saved agent with no computer. Choose **above 85 °F**, set a small per-run budget and ask the agent to report the reading. Check the target before enabling it. Each crossing can start a billable run.
+2. Create one disabled temperature trigger on a saved agent with no computer. Choose **above 85 °F**, set `max_active_runs: 2` so the second job can start while the first runs, set a small per-run budget and ask the agent to report the reading. Check the target before enabling it. Each crossing can start a billable run.
 3. Follow the [bridge example](../examples/thermometer/README.md#try-it). With one new subscription, readings of 84, 85, 86, 87, 85 and 86 °F should fire on the third and sixth readings. The first reading sets the baseline. Equality arms the next crossing.
 4. Compare the firings with run history. Check both jobs for a reported value and zero device calls. Disable the trigger after the test.
 

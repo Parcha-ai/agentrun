@@ -202,6 +202,22 @@ test("buffered readings retain their arrival time when the previous POST is slow
   assert.equal(requests.length, 5);
 });
 
+test("a clock rollback between streams stops before sending an older reading", async (t) => {
+  const { pair, stream, requests } = await fixture(t);
+  assert.equal((await pair()).exit, 0);
+  assert.equal((await stream("84\n")).exit, 0);
+  const before = requests[1].body.observed_at;
+  const clock = "Date.now = () => " + (before - 1000);
+  const stopped = await stream("86\n", ["--import", "data:text/javascript," + encodeURIComponent(clock)]);
+  assert.equal(stopped.exit, 1);
+  assert.match(stopped.errors, /backwards/);
+  assert.equal(requests.length, 2);
+  const fresh = await stream("86\n");
+  assert.equal(fresh.exit, 0);
+  assert.equal(JSON.parse(fresh.output).firings, 1);
+  assert.equal(requests.length, 3);
+});
+
 test("readings in the same clock tick still cross the threshold", async (t) => {
   const { pair, stream, requests } = await fixture(t);
   assert.equal((await pair()).exit, 0);
