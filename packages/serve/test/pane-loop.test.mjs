@@ -4102,6 +4102,37 @@ test("review: a refused pane request write gives back its reservation before a s
   assert.equal(requests.length, 0);
 });
 
+for (const chargedBy of ["openai", "anthropic", undefined]) {
+  storeTest("a protected pane reserves the highest serving rate for " + (chargedBy ?? "an unnamed route"), { timeout: 120_000 }, async t => {
+    const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+    const schema = onPostgres ? await freshSchema() : undefined;
+    let pending;
+    const { entries, server } = await paneRun(t, {
+      chargedBy,
+      launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+        turn_rates: { "*": 1, "openai/tokens": 1, "anthropic/tokens": 5 }, features: { turn_budget_v1: true } },
+      storeOpen: async options => {
+        const db = await openStore({ ...options, url: PG_URL ?? "",
+          env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
+        db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+        return db;
+      },
+      answer(res) { pending = res; },
+    });
+    if (schema) t.after(() => dropSchema(schema));
+    await until(() => pending, "the request reached the gateway");
+    try {
+      const request = (await entries()).find(e => e.kind === "runner.request").data;
+      const ledger = await server.settings.get(runnerLedgerKey(RUN));
+      assert.ok(request.heldUsd > 0);
+      assert.equal(ledger.open[request.ledgerId].usd, Math.round(request.heldUsd * 5e6));
+    } finally {
+      pending.writeHead(200, { "content-type": "text/event-stream" });
+      pending.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","object":"response","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}\n\n');
+    }
+  });
+}
+
 for (const [lost, host, rate] of [
   [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
 ]) nodeTest(`a protected pane books the serving provider's token rate (lost=${lost}, host=${host})`, { timeout: 120_000 }, async t => {
