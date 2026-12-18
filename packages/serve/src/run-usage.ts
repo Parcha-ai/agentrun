@@ -930,6 +930,24 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   return (reports: ReceiptReports | null) => {
     const prices = new Map(reports?.committed.map(report => [report.key, report.usd]));
     const projected = entries.slice();
+    if (!reports) {
+      // A folded charge can belong to a different receipt. Without the ledger
+      // we cannot distinguish a redirect from the destination's own report.
+      const charges = new Set<string>();
+      for (const entry of entries) {
+        if (entry.conversationId !== paid || entry.kind !== "runner.charge") continue;
+        const charge = entry.data as { turn?: number; key?: string; usd?: number } | undefined;
+        if (charge?.key) charges.add(JSON.stringify([charge.turn, charge.key, charge.usd]));
+      }
+      for (const [index, entry] of entries.entries()) {
+        if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
+        const data = entry.data as { turn?: number; usd?: number; awaitingCharge?: AwaitingCharge } | undefined;
+        if (typeof data?.usd !== "number" || !data.awaitingCharge) continue;
+        if (charges.has(JSON.stringify([data.turn, data.awaitingCharge.key, data.usd]))) {
+          projected[index] = { ...entry, data: { turn: data.turn, usd: null } };
+        }
+      }
+    }
     for (const [index, receipt] of receipts) {
       const entry = entries[index]!;
       if (!reports) {
