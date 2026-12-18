@@ -126,6 +126,46 @@ test("compactStateProblems allows constant-argument static reference calls direc
   assert.equal(hasStaticReferenceCalls(loopedRef), false);
   assert.equal(compactStateProblems(loopedRef).length, 1);
 
+  // Composed child workflows inherit repeated context: allowed at top level, refused inside map or loop.
+  const childWorkflow = {
+    v: 2, name: "child", schemas: {}, output: { schemaId: "V", path: "verdict" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "call", label: "c", via: "tool", tool: "mcp:ref/list_codes", args: {}, out: "C", as: "catalog", deadline_s: 30 },
+        { node: "decide", label: "answer", instructions: "Decide.", state: { catalog: "{catalog}" }, out: "V", as: "verdict" },
+      ],
+    },
+  };
+  const topChild = {
+    v: 2, name: "parent-top", schemas: {}, output: { schemaId: "V", path: "out" },
+    root: { node: "workflow", label: "sub", workflow: childWorkflow, input: {}, as: "out" },
+  };
+  assert.equal(hasStaticReferenceCalls(topChild), true);
+  assert.deepEqual(compactStateProblems(topChild), []);
+
+  const mappedChild = {
+    v: 2, name: "parent-map", schemas: {}, output: { schemaId: "V", path: "out" },
+    root: {
+      node: "map", label: "each", itemsPath: "items", as: "out",
+      body: { node: "workflow", label: "sub", workflow: childWorkflow, input: {}, as: "one" },
+    },
+  };
+  assert.equal(hasStaticReferenceCalls(mappedChild), false);
+  assert.equal(compactStateProblems(mappedChild).length, 1);
+  assert.match(compactStateProblems(mappedChild)[0], /"\{catalog\}"/);
+
+  const loopedChild = {
+    v: 2, name: "parent-loop", schemas: {}, output: { schemaId: "V", path: "out" },
+    root: {
+      node: "loop", label: "poll", maxIters: 2, until: { predicate: "field_true", path: "out.done" },
+      body: { node: "workflow", label: "sub", workflow: childWorkflow, input: {}, as: "out" },
+    },
+  };
+  assert.equal(hasStaticReferenceCalls(loopedChild), false);
+  assert.equal(compactStateProblems(loopedChild).length, 1);
+  assert.match(compactStateProblems(loopedChild)[0], /"\{catalog\}"/);
+
   // Reading the whole state (no state map) while a real per-run page exists is still refused.
   const noStateMap = wrapperRefDraft({ refArgs: {} });
   delete noStateMap.root.steps[3].body.state;

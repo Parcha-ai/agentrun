@@ -283,20 +283,20 @@ function isStaticReferenceCall(node: Record<string, unknown>, key: unknown, inRe
  *  compactStateProblems allows off-fast-tier steps to read directly. Used by learned-workflow.ts to apply a runtime
  *  state character ceiling on off-fast-tier nodes as defense in depth. */
 export function hasStaticReferenceCalls(doc: unknown): boolean {
-  const walkScope = (workflow: unknown, depth: number): boolean => {
+  const walkScope = (workflow: unknown, depth: number, inRepeated: boolean): boolean => {
     if (!isObject(workflow) || depth > 8) return false;
     const quoted = quotedPageKeysInScope(workflow.root);
-    const walk = (node: unknown, d: number, inRepeated: boolean): boolean => {
+    const walk = (node: unknown, d: number, repeated: boolean): boolean => {
       if (!isNode(node) || d > 32) return false;
       const kind = node.node as string;
-      if (kind === "call") return isStaticReferenceCall(node, writeKeyOf(node), inRepeated, quoted);
-      if (kind === "workflow") return walkScope(node.workflow, depth + 1);
-      const repeated = inRepeated || kind === "map" || kind === "loop";
-      return childNodes(node).some((child) => walk(child, d + 1, repeated));
+      if (kind === "call") return isStaticReferenceCall(node, writeKeyOf(node), repeated, quoted);
+      if (kind === "workflow") return walkScope(node.workflow, depth + 1, repeated);
+      const nextRepeated = repeated || kind === "map" || kind === "loop";
+      return childNodes(node).some((child) => walk(child, d + 1, nextRepeated));
     };
-    return walk(workflow.root, 0, false);
+    return walk(workflow.root, 0, inRepeated);
   };
-  return walkScope(doc, 0);
+  return walkScope(doc, 0, false);
 }
 
 export function compactStateProblems(doc: unknown, { repick = false }: { readonly repick?: boolean } = {}): string[] {
@@ -369,7 +369,7 @@ export function compactStateProblems(doc: unknown, { repick = false }: { readonl
       const input = isObject(node.input) ? node.input : {};
       const state = pageStateOf(after);
       const seen = new Set(Object.entries(input).filter(([, value]) => pagesRead(value, state).size > 0).map(([name]) => name));
-      const out = walk(child.root, seen, depth + 1, false, quotedPageKeysInScope(child.root));
+      const out = walk(child.root, seen, depth + 1, inRepeated, quotedPageKeysInScope(child.root));
       const path = isObject(child.output) && typeof child.output.path === "string" ? child.output.path.split(".")[0]! : "";
       wrote(!!path && out.has(path));
       return after;
