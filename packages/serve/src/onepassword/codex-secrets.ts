@@ -20,8 +20,8 @@
 import type { FrontCommand, FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
 import { until } from "../until.js";
-import { grantGuard, type GrantGuard, type PaneGrant, type PaneSecrets, StaleGrant } from "./pane-secrets.js";
-import { byteMask, commandMask, lineMask, streamMask } from "./screen-mask.js";
+import { type GrantChange, grantGuard, type GrantGuard, type PaneGrant, type PaneSecrets, StaleGrant } from "./pane-secrets.js";
+import { byteMask, commandMask, completedMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
@@ -99,17 +99,30 @@ export type CodexRelay = {
 /** Every value a command's output is cut of: the keys granted to the agent, and the operator tokens handed. */
 const shownOf = (secrets: PaneSecrets | undefined, github: PaneGithub | undefined) => (): string[] => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])];
 
-/** Git appends its helper after the named configuration. Other named values, including GH_TOKEN, override defaults. */
+/** Count named Git entries before appending the operator helper. Other grants override their own defaults. */
 async function envOf(github: PaneGithub | undefined, sent: Readonly<Record<string, string>>, grant?: Partial<PaneGrant>) {
-  const { GIT_CONFIG_COUNT: count, ...named } = grant?.env ?? {};
-  const base = count === undefined ? sent : { ...sent, GIT_CONFIG_COUNT: count };
-  const defaults = github ? await github.commandEnv(base) : base;
-  const env = grant?.env ? { ...defaults, ...named } : defaults;
   const audit = grant?.audit;
-  if (!audit || count === undefined || defaults.GIT_CONFIG_COUNT === count) return { env, audit };
-  // The delivered count includes the helper. Keep the original grant pending until dispatch.
-  const merged: PaneGrant["audit"] = (delivered, why) => audit(delivered, why, "GIT_CONFIG_COUNT");
-  return { env, audit: merged };
+  if (!grant?.env) return { env: github ? await github.commandEnv(sent) : sent, audit };
+  if (!github) return { env: { ...sent, ...grant.env }, audit };
+
+  const { GIT_CONFIG_COUNT: count, ...named } = grant.env;
+  const base = { ...sent };
+  if (count !== undefined) base.GIT_CONFIG_COUNT = count;
+  const size = Number(base.GIT_CONFIG_COUNT);
+  const changes = new Map<string, GrantChange>();
+  for (const [name, value] of Object.entries(named)) {
+    const index = /^GIT_CONFIG_(?:KEY|VALUE)_(\d+)$/.exec(name)?.[1];
+    if (index === undefined) continue;
+    delete named[name];
+    if (Number.isSafeInteger(size) && String(Number(index)) === index && Number(index) < size) base[name] = value;
+    else changes.set(name, { outcome: "refused", reason: "collides with the run's Git helper" });
+  }
+  const defaults = await github.commandEnv(base);
+  // Without an operator token no slots are reserved. Deliver the original named grants as usual.
+  if (defaults.GIT_CONFIG_COUNT === base.GIT_CONFIG_COUNT) return { env: { ...defaults, ...grant.env }, audit };
+  if (count !== undefined) changes.set("GIT_CONFIG_COUNT", { outcome: "merged" });
+  const adjusted: PaneGrant["audit"] = (delivered, why) => audit?.(delivered, why, changes);
+  return { env: { ...defaults, ...named }, audit: audit && changes.size ? adjusted : audit };
 }
 
 /** `github`: the run's operator GitHub tokens (runner/operator-github.ts), for a run launched with `github: "operator"`;
@@ -367,25 +380,6 @@ async function frontCommand(command: FrontCommand, run: StartFront, secrets: Pan
   }
 }
 
-/** A completed command reports two buffers without their write order. Mask each on its own and both
- *  possible joins against the original bytes, so a mark in one pass cannot hide a match in another. */
-function maskResult(result: FrontResult, values: () => readonly string[]): FrontResult {
-  if (!values().length) return result;
-  const out = Buffer.from(result.stdout), err = Buffer.from(result.stderr);
-  const mask = (bytes: Buffer) => byteMask(values)(bytes);
-  if (!out.length || !err.length) return { ...result, stdout: mask(out).toString(), stderr: mask(err).toString() };
-  const forward = mask(Buffer.concat([out, err]));
-  const reverse = mask(Buffer.concat([err, out]));
-  const shown = (bytes: Buffer, first: Buffer, last: Buffer) => {
-    const cut = mask(bytes);
-    for (let i = 0; i < bytes.length; i++) {
-      if (first[i] !== bytes[i] || last[i] !== bytes[i]) cut[i] = 0x2a;
-    }
-    return cut.toString();
-  };
-  return { ...result, stdout: shown(out, forward, reverse.subarray(err.length)), stderr: shown(err, reverse, forward.subarray(out.length)) };
-}
-
 /** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
  *  relay does it, the run's operator GitHub token (`github`) in the environment of each command not refused, and every
  *  value granted to the agent and every token handed cut from both of its streams. A refused command is not run. */
@@ -397,7 +391,7 @@ export function secretRun(run: StartFront, secrets: PaneSecrets | undefined, git
       const result = await frontCommand(command, run, secrets, github);
       if (!result) return { exitCode: null, stdout: "", stderr: "", timedOut: true };
       if ("refused" in result) return { exitCode: 2, stdout: shown(`${result.refused}\n`), stderr: "", timedOut: false };
-      return maskResult(result, values);
+      return { ...result, ...completedMask(values(), result.stdout, result.stderr) };
     } catch (error) {
       if (error instanceof StaleGrant) return { exitCode: 2, stdout: shown(`${error.message}\n`), stderr: "", timedOut: false };
       // Preserve typed failures such as CommandOutcomeUnknown unless the message itself needs masking.

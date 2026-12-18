@@ -266,7 +266,7 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
   const arm = () => {
     clearTimeout(timer);
     timer = undefined;
-    if (clock.busy() || !current) return;
+    if (clock.busy() || settled === undefined) return;
     timer = setTimeout(() => void box.drop(`nothing worked for ${Math.round(idleMs / 1000)} s`), idleMs);
     timer.unref?.();
   };
@@ -282,7 +282,8 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
         const making = before ? before.then(make) : make();
         current = making;
         making.then((made) => {
-          if (current === making) settled = made;
+          if (current !== making) return;
+          settled = made;
           arm();
         }, () => {
           if (current === making) current = undefined;
@@ -298,16 +299,25 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
       timer = undefined;
       const was = current;
       current = undefined;
-      for (const gone of [...users]) gone();
+      // Reserve the release before awaiting creation or notifying users. A new get must wait for both.
+      const release = was?.then(async (made) => {
+        log?.(`the sandbox goes (${why})`);
+        try {
+          await made.release();
+        } catch (error) {
+          log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`);
+        }
+      }, () => {});
+      if (release) releasing = release;
+      const gone = [...users];
       users.clear();
-      if (!was) return;
-      const made = await was.catch(() => undefined);
-      if (!made) return;
-      log?.(`the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
-      releasing = release;
-      await release;
-      if (releasing === release) releasing = undefined;
+      for (const notify of gone) notify();
+      if (!release) return releasing;
+      try {
+        await release;
+      } finally {
+        if (releasing === release) releasing = undefined;
+      }
     },
   };
   return box;

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { byteMask, commandMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+import { byteMask, commandMask, completedMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
 
 const made = () => `tok_${randomBytes(12).toString("hex")}`;
 const stars = (text) => "*".repeat(text.length);
@@ -101,6 +101,36 @@ test("a command masks both a value divided between streams and a split value int
   assert.equal(send(b.slice(0, split), "stderr"), stars(b.slice(0, split)));
   assert.equal(send("progress", "stdout"), "progress");
   assert.equal(send(b.slice(split) + a, "stderr"), stars(b.slice(split)) + stars(a));
+});
+
+test("completed streams mask every three-part split and leave a missing middle alone", () => {
+  const value = "0123456789ABCDEF";
+  for (let i = 1; i < value.length - 1; i++) {
+    for (let j = i + 1; j < value.length; j++) {
+      const edges = value.slice(0, i) + value.slice(j), middle = value.slice(i, j);
+      const left = `[${edges}]`, right = `<${middle}>`;
+      const a = `[${stars(edges)}]`, b = `<${stars(middle)}>`;
+      assert.deepEqual(completedMask([value], left, right), { stdout: a, stderr: b });
+      assert.deepEqual(completedMask([value], right, left), { stdout: b, stderr: a });
+    }
+  }
+  const other = { stdout: "[0123ABCDEF]", stderr: "<unchanged>" };
+  assert.deepEqual(completedMask([value], other.stdout, other.stderr), other);
+});
+
+test("completed streams keep repeated benign lines that lack the middle of a value", () => {
+  const stdout = "error\n".repeat(1_000), stderr = "3456\n" + "warning\n".repeat(2_000);
+  const shown = completedMask(["o0123456789r"], stdout, stderr);
+  assert.ok(shown.stdout === stdout && shown.stderr === stderr);
+});
+
+test("completed streams mask alternating encoded fragments without masking surrounding text", () => {
+  const value = "a sample with a quote \" and a newline\n";
+  const bytes = Buffer.from(value);
+  for (const form of [JSON.stringify(value).slice(1, -1), bytes.toString("hex").toUpperCase(), bytes.toString("base64"), bytes.toString("base64url")]) {
+    const edges = form.slice(0, 7) + form.slice(15);
+    assert.deepEqual(completedMask([value], `[${edges}]`, `<${form.slice(7, 15)}>`), { stdout: `[${stars(edges)}]`, stderr: "<********>" });
+  }
 });
 
 test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {

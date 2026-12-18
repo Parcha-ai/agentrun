@@ -874,9 +874,14 @@ test("a Codex pane with keys and the operator's token: a command that asks for a
 });
 
 for (const path of ["relay", "front"]) {
-  for (const count of [1, 3]) {
-    test(`the Codex ${path} appends the operator helper after ${count} named Git configuration ${count === 1 ? "entry" : "entries"}`, async (t) => {
-      const config = { GIT_CONFIG_COUNT: String(count).padStart(8, "0") };
+  for (const count of [0, 1, 3]) {
+    const title = count ? `appends the operator helper after ${count} named Git configuration ${count === 1 ? "entry" : "entries"}` : "refuses uncounted named Git variables and preserves both helper slots";
+    test(`the Codex ${path} ${title}`, async (t) => {
+      const config = count ? { GIT_CONFIG_COUNT: String(count).padStart(8, "0") } : {
+        GIT_CONFIG_KEY_0: "example.reset", GIT_CONFIG_VALUE_0: "example-reset",
+        GIT_CONFIG_KEY_1: "example.helper", GIT_CONFIG_VALUE_1: "example-helper",
+        GIT_CONFIG_VALUE_7: "example-uncounted",
+      };
       for (let i = 0; i < count; i++) {
         config[`GIT_CONFIG_KEY_${i}`] = `example.entry${i}`;
         config[`GIT_CONFIG_VALUE_${i}`] = `fixture-value-${i}`;
@@ -904,16 +909,39 @@ for (const path of ["relay", "front"]) {
         }, secrets, github)({ argv: ["bash", "-lc", command], cwd: "/tmp", timeoutMs: 10_000 });
       }
       assert.equal(Number(env.GIT_CONFIG_COUNT), count + 2);
-      for (const name of names.slice(1)) assert.equal(env[name], config[name]);
       for (const index of [count, count + 1]) assert.equal(env[`GIT_CONFIG_KEY_${index}`], "credential.https://github.com.helper");
       assert.equal(env[`GIT_CONFIG_VALUE_${count}`], "");
       assert.equal(env[`GIT_CONFIG_VALUE_${count + 1}`], GITHUB_CREDENTIAL_HELPER);
+      if (!count) {
+        assert.equal(env.GIT_CONFIG_VALUE_7, undefined);
+        assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]).sort(),
+          names.map((name) => [name, "refused", "collides with the run's Git helper"]).sort());
+        return;
+      }
+      for (const name of names.slice(1)) assert.equal(env[name], config[name]);
       assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]).sort(), names.map((name) => [name, name === "GIT_CONFIG_COUNT" ? "merged" : "granted"]).sort());
       const timeline = timelineOf(audit.map((line) => ({ kind: SECRET_AUDIT, data: auditData(line, 1) })));
       assert.ok(timeline.some((row) => row.summary === "Merged GIT_CONFIG_COUNT from 1Password (pane)"));
     });
   }
 }
+
+test("the Codex relay keeps a counted Git value and refuses the adjacent one only when the helper is present", async (t) => {
+  const names = ["GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1"];
+  const { fx, secrets, audit } = await paneKeys(t, names.map((name) => ({ agent: "triage", name, reference: `op-env://envpanes01/${name}` })));
+  fx.edit(({ environments }) => {
+    environments[0].variables = names.map((name, i) => ({ name, value: `fixture-value-${i}` }));
+  });
+  const frame = startFrame(1, "p1", `agentrun-secret exec --keys ${names.join(",")} -- true`, "/tmp");
+  frame.params.env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "example.entry" };
+  const run = async (github) => JSON.parse(await codexRelay(secrets, GRANT_MS, github).inbound(JSON.stringify(frame))).params.env;
+  const env = await run(operatorTokens().github);
+  assert.deepEqual([env.GIT_CONFIG_COUNT, env.GIT_CONFIG_VALUE_0, env.GIT_CONFIG_VALUE_1, env.GIT_CONFIG_VALUE_2], ["3", "fixture-value-0", "", GITHUB_CREDENTIAL_HELPER]);
+  assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [[names[0], "granted"], [names[1], "refused"]]);
+  const plain = await run({ commandEnv: async (env) => env, shown: () => [] });
+  assert.equal(plain.GIT_CONFIG_VALUE_1, "fixture-value-1");
+  assert.deepEqual([audit.at(-1).name, audit.at(-1).outcome], [names[1], "granted"]);
+});
 
 test("a named GH_TOKEN overrides the operator token at Codex relay dispatch for just that command", async (t) => {
   const { fx, secrets, audit } = await paneKeys(t, GRANTS, { tokenInBox: new AbortController().signal });

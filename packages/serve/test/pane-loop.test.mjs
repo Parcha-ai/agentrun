@@ -409,6 +409,40 @@ test("the shared sandbox: a need that comes while the last one is still being le
   await box.drop("test");
 });
 
+test("the shared sandbox: a synchronous release error leaves the next creation available", async () => {
+  const lines = [];
+  let made = 0;
+  const box = sharedBox(async () => ({
+    id: ++made,
+    release() {
+      if (made === 1) throw new Error("cannot release");
+      return Promise.resolve();
+    },
+  }), 60_000, activityClock(), (line) => lines.push(line));
+  await box.get(() => {});
+  await box.drop("idle");
+  assert.ok(lines.some((line) => line.includes("cannot release")));
+  assert.equal((await box.get(() => {})).id, 2);
+  await box.drop("done");
+});
+
+test("the shared sandbox: a drop during creation reserves the release before a new get", async () => {
+  const events = [];
+  const creation = Promise.withResolvers();
+  const box = sharedBox(async () => {
+    events.push("create");
+    await creation.promise;
+    return { release: async () => { events.push("release"); } };
+  }, 60_000, activityClock());
+  const first = box.get(() => {});
+  const drop = box.drop("stopped");
+  const next = box.get(() => {});
+  creation.resolve();
+  await Promise.all([first, drop, next]);
+  await box.drop("done");
+  assert.deepEqual(events, ["create", "release", "create", "release"]);
+});
+
 test("the shared sandbox: a drop for one sandbox (`only`) lets it go while it is the current one, and the next need makes a new one; for one already let go it drops nothing", async () => {
   let makes = 0;
   const released = [];
@@ -3557,6 +3591,45 @@ test("the Codex bridge completes an interrupt before a blocked saved-key read re
   assert.equal(starts.length, 0);
   assert.deepEqual(audit.map((line) => line.outcome), ["refused"]);
   assert.match(audit[0].reason, /after the command was interrupted/);
+});
+
+test("the Codex bridge reuses pending provisioning past the first command's timeout and the idle interval", { timeout: 10_000 }, async (t) => {
+  const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
+  const { secrets, readKey } = await savedPaneConnection();
+  const clock = activityClock(), created = Promise.withResolvers();
+  const events = [], requested = [Promise.withResolvers(), Promise.withResolvers()];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const box = sharedBox(async () => {
+    events.push("create");
+    await created.promise;
+    return { release: async () => { events.push("release"); } };
+  }, 50, clock);
+  const run = secretRun(async (_, dispatch, guard) => {
+    const need = box.get(() => {});
+    requested.shift().resolve();
+    await need;
+    (await guard(readKey))();
+    dispatch();
+    events.push("start");
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  }, secrets);
+  const command = () => {
+    clock.work.start();
+    return run({ argv: ["pwd"], timeoutMs: 1_000 }).finally(() => clock.work.end(Date.now()));
+  };
+  const [first, second] = requested;
+  const expired = command();
+  await first.promise;
+  t.mock.timers.tick(1_000);
+  assert.equal((await expired).timedOut, true);
+  t.mock.timers.tick(51);
+  const next = command();
+  await second.promise;
+  created.resolve();
+  assert.equal((await next).exitCode, 0);
+  t.mock.timers.tick(51);
+  await box.drop("done");
+  assert.deepEqual(events, ["create", "start", "release"]);
 });
 
 test("the Codex bridge times out a prepared grant before sandbox acquisition completes", { timeout: 20_000 }, async (t) => {

@@ -4106,7 +4106,9 @@ Use `op run --env-file .env -- <command>` with references in the file. Send outp
 directly to its consumer. Never print a secret or persist the service account token. The runner masks the token and
 named grants in command output, live views and the journal, including base64, base64url and hex forms. In pi
 RPC messages it also masks JSON-escaped values inside strings. It checks stdout and stderr separately and
-together across chunks. Codex also checks both possible orders of the completed streams. Masking cannot protect
+together across chunks. Codex receives two completed streams for an interactive command. It checks both
+orders and a value whose middle appears on the other stream. If repeated text makes the search too expensive,
+it masks both streams in full. The buffers do not preserve arbitrary write order. Masking cannot protect
 arbitrary transformations or other secrets a command retrieves directly with `op`.
 
 ## MCP servers
@@ -6214,7 +6216,10 @@ once read; a background process's log) is not cut, and holds a token that stops 
   takes precedence.
 - In Codex, a granted `GIT_CONFIG_COUNT` is merged with the run's Git credential helper. Git keeps the named
   entries first, then the runner appends two helper entries. The timeline records the count as `merged` and
-  each delivered name and value as `granted`.
+  each delivered name and value as `granted`. When the helper is present, the runner withholds named
+  `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` variables outside the original count. The command still runs
+  with the helper intact. The timeline records each withheld variable as `refused` with the reason
+  “collides with the run's Git helper”.
 
 ## Uploads
 

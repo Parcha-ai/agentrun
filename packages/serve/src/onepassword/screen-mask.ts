@@ -193,6 +193,84 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
+/** The front gets two completed streams without the write order. Test each stream and both joins
+ *  independently, always reading the original bytes so one match cannot obscure another. */
+export function completedMask(values: readonly string[], stdout: string, stderr: string): { stdout: string; stderr: string } {
+  if (!values.length) return { stdout, stderr };
+  const out = Buffer.from(stdout), err = Buffer.from(stderr);
+  const mask = (bytes: Buffer) => byteMask(() => values)(bytes);
+  if (!out.length || !err.length) return { stdout: mask(out).toString(), stderr: mask(err).toString() };
+  const forward = mask(Buffer.concat([out, err]));
+  const reverse = mask(Buffer.concat([err, out]));
+  const shown = (bytes: Buffer, first: Buffer, last: Buffer) => {
+    const cut = mask(Buffer.from(bytes));
+    for (let i = 0; i < bytes.length; i++) {
+      if (first[i] !== bytes[i] || last[i] !== bytes[i]) cut[i] = 0x2a;
+    }
+    return cut;
+  };
+  const left = shown(out, forward, reverse.subarray(err.length));
+  const right = shown(err, reverse, forward.subarray(out.length));
+  const forms = formsOf(values, (form) => Buffer.from(form).toString("latin1"));
+  const a = out.toString("latin1"), b = err.toString("latin1");
+  const both = (x: string, y: string, needles: readonly string[]) =>
+    alternating(x, y, left, right, needles) && alternating(y, x, right, left, needles);
+  if (!both(a, b, forms.exact) || !both(lowerHex(a), lowerHex(b), forms.hex)) {
+    left.fill(0x2a);
+    right.fill(0x2a);
+  }
+  return { stdout: left.toString(), stderr: right.toString() };
+}
+
+/** For a value ABC, one completed stream can contain AC and the other B. Look for a prefix
+ *  immediately followed by a suffix, then check for the missing middle in the other stream.
+ *  Bound the cache and the bytes searched. If repetition exhausts the budget, withhold both streams. */
+function alternating(outer: string, inner: string, cut: Buffer, middle: Buffer, forms: readonly string[]): boolean {
+  let budget = 8_000_000 + 32 * (outer.length + inner.length);
+  for (const form of forms) {
+    if (form.length > outer.length + inner.length || !outer.includes(form.at(-1)!)) continue;
+    // Two cuts leave at least one of three disjoint blocks intact. Skip unrelated output cheaply.
+    const n = Math.floor(form.length / 3);
+    if (![form.slice(0, n), form.slice(n, n * 2), form.slice(n * 2)].some((part) => outer.includes(part) || inner.includes(part))) continue;
+
+    // Repeated lines can give the same prefix and suffix thousands of times. Search the other
+    // stream once per split, including misses. Cache offsets only, never copies of the output.
+    const checked = new Map<string, boolean>();
+    const markMiddle = (from: number, to: number) => {
+      const key = `${from}:${to}`;
+      const known = checked.get(key);
+      if (known !== undefined) return known;
+      if ((budget -= inner.length) < 0) return undefined;
+      const missing = form.slice(from, to);
+      const first = inner.indexOf(missing);
+      for (let pos = first; pos !== -1; pos = inner.indexOf(missing, pos + 1)) {
+        if ((budget -= missing.length) < 0) return undefined;
+        middle.fill(0x2a, pos, pos + missing.length);
+      }
+      if (checked.size < 256) checked.set(key, first !== -1);
+      return first !== -1;
+    };
+    for (let at = outer.indexOf(form[0]!); at !== -1; at = outer.indexOf(form[0]!, at + 1)) {
+      // Each possible end of the prefix in this occurrence, including a one-byte prefix.
+      for (let i = 1; i < form.length - 1 && at + i < outer.length && outer[at + i - 1] === form[i - 1]; i++) {
+        if ((budget -= form.length) < 0) return false;
+        const next = outer[at + i]!;
+        const earliest = Math.max(i + 1, form.length - (outer.length - at - i));
+        for (let j = form.indexOf(next, earliest); j !== -1 && j - i <= inner.length; j = form.indexOf(next, j + 1)) {
+          const end = at + i + form.length - j;
+          if (outer[end - 1] !== form.at(-1)) continue;
+          if ((budget -= end - at) < 0) return false;
+          if (!outer.startsWith(form.slice(j), at + i)) continue;
+          const found = markMiddle(i, j);
+          if (found === undefined) return false;
+          if (found) cut.fill(0x2a, at, end);
+        }
+      }
+    }
+  }
+  return true;
+}
+
 /** The bridge and Codex give the CLI both streams together. Mask each on its own (stderr may interrupt a split value on
  *  stdout), and in the order the CLI sees them (the command can write a value partly on each). */
 export function commandMask(values: () => readonly string[]): (data: Buffer, stream: "stdout" | "stderr") => Buffer {

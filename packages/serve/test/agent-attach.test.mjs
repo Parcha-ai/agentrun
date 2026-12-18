@@ -554,7 +554,7 @@ test("a person's interrupt of their own !command stops it in the box: the front 
 });
 
 // Hold the first saved connection after its row was read. A later command must read its own row.
-async function heldConnectionFront(t) {
+async function heldConnectionFront(t, output) {
   const { store } = await storeOn(t);
   const save = (value) => putSealedKey(store, KEY, TOKEN_ENV, value);
   await save(token());
@@ -579,13 +579,35 @@ async function heldConnectionFront(t) {
     upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
     run: secretRun(async (command) => {
       ran.push(command);
-      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false, ...output?.(command.env[TOKEN_ENV]) };
     }, secrets),
   });
   t.after(() => front.close());
   const client = await frontClient(front.port, sessionToken);
   t.after(() => client.ws.terminate());
-  return { client, started: started.promise, release: release.resolve, ran, audit, grant, save };
+  return { client, app, started: started.promise, release: release.resolve, ran, audit, grant, save };
+}
+
+for (const outer of ["stdout", "stderr"]) {
+  test(`the Codex front masks three alternating fragments starting on ${outer} in exec output and the injected thread`, { timeout: 15_000 }, async (t) => {
+    const middle = outer === "stdout" ? "stderr" : "stdout";
+    const { client, app, release, ran } = await heldConnectionFront(t, (value) => ({
+      [outer]: `before ${value.slice(0, 7)}${value.slice(15)} after`,
+      [middle]: `other ${value.slice(7, 15)} stream`,
+    }));
+    release();
+    client.send({ id: 1, method: "command/exec", params: { command: ["pwd"] } });
+    await client.until(() => client.got.some((m) => m.id === 1));
+    client.send({ id: 2, method: "thread/shellCommand", params: { command: "pwd", threadId: "th-1" } });
+    const record = () => app.got.find((m) => m.method === "thread/inject_items" && m.params.items[0].type === "message");
+    await client.until(() => record() && client.got.some((m) => m.method === "turn/completed"));
+    const expected = { [outer]: "before " + "*".repeat(ran[0].env[TOKEN_ENV].length - 8) + " after", [middle]: "other ******** stream" };
+    const text = expected.stdout + expected.stderr;
+    const { result } = client.got.find((m) => m.id === 1);
+    assert.deepEqual(result, { exitCode: 0, ...expected });
+    assert.equal(client.got.find((m) => m.method === "item/completed").params.item.aggregatedOutput, text);
+    assert.ok(record().params.items[0].content[0].text.includes(`Output:\n${text}\n</result>`));
+  });
 }
 
 test("command/exec spends its timeout on a stalled 1Password lookup and a later command gets only the rotated token", { timeout: 15_000 }, async (t) => {

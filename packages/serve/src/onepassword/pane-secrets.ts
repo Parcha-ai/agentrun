@@ -8,10 +8,13 @@ import type { Granted, VaultLease } from "./lease.js";
 import { resolveSlots, type SecretAudit } from "./resolve.js";
 import { TOKEN_ENV } from "./vault.js";
 
+/** A named setting combined with another or withheld during environment preparation. */
+export type GrantChange = { outcome: "merged" } | { outcome: "refused"; reason: string };
+
 /** The caller confirms whether it handed these keys to the command. Masking starts before handoff. */
 export type PaneGrant = {
   readonly env: Record<string, string>;
-  readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string, merged?: string) => void;
+  readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string, changes?: ReadonlyMap<string, GrantChange>) => void;
   readonly recheck: (readKey?: SealedKeys["get"]) => Promise<() => boolean>;
 };
 
@@ -207,11 +210,12 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const token = tokenInBox ? got.values[TOKEN_ENV] : undefined;
       return {
         env: got.values,
-        audit: (delivered, why, merged) => {
+        audit: (delivered, why, changes) => {
           if (!delivered) return record(audit, why ?? LATE);
           // Environment preparation can replace a named value before the sandbox receives it.
           record(audit.flatMap((line): SecretAudit[] => {
-            if (line.name === merged) return [{ ...line, outcome: "merged" }];
+            const change = changes?.get(line.name);
+            if (change) return [{ ...line, ...change }];
             return delivered[line.name] === got.values[line.name] ? [line] : [];
           }));
         },
