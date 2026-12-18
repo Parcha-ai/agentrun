@@ -97,7 +97,7 @@ test("R8 (unit): readiness is read at each call, never kept", async () => {
 });
 
 /** prepareLaunch with the server's deps reduced to what a start reads here (turn-limits.test.mjs). */
-function prepare(body, { scoped, ownModelKey = true, media = false, refused } = {}) {
+function prepare(body, { scoped, ownModelKey = true, media = false, refused, trigger } = {}) {
   const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, ...(body.hold ? { computer: { kind: "sandbox", provider: "docker" } } : {}) } };
   const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
   const calls = { scoped: 0, capped: [] };
@@ -111,7 +111,7 @@ function prepare(body, { scoped, ownModelKey = true, media = false, refused } = 
     mediaReady: async () => true,
   };
   const media_program = media ? { version: 1, language: "javascript", code: "return 42" } : undefined;
-  const launched = prepareLaunch(deps, entry, { input: { content: "Start." }, ...(media_program ? { media_program } : {}), ...body }, ownModelKey ? { ownModelKey } : {});
+  const launched = prepareLaunch(deps, entry, { input: { content: "Start." }, ...(media_program ? { media_program } : {}), ...body }, { ...(ownModelKey ? { ownModelKey } : {}), ...(trigger ? { trigger } : {}) });
   return { launched, calls };
 }
 const scope = { source: "sample", kind: "session", id: "one", version: "1" };
@@ -133,6 +133,18 @@ test("R6: a host-scoped start with no run key is refused at model_key, before re
   const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON, ownModelKey: false });
   await assert.rejects(launched, (error) => error.code === "input_invalid" && JSON.stringify(error.details ?? error).includes("model_key"));
   assert.equal(calls.scoped, 0);
+});
+
+test("R6c: a host-scoped start a host makes for a trigger's firing it was handed is held to the same rule: no run key in the host's body, refused at model_key before readiness is read; with it, pinned", async () => {
+  const trigger = { id: "trigger-1", attrs: {} };
+  const keyless = prepare({ host_scope: scope }, { scoped: async () => ON, ownModelKey: false, trigger });
+  await assert.rejects(keyless.launched, (error) => error.code === "input_invalid" && JSON.stringify(error.details ?? error).includes("model_key"));
+  assert.equal(keyless.calls.scoped, 0);
+  const keyed = prepare({ host_scope: scope }, { scoped: async () => ON, trigger });
+  const { launch } = await keyed.launched;
+  assert.deepEqual(launch.features, ON);
+  assert.equal(launch.trigger?.id, "trigger-1");
+  assert.equal(keyed.calls.scoped, 1);
 });
 
 test("R6b: a host-scoped start that holds its computer while its model is refused needs no run key, and is held to the turn's guard", async () => {

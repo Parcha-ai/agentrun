@@ -102,7 +102,7 @@ test("an offline thermometer wakes a cloud-only agent exactly twice across retry
 });
 
 test("replaying one signed thermometer crossing keeps the original host reference", async (t) => {
-  withEnv(t, { AGENTRUN_TURN_BUDGET_V1: "1" });
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" });
   const host = await setup(t);
   const { owner, hook, secret } = host;
   assert.equal((await owner("POST", "/agents", agent("monitor"))).status, 201);
