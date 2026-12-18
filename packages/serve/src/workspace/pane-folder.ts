@@ -110,6 +110,10 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Prom
  *  only a disk that does not answer leaves them out. pane-loop.ts reads them beside the pane's own setup. */
 export const LAYER_MS = 30_000;
 
+/** A layer's read that did not answer within its time (instructionLayersRead): this module's own value, compared by
+ *  identity, so no file's text (one that says `late`, say) is ever taken for it. */
+const LATE: unique symbol = Symbol("late");
+
 /** The instruction layers people write on a workspace disk, read at a pane's claim: the workspace's desk/AGENTS.md and
  *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read,
  *  or isn't read within `ms`, is said on `log` and left out: the pane starts with the others, never held by a slow disk. */
@@ -124,9 +128,9 @@ export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, 
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
-      const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), ms); });
+      const late = new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), ms); });
       const got = await Promise.race([layerOf(disk, folder), late]);
-      if (got !== "late") return got;
+      if (got !== LATE) return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
       unread.push(`${folder}/`);
       return undefined;

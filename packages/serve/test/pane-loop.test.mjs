@@ -3009,6 +3009,18 @@ test("an open-egress pane whose desk/ holds no AGENTS.md keeps a snapshot withou
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// A layer whose whole text is `late` is a layer read like any other, never taken for a read that ran out of time.
+test("an open-egress pane whose desk/AGENTS.md says exactly `late` keeps it in its snapshot and starts on the first claim, with no unread mark", { timeout: 120_000 }, async (t) => {
+  const { server, entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), "late");
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS_UNREAD).length, 0, "no unread mark");
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.deepEqual(kept.map((e) => e.data.workspace), ["late"], "kept in the snapshot");
+  assert.match((await told())[0], /## Workspace instructions \(desk\/AGENTS\.md\)\n\nlate/, "the first claim's CLI is told it");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 // A pane that starts on no workspace disk keeps an empty snapshot, so a disk made and written while it is parked is never
 // read for it.
 test("an open-egress pane started on no workspace disk keeps an empty snapshot: woken after a disk with desk/AGENTS.md is made, it is told no workspace layer", { timeout: 120_000 }, async (t) => {
