@@ -1261,6 +1261,43 @@ for (const unread of [true, false]) test(`loading the ledger after an answered J
   assert.deepEqual(Object.keys(open), unread ? [answer.id] : []);
 });
 
+for (const mode of ["receipt", "no receipt", "plain", "pending"]) test(`a successor reconciles an ordinary Jev answer after loading the hold (${mode})`, async t => {
+  const f = await fixture(t);
+  const first = await f.firstClaim();
+  const answer = await jevAllowance(f.store, first, f.env, () => {})(0.02, true);
+  const turn = { turnId: "one", guardUsd: 0.03, spentUsd: 0, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 };
+  const budget = mode === "plain" ? undefined : async () => ({ ...turn });
+  const cap = mode === "receipt" || !budget ? 0.03 : undefined;
+  const ledger = claim => runnerLedger(f.store, claim, cap, () => {}, undefined, budget);
+  const { ledgerId } = await ledger(first).over().admit({ ...toolStep(answer.id, 0.02), chargedBy: "typesafe", tag: "operator_jev" });
+  await f.store.release(first);
+  const second = await f.store.claim("run", "next");
+  const next = ledger(second);
+  assert.equal(await next.spentUsd(), 0.02);
+  const paid = next.over();
+  turn.turnId = "two";
+  await paid.admit(toolStep("advance", 0));
+  if (mode === "pending") {
+    await assert.rejects(paid.admit(toolStep("full", 0.03)), /spend_cap_reached/);
+    await f.store.runs.update(second, { state: "ended", costUsd: 0 });
+    assert.ok((await f.operator()).pending[answer.id].frozen);
+    return;
+  }
+  await answer(0.01, true, mode === "receipt" ? ledgerId : undefined);
+  const charge = mode === "receipt" ? 10_000 : 20_000;
+  assert.equal(await next.spentUsd(), charge / 1e6);
+  assert.ok((await f.ledger()).open[answer.id]); // A read projects without persisting.
+  await assert.doesNotReject(paid.admit(toolStep("fits", cap ? (30_000 - charge) / 1e6 : 0.03)));
+  const row = await f.ledger();
+  assert.equal(row.open[answer.id], undefined);
+  assert.deepEqual([row.settled, row.by.typesafe], [charge, charge]);
+  if (budget) {
+    assert.equal(row.turn.settled, 0);
+    assert.deepEqual(row.charges[ledgerId], { turnId: "one", micros: charge });
+  }
+  await assert.rejects(paid.admit(toolStep("extra", 0.001)), /spend_cap_reached/);
+});
+
 for (const loaded of [false, true]) test(`the successor releases only the frozen Jev hold after reclaim (loaded=${loaded})`, async t => {
   const sent = Promise.withResolvers();
   const server = await storeOn(t);
