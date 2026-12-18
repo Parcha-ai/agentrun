@@ -15,6 +15,7 @@
 // never given it (workspace/hands.ts shellEnv is fixed; the one variable set a command is handed beside it is the run's
 // operator GitHub token, runner/operator-github.ts, never a decision key). On the OpenRouter route the Jev key is also the model
 // gateway's key, which the claim holds for its model nodes.
+import { hostedJev } from "./jev-operator.js";
 import { pathToFileURL } from "node:url";
 import { httpsBase } from "@parcha/agentrun-computer";
 import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
@@ -400,11 +401,12 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
   // on TypeSafe's route the base is always given, read from `env` by the rule a saved key's check takes it by
   // (typesafeBase), so the key goes where it was checked.
   const jev = handed[JEV_KEY_ENV] !== undefined ? { apiKey: handed[JEV_KEY_ENV], baseURL: typesafeBase(env) } : handed[JEV_OPENROUTER_KEY_ENV] !== undefined ? { provider: "openrouter" as const, apiKey: handed[JEV_OPENROUTER_KEY_ENV] } : undefined;
-  if (jev) {
+  const ended = hostedJev(env)?.operatorEnded;
+  if (!ended && jev) {
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = jevProvider({ ...jev, ...(faux ? { fetch: faux } : {}) });
     chargedBy.jev = "provider" in jev ? "openrouter" : "typesafe";
-  } else if (allowGatewayJev && jevGatewayBase(env) !== undefined) {
+  } else if (!ended && allowGatewayJev && jevGatewayBase(env) !== undefined) {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = gatewayJevProvider(jevProvider, jevGatewayBase(env)!, jevRunKeyOf(env), faux);

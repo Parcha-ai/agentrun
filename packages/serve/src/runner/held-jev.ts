@@ -1,3 +1,7 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { LIGHT_JOURNAL } from "../store-reads/journal.js";
+import { KINDS } from "./journal-kinds.js";
+import { newestRootEntryOf } from "./journal-reader.js";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { DecisionProviderError, type DecisionProvider } from "@parcha/agentrun-dsl";
@@ -14,11 +18,32 @@ import type { RunnerLedger } from "./runner-ledger.js";
 const refusal = (message: string) => Object.assign(new DecisionProviderError("payment_required", message, { unsent: true }), { retryable: false });
 const unbilled = new Set(["configuration", "auth", "payment_required", "rate_limited", "invalid_request", "connection"]);
 
+// An unbound runner can keep the job end without a Jev index. The newest
+// root end determines whether learning is still open on this recovery claim.
+async function learningBoundary(store: Store, claim: Claim) {
+  const journal = store.readJournal(claim.runId, LIGHT_JOURNAL);
+  try {
+    const end = await newestRootEntryOf(journal, [KINDS.jobEnd, KINDS.end], BACKGROUND_CONTEXT);
+    if (end?.kind !== KINDS.jobEnd) return;
+    const head = await store.usageSnapshots.head(claim.runId);
+    if (head?.turnBudgetV1) {
+      // A follow-up can start after a direct final patch without a journal end.
+      const current = (await store.usageSnapshots.turns(claim.runId)).at(-1);
+      if (current?.afterEpoch) {
+        const first = (await store.runAttempts.forRun(claim.runId)).find(a => a.epoch > current.afterEpoch);
+        if (!first || Number(end.id) < first.journalFrom) return;
+      }
+    }
+    return { turnId: head?.turnId };
+  } finally { await journal.close(BACKGROUND_CONTEXT); }
+}
+
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
   ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
   if (binding?.provider) store.settings.bindOperatorJev?.(claim);
-  const reserve = jevAllowance(store, claim, binding ? env : {}, log);
+  const reserve = jevAllowance(store, claim, binding ? env : {}, log,
+    binding?.provider && claim.epoch > 1 ? () => learningBoundary(store, claim) : undefined);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string, digest?: string) {
@@ -127,7 +152,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     return send(jevHoldUsd(ask), true, signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
   });
   return {
-    child: binding && { route: binding.route, base: binding.base, ...(provider && { provider, ranking }) },
+    child: binding && { route: binding.route, base: binding.base, ...(binding.operatorEnded && { operatorEnded: true as const }), ...(provider && { provider, ranking }) },
     host: binding && { route: binding.route, base: binding.base, guard },
     async page(text: unknown, signal: unknown) {
       if (!guard || typeof text !== "string" || text.length > GUARD_CHARS || !(signal instanceof AbortSignal)) {

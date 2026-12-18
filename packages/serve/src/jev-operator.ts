@@ -14,6 +14,8 @@ export interface HostedJev {
   guard?: WebDecider["guard"];
   /** A verdict relayed by the runner already has a host usage record. */
   relayed?: true;
+  /** An operator-bound job ended and this runner cannot pay for learning. */
+  operatorEnded?: true;
 }
 
 const BOUND = Symbol("operator Jev");

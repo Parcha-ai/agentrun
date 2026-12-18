@@ -83,7 +83,8 @@ export function lateDecision(value: unknown, id: string, epoch: number, decision
   return next;
 }
 
-export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void) {
+export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void,
+  recoverLearning?: () => Promise<JevAllowanceRow["learning"]>) {
   const key = jevAllowanceKey(claim.runId);
   const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
@@ -113,7 +114,13 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const refused = reserve && spent + delta > limit;
         const next: JevAllowanceRow = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
         const pending = { ...prior?.pending };
-        if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta, frozen: prior?.learning };
+        // Recover only on the first decision of this bound claim. Publish the
+        // index with admission. A concurrent job end changes the CAS target.
+        if (bound && !refused && !next.learning && !prior?.decisions?.[claim.epoch]?.bound && recoverLearning) {
+          const recovered = await recoverLearning();
+          if (recovered) next.learning = recovered;
+        }
+        if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta, frozen: next.learning };
         // Keep the binding with its claim even if only an operator-paid zero
         // reaches the journal. A page guard alone supplies no decision binding.
         if (bound && !refused && !prior?.decisions?.[claim.epoch]?.bound) {
@@ -145,7 +152,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           throw jevCeilingError(live > 0);
         }
         if (reserve) live++;
-        return reserve ? prior?.learning !== undefined : !!(decision && frozen);
+        return reserve ? next.learning !== undefined : !!(decision && frozen);
       }
       throw new Error("Operator Jev booking is busy");
     });

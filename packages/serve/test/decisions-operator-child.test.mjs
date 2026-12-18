@@ -1218,6 +1218,8 @@ for (const resume of ["operator", "run key", "never bound", "completed"]) test(`
       assert.equal(sent, 0);
       assert.equal(f.gw.requests.length, 0);
       assert.equal(await f.customer(), 0);
+      await store.runs.update(next, { state: "ended", costUsd: 0 });
+      assert.equal((await store.runs.get("run")).costUsd, 0);
       assert.deepEqual((await runUsageOverStore(store, "run")).lines, []);
     } else {
       assert.equal((await call).cost_usd, 0.01);
@@ -1225,6 +1227,27 @@ for (const resume of ["operator", "run key", "never bound", "completed"]) test(`
       assert.equal(await f.operator(), undefined);
     }
   }
+});
+
+test("learning across bindings ignores an earlier turn after a direct end and reopen", async t => {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const { store } = f;
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const { epoch, endedAt } = await store.runs.get("run");
+  await sampleDecision(store);
+  const receipt = { scope: "turn.run", key: "next", lifetimeMs: null, fingerprint: "test",
+    answer: { status: 202, body: { message_id: "m", mode: "follow_up" } } };
+  await store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } }, {
+    epoch, endedAt, receipt,
+    turn: { expectedTurnId: "one", acknowledge: next => ({ status: 202, body: turnBudget(next, 1) }) },
+  });
+  await explicitCapTurn(f, await store.claim("run", "next")).decide();
+  assert.equal(await f.customer(), 10_000);
+  assert.equal((await f.operator()).learning, undefined);
 });
 
 test("a job-end marker with no operator binding writes no Jev settings row", async t => {

@@ -25,7 +25,8 @@ import { type HeldModelKey, noServerKeyWords, runGatewayBase, runKeyEndedFor, ru
 import { withGatewayRunKey } from "../gateway-run-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
 import { declaredFrom } from "../run-keys.js";
-import { type Claim, StoreLaunchMissing } from "../store/store.js";
+import { jevAllowanceKey, type JevAllowanceRow } from "./jev-allowance.js";
+import { type Claim, type Settings, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
@@ -42,7 +43,7 @@ export interface ClaimSecretsDeps {
   /** `put`, `replaceIf`, `removeIf` and `clock` for the ChatGPT sign-in alone, which a run renews and seals again under a
    *  lease on the store's clock (chatgpt-plan.ts). `runs.launch` for a claim given its run's id: its launch's sealed
    *  column, which holds the run's own tool keys. */
-  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
+  readonly store: { readonly settings?: Pick<Settings, "get">; readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
@@ -84,6 +85,13 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
 export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
+  // A recovered learning step must not fall back to the run's account
+  // when the previous runner had an operator binding and this one does not.
+  // Only the host can read the allowance. The child receives the refusal.
+  if (runId && !held() && !hostedJev(base)?.provider && deps.store.settings) {
+    const row = await deps.store.settings.get(jevAllowanceKey(runId)) as JevAllowanceRow | undefined;
+    if (row?.learning) bindJev(base, { ...hostedJev(base), route: "unavailable", operatorEnded: true });
+  }
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
   const modelRefused = launch.hold?.refused !== undefined;
