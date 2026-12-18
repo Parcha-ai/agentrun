@@ -1501,6 +1501,7 @@ for (const admittedBefore of [true, false]) test(`a live learning settlement ret
   assert.equal(row.spent, 10_000);
   assert.deepEqual(row.late[first.id], { epoch: claim.epoch, usd: 0.01, billable: false });
   assert.deepEqual(row.pending, {});
+  assert.equal(await (await reserve(0.01, true))(0, true), true);
   const second = await reserve(0.02, true);
   assert.equal(second.operatorOnly, true);
   assert.equal((await f.operator()).spent, 30_000);
