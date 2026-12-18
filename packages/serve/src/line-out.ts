@@ -342,8 +342,9 @@ const STREAM_LOOK_MS = 10;
 
 /** Resolves true once `stream` (Node's stream: a pipe or a terminal) holds no bytes unwritten, or it closed or failed;
  *  false `boundMs` from now if it still holds some. A process that exits drops what its stream still holds. A stream
- *  that closes or fails while it holds bytes (its reader went away) writes no more of them: `lost` is told up to how
- *  many, the most it was seen to hold at its last look. */
+ *  that closes or fails while it holds bytes (its reader went away) writes no more of them: `lost` is told about how
+ *  many, what it held at its last look (STREAM_LOOK_MS at most before its reader went: lines queued since then are not
+ *  in it, and bytes its reader took since then are). */
 export function streamWritten(stream: NodeJS.WritableStream & { writableLength: number; destroyed: boolean }, boundMs: number, lost?: (bytes: number) => void): Promise<boolean> {
   if (stream.writableLength === 0) return Promise.resolve(true);
   if (stream.destroyed) {
@@ -409,18 +410,23 @@ const writesWithoutWaiting = (fd: number): boolean => {
 };
 
 /** With records off, the note of what a close let go has no record to go in: it is written once to the one of stdout and
- *  stderr that let nothing go (its stream holds nothing, or it is a file). A file's goes to its queue, written by the
- *  exit. A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
+ *  stderr that let nothing go (its stream holds nothing, or it is a file). A file's goes to its queue, and is waited for
+ *  until `deadline` (the exit writes only what is queued, not a write in flight; a queue with no room for it drops it, as
+ *  any line). A pipe's or a socket's is one write of the fd, at most NOTE_BYTES: a write the fd does not take at once (EAGAIN,
  *  a reader gone) is given up, never waited for or tried again, so the close's bound stays. A terminal's is not made,
  *  since a write to one can wait (writesWithoutWaiting). With both streams letting bytes go, or the other a terminal,
  *  there is nowhere to write it, and it is said nowhere. */
-function noteWithoutLogs(note: string, letGo: ReadonlySet<number>): void {
+async function noteWithoutLogs(note: string, letGo: ReadonlySet<number>, deadline: number): Promise<void> {
   const line = Buffer.from(`${note}\n`);
   if (line.length > NOTE_BYTES) return;
   for (const fd of [1, 2]) {
     if (letGo.has(fd)) continue;
     const writer = writerFor(fd);
-    if (writer) return writer.line(note);
+    if (writer) {
+      writer.line(note);
+      await writer.flush(Math.max(0, deadline - Date.now()));
+      return;
+    }
     if (!writesWithoutWaiting(fd)) return;
     try {
       fs.writeSync(fd, line);
@@ -436,8 +442,8 @@ function noteWithoutLogs(note: string, letGo: ReadonlySet<number>): void {
  *  holds its lines in Node's stream, whoever wrote them (errLine, a run's output read through output-lines.ts): those
  *  are waited for too (streamWritten), within STREAM_SHARE of the bound, so a process.exit after this does not drop
  *  them. Those its reader has not taken by then are let go with the process, and those still held when its reader went
- *  away are lost; both are said in a log record at warn (as "up to": the count is the stream's at the end of its share,
- *  or at its last look before its reader went, and the reader may take more of it before the exit) (shipLine, never to
+ *  away are lost; both are said in a log record at warn (the let-go "up to": the count is the stream's at the end of its
+ *  share, and the reader may take more of it before the exit; the lost "about": streamWritten's last look) (shipLine, never to
  *  a stream that let bytes go: it has no room), sent within the rest of the bound. With records off it is written to
  *  the other stream instead (noteWithoutLogs). */
 export async function flushLines(boundMs: number): Promise<boolean> {
@@ -467,12 +473,12 @@ export async function flushLines(boundMs: number): Promise<boolean> {
   }
   if (lost.size > 0) {
     const bytes = streams.filter(([fd]) => lost.has(fd)).map(([fd, name]) => `${lost.get(fd)} bytes of ${name}`).join(" and ");
-    parts.push(`up to ${bytes} unwritten at the close are lost: its reader went away before it took them`);
+    parts.push(`about ${bytes} unwritten at the close are lost: its reader went away before it took them`);
   }
   const note = `agentrun-serve runner: ${parts.join("; ")}`;
   const letGo = new Set([...held.map(([fd]) => fd), ...lost.keys()]);
   if (!recordsOn()) {
-    noteWithoutLogs(note, letGo);
+    await noteWithoutLogs(note, letGo, deadline);
     return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
   }
   shipLine(note, "warn");
@@ -480,6 +486,6 @@ export async function flushLines(boundMs: number): Promise<boolean> {
   // A note whose record was not sent within the bound goes where it would with logs off, since the process exits next:
   // the note may have been the first record, its module loading only now and ending with no shipper (it did not load, or
   // every endpoint was refused, which flushLogRecords answers as nothing left to send), or not loaded or sent in time.
-  if (!sent || !shipping?.ready) noteWithoutLogs(note, letGo);
+  if (!sent || !shipping?.ready) await noteWithoutLogs(note, letGo, deadline);
   return [...(await filesWritten), ...streamsWritten, await records, sent].every(Boolean);
 }

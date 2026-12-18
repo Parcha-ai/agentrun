@@ -307,7 +307,7 @@ on stdout stays as written. Records are sent in the background, so no line waits
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
 A runner's close also waits up to 1.5 s for its stdout and stderr when they are pipes or terminals; bytes their reader
 has not taken by then, or held when the reader went away, are said in one record at WARN (`agentrun-serve runner: up to
-<n> bytes of stderr unwritten at the close are let go: ...`, or `... are lost: its reader went away ...`). With logs
+<n> bytes of stderr unwritten at the close are let go: ...`, or `about <n> bytes ... are lost: its reader went away ...`). With logs
 off (or when its record could not be sent in time) that note is written once to the other stream instead, when that
 stream is a file, a pipe or a socket. When both hold bytes, or the other is a terminal (a write to a paused one waits),
 it is said nowhere: there is no channel left, and the exit code is the same either way.

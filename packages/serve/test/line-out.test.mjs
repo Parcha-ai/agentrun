@@ -330,7 +330,7 @@ test("a runner stopped with its stderr a pipe no one reads and its stdout a file
  *  off). Each pipe's reader: "read" reads from the start; "held" reads only once the child exited; "cut" (stderr) reads
  *  until 64 KiB came once the child says it is stopping, then closes its end, a reader that goes away partway through
  *  the close. Returns the exit code, how long the flush took and what it answered, and every line read of each. */
-async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint }) {
+async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint, file }) {
   const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
   const script = `
     // Each fd a write of the fd's own was made to (fs.writeSync), said with the flush's answer.
@@ -338,6 +338,10 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint }) {
     const wrote = [];
     const writeSync = fs.writeSync;
     fs.writeSync = (fd, ...rest) => (wrote.push(fd), writeSync(fd, ...rest));
+    if (${stdout === "file"}) {
+      const write = fs.write;
+      fs.write = (fd, ...rest) => (fd === 1 ? setTimeout(() => write(fd, ...rest), 100) : write(fd, ...rest));
+    }
     const { errLine, flushLines, outLine } = await import(${JSON.stringify(lineOut)});
     for (let n = 0; n < 22000; n++) {
       errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
@@ -356,8 +360,9 @@ async function closedWithPipes({ stdout, stderr, endpoint, logsEndpoint }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_") && name !== "AGENTRUN_OTLP_LOGS_ENDPOINT" && name !== "NODE_TEST_CONTEXT"));
   if (endpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
   if (logsEndpoint) env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = logsEndpoint;
-  // "device": stdout is /dev/null, a character device standing in for a terminal.
-  const device = stdout === "device" ? openSync("/dev/null", "w") : undefined;
+  // "device": stdout is /dev/null, a character device standing in for a terminal; "file": the regular file `file`, each
+  // write to it answered 100 ms late, so a note still in flight at the exit is lost.
+  const device = stdout === "device" ? openSync("/dev/null", "w") : stdout === "file" ? openSync(file, "w") : undefined;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", device ?? "pipe", "pipe", "ipc"], env });
   if (device !== undefined) closeSync(device);
   const read = { stdout: [], stderr: [] };
@@ -415,8 +420,8 @@ test("with records off, a reader of stderr that goes away partway through the cl
   assert.equal(exit, 0);
   assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
   assert.equal(stdout.length, 1, JSON.stringify(stdout));
-  assert.match(stdout[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
-  const bytes = Number(/up to (\d+) bytes/.exec(stdout[0])[1]);
+  assert.match(stdout[0], /^agentrun-serve runner: about \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
+  const bytes = Number(/about (\d+) bytes/.exec(stdout[0])[1]);
   assert.ok(bytes > 0, stdout[0]);
 });
 
@@ -426,7 +431,7 @@ test("with records on, a reader of stderr that goes away partway through the clo
   assert.equal(exit, 0);
   const lost = logs.bodies.filter(({ body }) => body?.includes("are lost"));
   assert.equal(lost.length, 1, JSON.stringify(logs.bodies));
-  assert.match(lost[0].body, /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
+  assert.match(lost[0].body, /^agentrun-serve runner: about \d+ bytes of stderr unwritten at the close are lost: its reader went away before it took them$/);
   assert.equal(lost[0].severity, "WARN");
   assert.deepEqual(notes(stdout), []);
 });
@@ -448,6 +453,18 @@ test("with records asked for but every endpoint refused, the close's note, the f
   assert.equal(notes(stdout).length, 1, JSON.stringify(stdout));
   assert.match(notes(stdout)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
   assert.deepEqual(said.wrote, [1]);
+});
+
+test("with records off and stdout a regular file, the note goes to its queue and is written before the exit, though the file's write is slow", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "line-out-note-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "out.log");
+  const { exit, said } = await closedWithPipes({ stdout: "file", stderr: "held", file });
+  assert.equal(exit, 0);
+  assert.ok(said.ms < LINES_FLUSH_MS, String(said.ms));
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  assert.equal(notes(lines).length, 1, JSON.stringify(lines));
+  assert.match(notes(lines)[0], /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
 });
 
 test("a stream that closes while it holds bytes tells its wait up to how many it held; one that empties, or holds none, tells nothing", async () => {
