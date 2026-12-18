@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -274,6 +274,18 @@ const OP_FAKE = {
   amd64: { op: '#!/bin/sh\necho "fake op amd64: $*"\n', sig: "iHUEABYKAB0WIQTIWeUzfs94WgAnk+Dce/J0hgPlhQUCayRy1wAKCRDce/J0hgPlhXY0AP91asFXXdpMdkUcEsbDUzT/8MWj9Y8ec2Xwqxee6wjfsAD+M865Jv2cbzauTgt/n0S1akGAnp9170uTkEwU7dzkiQI=" },
   arm64: { op: '#!/bin/sh\necho "fake op arm64: $*"\n', sig: "iHUEABYKAB0WIQTIWeUzfs94WgAnk+Dce/J0hgPlhQUCayRy1wAKCRDce/J0hgPlhVEMAP9ZRvlcMeDTT+Tzobchn0F3sgA5zDeTJ06+QxCrile9pAD/eOnrkord4ecOwXke9Uzb+czSWI2ZZFF7yN0Mb5zpvAs=" },
 };
+// Two more throwaway keys, each with its signature of the amd64 fake op, for which gpgv exits 0 and names the key in
+// VALIDSIG all the same: one that expired on 2024-01-02 (it signed on 2024-01-01), and one revoked after it signed.
+const OP_EXPIRED = {
+  key: "mDMEZZIAgBYJKwYBBAHaRw8BAQdAbEYOGfrWpeEwmmRgiuuEvgUESTjnbufluAPFgi6l55K0GG9wIHNoaW0gZXhwaXJlZCB0ZXN0IGtleYiZBBMWCgBBFiEEyfLVVVKRwKzUU2cDAkLyyNZXFv8FAmWSAIACGwMFCQABUYAFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQAkLyyNZXFv9VxQEA3fwa1R6VbFDaKMwbBrn6G9xtgySwhO0MY42urFko9MUA/RyFiMnSEUVhziIQxtgyISQ1/KVRymAkL947+toYyAgB",
+  fingerprint: "C9F2D5555291C0ACD45367030242F2C8D65716FF",
+  sig: "iHUEABYKAB0WIQTJ8tVVUpHArNRTZwMCQvLI1lcW/wUCZZKpQAAKCRACQvLI1lcW/200AP9K/uz4JbA6yfDmq9uhorHij06zdGZrU8kv2VyIJZkt8gD/dehxAzLgDFAo9R4F6Tl8ukCjkNKdHI7lXgqFh7+hVAM=",
+};
+const OP_REVOKED = {
+  key: "mDMEayR+6BYJKwYBBAHaRw8BAQdANFjZxWY1f7296t0qHzWuVwnXsGqllXs59TaHGiJyVUiIeAQgFgoAIBYhBAELgwLfqkf5yktcaNSEHQlj8PXsBQJrJH7oAh0AAAoJENSEHQlj8PXs5r0A/RZq4gA/vJy6sakNx8waGw82uKhSPnCO0wtDxOWAw3qbAQDt3JFcBlRrzZiVKM+UXW8oPBpFEIYL4BhRY2EL0hCRC7QYb3Agc2hpbSByZXZva2VkIHRlc3Qga2V5iJMEExYKADsWIQQBC4MC36pH+cpLXGjUhB0JY/D17AUCayR+6AIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRDUhB0JY/D17OPFAQDUYgDfXrh98ew3rdhwEytX3OpqsV9+LFs6fmuko6qpdAEAjPyz7BR1B+w9Pp0fqK7ZfRa3qu72qR59SoruKG+Nqw4=",
+  fingerprint: "010B8302DFAA47F9CA4B5C68D4841D0963F0F5EC",
+  sig: "iHUEABYKAB0WIQQBC4MC36pH+cpLXGjUhB0JY/D17AUCayR+6AAKCRDUhB0JY/D17P9sAQDEbJwEI09Jr2oYTRY2d4jkd9VG/BbQjqiuv5QKFWQtYAEArnw3vIObgtLrsQDeo6qe4jFzcabb62xfpv5VZOgA5Qk=",
+};
 const OP = read("op");
 const OP_VERSION = /^OP_VERSION=(\S+)$/m.exec(OP)?.[1];
 const has = (name) => spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
@@ -323,22 +335,23 @@ function zip(files) {
 /**
  * A home, a served folder and a shim pinned to the fixtures: each arch's zip of its fake op and op.sig, pinned by the
  * zip's and the op's sum. `serve` replaces what is served for an arch (a tampered zip); `key: "1password"` keeps the
- * shim's own key and fingerprint, so the test key's signature is another key's.
+ * shim's own key and fingerprint, so the test key's signature is another key's; `key: OP_EXPIRED` or `OP_REVOKED`
+ * embeds that key and pins its fingerprint, with its signature in the amd64 zip; `fingerprint` pins another.
  */
-function opFixture(t, { serve = {}, binSum = {}, key = "test" } = {}) {
+function opFixture(t, { serve = {}, binSum = {}, key = { key: OP_TEST_KEY, fingerprint: OP_TEST_FINGERPRINT }, fingerprint } = {}) {
   const root = mkdtempSync(join(tmpdir(), "box-dev-op-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const [bin, home, served] = ["bin", "home", "served"].map((name) => join(root, name));
   for (const folder of [bin, home, served]) mkdirSync(folder);
   let shim = OP;
   for (const [arch, fake] of Object.entries(OP_FAKE)) {
-    const pinned = zip({ op: fake.op, "op.sig": Buffer.from(fake.sig, "base64") });
+    const pinned = zip({ op: fake.op, "op.sig": Buffer.from((arch === "amd64" && key.sig) || fake.sig, "base64") });
     writeFileSync(join(served, `op_linux_${arch}_v${OP_VERSION}.zip`), serve[arch] ?? pinned);
     const ARCH = arch.toUpperCase();
     shim = shim.replace(new RegExp(`^OP_ZIP_SHA256_${ARCH}=\\S+$`, "m"), `OP_ZIP_SHA256_${ARCH}=${sha256(pinned)}`);
     shim = shim.replace(new RegExp(`^OP_SHA256_${ARCH}=\\S+$`, "m"), `OP_SHA256_${ARCH}=${binSum[arch] ?? sha256(fake.op)}`);
   }
-  if (key === "test") shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${OP_TEST_FINGERPRINT}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${OP_TEST_KEY}\nKEY\n`);
+  if (key !== "1password") shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${fingerprint ?? key.fingerprint}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${key.key}\nKEY\n`);
   writeFileSync(join(root, "op"), shim, { mode: 0o755 });
   const log = join(root, "curl.log");
   writeFileSync(join(bin, "curl"), `#!/bin/sh\nfor arg; do url=$arg; done\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\necho "$url" >>"${log}"\nfile="${served}/\${url##*/}"\n[ -f "$file" ] || { echo "curl: (6) Could not resolve host: \${url#https://}" >&2; exit 6; }\ncp "$file" "$out"\n`, { mode: 0o755 });
@@ -403,7 +416,7 @@ test("op runs nothing whose binary is not the pinned one, or whose signature is 
   assert.ok(!existsSync(otherKey.cache) && otherKey.left() === "" && !ran.stdout.includes("fake op"));
 });
 
-test("op caches after one verified download: later calls run the cached binary without a request, and a cached binary that changed is downloaded and checked again", { skip: NEEDS.gpgv }, (t) => {
+test("op caches after one verified download: later calls run the cached binary without a request; a cached binary that changed, or a link or folder at its path, is replaced by a download checked again", { skip: NEEDS.gpgv }, (t) => {
   const fx = opFixture(t);
   let ran = fx.run();
   assert.equal(ran.status, 0, ran.stderr);
@@ -420,6 +433,37 @@ test("op caches after one verified download: later calls run the cached binary w
   ran = fx.run();
   assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
   assert.deepEqual(fx.requests(), [url("amd64"), url("amd64")], "a cached op whose size is not the stamp's is downloaded again");
+  // A link at op's path runs nothing through it, even to a copy of the verified op: it is replaced by a fresh download.
+  const elsewhere = join(fx.root, "elsewhere");
+  mkdirSync(elsewhere);
+  copyFileSync(join(fx.cache, "op"), join(elsewhere, "op"));
+  rmSync(join(fx.cache, "op"));
+  symlinkSync(join(elsewhere, "op"), join(fx.cache, "op"));
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.equal(fx.requests().length, 3, "the link is downloaded over");
+  assert.ok(lstatSync(join(fx.cache, "op")).isFile(), "op is a regular file again");
+  // A folder at op's path (where a call would exit 126 forever) is removed, and op downloaded and checked again.
+  rmSync(join(fx.cache, "op"));
+  mkdirSync(join(fx.cache, "op", "inside"), { recursive: true });
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.equal(fx.requests().length, 4);
+  assert.ok(lstatSync(join(fx.cache, "op")).isFile(), "the folder is gone, op is a regular file");
+  assert.ok(existsSync(join(elsewhere, "op")), "and nothing outside the cache was touched");
+});
+
+test("op refuses a good signature by a key other than the pinned fingerprint's, and one by an expired or revoked key, though gpgv exits 0 for each", { skip: NEEDS.gpgv }, (t) => {
+  const refused = (fx, why) => {
+    const ran = fx.run();
+    assert.equal(ran.status, 1, ran.stderr);
+    assert.match(ran.stderr, new RegExp(`op\\.sig is not a good signature by 1Password's code-signing key \\([0-9A-F]{40}\\)${why ? ` \\(gpgv says ${why}\\)` : ""}, so the download was removed and nothing runs`));
+    assert.ok(!existsSync(fx.cache) && fx.left() === "" && !ran.stdout.includes("fake op"), "nothing ran or was cached");
+  };
+  // The test key, its good signature, and a fingerprint pin that is not the test key's: the pin alone refuses it.
+  refused(opFixture(t, { fingerprint: "0".repeat(40) }), "");
+  refused(opFixture(t, { key: OP_EXPIRED }), "EXPKEYSIG");
+  refused(opFixture(t, { key: OP_REVOKED }), "REVKEYSIG");
 });
 
 test("op downloads the zip of the machine's architecture, and none for another", { skip: NEEDS.gpgv }, (t) => {

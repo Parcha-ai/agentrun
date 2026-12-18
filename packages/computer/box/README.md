@@ -67,9 +67,10 @@ from a terminal or coding CLI that stays open. Servers started from a plain `bas
 `op` in the image is a shim, not the 1Password CLI: `op` is fetched from 1Password on first use and verified, and is
 not redistributed, since 1Password's terms give no right to redistribute the binary. On a user's first `op` call, the
 shim downloads the pinned release from `cache.agilebits.com` and checks three things: the zip's SHA-256, the binary's
-SHA-256, and, with gpgv, the zip's detached signature against 1Password's code-signing key, whose fingerprint the shim
-pins. Then it puts the binary in `$HOME/.local/share/agentrun-op` with a stamp written only after those checks. Later
-calls run it from there while the stamp and the binary's size still match. A failed check removes the download, and
+SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's code-signing key, whose fingerprint
+the shim pins, from a key that hasn't expired or been revoked. Then it puts the binary in
+`$HOME/.local/share/agentrun-op` with a stamp written only after those checks. Later calls run it from there while it
+is a regular file and the stamp and its size still match; anything else is downloaded and checked again. A failed check removes the download, and
 nothing runs. The first call needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't
 include: add it to `AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it
 doesn't retry.
