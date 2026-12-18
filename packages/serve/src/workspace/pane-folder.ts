@@ -90,9 +90,23 @@ export function paneTakeOver(claim: Pick<ArchilClaim, "takeOverFolder">, options
 /** The most of one instruction file read into a pane's instructions. */
 export const LAYER_BYTES = 64 * 1024;
 
+/** A cut that can list the values it cuts (runner/redact.ts Redact `offered`). */
+type LayerCut = ((text: string) => string) & { readonly offered?: () => readonly string[] };
+
+/** `text` without a tail that is the head of one of `values`. The cut finds a value of one line only whole, so a read
+ *  that ends inside one (after a space in it) leaves out the words before that space too. */
+function withoutHeldHead(text: string, values: readonly string[]): string {
+  for (const value of values) {
+    for (let n = Math.min(value.length, text.length); n > 0; n--) {
+      if (value.charCodeAt(n - 1) === text.charCodeAt(text.length - 1) && text.endsWith(value.slice(0, n))) return withoutHeldHead(text.slice(0, -n), values);
+    }
+  }
+  return text;
+}
+
 /** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES; undefined when it has neither. With `cut`, read
  *  past LAYER_BYTES as far again and cut whole before it is trimmed to LAYER_BYTES. */
-async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?: (text: string) => string): Promise<string | undefined> {
+async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?: LayerCut): Promise<string | undefined> {
   for (const name of ["AGENTS.md", "CLAUDE.md"]) {
     try {
       const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${(cut ? 2 : 1) * LAYER_BYTES - 1}`);
@@ -100,8 +114,10 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?:
       if (got.status === 416) return "";
       const text = Buffer.from(got.body).toString("utf8");
       if (!cut) return text;
-      // A read that came back full may end inside a word: that word is left out before the cut, never kept in part.
-      const whole = got.body.length < 2 * LAYER_BYTES ? text : text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+      // A read that came back full may end inside a word, or inside a held value: both are left out before the cut,
+      // never kept in part.
+      const full = got.body.length >= 2 * LAYER_BYTES;
+      const whole = full ? withoutHeldHead(text.slice(0, Math.max(0, text.search(/\s\S*$/))), cut.offered?.() ?? []) : text;
       return Buffer.from(cut(whole)).subarray(0, LAYER_BYTES).toString("utf8");
     } catch (error) {
       if ((error as { status?: unknown })?.status === 404) continue;
@@ -129,7 +145,7 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
 
 /** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
  *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
-export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, cut?: (text: string) => string): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, cut?: LayerCut): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
   const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;

@@ -3251,6 +3251,38 @@ test("an open-egress pane's layer whose cut shortens it keeps no part of a word 
   for (const words of [kept[0], (await told())[0]]) assert.ok(words.includes("MARK-FIRST") && !words.includes(held.slice(0, 8)), `no part kept: ${words.slice(-60)}`);
 });
 
+// A held value of one line with spaces is cut only whole: a read that ends inside it leaves out its head before the cut,
+// not just the read's last word, so no word of it is kept.
+test("an open-egress pane's layer whose read ends inside a held value with spaces keeps no word of it", { timeout: 120_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const words = ["row-held-alpha-0123456789", "row-held-bravo-abcdef0123", "row-held-charlie-456789ab"];
+  process.env.AGENTRUN_ROW_HELD_TOKEN = words.join(" ");
+  t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
+  const head = `Say MARK-FIRST. ${(await import("node:crypto")).randomBytes(54_000).toString("base64")} `;
+  const text = `${head}${" ".repeat(2 * LAYER_BYTES - words[0].length - 6 - head.length)}${words.join(" ")} ${"more words ".repeat(100)}`;
+  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), text);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => e.data.workspace);
+  for (const shown of [kept[0], (await told())[0]]) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("row-held"), `no word kept: ${shown.slice(-60)}`);
+});
+
+// A held value of many lines (a PEM key, a JSON file that holds one) whose read ends inside one of its body lines.
+for (const shape of ["pem", "json"]) test(`an open-egress pane's layer whose read ends inside a held ${shape} value of many lines keeps none of its body`, { timeout: 120_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const { randomBytes } = await import("node:crypto");
+  const body = Array.from({ length: 4 }, () => randomBytes(48).toString("base64"));
+  const pem = `-----BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\n`;
+  const value = shape === "pem" ? pem : JSON.stringify({ type: "service_account", private_key: pem, client_email: "row@example.test" });
+  process.env.AGENTRUN_ROW_HELD_TOKEN = value;
+  t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
+  const head = `Say MARK-FIRST. ${randomBytes(54_000).toString("base64")} `;
+  const text = `${head}${" ".repeat(2 * LAYER_BYTES - value.indexOf(body[2]) - 10 - head.length)}${value} ${"more words ".repeat(100)}`;
+  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), text);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => e.data.workspace);
+  for (const shown of [kept[0], (await told())[0]]) assert.ok(shown.includes("MARK-FIRST") && body.every((line) => !shown.includes(line.slice(0, 10))), `no body kept: ${shown.slice(-80)}`);
+});
+
 // A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of
 // the pane's ends it, with no CLI started.
 test("an open-egress pane whose snapshot of its layers the store refuses fails, its CLI never started", { timeout: 120_000 }, async (t) => {
