@@ -26,7 +26,7 @@ import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
 import { drainReportsFor } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type BoundTimer, REAL_TIMER } from "./loop.js";
+import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ProcessClose, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
@@ -1471,17 +1471,21 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  // Omitting the cost from a run patch would keep the previous end's price on a reopened run.
+  // An explicit null clears both that price and any upper bound for all readers of the row.
+  const costUnread: EndCost = { costUsd: null, costUpperBound: false };
+
   /** What the run under `claim` booked in its journal, as an end stores its cost (metrics.ts endCostOf, the rule every end
    *  stores by, over its booking as learning-end.ts reads it): a figure, or a bound when a cut request's hold is counted
    *  in it. A request an earlier claim left out is booked first, cut at its hold, as a loop's booking books it before it
-   *  sends anything (book-cut.ts). Undefined when the journal cannot be read: the end then stores no cost, as it did. */
-  const bookedOf = async (claim: Claim, cutModels = true): Promise<EndCost | undefined> => {
+   *  sends anything (book-cut.ts). An unreadable journal gives costUnread. */
+  const bookedOf = async (claim: Claim, cutModels = true): Promise<EndCost> => {
     try {
       if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
       const entries = inLogOrder(await journalEntries(store.journal(claim), BACKGROUND_CONTEXT));
       return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) }));
     } catch {
-      return undefined;
+      return costUnread;
     }
   };
 
@@ -1732,13 +1736,16 @@ export function startRunner(options: RunnerOptions): Runner {
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
         // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
         // and says so.
+        // Read the booking without cutting requests or writing new charges. A stalled read must
+        // still let the runner end the run, with its cost unknown until a later read can heal it.
+        const cost = (await within(bookedOf(claim, false), END_PATCH_MS)).made ?? costUnread;
         const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
-          if (!(await endStopped(claim, stop, landed))) return;
+          if (!(await endStopped(claim, stop, landed, cost))) return;
           end = { state: "stopped" };
           if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
-          await endRun(claim, { state: "failed", summary: end.error.message, cause: causeOfEnd(end) }, [], "withdrawn", landed);
+          await endRun(claim, { state: "failed", summary: end.error.message, cause: causeOfEnd(end) }, [], "withdrawn", landed, cost);
           if (platform) held.platformEnded = "failed";
         }
       }
