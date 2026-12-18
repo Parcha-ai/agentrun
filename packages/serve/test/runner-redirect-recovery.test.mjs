@@ -96,7 +96,7 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
       await price(undefined, destination);
       return child;
     } }).amend(source, () => assert.fail("repriced the committed job")),
-    async finish({ stored, independent, order, extra = false } = {}) {
+    async finish({ stored, independent, order, extra = false, absorbedBrowser = false } = {}) {
       const records = await sessions.read(TOOL_SESSION);
       const turn = records.find(e => e.kind === "runner.turn" && e.data.awaitingCharge?.key === destination).data.turn;
       if (independent !== undefined) {
@@ -104,6 +104,10 @@ async function fixture(t, { estimated = true, live = false, ordinary = false, of
         const at = order === "before" && index >= 0 ? index : records.length;
         records.splice(at, 0, { kind: "runner.charge", data: { turn, key: destination, usd: independent } });
       }
+      if (absorbedBrowser) records.push(
+        { kind: "runner.request", data: { turn: 5, model: "paid:browser", paid: true, charged_by: "steel", tool: "browser", tag: "unheld:s1", owed: true, heldUsd: 0.01 } },
+        { kind: "runner.turn", data: { turn: 5, usd: 0.01, bookedUsd: 0.01, rule: "owed" } },
+      );
       if (extra) records.push(
         { kind: "runner.request", data: { turn: 3, model: "paid:lookup", tool: "lookup", charged_by: "lookup", ledgerId: "separate", heldUsd: 1 } },
         { kind: "runner.turn", data: { turn: 3, usd: 0.9, rule: "answered", awaitingCharge: { key: "independent" } } },
@@ -161,6 +165,31 @@ for (const loss of ["after", undefined]) {
     assert.deepEqual([cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill, bill, bill]);
   });
 }
+
+for (const order of ["before", "after"]) for (const { independent, absorbedBrowser, total, bill } of [
+  { independent: 0.9, absorbedBrowser: false, total: 1.3, bill: 1.3 },
+  { independent: 0.75, absorbedBrowser: false, total: 1.15, bill: 1.15 },
+  { independent: 0.9, absorbedBrowser: true, total: 1.31, bill: 1.3 },
+]) {
+  test(`a reconciled source bills the independent ${independent} ${order} the redirect, absorbed browser ${absorbedBrowser}`, async t => {
+    const f = await fixture(t, { unpricedSource: true });
+    await f.deliver(0.9);
+    await f.finish({ independent, order, absorbedBrowser });
+    const { cost, usage } = await f.view();
+    assert.deepEqual([cost.usd, usage.total.usd, cost.tools_usd], [total, total, bill]);
+    assert.deepEqual([cost.billable_usd, cost.learning_spend.bill_usd], [bill, bill]);
+    assert.equal((await f.view()).cost.billable_usd, bill);
+  });
+}
+
+for (const live of [false, true]) test(`a reconciled source leaves a missing destination price unknown, live ${live}`, async t => {
+  const f = await fixture(t, { unpricedSource: true, live });
+  await f.deliver(0.9);
+  await f.finish({ absorbedBrowser: true });
+  const view = await f.view();
+  checkPartial(view, 0.41, live ? null : 0.4);
+  assert.equal(view.cost.learning_spend.bill_usd, live ? null : 0.4);
+});
 
 for (const child of [0.9, 0.4]) {
   for (const stored of [undefined, 2.6 + child]) test(`a confirmed redirect removes only the misplaced ${child} from the read, stored ${stored}`, async t => {

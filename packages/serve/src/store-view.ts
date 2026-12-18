@@ -406,7 +406,7 @@ interface StoreRun {
   readonly lookingBack?: true;
   /** What its view's learning_work reads of the run's own learning (learning-work.ts learningWorkOf), from the reads above. */
   readonly ownLearning: OwnLearning;
-  /** While the run is at work: what its absorbed usage lines cost (absorbedOfRecords), read from the same journal records
+  /** While the run is at work: what its absorbed usage lines cost (absorbedOfEntries), read from the same journal records
    *  as its cost's `usd`, so the run read's `billable_usd` subtracts only time that `usd` holds. Undefined once it ended. */
   readonly absorbedAtWork?: number | null;
 }
@@ -549,7 +549,7 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await store.commands(runId, 0);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
-  if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
+  if (!FINAL_STATES.includes(stored.state)) await absorbedOfEntries(store, runId, jobEntriesOf(records));
   const launch = await launchOf(store, runId);
   await store.agents.revision(read.revision);
   await store.agents.revisions(read.agent);
@@ -590,7 +590,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const commandsNow = async () => (commandRows ??= await store.commands(runId, 0));
   // A run looking back after its job ended is that end, as every reader serves it (lookingBackOf).
   const lookingBack = await lookingBackOf(stored, records.entries, commandsNow);
-  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await absorbedOfRecords(store, runId, records);
+  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await absorbedOfEntries(store, runId, jobEntriesOf(records));
   const runRow: RunRow = lookingBack ? { ...stored, state: lookingBack.state, summary: lookingBack.summary ?? null, outcome: lookingBack.outcome ?? null, endedAt: lookingBack.endedAt } : stored;
   const row: typeof read = lookingBack ? keptRead(read, runRow) : read;
   const launch = await launchOf(store, runId);
@@ -952,15 +952,20 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await absorbedOfRecords(store, runId, records, ended, launch);
-  if (!ended) return { tools_usd: null, absorbed_usd };
+  if (!ended) return { tools_usd: null, absorbed_usd: await absorbedOfEntries(store, runId, entries, false, launch) };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   // A call the run ended with no figure is left out (withoutAbsorbed), but never one /usage bills: a source whose redirect
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
-  const reports = reportsFor(runRow, checked);
-  const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
+  const checkedReports = reportsFor(runRow, checked);
+  const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const paid = await billedEntries(store, runId, entries, reports, rawGap);
+  // A redirect can price the last missing call. Count absorbed time on
+  // those same lines so the original gap cannot hide a known bill.
+  const reconciled = rawGap && reports && hasRedirect(reports) ? paid : entries;
+  const absorbed_usd = await absorbedOfEntries(store, runId, reconciled, true, launch);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(paid, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
@@ -975,11 +980,10 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
   return records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as unknown as EntryLike[];
 }
 
-/** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its journal `records`' job entries,
+/** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its job entries,
  *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
  *  none): 0 with none, null while one's cost is unknown. */
-async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false, launch?: RunLaunch): Promise<number | null> {
-  const entries = jobEntriesOf(records);
+async function absorbedOfEntries(store: Store, runId: string, entries: readonly EntryLike[], ended = false, launch?: RunLaunch): Promise<number | null> {
   const attempts = holdsAbsorbed(entries, ended) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   return absorbedUsdOf(entries, attempts, ended, undefined, launch);
 }
