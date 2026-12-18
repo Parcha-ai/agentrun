@@ -32,15 +32,16 @@ interface TriggerRouteDeps {
   mayHoldSecrets(req: IncomingMessage): boolean;
   withSecretOf<T extends { id: string; source: { kind: string } }>(view: T): T;
   givenFor(source: Source): GivenSecret | undefined;
-  maskCachedGone(id: string): number;
-  keep(): Promise<void>;
+  /** Masks trigger `id`'s cached create answers whole once it is deleted: the map, its file and the store's (idempotency.ts
+   *  cachedMaskedGone). */
+  cachedMaskedGone(id: string): Promise<unknown>;
   idempotencySaid(fields: Record<string, string>): void;
   cutRelease(text: string): string;
 }
 
 export function triggerRoutes({
   triggers, agents, apiOnly, hasLaunchHook, bodyOf, send, idempotent, mayHoldSecrets,
-  withSecretOf, givenFor, maskCachedGone, keep, idempotencySaid, cutRelease, push,
+  withSecretOf, givenFor, cachedMaskedGone, idempotencySaid, cutRelease, push,
 }: TriggerRouteDeps) {
   return {
     async receiveHook(req: IncomingMessage, res: ServerResponse, pattern: RegExp, path: string) {
@@ -147,8 +148,9 @@ export function triggerRoutes({
       // Deleted here whatever its sender says; what could not be removed there is answered (Composio's instance).
       const said = await triggers.remove(id);
       // Its cached create answers are masked now and saved, so no later start has to find the trigger to mask them. A
-      // failed save is said by a code; the map is masked already, so a replay is too.
-      if (maskCachedGone(id)) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
+      // failed save is said by a code; the map is masked already, so a replay from it is too, and a store answer a failed
+      // rewrite left is masked at the next start.
+      await cachedMaskedGone(id).catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
       if (said) return send(res, 200, { deleted: true, ...(said as Record<string, unknown>) });
       return void res.writeHead(204, { "cache-control": "no-store" }).end();
     },

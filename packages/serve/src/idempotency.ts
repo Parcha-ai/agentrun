@@ -6,6 +6,7 @@ import type { RunOrigin } from "./agent-rows.js";
 import { ApiError } from "./errors.js";
 import { idempotencyMismatch as mismatch, RUN_ID_RESERVATION_STALE_MS } from "./runs-over-store.js";
 import type { Store } from "./store/index.js";
+import type { ReplayAnswer, ReplayRecords, ReplayWindow } from "./store/replay-records.js";
 import { shownTrigger } from "./trigger-adapters.js";
 import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { IDEMPOTENCY_TTL_S, isObject, type Json, stable } from "./validate.js";
@@ -26,6 +27,21 @@ export type Kept = { fingerprint: string; at: number; answer?: { status: number;
 export const replayed = (path: string, body: unknown): unknown => (path === "/triggers" ? shownTrigger(body) : body);
 
 const slotOf = (path: string, key: string): string => `${path}\n${key}`;
+/** The runs, agents and trigger a kept answer names, by its request's path and its body (namesForgotten's rule, and a
+ *  trigger create's trigger): what a delete forgets it by, and what a sealed field masks it by. */
+export const namesOf = (path: string, body: unknown): string[] => {
+  const names = new Set<string>();
+  const named = /^\/(runs|agents)\/([^/]+)\//.exec(path);
+  if (named) names.add(`${named[1] === "runs" ? "run" : "agent"}:${named[2]}`);
+  if (isObject(body)) {
+    if (typeof body.run_id === "string") names.add(`run:${body.run_id}`);
+    if (typeof body.agent_id === "string") names.add(`agent:${body.agent_id}`);
+    if (path === "/triggers" && typeof body.id === "string") names.add(`trigger:${body.id}`);
+  }
+  return [...names].sort();
+};
+/** How often a server removes the store's replay rows past their window, at most. */
+const SWEEP_EVERY_MS = 60_000;
 const inProgress = () => new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
 
 interface IdempotencyDeps {
@@ -38,13 +54,31 @@ interface IdempotencyDeps {
   linkOrigin(req: IncomingMessage): string;
   runOfOrigin(origin: string): Promise<{ runId: string } | undefined>;
   readRun(runId: string, req: IncomingMessage): Promise<unknown>;
+  /** On Postgres: the store's replay rows (store/replay-records.ts), every server's, which answer every keyed request in
+   *  place of the map: a pending row while a request works (renewed every third of `leaseMs`, taken over once that long
+   *  passes unrenewed), then its answer. The map and its file are still written, so a build that reads only the file
+   *  replays this one's answers after a rollback. `kept`: a test's seam, awaited once an answer is kept in the store. */
+  replays?: { readonly records: ReplayRecords; readonly leaseMs: number; readonly kept?: (path: string) => void | Promise<void> };
 }
 
 /** One save chain and one set of forgotten names per server. Startup and trigger
  *  masking use the same map and save through the same chain as live requests. */
 export function createIdempotency({
-  idempotency, keptFile, fingerprintOf, settings, beforeKeep, keyAtWorkAt, linkOrigin, runOfOrigin, readRun,
+  idempotency, keptFile, fingerprintOf, settings, beforeKeep, keyAtWorkAt, linkOrigin, runOfOrigin, readRun, replays,
 }: IdempotencyDeps) {
+  const window: ReplayWindow = { ttlMs: IDEMPOTENCY_TTL_S * 1000, leaseMs: replays?.leaseMs ?? 0 };
+  /** The store row a slot's answer is kept in: the slot, hashed (it holds the key). */
+  const rowOf = (slot: string): string => sha256Hex(slot);
+  /** The slots whose answer this server kept in the map but could not write to the store, with the owner of their pending
+   *  row: a retry here replays the map's answer while that row is still the one this server left. */
+  const unkept = new Map<string, string>();
+  let swept = 0;
+  const sweepStore = (now: number) => {
+    if (!replays || now - swept < SWEEP_EVERY_MS) return;
+    swept = now;
+    void replays.records.sweep(window).catch(() => undefined);
+  };
+  const said = (what: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency ${what}: ${error instanceof Error ? error.message : String(error)}\n`);
   // A failed save rejects only its own caller: the next save starts from a settled chain and writes every kept key.
   let saving: Promise<void> = Promise.resolve();
   const keep = () =>
@@ -77,6 +111,8 @@ export function createIdempotency({
    *  first (`forgotten`): a request under a key still at work when this passed keeps no answer naming it (idempotent). */
   const forgetKept = async (kind: "run" | "agent", id: string): Promise<void> => {
     forgotten.set(`${kind}:${id}`, Date.now());
+    // Every server's answers that name it, and the name noted forgotten in the same transaction (store/replay-records.ts).
+    if (replays) await replays.records.forget(`${kind}:${id}`);
     for (const [slot, one] of idempotency) if (namesForgotten(kind, id, slotPath(slot), one.answer?.body)) idempotency.delete(slot);
     await keep();
   };
@@ -88,6 +124,8 @@ export function createIdempotency({
     const at = body.console_url.indexOf("/#/");
     return at < 0 ? body : { ...body, console_url: `${linkOrigin(req)}${body.console_url.slice(at)}` };
   };
+  /** A kept answer as a retry under its key gets it: its console page at this request's address, marked replayed. */
+  const replayOf = (req: IncomingMessage, answer: ReplayAnswer) => ({ ...answer, body: pageFor(req, answer.body), headers: { ...answer.headers, "idempotent-replayed": "true" } });
   /** The kept answers and forgotten names older than IDEMPOTENCY_TTL_S, dropped. */
   const sweepKept = (now: number): void => {
     for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
@@ -112,6 +150,7 @@ export function createIdempotency({
     const fingerprint = fingerprintOf(text);
     const now = Date.now();
     sweepKept(now);
+    if (replays) return durably(req, path, slot, text, fingerprint, now, work);
     const known = idempotency.get(slot);
     if (known) {
       if (known.fingerprint !== fingerprint) throw mismatch();
@@ -141,6 +180,75 @@ export function createIdempotency({
     idempotency.set(slot, { fingerprint, at: now, answer: { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} } });
     await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
     return answer;
+  }
+
+  /** idempotent() on Postgres: the slot taken in the store, so one request under the key works at a time on every server
+   *  and a retry anywhere replays its answer. The answer is kept in the store in one transaction once the work is done; a
+   *  work that commits its own receipt with its effect (a run's origin, a pause's command, a guarded message's receipt)
+   *  needs none to be recognized after a crash between the two. The map and the file are written after it, for a rollback. */
+  async function durably(req: IncomingMessage, path: string, slot: string, text: string, fingerprint: string, now: number, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+    const { records, kept } = replays!;
+    const row = rowOf(slot);
+    sweepStore(now);
+    const take = await records.take(row, { path, fingerprint }, window);
+    if (!take.taken) {
+      const { record } = take;
+      if (record.fingerprint !== fingerprint) throw mismatch();
+      if (record.state === "answered") return replayOf(req, record.answer);
+      const mine = idempotency.get(slot);
+      if (unkept.get(slot) === record.owner && mine?.answer && mine.fingerprint === fingerprint) return replayOf(req, mine.answer);
+      throw inProgress();
+    }
+    unkept.delete(slot);
+    const lease = setInterval(() => void records.renew(row, take.owner).catch(() => undefined), Math.max(1, Math.floor(window.leaseMs / 3)));
+    lease.unref();
+    let answer: { status: number; body: unknown; headers?: Record<string, string> };
+    let answered: ReplayAnswer;
+    let outcome: "kept" | "lost" | "forgotten" | "failed";
+    try {
+      try {
+        answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
+      } catch (error) {
+        await records.release(row, take.owner).catch(said("release"));
+        throw error;
+      }
+      await beforeKeep(path, answer.body);
+      answered = { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} };
+      outcome = await records.answer(row, take.owner, { answer: answered, names: namesOf(path, answer.body) }, window).catch((error: unknown) => {
+        said("store save")(error);
+        return "failed" as const;
+      });
+    } finally {
+      clearInterval(lease);
+    }
+    if (outcome === "kept") await kept?.(path);
+    // A run or agent a delete forgot while the work was in flight: no server keeps this answer. The request's own is given.
+    if (outcome === "forgotten" || keptForgotten(path, answer.body)) {
+      idempotency.delete(slot);
+      return answer;
+    }
+    // Kept in memory and in the file whatever the store said: a save the store refused still replays here while this
+    // server's pending row holds the slot (unkept), and the file is what a rollback reads.
+    if (outcome === "failed") unkept.set(slot, take.owner);
+    idempotency.set(slot, { fingerprint, at: now, answer: { ...answered, headers: { ...answered.headers } } });
+    await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
+    return answer;
+  }
+
+  /** On Postgres, the file's kept answers written to the store (store/replay-records.ts import) at the start, after the
+   *  start's rewrite of them: each still within its window, where its slot holds nothing and none of its names was
+   *  forgotten. Runs at every start; an entry already there is skipped, so one cut short or run again writes each once.
+   *  Then every store answer that names a purged run or agent is forgotten (forgetPurged). */
+  async function importKept(): Promise<{ imported: number; skipped: number }> {
+    if (!replays) return { imported: 0, skipped: 0 };
+    const entries = [...idempotency].flatMap(([slot, v]) => v.answer
+      ? [{ slot: rowOf(slot), path: slotPath(slot), fingerprint: v.fingerprint, at: v.at, answer: v.answer, names: namesOf(slotPath(slot), v.answer.body) }]
+      : []);
+    const imported = await replays.records.import(entries, window);
+    // A rollback to a build that keeps answers only in its file purged runs and agents without forgetting the store's
+    // answers that name them: forgotten here, before the first request.
+    await replays.records.forgetPurged();
+    return imported;
   }
 
   /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
@@ -202,7 +310,9 @@ export function createIdempotency({
     const slot = scopedSlot(slotOf(path, key));
     const now = Date.now();
     sweepKept(now);
-    const known = idempotency.get(slot);
+    // On Postgres the store's row, any server's: a pending one is a create at work.
+    const stored = replays && (await replays.records.read(rowOf(slot), window));
+    const known = replays ? stored && (stored.state === "answered" ? { answer: stored.answer } : {}) : idempotency.get(slot);
     const read = (body: unknown): unknown => (isObject(body) ? { ...body, input: null } : body);
     if (known?.answer) return { status: known.answer.status, body: read(pageFor(req, known.answer.body)), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
     const origin = originOf(slot);
@@ -260,7 +370,9 @@ export function createIdempotency({
       return { ...saved.answer, headers: { "idempotent-replayed": "true" } };
     };
     // Old answers may only exist in the file. Never fence a key that the old server accepted.
-    const prior = turnAction ? undefined : idempotency.get(scopedSlot(slotOf(path, key)));
+    const slot = scopedSlot(slotOf(path, key));
+    const stored = turnAction || !replays ? undefined : await replays.records.read(rowOf(slot), window);
+    const prior = turnAction ? undefined : replays ? stored?.state === "answered" ? { fingerprint: stored.fingerprint, at: Date.now(), answer: stored.answer } : undefined : idempotency.get(slot);
     if (prior?.answer && Date.now() - prior.at <= IDEMPOTENCY_TTL_S * 1000) {
       if (prior.fingerprint !== fingerprintOf(stable(input))) throw mismatch();
       return { ...prior.answer, headers: { ...prior.answer.headers, "idempotent-replayed": "true" } };
@@ -295,52 +407,89 @@ export function createIdempotency({
     }
   }
 
+  type Mask = (config: Json) => { config: Json; sealed: string[] } | undefined;
+  /** Trigger `id`'s create answer `body` with the masking rule applied, or undefined when it is another answer or the rule
+   *  changes nothing. */
+  const maskedBody = (id: string, body: unknown, mask: Mask): Json | undefined => {
+    if (!isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) return undefined;
+    const masked = mask(body.source.config);
+    if (masked === undefined) return undefined;
+    const { config, sealed } = masked;
+    return { ...body, source: { ...body.source, config, [SEALED_FIELD]: sealed } } as Json;
+  };
+
   /** Apply the trigger's masking rule to each matching answer and return the slots the caller needs to save. */
-  function maskTriggerAnswers(id: string, mask: (config: Json) => { config: Json; sealed: string[] } | undefined): string[] {
+  function maskTriggerAnswers(id: string, mask: Mask): string[] {
     const changed: string[] = [];
     for (const [slot, v] of idempotency) {
-      const body = v.answer?.body;
-      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
-      const masked = mask(body.source.config);
-      if (masked === undefined) continue;
-      const { config, sealed } = masked;
-      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: sealed } } } });
+      const body = v.answer && maskedBody(id, v.answer.body, mask);
+      if (!v.answer || body === undefined) continue;
+      idempotency.set(slot, { ...v, answer: { ...v.answer, body } });
       changed.push(slot);
     }
     return changed;
   }
 
-  /** The records kept under an Idempotency-Key (their slots) that answered trigger `id`'s create with a field `source`
-   *  keeps sealed still in the clear, each masked in the map now (not saved: the caller saves). */
-  function maskCached(id: string, source: Record<string, unknown>): string[] {
+  /** On Postgres, the rule applied to each of the store's answers that name trigger `id` (store/replay-records.ts named),
+   *  every server's: how many it rewrote. */
+  async function maskStored(id: string, mask: Mask): Promise<number> {
+    if (!replays) return 0;
+    let rewritten = 0;
+    for (const { slot, record } of await replays.records.named(`trigger:${id}`, window)) {
+      const body = maskedBody(id, record.answer.body, mask);
+      if (body !== undefined && (await replays.records.rewrite(slot, { ...record.answer, body }))) rewritten++;
+    }
+    return rewritten;
+  }
+
+  /** The rule that masks each field `source` keeps sealed (sealed_config) still in the clear. */
+  const sealedRule = (source: Record<string, unknown>): Mask => {
     const fields = Array.isArray(source[SEALED_FIELD]) ? (source[SEALED_FIELD] as unknown[]).filter((name): name is string => typeof name === "string") : [];
-    return maskTriggerAnswers(id, (current) => {
+    return (current) => {
       const config: Record<string, unknown> = { ...current };
       const hit = fields.filter((name) => Object.hasOwn(config, name) && config[name] !== SEALED_MASK);
       if (!hit.length) return undefined;
       for (const name of hit) config[name] = SEALED_MASK;
       return { config, sealed: fields };
-    });
-  }
+    };
+  };
+  /** The rule for a trigger that is gone (deleted, or not read): no trigger is left to say which of its fields are sealed,
+   *  so every field is masked. A replay of a deleted trigger's create needs none of its values. */
+  const goneRule: Mask = (current) => {
+    const names = Object.keys(current);
+    if (names.every((name) => current[name] === SEALED_MASK)) return undefined;
+    const config = Object.fromEntries(names.map((name) => [name, SEALED_MASK]));
+    return { config, sealed: names };
+  };
 
-  /** The records answering trigger `id`'s create once the trigger is gone (deleted, or not read): no trigger is left to
-   *  say which of its fields are sealed, so every field of each answer's config is masked in the map (not saved: the
-   *  caller saves). A replay of a deleted trigger's create needs none of its values. */
-  function maskCachedGone(id: string): string[] {
-    return maskTriggerAnswers(id, (current) => {
-      const names = Object.keys(current);
-      if (names.every((name) => current[name] === SEALED_MASK)) return undefined;
-      const config = Object.fromEntries(names.map((name) => [name, SEALED_MASK]));
-      return { config, sealed: names };
-    });
-  }
+  /** The records kept under an Idempotency-Key (their slots) that answered trigger `id`'s create with a field `source`
+   *  keeps sealed still in the clear, each masked in the map now (not saved: the caller saves). */
+  const maskCached = (id: string, source: Record<string, unknown>): string[] => maskTriggerAnswers(id, sealedRule(source));
+
+  /** The records answering trigger `id`'s create once the trigger is gone, every field of each answer's config masked in
+   *  the map (not saved: the caller saves). */
+  const maskCachedGone = (id: string): string[] => maskTriggerAnswers(id, goneRule);
 
   /** Trigger `id`'s create answer kept under an Idempotency-Key, its fields `source` now seals (sealed_config) masked: the
    *  after-start seal by the events' schemas finds fields the name rule (shownTrigger, at the start's rewrite of the
-   *  records) does not, and a replay must not hand one back. The file is written again when one changed. */
-  const cachedMasked = async (id: string, source: Record<string, unknown>) => {
-    if (maskCached(id, source).length) await keep();
+   *  records) does not, and a replay must not hand one back. The file is written again when one changed, and on Postgres
+   *  the store's answers are rewritten. Answers how many store answers it rewrote. */
+  const cachedMasked = async (id: string, source: Record<string, unknown>): Promise<number> => masked(maskCached(id, source).length > 0, id, sealedRule(source));
+
+  /** Trigger `id`'s create answers once the trigger is gone, masked whole (goneRule) in the map, its file and on Postgres
+   *  the store. Answers how many store answers it rewrote. */
+  const cachedMaskedGone = async (id: string): Promise<number> => masked(maskCachedGone(id).length > 0, id, goneRule);
+  /** The store's answers masked by `mask` (on Postgres), then the file written again when the map changed: the map is
+   *  masked first, so a failed write leaves the next save to write it masked. */
+  const masked = async (changed: boolean, id: string, mask: Mask): Promise<number> => {
+    const rewritten = await maskStored(id, mask);
+    if (changed) await keep();
+    return rewritten;
   };
 
-  return { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked };
+  /** On Postgres, the ids of the triggers whose create answers the store keeps (each to check against its trigger at the
+   *  start); none elsewhere. */
+  const storedTriggers = async (): Promise<string[]> => (replays ? replays.records.namesOf("trigger") : []);
+
+  return { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept };
 }
