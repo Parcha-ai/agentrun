@@ -144,11 +144,19 @@ test("the janitor removes a named folder idle past its keep whose pane has ended
   }
   const fresh = new Date(T0 + 10 * DAY);
   await utimes(join(root, "fresh"), fresh, fresh);
+  // Its folder untouched for long, its checkout used lately (a disk's file API lists folders with no time).
+  await mkdir(join(root, "busy", ".git"), { recursive: true });
+  await writeFile(join(root, "busy", ".git", "index"), "");
+  await utimes(join(root, "busy", ".git", "index"), fresh, fresh);
+  await utimes(join(root, "busy"), old, old);
+  // No time at all, and no pane: its age is unknown, so it is never old.
+  await mkdir(join(root, "ageless"), { recursive: true });
+  await utimes(join(root, "ageless"), 0, 0);
 
   const swept = await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => T0 + 15 * DAY });
   assert.deepEqual(swept.sort(), ["agent-1/feat-old", "agent-1/orphan"]);
-  const left = ["feat-old", "feat-old.exec-out", "feat-live", "feat-stop", "feat-recent", "orphan", "fresh"].filter((name) => existsSync(join(root, name)));
-  assert.deepEqual(left, ["feat-live", "feat-stop", "feat-recent", "fresh"], "a live or stopping pane's folder, and one used within the keep, stay");
+  const left = ["feat-old", "feat-old.exec-out", "feat-live", "feat-stop", "feat-recent", "orphan", "fresh", "busy", "ageless"].filter((name) => existsSync(join(root, name)));
+  assert.deepEqual(left, ["feat-live", "feat-stop", "feat-recent", "fresh", "busy", "ageless"], "a live or stopping pane's folder, one used within the keep, and one of no known age stay");
   assert.deepEqual((await store.runs.keptPanes("agent-1")).map((one) => one.name), ["feat-live", "feat-recent", "feat-stop"], "the removed pane's name is forgotten");
   // An agent whose folders are not there yet: nothing to sweep.
   await agentWithRevision(store, "agent-2", "rev-2");
@@ -169,13 +177,19 @@ test("a name taken for its folder's removal refuses every start of it until the 
   await assert.rejects(pane("run-x2", "feat-x"), (error) => error instanceof PaneRemoving && error.paneName === "feat-x");
   assert.equal(await store.runs.get("run-x2"), undefined, "the refused start wrote no run");
   await pane("run-y", "feat-y");
+  // A take that read an earlier run of the name takes nothing once another run has it, ended or not.
+  const yClaim = await store.claim("run-y", "runner-a");
+  await store.runs.update(yClaim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  assert.equal(await store.runs.forgetPane("agent-1", "feat-y", "run-older"), "live");
+  assert.equal(await store.runs.forgetPane("agent-1", "feat-y", null), "live", "a read of no row is stale once the name has one");
+  assert.deepEqual(await store.runs.removingPanes("agent-1"), ["feat-x"]);
   // The removal was cut short (its folder still there, used a moment ago): the janitor finishes it and lets the name go.
   const root = join(data, "disk", "wt", agentDirName("agent-1"));
   await mkdir(join(root, "feat-x", "src"), { recursive: true });
   const swept = await sweepPaneFolders({ store, folders: localPaneFolders(data), keepMs: 14 * DAY, now: () => Date.now() });
   assert.deepEqual([swept, existsSync(join(root, "feat-x")), await store.runs.removingPanes("agent-1")], [["agent-1/feat-x"], false, []]);
   await pane("run-x3", "feat-x");
-  assert.deepEqual((await store.runs.livePanes("agent-1")).map((one) => one.name).sort(), ["feat-x", "feat-y"], "the name starts again once its folder is gone");
+  assert.deepEqual((await store.runs.livePanes("agent-1")).map((one) => one.name).sort(), ["feat-x"], "the name starts again once its folder is gone");
 });
 
 test("an agent's purge removes its named panes' folders with it", { timeout: 120_000 }, async (t) => {

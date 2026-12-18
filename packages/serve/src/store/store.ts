@@ -1426,8 +1426,10 @@ export interface Runs {
   /** EXPERIMENTAL: agent `agentId`'s pane `name` taken for its folder's removal, under the agent's pane lock: refused
    *  (`live`) while a pane of the name has not ended (a stopping one too); else its row becomes a mark with no run
    *  (`taken`), made where there was none, which no listing shows and which refuses every start of the name
-   *  (PaneRemoving) until releasePane drops it, so no pane mounts the folder while it is removed. */
-  forgetPane(agentId: string, name: string): Promise<"taken" | "live">;
+   *  (PaneRemoving) until releasePane drops it, so no pane mounts the folder while it is removed. `expect`, when given: the
+   *  run the caller read as the name's (null: none; "": a mark of a removal unfinished), and nothing is taken (`live`) when
+   *  the name's row is no longer that, so a pane started (and ended) since the read keeps its folder. */
+  forgetPane(agentId: string, name: string, expect?: string | null): Promise<"taken" | "live">;
   /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` dropped, once its folder is removed: a start of
    *  the name makes a new pane again. A pane of the name is never dropped here. */
   releasePane(agentId: string, name: string): Promise<void>;

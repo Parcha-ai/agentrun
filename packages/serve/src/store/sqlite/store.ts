@@ -2043,10 +2043,11 @@ class SqliteStore implements Store, LeaseStore {
       // Under the agent's pane lock, as create's take of a name is: a start of the name either made its pane before this
       // read (kept, `live`) or is refused after the mark (PaneRemoving) until releasePane. The mark is the name's row with
       // no run (''), which every read that joins runs passes by.
-      forgetPane: (agentId, name) => db.transaction(async (tx) => {
+      forgetPane: (agentId, name, expect) => db.transaction(async (tx) => {
         await d.lockKey(tx, `pane:${agentId}`);
-        const row = await tx.get<{ state: string | null }>("SELECT r.state FROM agent_named_panes p LEFT JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND p.name = ?", agentId, name);
+        const row = await tx.get<{ run_id: string; state: string | null }>("SELECT p.run_id, r.state FROM agent_named_panes p LEFT JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND p.name = ?", agentId, name);
         if (row && row.state !== null && !isFinalRunState(row.state)) return "live" as const;
+        if (expect !== undefined && (row?.run_id ?? null) !== expect) return "live" as const;
         await tx.run("DELETE FROM agent_named_panes WHERE agent_id = ? AND name = ?", agentId, name);
         await tx.run("INSERT INTO agent_named_panes (agent_id, name, run_id) VALUES (?, ?, '')", agentId, name);
         return "taken" as const;

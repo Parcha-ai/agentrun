@@ -125,12 +125,18 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
       if (entry.kind === "dir" && name !== PANE_MAIN && PANE_NAME.test(name)) names.set(name, Math.max(names.get(name) ?? 0, entry.mtimeMs));
     }
     for (const name of removing) names.set(name, 0);
-    for (const [name, changedAt] of names) {
+    for (const [name, listedAt] of names) {
       const pane = kept.get(name);
       // A pane of the name that has not ended (live, parked or stopping) works in it: never touched.
       if (pane !== undefined && !isFinalRunState(pane.state)) continue;
-      if (!removing.has(name) && now - Math.max(changedAt, pane?.endedAt ?? 0) < deps.keepMs) continue;
-      if ((await deps.store.runs.forgetPane(id, name)) === "live") continue;
+      if (!removing.has(name)) {
+        // Its last use: its pane's end, and the latest change the disk tells of it, its checkout's git files among them (a
+        // disk's file API lists a folder with no time). An age nothing tells (no pane's end, no time) is never old.
+        const last = Math.max(listedAt, pane?.endedAt ?? 0, ...(await Promise.all([".git/index", ".git/logs/HEAD"].map((file) => folders!.stat(`${name}/${file}`).then((stat) => stat?.mtimeMs ?? 0, () => 0)))));
+        if (last === 0 || now - last < deps.keepMs) continue;
+      }
+      // Taken only while the name's row is still what this read (a pane started and ended since keeps its folder).
+      if ((await deps.store.runs.forgetPane(id, name, pane?.runId ?? (removing.has(name) ? "" : null))) === "live") continue;
       try {
         await removeFolder(folders, name);
         await deps.store.runs.releasePane(id, name);

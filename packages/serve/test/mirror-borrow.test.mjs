@@ -193,6 +193,32 @@ test(`past ${MIRROR_GROWTH} times its size when made, a keep makes the next gene
   git(pane, "fsck", "--connectivity-only", "--no-dangling");
 });
 
+test("a named pane's folder (wt/<agent>/<name>) that borrows from an old generation keeps it, as an agent's workspace does; once it no longer does, it is removed", { timeout: 180_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const work = join(dir, "work");
+  git(dir, "clone", "-q", s.pull.bare, work);
+  const grow = (mib) => {
+    writeFileSync(join(work, `blob-${mib}.bin`), randomBytes(mib * 1024 * 1024));
+    git(work, "add", ".");
+    git(work, "commit", "-q", "-m", `grow ${mib}`);
+    git(work, "push", "-q", "origin", "HEAD:refs/heads/main");
+  };
+  const keep = () => keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  assert.equal((await keep()).current, generationKey("acme/private", 0));
+  const alternates = join(s.disk, "wt/a-0123/feat-x/.git/objects/info");
+  mkdirSync(alternates, { recursive: true });
+  writeFileSync(join(alternates, "alternates"), "/ws/repos/acme/private.git/objects\n");
+  grow(2);
+  await keep();
+  grow(8);
+  const third = await keep();
+  assert.ok(third.said.some((line) => /repos\/acme\/private\.git kept: a workspace borrows from it/.test(line)), third.said.join("; "));
+  rmSync(join(alternates, "alternates"));
+  const fourth = await keep();
+  assert.ok(fourth.said.some((line) => /removed repos\/acme\/private\.git: no workspace borrows from it/.test(line)), fourth.said.join("; "));
+});
+
 test("a mirror made before generations (no size when made) takes its size at the next keep as its baseline", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const s = await setup(t, dir);
