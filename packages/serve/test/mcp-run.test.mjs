@@ -712,6 +712,7 @@ for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavail
   t.after(() => mcp.release());
   const result = await mcp.tools[0].call({ a: 2, b: 3 }, { callId: "call-1", signal: new AbortController().signal });
   checkLocal();
+  if (gw) assert.ok(gw.requests.every(r => r.model === "jev-1.16.0"));
   if (gw) assert.deepEqual(gw.requests.map(r => r.bearer), source === "gateway" ? ["operator-test"] : []);
   if (source === "gateway unavailable") assert.match(result.text, /result moderation is unavailable/);
   else assert.equal(result.text, "this tool result was withheld by result moderation mcp:fake/add");

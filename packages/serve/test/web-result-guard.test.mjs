@@ -697,7 +697,7 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use
     if (mode !== "off") assert.match(jevWebWhy(env, "browser"), /operator/);
     assert.deepEqual(paidBookings(await ledger.records()), []);
   }
-  assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test"));
+  assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test" && r.model === "jev-1.16.0"));
 });
 
 for (const status of [400, 429]) test(`a ${status} operator budget refusal holds later page checks for this run`, async t => {

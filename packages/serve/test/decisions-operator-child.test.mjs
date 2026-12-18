@@ -799,15 +799,16 @@ for (const host of [true, false]) test(`in-flight operator decision cut by ${hos
 
 test("a host ranking booking sends only one authorized web request", async t => {
   const f = await fixture(t, { gateway: { omitUsage: true } });
-  const [invalid, denied, first, replay, tag] = await f.start(async ({ init, ctx, outcome, judgeRequest, siftRequest }) => {
+  const [invalid, denied, pinned, first, replay, tag] = await f.start(async ({ init, ctx, outcome, judgeRequest, siftRequest }) => {
     const request = judgeRequest("https://example.test", "find it", ["one"], 2);
     const wrong = { ...request, questions: { p2: { type: "noul", instructions: "Is this valid?" } } };
     const invalid = await outcome((await init.jev.ranking()).decide(wrong, ctx));
     const denied = await outcome((await init.jev.ranking()).decide(siftRequest("read", [{ url: "https://example.test", title: "a", snippet: "b" }]), ctx));
     const ticket = await init.jev.ranking();
-    return [invalid, denied, await outcome(ticket.decide(request, ctx)), await outcome(ticket.decide(request, ctx)), ticket.tag];
+    const pinned = await outcome((await init.jev.ranking()).decide({ ...request, model: "jev-1.14.0" }, ctx));
+    return [invalid, denied, pinned, await outcome(ticket.decide(request, ctx)), await outcome(ticket.decide(request, ctx)), ticket.tag];
   });
-  for (const error of [invalid, denied, replay]) assert.equal(error.unsent, true);
+  for (const error of [invalid, denied, pinned, replay]) assert.equal(error.unsent, true);
   assert.equal(first, "ok");
   assert.equal(f.gw.requests.length, 1);
   assert.deepEqual(Object.values((await f.operator()).decisions)[0].unpricedRanks, [tag]);
@@ -857,4 +858,38 @@ test("a reported zero counts one operator decision and a gateway refusal counts 
   assert.deepEqual(usage.lines.map(line => [line.charged_by, line.unit, line.quantity, line.usd, line.basis]),
     [["typesafe", "call", 1, 0, "reported"]]);
   assert.deepEqual(usage.total, { usd: 0 });
+});
+
+for (const path of ["decision", "rank", "guard"]) for (const [name, options, usd] of [
+  ["reported", { cost: 0.000001 }, 0.000001],
+  ["free", { cost: 0 }, 0],
+  ["tokens", { inputTokens: 120 }, 120 * 0.042 / 1e6],
+  ["unpriced", { omitUsage: true }, null],
+  ["above hold", { cost: 0.01 }, 0.01],
+]) test(`operator version and price for ${path} with ${name}`, async t => {
+  const { judgeRequest, pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const entered = Promise.withResolvers();
+  const f = await fixture(t, { gateway: { ...options, hold() { entered.resolve(); return true; } } });
+  const env = { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENT_MODEL_BASE_URL: f.gw.url };
+  const claim = await f.firstClaim();
+  const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
+  const ctx = { decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 };
+  const url = "https://example.test";
+  const model = path === "decision" ? "jev-1.14.0" : "jev-1.16.0";
+  const request = path === "decision" ? { ...ask, model } : path === "rank" ? judgeRequest(url, "find it", ["one"]) : pageGuardRequest(url, 200, "page");
+  const bytes = Buffer.byteLength(JSON.stringify({ state: request.state, questions: request.questions }));
+  const reserved = Math.ceil(bytes * 0.042);
+  const pending = path === "decision" ? held.child.provider.decide(request, ctx)
+    : path === "rank" ? (await held.child.ranking()).decide(request, ctx)
+    : held.host.guard(url, 200, "page", ctx);
+  try {
+    await Promise.race([entered.promise, pending]);
+    assert.equal((await f.operator()).spent, reserved);
+  } finally { f.gw.release(); }
+  const result = await pending;
+  assert.deepEqual(f.gw.requests.map(r => r.model), [model]);
+  assert.equal(path === "guard" ? result.cost.usd : result.cost_usd, usd);
+  if (path !== "guard") assert.equal(result.model, model);
+  assert.equal((await f.operator()).spent, usd === null ? reserved : Math.ceil(usd * 1e6));
+  assert.equal(f.gw.requests.length, 1);
 });

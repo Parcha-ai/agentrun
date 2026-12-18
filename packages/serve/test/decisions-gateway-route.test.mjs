@@ -340,7 +340,7 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${rou
   assert.match(decisionsOf(env)[0].note, operator ? /operator/i : /run's own/);
 });
 
-test("hosted Jev: the operator refuses a different workflow model before sending and offers only the pin", async t => {
+test("hosted Jev: the operator refuses a different workflow model before sending and offers only supported pins", async t => {
   clearEnv(t);
   const { JEV_MODEL } = await import("@parcha/agentrun-web");
   const gw = await gatewayFor(t, { keys: [OPERATOR] });
@@ -349,13 +349,13 @@ test("hosted Jev: the operator refuses a different workflow model before sending
   const { journal } = await workflowRuns(t, { gw, env, runs, model: "jev-preview" });
   assert.deepEqual(gw.requests, []);
   const { providers } = await decisionProvidersIn(env);
-  assert.deepEqual(providers.jev.capabilities.models, [JEV_MODEL]);
+  assert.deepEqual(providers.jev.capabilities.models, [JEV_MODEL, "jev-1.14.0"]);
   assert.match(JSON.stringify(journal), /pins the model jev-preview/);
   await assert.rejects(providers.jev.decide({ label: "x", kind: "judge", questions: QUESTION, state: {}, model: "jev-preview" }, CTX()),
     e => e.code === "invalid_request" && e.unsent && e.message.includes("operator route serves only " + JEV_MODEL));
   assert.deepEqual(gw.requests, []);
   const offer = decisionsOf(env)[0];
-  assert.deepEqual(offer.models, [JEV_MODEL]);
+  assert.deepEqual(offer.models, [JEV_MODEL, "jev-1.14.0"]);
   assert.equal(offer.closed, true);
   for (const model of [undefined, JEV_MODEL]) {
     const { rows } = await workflowRuns(t, { gw, env, runs, model });
@@ -665,4 +665,22 @@ for (const placement of ["documents", "login", "child"]) test(`operator decision
   const usage = await runUsageOverStore(store, "run-1");
   assert.equal(usage.total.usd, 0.01);
   assert.equal(usage.lines.filter(line => line.usd > 0).length, 1);
+});
+
+for (const model of ["jev-1.14.0", undefined, "jev-1.15.0"]) test(`document judge on the operator route uses ${model ?? "the default"} under the claim allowance`, async t => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [OPERATOR], cost: 0.01 });
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.01" };
+  const { rows, store, journal } = await workflowRuns(t, { gw, env, model, isolated: [], placement: "documents", runs: [{ id: "run-1", doc: "sample" }] });
+  const allowance = await store.settings.get("runner-jev.run-1");
+  if (model === "jev-1.15.0") {
+    assert.deepEqual(gw.requests, []);
+    assert.match(JSON.stringify(journal), /pins the model jev-1\.15\.0/);
+    assert.equal(allowance, undefined);
+    return;
+  }
+  assert.deepEqual(gw.requests.map(r => r.model), [model ?? "jev-1.16.0"]);
+  assert.equal(rows["run-1"].state, "ended");
+  assert.equal(allowance.spent, 10_000);
+  assert.equal(allowance.decisions, undefined);
 });
