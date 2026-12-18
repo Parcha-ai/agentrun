@@ -276,6 +276,11 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+      // The served run's egress, which only a server token's start set (run-egress.ts): its shadow reaches what it reached.
+      ...(launch.egress ? { egress: launch.egress } : {}),
+      // One this server does not read, as it was kept (run-launch.ts unreadEgress): the shadow's claim refuses it as the
+      // served run's does, never the list in its place.
+      ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
       // The served run's caller (run-caller.ts): its input is that caller's, so a check that reads the shadow as an
       // input (runner/promotion.ts checkInputs) reads it as that caller's run.

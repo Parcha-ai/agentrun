@@ -119,6 +119,28 @@ async function open(v2: ReturnType<typeof createClient>, view: ScheduleView, min
 }
 
 describe("the schedules list", () => {
+  it("shows the temperature crossing without offering edit or a manual firing", async () => {
+    const source = { kind: "device", event: "sensor.reading", computer: "cmp-abcdefghijkmnpqr", metric: "temperature", unit: "F", above: 85 } as const;
+    const t = await open(server({ triggers: [{ ...NIGHTLY, source, next_at: null, last_firing: null }] }).v2, { trigger: NIGHTLY.id });
+    expect(t.text()).toContain("Temperature crosses above 85 °F");
+    expect(t.text()).toContain(source.computer);
+    expect(t.text()).not.toContain("Run now");
+    expect(t.text()).not.toContain("Edit");
+  });
+  it("shows the paired board on the double clap detail without offering a manual firing", async () => {
+    const source = { kind: "device", event: "board.double_clap", computer: "cmp-abcdefghijkmnpqr" } as const;
+    const t = await open(server({ triggers: [{ ...NIGHTLY, source, next_at: null, last_firing: null }] }).v2, { trigger: NIGHTLY.id });
+    expect(t.text()).toContain(source.computer);
+    expect(t.text()).not.toContain("Run now");
+    expect(t.text()).not.toContain("Edit");
+  });
+  it("identifies a double clap on the paired device without describing a signed request", async () => {
+    const source = { kind: "device", event: "board.double_clap", computer: "cmp-abcdefghijkmnpqr" } as const;
+    const t = await open(server({ triggers: [{ ...NIGHTLY, source, next_at: null, last_firing: null }] }).v2, {});
+    expect(t.text()).toContain("Device");
+    expect(t.text()).toContain("Double clap on " + source.computer);
+    expect(t.text()).not.toContain("signed request");
+  });
   it("keeps the bar with its New buttons in view: the triggers scroll in the one box under it", async () => {
     const t = await open(server({ triggers: [NIGHTLY] }).v2, {});
     expect(expectPinnedBar(t.host).querySelector('[data-trigger="trg_1"]')).not.toBeNull();

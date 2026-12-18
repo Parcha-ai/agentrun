@@ -102,7 +102,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -788,6 +788,35 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
   } finally {
     await reads.close(BACKGROUND_CONTEXT);
   }
+}
+
+/** A run's end waits for its claim's ledger twice: once when it asks (LoopDeps.ledgerSettled, `settled`), before it reads its
+ *  cost and its late stop, and again in its end commit (journalTarget's `beforeFinal`, `forCommit`). The two waits share one
+ *  margin of waiting, measured on `now` (monotonic), so a write that outlasts the first gets no second whole margin. Only
+ *  the first wait's own time counts against it. The end's reads between the two take none of it, so a write asked after
+ *  the first wait (one an amend that ended let go, with the changes queued behind it) still has what that wait left. An end
+ *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin. */
+export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now()) {
+  /** When the ask's wait began, and how long it took once it is over. */
+  let asked: { from: number; took?: number } | undefined;
+  return {
+    async settled(): Promise<boolean> {
+      const at: { from: number; took?: number } = { from: now() };
+      asked = at;
+      try {
+        return await flush(marginMs);
+      } finally {
+        at.took = now() - at.from;
+      }
+    },
+    forCommit(): Promise<boolean> {
+      const at = asked;
+      asked = undefined;
+      // An ask still waiting (its answer late on the process's side) has spent what has passed since it began.
+      const spent = at === undefined ? 0 : at.took ?? now() - at.from;
+      return flush(Math.max(0, marginMs - spent));
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1923,11 +1952,11 @@ export const childArgv = (env: NodeJS.ProcessEnv = process.env, from: string | u
   const node = [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`];
   const asked = env[RUN_CHILD_BUNDLE_ENV];
   const folder = asked === "0" ? undefined : asked === "1" ? (from ?? serveFile(`${dirname(RUN_CHILD_BUNDLE)}/`).href) : from;
-  if (folder === undefined) return [...node, "--import", servePath("dist/runner/run-child-oom.js"), "--import", servePath("dist/secrets.js"), servePath("dist/runner/run-child.js")];
+  // Node resolves --import as a module specifier. Keep literal percent signs encoded there. The entry is a filesystem path.
+  if (folder === undefined) return [...node, "--import", serveFile("dist/runner/run-child-oom.js").href, "--import", serveFile("dist/secrets.js").href, servePath("dist/runner/run-child.js")];
   const entry = fileURLToPath(new URL("run-child.js", folder));
   if (!existsSync(entry)) throw new RunChildBundleMissing(`${RUN_CHILD_BUNDLE_ENV}=1 names the run bundle, and ${RUN_CHILD_BUNDLE} is not built: run \`node scripts/bundle-runner.mjs\` in the serve package after its build, or unset ${RUN_CHILD_BUNDLE_ENV}`);
-  const file = (name: string) => fileURLToPath(new URL(name, folder));
-  return [...node, "--import", file("run-child-oom.js"), "--import", file("secrets.js"), entry];
+  return [...node, "--import", new URL("run-child-oom.js", folder).href, "--import", new URL("secrets.js", folder).href, entry];
 };
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
@@ -2050,6 +2079,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
+      await refuseInactiveDevice(options.deps, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
@@ -2500,6 +2530,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
         const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
+        // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
+        // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
+        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs));
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2620,7 +2654,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS)));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit()));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -2647,6 +2681,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "ledgerSettled":
+                // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
+                // for up to the release's margin, which its end commit's wait then shares (endLedgerWaits). Both on the
+                // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
+                // it a second margin.
+                return void (await endWaits.settled());
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();

@@ -550,11 +550,14 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
 
 ### Paired embedded devices
 
-Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device. Its hello declares
+Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device.
+Set `definition.tool_settings.embedded.permission` to `"allow"` on the agent. A server denial overrides this grant.
+The device hello declares
 `esp-idf` and only the `wasm` group. The agent calls `computer_wasm_run`, which maps to `surface.call("wasm.run", args)`.
-Pass exactly one of `wat` (UTF-8 WebAssembly text) or `module` (standard base64). The source and the decoded
-module each have a 16 KiB limit. The host compiles text with WABT and sends the binary to the device.
-A default install includes WABT. If you omit optional dependencies, install `wabt@1.0.39` to use `wat`.
+Pass exactly one of `wat` (UTF-8 WebAssembly text), `module` (standard base64) or a supported `preset`.
+The source and decoded module each have a 16 KiB limit. The host compiles text with WABT and sends
+the binary to the device. A default install includes WABT. If you omit optional dependencies, install
+`wabt@1.0.39` to use `wat` or `preset`.
 Compiled modules work without WABT.
 
 A device advertising `wasm.named` accepts a `tool` label of 1–40 ASCII letters, digits, dots, dashes or underscores
@@ -565,6 +568,56 @@ the surface adds `simulated: true` to every Wasm receipt and requires `effectsAp
 a virtual speaker ran. Otherwise the surface omits `simulated`. A receipt cannot set its own mode.
 Folded WAT expressions and flat control instructions share a limit of 64 nested levels. The client waits up to 30 seconds for a Wasm reply. A lost reply or a mismatched receipt leaves the outcome uncertain. The surface never resends the call.
 
+### Run a reviewed StackChan preset
+
+On a paired M5Stack StackChan K151 with `wasm.named: true`, the surface can compile a reviewed guest
+for you. The tool label defaults to the preset name. Omit `tool`, pass an empty string or use that exact
+name. Only the compiled module, label and optional event ID go to the device.
+
+```js
+await surface.call("wasm.run", { preset: "dance" });
+await surface.call("wasm.run", { preset: "mail", voice_file: "greeting.wav" });
+```
+
+`dance` plays built-in clip 2 and `mail` plays built-in clip 1. Both reject `event` and `peak`.
+A nonempty `voice_file` replaces the final sound with clip 3 using the reader below. If the voice
+cannot be used, the surface never falls back to a built-in clip.
+
+For `clap`, pass the exact event ID and integer peak from the same double-clap event on a device
+advertising `wasm.mic_event: true`. The ID must be 32 lowercase hex digits and the peak must be
+500–32768 inclusive. This preset has no voice override.
+
+```js
+const { value } = await surface.call("wasm.run", { preset: "clap", event: id, peak });
+```
+
+The guest checks the event-bound microphone reading before staging any effects. An exact match
+runs the dance with clip 2 and returns 1. A mismatch or an expired reading of zero returns 0 with
+no effects. A driver refusal stays a refusal. The surface never retries without the event ID.
+
+### Draw a frame and time the next effect
+
+The `frame` argument requires `wat` and a device advertising `wasm.frame_mono`.
+Supply 128 × 64 binary digits in row order, with `1` for a lit pixel. The surface packs the left pixel
+into the most significant bit. It attaches a `board.frame.mono` section before any final audio section.
+Together with the program these must fit in 16 KiB. A program on the StackChan draws the image by calling
+`board.emit(4, 1)` once. It can use `board.emit(5, ms)` with `wasm.wait_ms`, from 1 to 1000 ms per pause and
+up to 2000 ms combined. Frames and waits count toward the eight effects. For example, on a board offering both,
+
+```js
+const frame = Array.from({length: 8192}, (_, i) =>
+  (i % 128 - 64) ** 2 + (Math.floor(i / 128) - 32) ** 2 < 24 ** 2 ? "1" : "0").join("");
+const wat = '(module (import "board" "emit" (func $e (param i32 i32))) ' +
+  '(func (export "run") (result i32) (call $e (i32.const 4) (i32.const 1)) ' +
+  '(call $e (i32.const 5) (i32.const 300)) (call $e (i32.const 1) (i32.const 80)) (i32.const 1)))';
+const { value } = await surface.call("wasm.run", { wat, frame });
+```
+
+Require a matching receipt with `screenRendered` and `effectsApplied` on a physical board.
+Its `elapsedMs` must cover the sum of all applied waits.
+A simulator will always report `effectsApplied: false`. Never automatically resend on a missing receipt.
+On a driver advertising `wasm.mic_once_75s`, use the event ID only once, before 75 seconds have elapsed.
+
 ### Play one voice clip with a Wasm call
 
 On a device advertising `wasm.voice_ulaw8: true`, the host can supply a run-scoped reader to
@@ -573,7 +626,7 @@ On a device advertising `wasm.voice_ulaw8: true`, the host can supply a run-scop
 enforce the run directory boundary and limit the read to 66,000 bytes. Reject oversized files instead of
 returning a prefix. The surface has no default file reader.
 
-Pass `voice_file` with `wat`. Use a basename matching `[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav`.
+Pass `voice_file` with `wat` or the `dance` or `mail` preset. Use a basename matching `[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav`.
 An empty string omits the option. For example, a named call on a device that also advertises `wasm.named` can play a cue.
 
 ```js

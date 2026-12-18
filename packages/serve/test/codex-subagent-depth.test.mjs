@@ -8,15 +8,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parse as parseToml } from "smol-toml";
 import { startModelProxy } from "@parcha/agentrun-kernel/host";
 import { codexPolicy } from "@parcha/agentrun-harness-codex";
 
 const codexAttachModule = await import("../dist/runner/codex-attach.js");
-const { attachPolicy, codexPaneSetup, runnerCodex, SUBAGENT_DEPTH_REFUSED } = codexAttachModule;
+const { attachPolicy, codexPaneSetup, runnerCodex, startCodexAttach, SUBAGENT_DEPTH_REFUSED } = codexAttachModule;
 
 const KEY = "session-key-not-a-secret";
 
@@ -188,4 +190,38 @@ test("a review as a fresh pane's first action runs: its parent, the root, has se
   assert.equal(review.started.length, 1, "the review's turn reached the provider");
   // Codex itself offers a review no collaboration tools and refuses its spawn; the proxy's cap is under it (the unit rows).
   assert.match(review.out, /unsupported call: collaboration\.?spawn_agent/);
+});
+
+const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+
+/** The `[agents]` table of the config.toml a Codex attach started with `subagents` (none: the option left out) writes
+ *  to its pane's home, read as Codex reads it. The attach runs the stand-in app-server under the stand-in jail. */
+async function writtenAgents(t, subagents) {
+  const root = mkdtempSync(join(tmpdir(), "codex-attach-agents-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const session = await startCodexAttach({
+    runId: "run-agents",
+    home: join(root, "home"),
+    dir: join(root, "private"),
+    path: process.env.PATH,
+    claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
+    binary: APP_SERVER,
+    boxBinary: "/fake/codex",
+    jail: FAKE_JAIL,
+    makeBox: async () => { throw new Error("no sandbox needed"); },
+    model: { model: "gpt-6.1-sol", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async () => true, drop: async () => {} },
+    ...(subagents ? { subagents } : {}),
+  });
+  t.after(() => session.stop());
+  // smol-toml makes its tables without a prototype: spread into a plain object, every key kept, to compare strictly.
+  return { ...parseToml(readFileSync(join(root, "home", "config.toml"), "utf8")).agents };
+}
+
+test("a Codex attach writes the session's sub-agents setting into its pane's config.toml: on, with its depth and thread cap; off or unset, none", { timeout: 60_000 }, async (t) => {
+  assert.deepEqual(await writtenAgents(t, { enabled: true, maxDepth: 2, maxThreads: 5 }), { enabled: true, max_depth: 2, max_concurrent_threads_per_session: 5 });
+  assert.deepEqual(await writtenAgents(t, { enabled: false, maxDepth: 2, maxThreads: 5 }), { enabled: false, max_depth: 0 });
+  assert.deepEqual(await writtenAgents(t, undefined), { enabled: false, max_depth: 0 });
 });

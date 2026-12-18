@@ -1,5 +1,5 @@
 // An agent's computer, its one setting for where its tools run (Settings → Computers): `computer: { kind, provider?,
-// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }` on its revision. kind is none, sandbox, desktop, phone or browser;
+// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }` on its revision. kind is none, sandbox, desktop, phone, browser or embedded;
 // provider names one of the computer providers (the computer package's kind registry), and is absent for none; image
 // names one the provider offers for the kind, and absent is the kind's default; a sandbox's gpu is { type, count };
 // persistent: true keeps the agent's own computer between its runs, where the configuration declares persistence. A
@@ -7,7 +7,7 @@
 // shell and no program start on it (run-tools.ts); the owner's own computer calls keep everything. record: true makes
 // each run a video of a desktop's, a phone's or a browser's screen (computer-record.ts). The v2 API's `place` is this
 // setting's view, one to one where it can say it: {mode: "runner"} is {kind: "none"}, and {mode: "sandbox", box: X} is
-// {kind: "sandbox", provider: X}. Writing either sets both. A desktop, phone or browser computer leaves the run's folder
+// {kind: "sandbox", provider: X}. Writing either sets both. A desktop, phone, browser or embedded computer leaves the run's folder
 // on the runner, so its place reads runner.
 import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isImageSpec, PROVIDERS, serves, WORK } from "@parcha/agentrun-computer";
 import { needsIssues } from "./computer-needs.js";
@@ -18,7 +18,7 @@ import { MAX_ASKED_NAME } from "./volume-owner.js";
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The kinds of computer an agent can be given. */
-export const COMPUTER_KINDS = ["none", "sandbox", "desktop", "phone", "browser"] as const;
+export const COMPUTER_KINDS = ["none", "sandbox", "desktop", "phone", "browser", "embedded"] as const;
 export type ComputerKind = (typeof COMPUTER_KINDS)[number];
 
 /** A sandbox's GPUs: a type its provider declares (GET /v2/computers lists each provider's) and how many. */
@@ -39,7 +39,8 @@ export type ComputerSetting =
   | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>> }
   | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
-  | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean };
+  | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean }
+  | { readonly kind: "embedded"; readonly provider: string; readonly image?: string; readonly persistent?: false };
 
 /** A GPU type's name as a setting keeps it: the vendor's own ("T4", "A100-80GB", "RTX-PRO-6000"); store/agent-body.ts
  *  keeps the same. */
@@ -138,7 +139,7 @@ export function recordOf(kind: ComputerKind, path: string | undefined = process.
   const kinds = OPTIONAL.record!.kinds!;
   if (!kinds.includes(kind)) {
     const recorders = kinds.map((one) => `a ${one}`);
-    return { available: false, why: kind === "none" ? "with no computer, there is no screen to record" : `a ${kind} has no screen to record (${recorders.slice(0, -1).join(", ")} or ${recorders.at(-1)} does)` };
+    return { available: false, why: kind === "none" ? "with no computer, there is no screen to record" : `${kind === "embedded" ? "an embedded computer" : `a ${kind}`} has no screen to record (${recorders.slice(0, -1).join(", ")} or ${recorders.at(-1)} does)` };
   }
   const missing = recorderMissing(path);
   return missing ? { available: false, why: missing } : { available: true };
@@ -181,6 +182,7 @@ export function computerIssues(value: unknown, field: string): InputIssue[] {
   // Its own form and fix, so explain() suggests no setting of another kind ({"kind":"none"} drops the computer). The
   // provider is a placeholder: which providers a server offers is the server's, not this shape check's.
   if (typeof value.provider !== "string" || value.provider === "") return bad("missing", `a ${kind} computer names its provider (Settings → Computers lists them): ${JSON.stringify({ kind, provider: "<provider id>" })}`, `Add ${field}.provider, a ${kind} provider's id.`);
+  if (kind === "embedded" && value.persistent === true) return bad("not_allowed", "an embedded computer is held for one run at a time");
   if (isImageSpec(value.image) && kind !== "sandbox") return bad("not_allowed", `only a sandbox computer starts from an image built from a spec, not a ${kind} one`, `Give ${field}.image an image's name.`);
   const issues = Object.entries(OPTIONAL).flatMap(([key, { check }]) => (value[key] === undefined ? [] : check(value[key], `${field}.${key}`)));
   if (issues.length > 0 || value.persistent !== true) return issues;
@@ -248,6 +250,8 @@ export function settingConflict(computer: unknown, place: unknown, field: string
   // A place says a kind and a provider only: a computer's image or GPUs are not ones it can contradict.
   const said = computerOfPlace(place as PlaceView);
   const { kind, provider } = computer as { kind: ComputerSetting["kind"]; provider?: string };
+  // The board runs the guest. Its run folder stays on the runner, as the revision read reports.
+  if (kind === "embedded" && place.mode === "runner" && Object.keys(place).length === 1) return [];
   if (sameComputer((kind === "none" ? { kind } : { kind, provider }) as ComputerSetting, said)) return [];
   return [{ field: `${field}.place`, reason: "invalid", message: "computer and place say two settings: give one (place is computer's v2 view)", fix: `Remove ${field}.place, or make it ${JSON.stringify(placeOfComputer(computer as ComputerSetting))}.` }];
 }

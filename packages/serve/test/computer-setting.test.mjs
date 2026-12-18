@@ -236,3 +236,10 @@ test("through the API: a computer with no provider is shown the form that names 
     assert.equal(field.example, undefined, "a placeholder is no value the server takes");
   }
 });
+
+test("an embedded computer can be written back with its runner place, never a sandbox", () => {
+  const board = { kind: "embedded", provider: "cmp-abcdefghijkmnpqr" };
+  assert.deepEqual(placeOfComputer(board), { mode: "runner" });
+  assert.deepEqual(settingConflict(board, { mode: "runner" }, "definition"), []);
+  assert.equal(settingConflict(board, { mode: "sandbox", box: "docker" }, "definition")[0].field, "definition.place");
+});

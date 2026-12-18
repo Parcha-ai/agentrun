@@ -1,28 +1,4 @@
-// Audio is carried only in the final custom section of the same bounded Wasm upload.
-const name = Buffer.from("board.voice.ulaw8");
-
-/** Walk section boundaries after WebAssembly.validate. A name in a data segment is ordinary guest data. */
-export function containsVoice(bytes: Buffer): boolean {
-	let pos = 8;
-	function uleb(): number {
-		let value = 0, shift = 0;
-		while (pos < bytes.length && shift < 35) {
-			const b = bytes[pos++];
-			value += (b & 127) * 2 ** shift;
-			if (b < 128) break;
-			shift += 7;
-		}
-		return value;
-	}
-	while (pos < bytes.length) {
-		const id = bytes[pos++];
-		const size = uleb();
-		const end = pos + size;
-		if (id === 0 && uleb() === name.length && bytes.subarray(pos, pos + name.length).equals(name)) return true;
-		pos = end;
-	}
-	return false;
-}
+import { mediaSection, VOICE } from "./media.js";
 
 // G.711 mu-law: reduce to 14 bits, bias the magnitude, then complement the sign, segment and mantissa.
 function ulaw(sample: number): number {
@@ -80,9 +56,5 @@ export function voiceSection(input: Uint8Array): Buffer | undefined {
 		}
 	}
 	if (!rate || !pcm) return;
-	const audio = encode(pcm, rate);
-	// The payload is at most 16018 bytes, so its canonical ULEB128 takes one or two bytes.
-	const size = 1 + name.length + audio.length;
-	const length = size < 128 ? [size] : [(size & 127) | 128, size >> 7];
-	return Buffer.concat([Buffer.from([0, ...length, name.length]), name, audio]);
+	return mediaSection(VOICE, encode(pcm, rate));
 }

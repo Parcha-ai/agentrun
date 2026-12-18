@@ -3777,8 +3777,10 @@
           "enum": [
             "clip",
             "display",
+            "frame",
             "led",
-            "pan"
+            "pan",
+            "wait"
           ],
           "type": "string",
           "title": "kind"
