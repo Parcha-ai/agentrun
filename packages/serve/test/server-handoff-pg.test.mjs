@@ -66,10 +66,10 @@ async function deployment(t, bounds) {
   };
   return {
     schema,
-    async start(name) {
+    async start(name, more = {}) {
       const port = await freePort();
       mkdirSync(join(root, name), { recursive: true });
-      const child = spawn(process.execPath, [CLI, "--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner"], { env, stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn(process.execPath, [CLI, "--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner"], { env: { ...env, ...more }, stdio: ["ignore", "ignore", "pipe"] });
       const err = [];
       createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
       const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
@@ -95,9 +95,9 @@ async function seed(base) {
   const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
   const made = await fetch(`${base}/agents`, { method: "POST", headers, body: JSON.stringify(agent("guide")) });
   assert.equal(made.status, 201, await made.text());
-  const run = await fetch(`${base}/agents/guide/runs`, { method: "POST", headers, body: JSON.stringify({ input: { content: "Read." } }) });
-  assert.equal(run.status, 202);
-  return (await run.json()).run_id;
+  const started = await fetch(`${base}/agents/guide/runs`, { method: "POST", headers, body: JSON.stringify({ input: { content: "Read." } }) });
+  assert.equal(started.status, 202);
+  return (await started.json()).run_id;
 }
 
 test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service address see no failed request while the old server hands the store to the new one, and each Idempotency-Key makes one run", { ...postgresOnly("a deployment's Postgres store"), timeout: 180_000 }, async (t) => {
@@ -200,6 +200,19 @@ test("a new server that dies mid-takeover leaves the old one serving until the n
   const replay = await create(`http://127.0.0.1:${next.port}/v2`);
   assert.equal(replay.status, 202);
   assert.equal(replay.body.run_id, first.body.run_id, "the key made one run across the three servers");
+});
+
+test("a new server whose schema awaits a migration fails its start before it stands by, so the old server is never asked to hand over", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
+  const d = await deployment(t, {});
+  const old = await d.start("old");
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  // The schema one migration behind the build: the new server, with AGENTRUN_MIGRATE=off, may not serve it.
+  await admin(`DELETE FROM ${d.schema}.schema_migrations WHERE version = (SELECT max(version) FROM ${d.schema}.schema_migrations)`);
+  const behind = await d.start("behind", { AGENTRUN_MIGRATE: "off" });
+  assert.notEqual(await behind.exited, 0, behind.err.join("\n"));
+  assert.ok(behind.said(/this build knows/), behind.err.join("\n"));
+  assert.ok(!behind.said(/standing by/), "it never stood by, so it never answered ready");
+  assert.equal((await health(old.port)).body.status, "ok", "the old server still serves the store");
 });
 
 test("AGENTRUN_HANDOFF's settings: off unless set to 1, each bound a duration, and a takeover bound longer than a whole drain", () => {

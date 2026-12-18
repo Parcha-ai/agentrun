@@ -140,13 +140,13 @@ test("GET /v2/health's spec takes the warming answer: status warming, the store 
   assert.ok(schema.properties.checks.properties.store.enum.includes("opening"), JSON.stringify(schema));
 });
 
-test("after a standby takes over, a held request still queued at its bound is answered 503 to send again, and health is answered at once, never queued behind held requests", async (t) => {
+test("after a standby takes over, a held read keeps its place until its answer ends, one still queued at its bound is answered 503 to send again, and health is answered at once, never queued behind held requests", async (t) => {
   const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
   const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
-  // One released at a time, each slot let go after 1 s (the takeover's pace): the third is dispatched about 2 s after
-  // the takeover, past its 1.5 s bound.
+  // One read answered at a time, each keeping its place until its answer ends (2.5 s here): the second and third are
+  // still queued at their 1.5 s bound.
   const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 1_500, max: 10, release: 1 } });
   t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
   standBy(server);
@@ -159,16 +159,15 @@ test("after a standby takes over, a held request still queued at its bound is an
   for (let connections = 0; connections < 3; await new Promise((resolve) => setTimeout(resolve, 20))) connections = await new Promise((resolve) => server.getConnections((_, n) => resolve(n)));
   takeOver(server, (req, res) => {
     const answer = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ path: req.url })); };
-    // Health at once; every other request takes longer than its slot, so the queue moves at the takeover's pace.
+    // Health at once; a read takes 2.5 s, past the others' bound.
     if (req.url === "/v2/health") return answer();
-    setTimeout(answer, 1_200);
+    setTimeout(answer, 2_500);
   }, () => {});
   const health = await get("/v2/health");
   const answers = await Promise.all(held);
   assert.equal(health.status, 200);
   assert.equal(order[0], "/v2/health 200", `health is answered before any held request: ${order.join(", ")}`);
-  assert.deepEqual(answers.slice(0, 2).map((a) => a.status), [200, 200], "the first two are dispatched within their bound");
-  assert.equal(answers[2].status, 503, "the third is still queued at its bound");
+  assert.deepEqual(answers.map((a) => a.status), [200, 503, 503], "the first read holds its place until it is answered; the others reach their bound queued");
   assert.equal(answers[2].retryAfter, "1");
   assert.equal(answers[2].body.error.code, "unavailable");
   assert.equal(answers[2].body.error.retryable, true);

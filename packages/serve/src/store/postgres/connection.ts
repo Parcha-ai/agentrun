@@ -252,6 +252,10 @@ export type OwnerHandoff = {
   readonly takeoverAfterMs: number;
   /** Told, in words, when this server ends a draining owner's lock session. */
   readonly onTakeover?: (message: string) => void;
+  /** Read-only checks that this server can serve the schema once it holds it (its migrations applied, say), run on the
+   *  standby's session before it stands by: one that throws fails this start while the owner still serves, instead of
+   *  after the owner has handed over. */
+  readonly readyCheck?: (client: Pick<pg.ClientBase, "query">) => Promise<void>;
 };
 /** How long one wait for the owner lock lasts on the standby's session (its lock_timeout, ms): between two, the standby
  *  reads whether the owner said it drains. The wait itself is the database's queue, so the lock is taken the moment the
@@ -438,11 +442,18 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
     await client.end().catch(() => undefined);
     throw connectTimedOut(error) ? connectDeadline(where, connectMs) : typed(error);
   }
+  let refused: unknown;
   try {
     const ask = (text: string, what: string, ms = OWNER_ASK_MS) => answered(client.query(text, [schema]), ms, what);
     const self = (await answered(client.query("SELECT pg_backend_pid() AS pid, (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS started"), OWNER_ASK_MS, "the standby's session")).rows[0] as { pid: number; started: string };
     const session: OwnerSession = { client, pid: Number(self.pid), startedAt: String(self.started) };
     if ((await ask("SELECT pg_try_advisory_lock(hashtext($1), hashtext('owner')) AS held", "the owner lock's ask")).rows[0].held === true) return session;
+    try {
+      await handoff.readyCheck?.(client);
+    } catch (error) {
+      refused = error;
+      throw error;
+    }
     const marked = (await ask("SELECT pg_try_advisory_lock(hashtext($1), hashtext('standby')) AS held", "the standby mark")).rows[0].held === true;
     onOwnerWait?.(`another server holds the store in the Postgres schema ${schema}: standing by up to ${Math.round(waitMs / 1000)} s to take it over as it hands over`);
     handoff.onStandby?.();
@@ -477,6 +488,8 @@ async function waitAsStandby(url: string, schema: string, connectMs: number, whe
     }
   } catch (error) {
     await destroyed(client);
+    // The ready check's own refusal (StoreAwaitsMigration, say) is the start's answer as it is.
+    if (error === refused) throw error;
     throw error instanceof Unanswered || error instanceof StoreOwned ? error : typed(error);
   }
 }

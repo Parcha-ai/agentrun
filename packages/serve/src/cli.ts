@@ -34,6 +34,7 @@ import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
 import { drainBoundMs, type HandoffSettings, handoffSettingsOf } from "./handoff.js";
+import { shedSettingsOf } from "./load-shed.js";
 import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
@@ -805,7 +806,7 @@ if (process.argv[2] === "eval-template") {
   // which waits for a server it replaces, as it always has: no early line then. The banner's "Open " line still means ready.
   let early: Awaited<ReturnType<typeof listenFirst>>;
   try {
-    early = await listenFirst({ host: values.listen ?? DEFAULT_HOST, port, data, env: process.env, ...(handoff ? { hold: { ms: handoff.holdMs, max: handoff.holdMax, release: handoff.holdRelease } } : {}) });
+    early = await listenFirst({ host: values.listen ?? DEFAULT_HOST, port, data, env: process.env, ...(handoff ? { hold: { ms: handoff.holdMs, max: handoff.holdMax, release: Math.min(handoff.holdRelease, shedSettingsOf(process.env)?.callerReads ?? handoff.holdRelease) } } : {}) });
   } catch (error) {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(1);

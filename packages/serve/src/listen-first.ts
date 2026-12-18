@@ -14,7 +14,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
-import { acceptsHtml, rawPathOf } from "./http-request.js";
+import { acceptsEventStream, acceptsHtml, rawPathOf } from "./http-request.js";
 import { LIVE_OK } from "./liveness.js";
 import { diskCheck, freeBytesAt, minFreeMibOf } from "./disk-health.js";
 
@@ -102,9 +102,13 @@ const PAGE = `<!doctype html>
 /** How a standby holds requests (standBy): each for at most `ms`, and at most `max` at once; one past `max` is answered
  *  503 at once. At the takeover they are answered `release` at a time (takeOver). */
 export type Hold = { readonly ms: number; readonly max: number; readonly release: number };
-/** How long one released request keeps its place among the `release` answered at a time (ms): one that takes longer (a
- *  long poll, an event stream, a slow tool call) lets the next one go, so the queue never waits on it. */
-const RELEASE_SLOT_MS = 1_000;
+// `release` is at most the reads load shedding lets one caller have in flight (cli.ts), so the held reads of one caller,
+// answered together, are never refused for each other.
+/** Whether a released request keeps its place among the `release` answered at a time until its response closes: a read
+ *  load shedding counts against its caller (load-shed.ts: a GET or HEAD, not the timeline's event stream or long poll).
+ *  Any other request lets the next one go as soon as it is handed over, since nothing counts it in flight. */
+const counted = (req: IncomingMessage): boolean =>
+  (req.method === "GET" || req.method === "HEAD") && !acceptsEventStream(req) && !(Number(new URL(req.url ?? "/", "http://x").searchParams.get("wait_ms") ?? 0) > 0);
 /** How long a request held past its bound is asked to wait before it is sent again (Retry-After, s). */
 export const HANDOFF_RETRY_S = 1;
 /** A request (or a WebSocket asked for) a standby holds, and the timer that answers it at its bound. */
@@ -226,8 +230,8 @@ export async function listenFirst(o: { host: string; port: number; data: string;
 
 /** The server's own handlers on `server` from now on, in place of the warming ones: a request already being answered
  *  finishes as it began. The requests a standby held are answered now, in the order they came, as if each had just
- *  arrived, Hold.release at a time: all at once, one caller's reads would pass what load shedding lets a caller have in
- *  flight (load-shed.ts) and be refused after their wait. Each keeps its bound until it is answered: one still queued at
+ *  arrived, Hold.release counted reads in flight at a time: all at once, one caller's reads would pass what load shedding
+ *  lets a caller have in flight (load-shed.ts) and be refused after their wait. Each keeps its bound until it is answered: one still queued at
  *  its bound gets the 503 a standby gives. A request that arrives while some are still queued takes its place behind
  *  them, with the same bound and room; once none is left, requests go straight to the server's handlers. Health and
  *  liveness are never queued, so a platform's probe is answered within its timeout while the queue drains. */
@@ -257,16 +261,14 @@ export function takeOver(server: Server, onRequest: (req: IncomingMessage, res: 
       const free = () => {
         if (freed) return;
         freed = true;
-        clearTimeout(slot);
         running--;
         next();
       };
-      const slot = setTimeout(free, RELEASE_SLOT_MS);
       target.once("close", free);
       if (entry.res) onRequest(entry.req, entry.res);
       else onUpgrade(entry.req, entry.socket!, entry.head!);
-      // An upgrade answered by a socket that stays open (a WebSocket) is the server's from here: its place is let go.
-      if (!entry.res) free();
+      // An upgrade (a WebSocket stays open) and a request load shedding does not count let their place go at once.
+      if (!entry.res || !counted(entry.req)) free();
     }
   };
   // Behind the queue while it lasts, then straight through.
