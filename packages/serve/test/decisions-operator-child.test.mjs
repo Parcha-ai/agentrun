@@ -67,6 +67,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
       channel.expose("loop", async (method, [init]) => {
         if (method !== "start") return;
         const env = childDeps(init, {}, {}, {}, channel).env;
+        const { siftRequest, judgeRequest } = await import(${JSON.stringify(import.meta.resolve("@parcha/agentrun-web/server"))});
         const ctx = { decisionId: "same", signal: new AbortController().signal, deadlineMs: 5000 };
         const decide = (extra = {}) => init.jev.provider.decide({ ...${JSON.stringify(ask)}, holdUsd: 0, price: 0, ...extra }, ctx);
         const page = text => channel.call("runner", "jevPage", [text, ctx.signal]);
@@ -76,7 +77,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
           return { withheld: result.withheld, retryable: result.retryable, shown: result.show?.("page") };
         };
         const outcome = promise => promise.then(() => "ok", e => ({ code: e.code, message: e.message, unsent: e.unsent, retryable: e.retryable }));
-        return { state: "interrupted", evidence: await (${exercise.toString()})({ decide, page, init, env, read, outcome }) };
+        return { state: "interrupted", evidence: await (${exercise.toString()})({ decide, page, init, env, read, outcome, siftRequest, judgeRequest, ctx }) };
       });
     `;
     const deps = { store, data, sealKey: Buffer.alloc(32), env };
@@ -719,4 +720,60 @@ test("web authorization keeps the allowed search when fetch is denied", async t 
   const f = await fixture(t, { tools: ["web_fetch", "web_search"], toolSettings: { web_fetch: { permission: "deny" } } });
   assert.equal(await f.start(({ decide, outcome }) => outcome(decide())), "ok");
   assert.equal(f.gw.requests.length, 1);
+});
+
+test("a child-supplied ranking tag cannot absorb an unpriced direct decision", async t => {
+  const f = await fixture(t, { gateway: { omitUsage: true }, turnRoom: 1_000_000_000 });
+  const claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const tag = "operator_jev_rank:00000000-0000-4000-8000-000000000001";
+  await paid.admit({ ...toolStep("rank", hold / 1e6), chargedBy: "typesafe", tag });
+  await decisionTurn(f, claim).held.child.provider.decide(ask, { decisionId: "direct", signal: t.signal, deadlineMs: null, rankTag: tag });
+  await f.store.runs.update(claim, { state: "ended" });
+  assert.equal((await usageJournalSample(f.store, "run")).complete, false);
+  assert.equal((await runUsageOverStore(f.store, "run")).lines.find(l => l.billable)?.unpriced, 1);
+});
+
+for (const host of [true, false]) test(`in-flight operator decision cut by ${host ? "host deadline" : "caller cancellation"}`, async t => {
+  const deadline = new AbortController(), caller = new AbortController();
+  const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { hold() { (host ? deadline : caller).abort(); return true; } } });
+  const { held } = decisionTurn(f, await f.firstClaim());
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 30_000 ? deadline.signal : timeout(ms));
+  await assert.rejects(held.child.provider.decide(ask, { decisionId: "ask", signal: caller.signal, deadlineMs: null }),
+    host ? { code: "outcome_unknown", costUsd: null, costBasis: "unknown" } : { code: "aborted" });
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal((await f.operator()).spent, hold);
+  assert.equal(await f.customer(), hold);
+});
+
+test("a host ranking booking sends only one authorized web request", async t => {
+  const f = await fixture(t, { gateway: { omitUsage: true } });
+  const [invalid, denied, first, replay, tag] = await f.start(async ({ init, ctx, outcome, judgeRequest, siftRequest }) => {
+    const request = judgeRequest("https://example.test", "find it", ["one"], 2);
+    const wrong = { ...request, questions: { p2: { type: "noul", instructions: "Is this valid?" } } };
+    const invalid = await outcome((await init.jev.ranking()).decide(wrong, ctx));
+    const denied = await outcome((await init.jev.ranking()).decide(siftRequest("read", [{ url: "https://example.test", title: "a", snippet: "b" }]), ctx));
+    const ticket = await init.jev.ranking();
+    return [invalid, denied, await outcome(ticket.decide(request, ctx)), await outcome(ticket.decide(request, ctx)), ticket.tag];
+  });
+  for (const error of [invalid, denied, replay]) assert.equal(error.unsent, true);
+  assert.equal(first, "ok");
+  assert.equal(f.gw.requests.length, 1);
+  assert.deepEqual(Object.values((await f.operator()).decisions)[0].unpricedRanks, [tag]);
+});
+
+test("environment settings alone cannot activate the runner binding", () => {
+  assert.equal(hostedJev({ AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: "https://example.test",
+    AGENTRUN_JEV_OPERATOR_KEY: "test" }), undefined);
+});
+
+test("a protected web call cannot use an ordinary ranking admission", async t => {
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const f = await fixture(t);
+  bindDirectWeb(f.env, false);
+  let sent = 0;
+  await assert.rejects(webPay(f.env, false)({ by: "jev", usd: 0.01 }, async () => { sent++; }), /Web admission unavailable/);
+  assert.equal(sent, 0);
 });
