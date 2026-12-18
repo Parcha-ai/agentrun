@@ -13,7 +13,7 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
-import { runUsageOverStore } from "../dist/run-usage.js";
+import { receiptProjection, runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
@@ -397,6 +397,17 @@ for (const [what, price] of [["priced by the runner", () => 1.5], ["the runner h
   assert.match(got.thrown ?? "", /is no longer the run's, so nothing was written|written by another claim/, JSON.stringify(got));
   assert.deepEqual(logs, [], "no mismatch or redirect line");
   assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), before, "nothing written");
+});
+
+test("a charge in another conversation cannot withhold an independent paid price on a failed check", () => {
+  const entries = [
+    { conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 2 } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 1, usd: 2.6, awaitingCharge: { key: A, ceilingUsd: 2.6 } } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 2, usd: 0.9, awaitingCharge: { key: C } } },
+    { conversationId: 3, kind: "runner.charge", data: { turn: 2, key: C, usd: 0.9 } },
+  ];
+  const cost = runCostOf(receiptProjection(entries)(null));
+  assert.deepEqual([cost.usd, cost.known, cost.unpriced], [null, 0.9, 1]);
 });
 
 // An estimated job's source (its receipt names a unit bound) is the exception to the refusal: its report is its stated
