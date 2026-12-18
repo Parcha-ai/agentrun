@@ -389,7 +389,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -686,7 +686,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   lines.sort((a, b) => ORDER[a.meter] - ORDER[b.meter] || (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) || attemptOrder(a) - attemptOrder(b));
   // The join over the whole booking, never the lines' rounded figures: the same figure cost.usd is. A browser line whose
   // time no charge booked is unknown beside it: the total is too, with the booking's figure as what is known.
-  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(entries, "paid"), bookedSpend(entries, "decisions")]);
+  // The tools line retains the receipt while its report is unreadable. Its
+  // ceiling cannot contribute to the known part of the run's total.
+  const paid = options.uncheckedReceipts ? receiptProjection(entries)?.(null) ?? entries : entries;
+  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid"), bookedSpend(entries, "decisions")]);
   const unbooked = lines.filter((line) => line.usd === null && line.meter === "browser_time" && line.so_far_usd === undefined).length;
   if (!unbooked) return { lines, total };
   const known = total.usd ?? total.so_far_usd ?? 0;
@@ -925,7 +928,7 @@ function hasReceipts(entries: readonly EntryLike[]): boolean {
 }
 
 export async function usageReports(store: Pick<Store, "settings">, runId: string, entries: readonly EntryLike[]): Promise<ReceiptReports | null> {
-  if (!hasReceipts(entries)) return null;
+  if (!hasReceipts(entries)) return { committed: [], mismatches: [] };
   try {
     return await receiptReports(store.settings, runId);
   } catch (error) {
@@ -1098,7 +1101,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const turns = reflectRanges(records.submissions ?? [], records.entries);
   const job = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
   // An active sample keeps its original mismatch-only read and failure semantics.
-  const entries = ended ? await billedEntries(snapshot, runId, job)
+  const reports = ended ? await usageReports(snapshot, runId, job) : undefined;
+  const entries = reports !== undefined ? await billedEntries(snapshot, runId, job, reports)
     : reportedTools(job, hasReceipts(job) ? (await receiptReports(snapshot.settings, runId)).mismatches : []);
   if (pending) {
     const paid = entries.find(e => e.kind === KINDS.sessionKey && (e.data as { key?: string })?.key === TOOL_SESSION);
@@ -1118,7 +1122,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
   const absorbedRanks = new Map<number, Set<string>>();
-  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator, absorbedRanks }) };
+  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, boundaries, ledgerCharges, prefixes, operator, absorbedRanks }) };
   if (prefixes) prefixes.write(entries, journalThrough!);
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
   if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
