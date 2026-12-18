@@ -152,6 +152,7 @@ async function working(t) {
       const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
       for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
         const row = rows.find(e => e.kind === "usage");
+        assert.ok(row);
         if (first) {
           const start = new Date((await store.runs.get(id)).startedAt).toISOString();
           assert.deepEqual([row.timestamp, row.created_at], [start, start]);
