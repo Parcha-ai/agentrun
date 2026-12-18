@@ -955,8 +955,9 @@ function explicitCapTurn(f, claim) {
   const ledger = runnerLedger(f.store, claim, 1);
   const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
   return { ledger, held, async decide() {
-    await held.child.provider.decide(ask, { decisionId: "other", signal: new AbortController().signal, deadlineMs: 5000 });
+    const result = await held.child.provider.decide(ask, { decisionId: "other", signal: new AbortController().signal, deadlineMs: 5000 });
     await ledger.flush(5000);
+    return result;
   } };
 }
 
@@ -1068,6 +1069,28 @@ for (const mode of ["before", "after", "same price", "unrelated"]) test(`one hos
   if (after) assert.equal(Object.values((await f.operator()).late)[0].usd, 0.01);
 });
 
+// The operator answer landed but the previous runner lost its customer-ledger close.
+for (const unread of [true, false]) test(`loading the ledger after an answered Jev hold (operator row unread=${unread})`, async t => {
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  const answer = await jevAllowance(f.store, claim, f.env, () => {})(0.02, true);
+  const paid = runnerLedger(f.store, claim, 1).over(undefined);
+  await paid.admit({ ...toolStep(answer.id, 0.02), chargedBy: "typesafe", tag: "operator_jev" });
+  await answer(0.01, true);
+  await f.store.release(claim);
+  const next = runnerLedger(f.store, await f.store.claim("run", "next"), 1);
+  const settings = f.store.settings;
+  const get = settings.get.bind(settings);
+  if (unread) t.mock.method(settings, "get", key => {
+    if (key === "runner-jev.run") throw new Error("unread");
+    return get(key);
+  });
+  assert.equal(await next.spentUsd(), 0.02);
+  const { open, settled } = await f.ledger();
+  assert.equal(settled, unread ? 0 : 20_000);
+  assert.deepEqual(Object.keys(open), unread ? [answer.id] : []);
+});
+
 for (const loaded of [false, true]) test(`the successor releases only the frozen Jev hold after reclaim (loaded=${loaded})`, async t => {
   const sent = Promise.withResolvers();
   const server = await storeOn(t);
@@ -1081,7 +1104,7 @@ for (const loaded of [false, true]) test(`the successor releases only the frozen
   await first.ledger.over(undefined).admit(toolStep("other", 0.099));
   const answer = first.decide();
   await Promise.race([sent.promise, answer]);
-  let successor, settings;
+  let successor, settings, result;
   try {
     await appendJobEnd(journal);
     server.clock.now = claim.until + 1;
@@ -1095,8 +1118,10 @@ for (const loaded of [false, true]) test(`the successor releases only the frozen
     }
   } finally {
     f.gw.release();
-    await answer;
+    result = await answer;
   }
+  assert.equal(result.operator_paid, true, "the lost claim returns the operator payer to the child");
+  assert.equal(result.cost_usd, 0);
   assert.equal((await f.operator()).spent, 11_000);
   const [id] = Object.keys((await f.operator()).late);
   const prior = await f.ledger();
@@ -1583,6 +1608,9 @@ test("an unpriced operator answer keeps a known subtotal and cannot be healed to
   await (await reserve(0.02))(null, true);
   await f.store.runs.update(first, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
   const { body: { cost } } = await server.api("GET", "/runs/run");
+  const row = await f.store.runs.get("run");
+  assert.equal(row.costUsd, null);
+  assert.equal(await f.store.runs.healCost("run", row, { costUsd: 0, costUpperBound: false }), false);
   assert.equal((await f.store.runs.get("run")).costUsd, null);
   assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.learning_spend.bill_usd], [null, 0.01, 1, null]);
 });
