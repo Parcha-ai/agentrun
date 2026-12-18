@@ -1608,6 +1608,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               ? reports.collect(() => amend(key, price)) : amend(key, price),
             admit: async (request) => {
               let admission: Awaited<ReturnType<RunTools["admit"]>>;
+              // Held again: not counted at its old figure while this admit is out (learning-end.ts stretchHolds).
+              stretches.admitting(request.id);
               try {
                 admission = await (await paidOf()).admit(request);
               } catch (error) {

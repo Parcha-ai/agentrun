@@ -389,7 +389,7 @@ test("a computer's stretch held on both the runner's ledger and the run's proces
   const handed = async () => ({ heldUsd, stretchUsd: processStretches.byProvider() });
   const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
   /** The runner's room reads, the process's holds handed. */
-  const readsOf = (runnerHeld = () => ledger.heldUsd(), mine = () => runnerStretches.byProvider()) => {
+  const readsOf = (runnerHeld = () => ledger.heldUsd(), mine = () => runnerStretches.snapshot()) => {
     const reads = processRoomReads(claimReads(store).turnBudget, runnerHeld, mine);
     reads.hand(handed);
     return reads.roomReads;
@@ -403,7 +403,8 @@ test("a computer's stretch held on both the runner's ledger and the run's proces
   heldUsd = 340;
   assert.equal(await room(), 1000 - 200 - 100 - 300);
   // and where the runner's copy holds less than the process's, only that much is taken off.
-  assert.equal(await room(async () => 30, () => ({ e2b: 30 })), 1000 - 200 - 30 - (340 - 30));
+  const thirty = new Map([["compute:e2b#hold-1", { provider: "e2b", usd: 30 }]]);
+  assert.equal(await room(async () => 30, () => thirty), 1000 - 200 - 30 - (340 - 30));
   // (3) Closed without a settle (its admit again aborted): no longer taken off, so both copies count.
   const aborting = stretchHolds();
   const refusing = aborting.over({ admit: async () => Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" })), settle: async () => Promise.reject(new Error("unwritten")) });
@@ -427,16 +428,62 @@ test("a computer's stretch held on both the runner's ledger and the run's proces
     [{ heldUsd: 50, stretchUsd: { e2b: 100, other: 100 } }, 1000 - 200 - 100],
     [{ heldUsd: 300, stretchUsd: {} }, 1000 - 200 - 100 - 300],
   ]) {
-    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.byProvider());
+    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.snapshot());
     reads.hand(async () => given);
     const left = await guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads);
     assert.ok(left <= most && left <= 1000 - 200, `${JSON.stringify(given)}: ${left} <= ${most}`);
   }
   for (const given of [300, null, { heldUsd: -1, stretchUsd: {} }, { heldUsd: Number.NaN, stretchUsd: {} }, { heldUsd: 300 }, { heldUsd: 300, stretchUsd: { e2b: -5 } }, { heldUsd: 300, stretchUsd: { e2b: "5" } }]) {
-    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.byProvider());
+    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.snapshot());
     reads.hand(async () => given);
     assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads), 0, JSON.stringify(given));
   }
+});
+
+test("a computer's stretch admitted, held again or let go on the runner while the room reads its ledger is never taken off the process's holds: the room is what is held, never $100 more", async () => {
+  const { processRoomReads, stretchHolds } = await import("../dist/runner/learning-end.js");
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  // The process holds the computer's $100 stretch and a browser session's $300 reserve.
+  let handed = { heldUsd: 400, stretchUsd: { e2b: 100 } };
+  /** The room with the runner's ledger read by `runnerHeld`, its stretches kept by `runner`. */
+  const room = (runnerHeld, runner) => {
+    const reads = processRoomReads(claimReads(store).turnBudget, runnerHeld, () => runner.snapshot());
+    reads.hand(async () => handed);
+    return guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads);
+  };
+  const HELD = 1000 - 200 - 100 - 300;
+  // Control: the stretch open on the runner's ledger from before the read to after it is counted once.
+  const steady = stretchHolds();
+  await steady.over(openLedger()).admit(stretch("compute:e2b#hold-1", 100));
+  assert.equal(await room(async () => 100, steady), HELD);
+  // (a) The runner's ledger read before the stretch was admitted there ($0), its admit done before the read is used.
+  const fresh = stretchHolds();
+  const freshPaid = fresh.over(openLedger());
+  assert.equal(await room(async () => { await freshPaid.admit(stretch("compute:e2b#hold-2", 100)); return 0; }, fresh), HELD);
+  // (b) Renewed under a new id: the old stretch let go and the new one admitted while the ledger read between them ($0).
+  const renewed = stretchHolds();
+  const renewedPaid = renewed.over(openLedger());
+  await renewedPaid.admit(stretch("compute:e2b#hold-1", 100));
+  assert.equal(await room(async () => {
+    await renewedPaid.settle("compute:e2b#hold-1", 0, { givenBack: true });
+    await renewedPaid.admit(stretch("compute:e2b#hold-2", 100));
+    return 0;
+  }, renewed), HELD);
+  // (c) Held again under its own id at $40, that admit still out while the ledger reads its new figure: the $100 it held
+  // before is not taken off, so the room holds at least the larger of the two (here both copies: $40 more, never less).
+  const again = stretchHolds();
+  let answer;
+  const flying = again.over({ admit: (request) => request.holdUsd === 100 ? openLedger().admit(request) : new Promise((resolve) => { answer = () => resolve({ id: request.id, booked: false, heldUsd: request.holdUsd }); }), settle: async () => 0 });
+  await flying.admit(stretch("compute:e2b#hold-1", 100));
+  let out;
+  const left = await room(async () => { out = flying.admit(stretch("compute:e2b#hold-1", 40)); return 40; }, again);
+  assert.ok(left <= HELD, `${left} <= ${HELD}`);
+  assert.equal(left, 1000 - 200 - 40 - 400);
+  // Once it is done and the process holds $40 of it too, the $40 is counted once.
+  answer();
+  await out;
+  handed = { heldUsd: 340, stretchUsd: { e2b: 40 } };
+  assert.equal(await room(async () => 40, again), 1000 - 200 - 40 - 300);
 });
 
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {

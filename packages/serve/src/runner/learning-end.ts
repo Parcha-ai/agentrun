@@ -318,9 +318,23 @@ export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBud
 
 /** The computers' stretches one ledger holds open, by admit id (compute-cost.ts holdOf: each stretch admitted once as a
  *  hold under its own id, `usd` as `usdOf` reads its hold), each gone at its close: its settle, whatever it answers, or an
- *  admit that failed. `over` books on `paid` and keeps them. */
+ *  admit that failed; and from the start of an admit of its id again (`admitting`) until that admit is done, so a stretch
+ *  held again is never read at what it held before. `over` books on `paid` and keeps them. Each entry is a new object at
+ *  its admit: `snapshot` gives them as they are, for heldThroughout. */
+/** A computer's stretch open on a ledger (stretchHolds). */
+export type Stretch = { readonly provider: string; readonly usd: number };
+
+/** What `after` holds open by provider that it held in `before` too, the same entry (no settle or admit of its id between
+ *  them): an entry stretchHolds keeps was admitted on its ledger before it was kept and is closed before its ledger lets it
+ *  go, so a read of that ledger made between the two snapshots holds every one of these. */
+export function heldThroughout(before: ReadonlyMap<string, Stretch>, after: ReadonlyMap<string, Stretch>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [id, entry] of after) if (before.get(id) === entry) out[entry.provider] = (out[entry.provider] ?? 0) + entry.usd;
+  return out;
+}
+
 export function stretchHolds(usdOf: (usd: number, provider: string | undefined) => number = (usd) => usd) {
-  const open = new Map<string, { readonly provider: string; readonly usd: number }>();
+  const open = new Map<string, Stretch>();
   const admitted = (request: Parameters<PaidBooking["admit"]>[0], heldUsd: number = request.holdUsd): void => {
     if (request.tool === COMPUTE_TOOL && request.hold === true) open.set(request.id, { provider: request.chargedBy ?? "", usd: usdOf(heldUsd, request.chargedBy) });
     else open.delete(request.id);
@@ -329,6 +343,8 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
   return {
     admitted,
     closed,
+    admitting: closed,
+    snapshot: (): ReadonlyMap<string, Stretch> => new Map(open),
     /** What is open, by provider. */
     byProvider: (): Record<string, number> => {
       const out: Record<string, number> = {};
@@ -337,6 +353,7 @@ export function stretchHolds(usdOf: (usd: number, provider: string | undefined) 
     },
     over: (paid: PaidBooking): PaidBooking => Object.assign(Object.create(paid) as PaidBooking, {
       admit: async (request: Parameters<PaidBooking["admit"]>[0]) => {
+        closed(request.id);
         try {
           const admission = await paid.admit(request);
           admitted(request);
@@ -366,20 +383,23 @@ const processHoldsOf = (holds: unknown): ProcessHolds | null => {
  *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldUsd) and on the
  *  process's own (a browser session's reserve is held there alone), the latter as the process hands it with its end step
  *  (`hand`, held.ts HeldEndOfRunInput.openHolds). A computer's stretch is metered on both (compute-cost.ts teeMeter):
- *  counted once, on the runner's, by taking off the process's what both hold open for its provider (`runnerStretches`,
- *  stretchHolds), never more than either holds, never below nothing. Before it is handed, or where it can't be read: no
- *  room. */
-export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => Readonly<Record<string, number>> = () => ({})): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+ *  counted once, on the runner's, by taking off the process's what both hold open for its provider, never more than either
+ *  holds, never below nothing. The runner's side of that is only what its ledger's read is sure to hold: the stretches
+ *  open, unchanged, from before that read to after it (`runnerStretches`, stretchHolds snapshot; heldThroughout). One
+ *  admitted, held again or let go meanwhile is counted in full on the process's side. Before it is handed, or where it
+ *  can't be read: no room. */
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => ReadonlyMap<string, Stretch> = () => new Map()): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
   let processHeld: (() => Promise<unknown>) | undefined;
   return {
     roomReads: {
       turnBudget,
       openHoldsUsd: async () => {
         if (!processHeld) return null;
+        const before = runnerStretches();
         const [own, handed] = await Promise.all([runnerHeld(), processHeld()]);
         const theirs = processHoldsOf(handed);
         if (theirs === null) return null;
-        const mine = runnerStretches();
+        const mine = heldThroughout(before, runnerStretches());
         let both = 0;
         for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
         return own + Math.max(0, theirs.heldUsd - both);
