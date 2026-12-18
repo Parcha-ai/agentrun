@@ -606,6 +606,23 @@ test("on AgentRun cloud outside a checkout, agentrun codex runs the workspace's 
   assert.match(refused.err, /agentrun codex: an agent codex is here that is not this CLI's Codex agent\. Name one with --agent AGENT_ID\./);
   assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents"], "the list read again once, then refused");
   assert.deepEqual(refusing.seen.runs, []);
+
+  // The CLI's agent with its instructions edited since: its id still taken, it is the one agent of the name and
+  // harness, so it runs; two such agents, which is meant is not guessed.
+  const edited = { agent_id: "wabc-codex", definition: { id: "wabc-codex", name: "codex", harness: "codex", instructions: "Work on the API." } };
+  const { dir: dir3, env: env3 } = scratch("codex-cloud-edited");
+  const one = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited] });
+  const three = codexIn(dir3, env3);
+  const kept = await cli(three.env, ["codex", "--base-url", one.base, "--codex", three.codex], { cwd: dir3 });
+  assert.equal(kept.code, 0, kept.err);
+  assert.match(kept.err, /agentrun codex: agent wabc-codex, this workspace's own \(its instructions edited\)\n/);
+  assert.deepEqual(one.seen.runs.map((run) => run.agent), ["wabc-codex"]);
+  assert.deepEqual(one.seen.created, []);
+  const two2 = await projectServer(t, { capabilities: CLOUD_CAPABILITIES, hosted: CLOUD, agents: [edited, { agent_id: "wabc-team-codex", definition: { id: "wabc-team-codex", name: "codex", harness: "codex", instructions: "Review." } }] });
+  const unsure = await cli(three.env, ["codex", "--base-url", two2.base, "--codex", three.codex], { cwd: dir3 });
+  assert.equal(unsure.code, 1, unsure.err);
+  assert.match(unsure.err, /is not this CLI's Codex agent \(agents named codex: wabc-team-codex, wabc-codex\)\. Name one with --agent AGENT_ID\./);
+  assert.deepEqual(two2.seen.runs, []);
 });
 
 test("on AgentRun cloud, two agentrun codex started at once make one agent: the second create, under the same key, is answered the first's", { timeout: 60_000 }, async (t) => {

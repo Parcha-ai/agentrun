@@ -220,13 +220,17 @@ const IN_FLIGHT_BUDGET_MS = 60_000;
  *  agent of the name. */
 export const ownInstructions = (name, label) => `You are ${label}, run by agentrun ${name}: you work in /workspace.`;
 
-/** The pane CLI `name`'s own agent in `agents`, or undefined: the one it made (ownAgent), named `name`, its harness
- *  `harness`, its instructions the CLI's own (`instructions`), its id `name` as the server reports it (`name` itself,
- *  or `name` behind the workspace's prefix). The plain id first, else the first made: the list is newest first. */
-export const ownAgentOf = (agents, name, harness, instructions) => {
-  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness && agent.definition?.instructions === instructions).reverse();
-  return (own.find((agent) => agent.agent_id === name) ?? own[0])?.agent_id;
+/** The agents in `agents` that may be the pane CLI `name`'s own, by id: named `name`, its harness `harness`, its id
+ *  `name` as the server reports it (`name` itself, or `name` behind the workspace's prefix), and, when `instructions`
+ *  is given, those instructions. The plain id first, then the first made: the list is newest first. */
+const ownCandidates = (agents, name, harness, instructions) => {
+  const own = agents.filter((agent) => typeof agent?.agent_id === "string" && (agent.agent_id === name || agent.agent_id.endsWith(`-${name}`)) && agent.definition?.name === name && agent.definition?.harness === harness && (instructions === undefined || agent.definition?.instructions === instructions)).reverse();
+  return [...own.filter((agent) => agent.agent_id === name), ...own.filter((agent) => agent.agent_id !== name)].map((agent) => agent.agent_id);
 };
+
+/** The pane CLI `name`'s own agent in `agents`, or undefined: the one it made (ownAgent), with the CLI's own
+ *  `instructions` (ownCandidates). */
+export const ownAgentOf = (agents, name, harness, instructions) => ownCandidates(agents, name, harness, instructions)[0];
 
 /** The pane CLI `name`'s own agent on a server where the repo's agent and the default id are not the caller's
  *  (hostedCapabilities): the one listed (ownAgentOf), else one made now with `harness` (labelled `label`), on the box
@@ -243,7 +247,8 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const key = `agentrun-${name}-${createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0, 32)}`;
   let taken = false;
   for (const until = Date.now() + IN_FLIGHT_BUDGET_MS; ; ) {
-    const listed = ownAgentOf(await agentsOf(cli, target, io), name, harness, definition.instructions);
+    const agents = await agentsOf(cli, target, io);
+    const listed = ownAgentOf(agents, name, harness, definition.instructions);
     if (listed) {
       io.stderr.write(`${say}: agent ${listed}, this workspace's own\n`);
       return listed;
@@ -264,7 +269,17 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
       taken = true;
       continue;
     }
-    if (made.refused?.code === "agent_exists") throw cli.fail(1, `${say}: an agent ${name} is here that is not this CLI's ${label} agent. Name one with --agent AGENT_ID.`);
+    if (made.refused?.code === "agent_exists") {
+      // Still taken, with none listed as made: the CLI's agent whose instructions were edited since, when it is the one
+      // agent of the name and harness here; more than one, which is meant is not guessed.
+      const edited = ownCandidates(agents, name, harness);
+      if (edited.length === 1 && AGENT_ID.test(edited[0])) {
+        io.stderr.write(`${say}: agent ${edited[0]}, this workspace's own (its instructions edited)\n`);
+        return edited[0];
+      }
+      const which = edited.length > 1 ? ` (agents named ${name}: ${edited.map(printable).join(", ")})` : "";
+      throw cli.fail(1, `${say}: an agent ${name} is here that is not this CLI's ${label} agent${which}. Name one with --agent AGENT_ID.`);
+    }
     if (made.refused) {
       const words = `${printable(made.refused.code)}: ${printable(made.refused.message)}`;
       throw cli.fail(refusalExit(made.refused.status), `${say}: no agent was made: ${words}${/[.!?]$/.test(words) ? "" : "."} Name one with --agent AGENT_ID.`);
