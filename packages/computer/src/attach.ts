@@ -328,6 +328,10 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 		if (!paired.minted && hello.groups[0] === "events" && paired.hello.groups[0] === "events") return undefined;
 		return { code: ATTACH_CLOSE.mismatch, message: "The driver changed its embedded pairing role" };
 	}
+	// An existing run keeps its original hello. A simulator's pairing must never control hardware.
+	if (hello.kind === "embedded" && (hello.features?.["wasm.simulated"] === true) !== (paired.hello.features?.["wasm.simulated"] === true)) {
+		return { code: ATTACH_CLOSE.mismatch, message: `${paired.name} changed between simulation and hardware: pair it again` };
+	}
 	// A computer that lacks a group its kind needs can't be given to an agent: refused at connect, in the hello's own
 	// words for what it is, never at a run's first call.
 	const lacks = kindServed(hello);
