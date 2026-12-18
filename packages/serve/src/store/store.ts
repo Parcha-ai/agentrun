@@ -2682,6 +2682,9 @@ export type Renewed = Claim & { readonly kind: "renewed" };
 export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
 export type RenewResult = Renewed | Fenced | Busy;
 
+/** The journal records needed to price a final run could not be read. */
+export class OperatorPricingUnreadable extends Error {}
+
 /** A write under a claim whose epoch is no longer the run's: refused, and nothing written. */
 export class Fenced extends Error {
   readonly runId: string;

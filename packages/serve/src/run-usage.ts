@@ -49,6 +49,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
+import { Fenced, OperatorPricingUnreadable } from "./store/store.js";
 import { decisionDigest, operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -1188,9 +1189,13 @@ export async function operatorExtra(store: Store, runId: string, entries?: reado
   operator?: Awaited<ReturnType<typeof operatorDecisions>>) {
   operator ??= await operatorDecisions(store, runId);
   if (!operator) return;
-  const all = entries ?? (await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT)).entries as unknown as EntryLike[];
+  const unread = (cause: unknown): never => {
+    if (cause instanceof Fenced) throw cause;
+    throw new OperatorPricingUnreadable("Operator decision pricing was unreadable.", { cause });
+  };
+  const all = entries ?? (await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT).catch(unread)).entries as unknown as EntryLike[];
   const attempts = await store.runAttempts.forRun(runId);
-  const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL))
+  const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(unread))
     .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
   const absorbedRanks = new Map<number, Set<string>>();
   const ambiguous = new Set<string>();

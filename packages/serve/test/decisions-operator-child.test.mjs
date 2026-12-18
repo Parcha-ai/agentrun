@@ -1182,6 +1182,16 @@ for (const unread of [false, true]) test(`a lost runner on a mixed claim ends on
   } finally { await runner.close(); }
 });
 
+test("an unreadable price during a row-only end retries once without the journal", async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  await explicitCapTurn(f, claim).decide();
+  const scan = t.mock.method(Object.getPrototypeOf(f.store.readJournal("run")), "scanTasks", async () => { throw new Error("no tasks"); });
+  await assert.doesNotReject(f.store.runs.update(claim, { state: "failed", costUsd: 0.25, costUpperBound: true }));
+  const end = await f.store.runs.get("run");
+  assert.deepEqual([end?.state, end?.costUsd, end?.costAtMostUsd, scan.mock.callCount()], ["failed", null, null, 1]);
+});
+
 test("a failed end on a superseded claim still fails the fence", async t => {
   const f = await fixture(t, { gateway: { cost: 0.01 } });
   const claim = await f.firstClaim();
