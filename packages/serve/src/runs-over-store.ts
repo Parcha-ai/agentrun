@@ -50,7 +50,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneRemoving, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -1039,6 +1039,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // as it is now. A start of a pane of another CLI is refused: the live one is not the session it asked for.
     // Its pane asked to stop and not ended (claimed once: a queued one never claimed the store ended for this start): refused
     // until it has, said in a line, the pane still listed. Retryable, unlike the code's other refusals.
+    if (error instanceof PaneRemoving) throw new ApiError("agent_not_runnable", `This agent's pane ${error.paneName} has its folder being removed (DELETE /agents/{agent_id}/panes/{name}, or the server's clean-up of an idle one): start it again once that has finished.`, { retryable: true });
     if (error instanceof PaneStopping) throw new ApiError("agent_not_runnable", `This agent's pane (run ${error.runId}) is still stopping: start again once it has ended (agentrun runs get ${error.runId} shows it).`, { retryable: true, details: { reason: "pane_stopping", run_id: error.runId } });
     // Past the agent's maximum of live panes, none of the name asked: refused, naming each live one and how to join it.
     if (error instanceof PaneLimit) {
@@ -1531,7 +1532,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(pane ? { pane } : {}),
     ...(pane && typeof body.pane_name === "string" ? { paneName: body.pane_name } : {}),
     // Where each pane name has a folder of its own (pane-names.ts), said in the launch: its runner mounts what this chose.
-    ...(pane && paneFoldersOn(deps.planeEnv()) ? { paneFolders: true as const } : {}),
+    // Not on a disk the start names itself (archil_disk, kind launch), where no delete or janitor reaches its folders: a
+    // pane there keeps the agent's one folder, as before.
+    ...(pane && paneFoldersOn(deps.planeEnv()) && archilDisk?.kind !== "launch" ? { paneFolders: true as const } : {}),
   };
   return { launch, revision };
 }

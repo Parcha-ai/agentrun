@@ -1423,10 +1423,17 @@ export interface Runs {
    *  ends, until a start of the name takes its place or forgetPane drops it): its name, run and state, whether it is
    *  stopping, and when its run ended (null while it has not). Read under no lock. */
   keptPanes(agentId: string): Promise<KeptPane[]>;
-  /** EXPERIMENTAL: agent `agentId`'s pane `name` forgotten, under the agent's pane lock: its row dropped when its run has
-   *  ended (`forgotten`), kept when it has not (`live`: a stopping one too), `none` when there is no row. A start of the name
-   *  after it makes a new pane. */
-  forgetPane(agentId: string, name: string): Promise<"forgotten" | "live" | "none">;
+  /** EXPERIMENTAL: agent `agentId`'s pane `name` taken for its folder's removal, under the agent's pane lock: refused
+   *  (`live`) while a pane of the name has not ended (a stopping one too); else its row becomes a mark with no run
+   *  (`taken`), made where there was none, which no listing shows and which refuses every start of the name
+   *  (PaneRemoving) until releasePane drops it, so no pane mounts the folder while it is removed. */
+  forgetPane(agentId: string, name: string): Promise<"taken" | "live">;
+  /** EXPERIMENTAL: the mark forgetPane left on agent `agentId`'s pane `name` dropped, once its folder is removed: a start of
+   *  the name makes a new pane again. A pane of the name is never dropped here. */
+  releasePane(agentId: string, name: string): Promise<void>;
+  /** EXPERIMENTAL: the names of agent `agentId`'s panes forgetPane took and releasePane has not let go yet: folders whose
+   *  removal has not finished (the janitor finishes them). */
+  removingPanes(agentId: string): Promise<string[]>;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
@@ -2930,6 +2937,15 @@ export class ConversationMoved extends Error {
  *  pane of its name is made until it ends (one queued and never claimed is ended by that start instead), nor one of
  *  another name while the agent's panes that have not ended, all of them stopping, fill its maximum. Nothing was
  *  written. */
+/** Runs.create with `pane`: agent `agentId`'s pane `name` has its folder being removed (Runs.forgetPane): no pane of the
+ *  name is made until that ends (Runs.releasePane). Nothing was written. */
+export class PaneRemoving extends Error {
+  constructor(readonly agentId: string, readonly paneName: string) {
+    super(`agent ${agentId}'s pane ${paneName} has its folder being removed: no pane of the name is started until it is`);
+    this.name = "PaneRemoving";
+  }
+}
+
 export class PaneStopping extends Error {
   constructor(readonly agentId: string, readonly runId: string) {
     super(`agent ${agentId}'s pane, run ${runId}, is still stopping: no second is started beside it`);

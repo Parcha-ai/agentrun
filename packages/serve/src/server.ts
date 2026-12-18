@@ -4,7 +4,7 @@ import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { paneFolderKeepMsOf, paneFoldersOn, paneNameIssues, panesPerAgentOf } from "./pane-names.js";
-import { deleteAgentPane, localPaneFolders, type PaneFoldersOf } from "./pane-folders.js";
+import { deleteAgentPane, localPaneFolders, type PaneFoldersOf, removePaneFolders } from "./pane-folders.js";
 import { startPaneFolderJanitor } from "./jobs/pane-folder-janitor.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
@@ -305,7 +305,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder } from "./workspace/paths.js";
+import { DISK_DIR, paneFoldersKey, recordingsFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
@@ -3322,6 +3322,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
+      // EXPERIMENTAL (pane-folders.ts): its named panes' folders, wt/<agent>, here or on the disk its panes worked on.
+      await removeHeld(join(data, DISK_DIR, paneFoldersKey(agentId)), AGAIN);
+      await notYetWith(async () => {
+        const onDisk = await archil.paneFolders(agentId);
+        if (onDisk) await removePaneFolders(onDisk).catch((error: unknown) => { throw new ApiError("upstream_failed", `Its pane folders could not be removed: ${String((error as Error)?.message ?? error).slice(0, 300)}`); });
+      }, ["unavailable", "upstream_failed"]);
       await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
     },
