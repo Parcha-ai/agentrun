@@ -27,6 +27,7 @@ type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: st
 type Decision = { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string };
 export type JevAllowanceRow = {
   write: string; epoch: number; spent: number; reported?: true;
+  learning?: { turnId?: string };
   pending?: Record<string, { epoch: number; hold: number; frozen?: { turnId?: string } }>;
   decisions?: Record<number, Usage>;
   late?: Record<string, { epoch: number; turnId?: string; usd: number | null; billable: false }>;
@@ -98,7 +99,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const refused = reserve && spent + delta > limit;
         const next: JevAllowanceRow = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
         const pending = { ...prior?.pending };
-        if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta };
+        if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta, frozen: prior?.learning };
         if (!reserve) {
           if (pending[id]?.epoch !== claim.epoch) throw new Error("Operator decision has no outstanding admission");
           delete pending[id];
@@ -122,7 +123,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           throw jevCeilingError(live > 0);
         }
         if (reserve) live++;
-        return;
+        return reserve && prior?.learning !== undefined;
       }
       throw new Error("Operator Jev booking is busy");
     });
@@ -133,9 +134,9 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     const id = randomUUID();
-    await change(id, hold, true);
+    const operatorOnly = await change(id, hold, true);
     let settled = false;
-    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string) => {
+    const settle = async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string) => {
       if (settled) return;
       settled = true;
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
@@ -146,5 +147,6 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
       return change(id, reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId } : undefined);
     };
+    return Object.assign(settle, { operatorOnly });
   };
 }

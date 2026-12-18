@@ -24,11 +24,11 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
     const id = randomUUID();
-    const booking = guard ? undefined : paid;
     const settle = await reserve(holdUsd).catch(error => {
       if (guard && error.code === "operator_jev_ceiling") throw error;
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
+    const booking = guard || settle.operatorOnly ? undefined : paid;
     let result: T;
     let operatorPaid = false;
     let actual: number | null = 0;

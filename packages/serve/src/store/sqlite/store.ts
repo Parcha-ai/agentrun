@@ -4048,16 +4048,20 @@ class SqliteStore implements Store, LeaseStore {
     if (!final && !jobEnd) return patch;
     const key = jevAllowanceKey(runId);
     const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
-    if (!row) return patch;
-    const allowance: JevAllowanceRow = JSON.parse(row.value);
-    // The first observable end fixes the bill, even if the journal needs
-    // repair. Take the cutoff under the same lock as admission and settlement.
+    if (!row && (!jobEnd || final)) return patch;
+    // Learning may make the first Jev call. Keep the marker across claims,
+    // then clear it at finalization so a reopened turn has its own payer.
+    const allowance: JevAllowanceRow = row ? JSON.parse(row.value) : { write: randomUUID(), epoch: 0, spent: 0 };
     if (ending) {
       const open = Object.values(allowance.pending ?? {}).filter(hold => !hold.frozen);
-      if (open.length) {
-        const turnId = (await readUsageHead(tx, runId))?.turnId;
-        for (const hold of open) hold.frozen = { turnId };
-        await tx.run("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?", json(allowance), this.#now(), key);
+      if (open.length || jobEnd || allowance.learning) {
+        const cutoff = allowance.learning ?? { turnId: (await readUsageHead(tx, runId))?.turnId };
+        for (const hold of open) hold.frozen = cutoff;
+        if (final) delete allowance.learning;
+        else allowance.learning = cutoff;
+        // Claims start at epoch one. Remove the marker-only row if Jev was never used.
+        if (final && allowance.epoch === 0) await tx.run("DELETE FROM settings WHERE key = ?", key);
+        else await tx.run(PUT_SETTING, key, json(allowance), null, this.#now());
       }
     }
     if (!final || patch.costUsd == null || !allowance.decisions) return patch;
