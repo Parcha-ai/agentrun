@@ -133,11 +133,12 @@ async function working(t) {
       await append([entry(1, "agentrun.budget", { pending: { kind: "budget", cap_usd: 0.4, spent_usd: 0.375, needs_usd: 0.2 }, words: "Paused at the run's cap." })]);
       await store.release(claim, { state: "parked" });
     },
-    async checkTimeline(usd) {
+    async checkTimeline(usd, requests) {
       const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
       for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
         const row = rows.find(e => e.kind === "usage");
         assert.equal(row.usage.usd, usd);
+        assert.equal(row.usage.requests, requests);
         assert.ok(row.summary.includes(usd.toFixed(4)), row.summary);
       }
     },
@@ -244,12 +245,13 @@ test("a live timeline counts a booking before its answer without changing a budg
   await run.book(1, 0.25);
   await run.answer(1, 0.25);
   await run.request(2);
+  await run.checkTimeline(0.25, 2);
   await run.book(2, 0.125);
   await run.check(0.375);
-  await run.checkTimeline(0.375);
+  await run.checkTimeline(0.375, 2);
   await run.park();
   await run.check(0.25, 0.25, "parked");
-  await run.checkTimeline(0.25);
+  await run.checkTimeline(0.25, 1);
 });
 
 test("a cut with every request booked keeps the exact total", async t => {
@@ -278,6 +280,7 @@ for (const kind of pendingKinds) for (const answered of [false, true]) {
     await run.check(0.25); // No spend from the open hold before the cut.
     await run.stop();
     await abort();
+    await run.check(null, 0.25); // The tokens line keeps the subtotal and marks the run unpriced.
     const [open, landing, closed] = await run.stopReads(book);
     const prices = ({ cost }) => [cost.usd, cost.billable_usd, cost.learning_spend.bill_usd];
     assert.deepEqual([landing.status, landing.state, landing.pending?.kind], ["input_required", "idle", "stopped"]);
