@@ -4085,8 +4085,10 @@ agentrun-secret ls        # the names granted to this agent
 The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
 run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
 environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
-run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
-(`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
+run's journal and timeline before the command starts. Each command shows on the timeline by name as it starts, every key
+it starts with (`Granted GH_TOKEN from 1Password (pane)`), and a refused one when it is refused: a command that never
+starts shows nothing as granted, and a key a later step replaced in its environment (the run's operator GitHub token
+over `GH_TOKEN`) is not shown as granted. A name that is not granted, a value 1Password refuses, or any other use of
 `agentrun-secret` refuses the command by name, and nothing runs. Codex runs its commands through its own exec-server in
 the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
 person's `!command` and a view's command (the session's front), and does the same. Where the sandbox's shell is sh, as a
@@ -4134,6 +4136,12 @@ This is host-keys mode:
   `PUT /v2/settings/secret-grants` and `agentrun-serve secrets connect 1password` are refused (409 `host_managed`): the
   host keeps the connection and the grants. `DELETE /v2/settings/tool-keys/onepassword` and `agentrun-serve secrets
   disconnect 1password` still remove a token saved before the install moved to the host.
+- A pane's keys (`agentrun-secret`) are the host's too: `ls`, the pane's "Keys" instructions and the shell function list
+  the names the host grants the run's agent (`secret_names`; a name starting `OP_` is never listed or given), a command's
+  values are asked for that command alone (`secret_values`, purpose `command`), and the claim's start reads the values
+  to cut from the pane's views (purpose `mask`, or `mask_workspace` on a workspace's disk, where the pane reads other
+  agents' workspaces). A refusal names each key with the host's code, in one line, and nothing runs. Settings' grants are
+  not read.
 
 Each ask is a POST signed as [webhooks](#webhooks) are, under the hook's own secret, its `webhook-id` the ask's
 `event_id` (`<run_id>:<claim_epoch>:<uuid>`, the same if it is tried again), and at most 16 KiB:

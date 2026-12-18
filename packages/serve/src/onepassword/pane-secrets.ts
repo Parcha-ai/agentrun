@@ -1,7 +1,8 @@
 // A pane's keys: the names the owner granted its agent (grants.ts), and their values for one command, resolved through
 // the claim's lease (lease.ts, shared with the claim's MCP servers), carried into the run's redactor before the command
-// starts, and each grant or refusal on the run's timeline (audit.ts) by name. What the pane's tool bridge asks
-// (pane-bridge.ts `secrets`).
+// starts, and each command's keys on the run's timeline (audit.ts) by name: a refusal when it is refused, and each key
+// given when its command starts with it (`delivered`), never before. What the pane's tool bridge asks (pane-bridge.ts
+// `secrets`). In host-keys mode the host's (host-secrets.ts), with the same timeline.
 import type { Settings } from "../store/index.js";
 import { grantedTo, readGrants } from "./grants.js";
 import type { VaultLease } from "./lease.js";
@@ -13,7 +14,7 @@ export interface PaneSecrets {
   /** `names`' values for one command, in its environment; or, when any is not granted or has no value, why (every one
    *  named) and the fix, in one line, and nothing is run. `signal`: aborted once the command was refused without them
    *  (the Codex relay's deadline). An answer after that gives no value, and is on the timeline as refused (LATE). */
-  grant(names: readonly string[], signal?: AbortSignal): Promise<{ env: Record<string, string> } | { refused: string }>;
+  grant(names: readonly string[], signal?: AbortSignal): Promise<Granted | { refused: string }>;
   /** Every value a command of the pane was given so far, and every value prime read: what the pane's views cut
    *  (screen-mask.ts). */
   shown(): readonly string[];
@@ -23,6 +24,18 @@ export interface PaneSecrets {
    *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
    *  rejects: what it could not read is named in `unread`. */
   prime(): Promise<{ held: string[]; unread: string[] }>;
+}
+
+/** A command's keys, granted: `env`, for its own process's environment, and `delivered`, called with the environment it
+ *  starts with as it starts (pane-bridge.ts /exec, codex-secrets.ts): each name whose value that environment still holds
+ *  is on the timeline as given. A command that never starts calls none; a name a later step replaced there (the run's
+ *  operator GitHub token over GH_TOKEN) is not on it. */
+export type Granted = { readonly env: Record<string, string>; readonly delivered: (env: Readonly<Record<string, string | undefined>>) => void };
+
+/** The timeline's lines for a command that starts with `env`: each of `values` it holds as given. */
+export function deliveredLines(values: Readonly<Record<string, string>>, env: Readonly<Record<string, string | undefined>>, audit: (lines: readonly SecretAudit[]) => void): void {
+  const lines = Object.keys(values).filter((name) => env[name] === values[name]).map((name): SecretAudit => ({ name, to: PANE_TO, source: "1password", outcome: "granted" }));
+  if (lines.length) audit(lines);
 }
 
 export type PaneSecretsDeps = {
@@ -51,9 +64,9 @@ export const WITHDRAWN = "its grant was taken back";
 export const PANE_TO = "pane";
 
 export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
-  // Each name's last outcome on the timeline: a line when it changes (a first grant, a refusal, a grant again), never at
-  // every command that asks for it again.
-  const audited = new Map<string, string>();
+  // The names a command of this claim was given: one whose grant is taken back is refused as WITHDRAWN on the timeline,
+  // once; one never given stays off it.
+  const givenNames = new Set<string>();
   const given = new Set<string>();
   const held = new Set<string>();
   return {
@@ -92,28 +105,28 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         // A grant taken back since a command of this claim was given the name: a refusal on the timeline, so it no longer
         // reads as granted, and a grant given back shows again. A name never granted here stays off the timeline (an
         // agent guessing names writes nothing there).
-        const withdrawn = missing.filter((name) => audited.get(name) === "granted");
-        for (const name of withdrawn) audited.set(name, `refused:${WITHDRAWN}`);
+        const withdrawn = missing.filter((name) => givenNames.delete(name));
         if (withdrawn.length) deps.audit(withdrawn.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: WITHDRAWN })));
         return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
       }
       const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
       // Its command was refused before 1Password answered: no command gets a value, so none is on the timeline as given.
       const late = signal?.aborted === true;
-      const lines = late ? got.audit.map((line): SecretAudit => (line.outcome === "granted" ? { name: line.name, to: line.to, source: line.source, outcome: "refused", reason: LATE } : line)) : got.audit;
-      const changed = lines.filter((line) => {
-        const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
-        if (audited.get(line.name) === outcome) return false;
-        audited.set(line.name, outcome);
-        return true;
-      });
-      if (changed.length) deps.audit(changed);
+      // A refused command is on the timeline now, as refused: each name 1Password refused, or all of them when it answered
+      // late. A command given its keys is on it when it starts (`delivered`).
       const refused = Object.entries(got.refused);
-      if (late) return { refused: `1Password answered after the command was refused: ${names.join(", ")} given to no command` };
-      if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
+      if (late) {
+        deps.audit(names.map((name): SecretAudit => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: LATE })));
+        return { refused: `1Password answered after the command was refused: ${names.join(", ")} given to no command` };
+      }
+      if (refused.length) {
+        deps.audit(got.audit.filter((line) => line.outcome === "refused"));
+        return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
+      }
       // Each value is cut from what the pane is shown before the command that gets it runs.
       for (const value of Object.values(got.values)) given.add(value);
-      return { env: got.values };
+      for (const name of names) givenNames.add(name);
+      return { env: got.values, delivered: (env) => deliveredLines(got.values, env, deps.audit) };
     },
   };
 }

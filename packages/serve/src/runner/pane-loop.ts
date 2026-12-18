@@ -23,7 +23,10 @@ import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
+import { hostSecrets } from "../onepassword/host-secrets.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
+import type { SecretAudit } from "../onepassword/resolve.js";
+import { processSecretHook } from "../secret-hook.js";
 import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
@@ -1041,19 +1044,27 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
             // (shared with its MCP servers'), each value carried into the run's redactor before the command starts, each
             // grant or refusal on the run's root by name.
+            // In host-keys mode (secret-hook.ts) the host behind the secret hook answers them, per run and claim epoch, and
+            // this runner's Settings grants and 1Password connection are never read.
             const sealKey = host.sealKey;
-            const secrets = sealKey
-              ? paneSecrets({
-                  agentId: run.agentId,
-                  settings: host.store.settings,
-                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env, agentId: run.agentId }),
-                  carry: (values) => deps.redact.carry(claim.runId, values),
-                  audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
-                  // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command
-                  // saved there is cut from this pane's views too.
-                  ...(paneDisk !== undefined ? { seesOtherAgents: true } : {}),
-                })
-              : undefined;
+            const secretHook = host.secretHook ?? processSecretHook();
+            const carry = (values: readonly string[]) => deps.redact.carry(claim.runId, values);
+            const audit = (lines: readonly SecretAudit[]) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`));
+            // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command saved
+            // there is cut from this pane's views too.
+            const seesOtherAgents = paneDisk !== undefined ? { seesOtherAgents: true } : {};
+            const secrets = secretHook
+              ? hostSecrets({ hook: secretHook, claim: { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId }, carry, audit, ...seesOtherAgents })
+              : sealKey
+                ? paneSecrets({
+                    agentId: run.agentId,
+                    settings: host.store.settings,
+                    lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env, agentId: run.agentId }),
+                    carry,
+                    audit,
+                    ...seesOtherAgents,
+                  })
+                : undefined;
             // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
             // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
             // slow 1Password never holds the pane back. `keysUnread`: what this read left uncut, which an open pane's start

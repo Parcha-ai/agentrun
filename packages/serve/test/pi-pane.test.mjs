@@ -517,7 +517,10 @@ test("a pi pane's bash asks for 1Password keys as the model wrote the command: q
     return mirrored.includes(stars) && now.filter((e) => e.kind === SECRET_AUDIT).length >= 2 ? now : undefined;
   }, `the grants journaled and the session mirrored past the printed value: ${said()}`);
   // A name not granted is refused before 1Password is asked, so only what was read is on the timeline: once each.
-  assert.deepEqual(all.filter((e) => e.kind === SECRET_AUDIT).map((e) => [e.data.name, e.data.to, e.data.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]]);
+  // A line per key of each command that started with keys, as it started: the quoted use (GH_TOKEN), the two uses
+  // (their union), and the two that print or keep GH_TOKEN. The mixed one was refused, and OPS_KEY is not this agent's.
+  const grantedLines = [["GH_TOKEN", "pane", "granted"]];
+  assert.deepEqual(all.filter((e) => e.kind === SECRET_AUDIT).map((e) => [e.data.name, e.data.to, e.data.outcome]), [...grantedLines, ...grantedLines, ["LINEAR_API_KEY", "pane", "granted"], ...grantedLines, ...grantedLines]);
   const journaled = JSON.stringify(all);
   for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(journaled.includes(value), false, "no value in the journal");
 

@@ -1,11 +1,14 @@
 // The "Keys" section of a pane's instructions (runner/pane-instructions.ts): the names of the 1Password keys the owner
 // granted the pane's agent (grants.ts), and how a command asks for them (secret-command.ts). Names and the command only,
 // never a reference or a value. Read at each claim, so a grant made or taken back since the last one is what the pane is
-// told. An agent granted nothing gets no section.
+// told. An agent granted nothing gets no section. In host-keys mode (secret-hook.ts) the names are the host's for the
+// run's claim, and Settings' grants are never read.
 import { AGY_CLI, CLAUDE_CLI, CODEX_CLI, PI_CLI } from "../attach-clis.js";
 import type { Settings } from "../store/index.js";
 import { type GeneratedSection, SECTION_BYTES, type SectionContext, type SectionSource } from "../runner/pane-instructions.js";
+import { askHost, type SecretHook } from "../secret-hook.js";
 import { grantedTo, readGrants } from "./grants.js";
+import { hostNames } from "./host-secrets.js";
 
 export const KEYS_SECTION = "keys";
 
@@ -41,13 +44,16 @@ export function keysBody(names: readonly string[], bytes = SECTION_BYTES): strin
   return body(`Keys: ${names.length} granted (\`agentrun-secret ls\` lists them).`);
 }
 
-/** The source of the "Keys" section, reading the grants in `settings` at each claim. */
-export function keysSection(settings: Pick<Settings, "get">): SectionSource {
+/** The source of the "Keys" section, reading the grants in `settings` at each claim; with `hook`, asking its host for the
+ *  names granted to the claim's run (a host that does not answer: no section). */
+export function keysSection(settings: Pick<Settings, "get">, hook?: SecretHook, ask: typeof askHost = askHost): SectionSource {
   return {
     ids: [KEYS_SECTION],
     async sections(context: SectionContext): Promise<readonly GeneratedSection[]> {
       if (!SECRET_CLIS.has(context.cli)) return [];
-      const names = [...grantedTo(await readGrants(settings), context.agentId).keys()].sort();
+      const names = hook
+        ? await hostNames(ask, hook, { runId: context.runId, epoch: context.epoch, agentId: context.agentId }).catch((): string[] => [])
+        : [...grantedTo(await readGrants(settings), context.agentId).keys()].sort();
       return names.length ? [{ id: KEYS_SECTION, title: "Keys", body: keysBody(names) }] : [];
     },
   };

@@ -27,6 +27,7 @@ import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
 import type { SubagentPolicy } from "../subagents-setting.js";
+import type { SecretHook } from "../secret-hook.js";
 
 const MARK = "agentrun.pane";
 export { PANE_STATE, ROLLOUT };
@@ -64,6 +65,9 @@ export type PaneHost = AdapterSpecDeps & {
   /** The sources of the sections the server generates into every pane's instructions (pane-instructions.ts), checked
    *  where the runner is composed (paneSectionSources). None: no generated section. */
   readonly instructionSections?: readonly SectionSource[];
+  /** The secret hook its pane keys come from (host-keys mode, secret-hook.ts); else the process's own
+   *  (processSecretHook), and with none, the pane's keys are its runner's 1Password connection's. For a test. */
+  readonly secretHook?: SecretHook;
 };
 
 /** A started session: its stop (what its attached clients are told: codex-front.ts SessionEnd), and its end of its own,

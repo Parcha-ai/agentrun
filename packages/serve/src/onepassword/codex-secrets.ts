@@ -18,7 +18,7 @@
 // Refuse a file that contains a held value. A patch can write its input back, so never substitute masked bytes.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
-import type { PaneSecrets } from "./pane-secrets.js";
+import type { Granted, PaneSecrets } from "./pane-secrets.js";
 import { byteMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
@@ -54,7 +54,7 @@ function shellScript(argv: readonly string[]): { at: number; bash: boolean } | u
 
 /** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
  *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
-async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
+async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ argv: string[]; env?: Record<string, string>; delivered?: Granted["delivered"] } | { refused: string } | undefined> {
   if (!secretAsk(argv.join(" "))) return undefined;
   const script = shellScript(argv);
   if (!script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
@@ -64,7 +64,7 @@ async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefi
   // which every sandbox has (the pane's tool bridge runs its commands with it), and keeps its flags.
   const shell = script.at - 2;
   const run = argv.map((arg, i) => (i === script.at ? asked.prelude + arg : i === shell && !script.bash ? "/bin/bash" : arg));
-  return { argv: run, ...(asked.env ? { env: asked.env } : {}) };
+  return { argv: run, ...(asked.env ? { env: asked.env } : {}), ...(asked.delivered ? { delivered: asked.delivered } : {}) };
 }
 
 /** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
@@ -152,10 +152,11 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
       if (!got) return asSent();
       // A refused command runs only its refusal: no key, and no operator token.
-      const started = "refused" in got
-        ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] }
-        : { ...params, argv: got.argv, env: await envOf(params.env, got.env) };
-      return JSON.stringify({ ...message, params: started });
+      if ("refused" in got) return JSON.stringify({ ...message, params: { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] } });
+      const env = await envOf(params.env, got.env);
+      // On the run's timeline as given as its start goes on to exec-server, with the environment it starts with.
+      got.delivered?.(env);
+      return JSON.stringify({ ...message, params: { ...params, argv: got.argv, env } });
     },
     outbound(frame) {
       if (!cutting) return frame;
@@ -204,6 +205,7 @@ export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined, githu
     const asked = got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command;
     const env = asked.env ?? {};
     const handed = github ? await github.commandEnv(env) : env;
+    got?.delivered?.(handed);
     const ran = await run(handed === env ? asked : { ...asked, env: handed });
     if (!values().length) return ran;
     const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");

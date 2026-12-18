@@ -134,7 +134,9 @@ test("a pane's command gets its granted keys in its own process's environment, b
   const inner = await sh("agentrun-secret exec --keys GH_TOKEN -- bash -c 'agentrun-secret ls \"$0\"' extra");
   assert.equal(inner.code, 2, "the function refuses a list with arguments that only the shell sees");
   assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each value carried into the run's redactor before the command ran");
-  assert.deepEqual(audit.map((line) => [line.name, line.to, line.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]], "one line each, the first time");
+  // Each command that started with keys, on the timeline as it started, every key it was given: bare, piped (two keys),
+  // nested and inner (the function refused its list, but the command ran with GH_TOKEN).
+  assert.deepEqual(audit.map((line) => [line.name, line.to, line.outcome]), [["GH_TOKEN", "pane", "granted"], ["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"], ["GH_TOKEN", "pane", "granted"], ["GH_TOKEN", "pane", "granted"]], "a line per key of each command that started");
   assert.equal(process.env.GH_TOKEN === fx.values.github, false, "never in the runner's own environment");
 });
 
@@ -304,15 +306,21 @@ test("a new claim cuts every value granted to the agent from the start: a key an
 test("a grant taken back while the claim runs reads as refused on the timeline, once; given back, granted again; a name never granted here stays off it", async (t) => {
   const { secrets, audit, rows } = await paneKeys(t, GRANTS);
   const lines = () => audit.map((line) => [line.name, line.outcome, line.reason ?? ""]);
-  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  // Granted, and on the timeline once its command starts with it (`delivered`, as the bridge calls it).
+  const started = async (names) => {
+    const got = await secrets.grant(names);
+    if ("env" in got) got.delivered(got.env);
+    return got;
+  };
+  assert.ok("env" in (await started(["GH_TOKEN"])));
   rows.set(SECRET_GRANTS_KEY, { grants: GRANTS.filter((grant) => grant.name !== "GH_TOKEN") });
-  const refused = await secrets.grant(["GH_TOKEN"]);
+  const refused = await started(["GH_TOKEN"]);
   assert.match(refused.refused, /^GH_TOKEN is not granted to this agent/);
-  await secrets.grant(["GH_TOKEN"]);
+  await started(["GH_TOKEN"]);
   assert.deepEqual(lines(), [["GH_TOKEN", "granted", ""], ["GH_TOKEN", "refused", "its grant was taken back"]], "the refusal once, not at each ask");
   rows.set(SECRET_GRANTS_KEY, { grants: GRANTS });
-  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  assert.ok("env" in (await started(["GH_TOKEN"])));
   assert.deepEqual(lines().at(-1), ["GH_TOKEN", "granted", ""], "given back, it shows as granted again");
-  await secrets.grant(["OPS_KEY"]);
+  await started(["OPS_KEY"]);
   assert.equal(audit.length, 3, "another agent's name, never granted here, writes nothing");
 });
