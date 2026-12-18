@@ -250,6 +250,13 @@ export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "se
   return () => childrenBesideOf(store, runId);
 }
 
+/** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
+ *  its start pinned the turn budget. Its learning work outside its claim (a keyed check's replays, an audit's shadow)
+ *  has no room to read here until the guard's learning room does: it starts none (promotion.ts keyedCapOf, audit.ts
+ *  auditAtEnd), never one with no bound on the run's own key. */
+export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): boolean =>
+  launch.maxCostUsd === undefined && launch.features?.turn_budget_v1 === true;
+
 /** What run `runId`'s learning work took beside it under its cap: its audit's shadow run (shadowBesideOf) and the replay
  *  runs of a check on its own key (learning-work.ts keyedBesideOf; in a run's own process, its runner's read of them,
  *  Held.keyedBeside, as the process's store reads no other run's row). Null when either is unknown. */
