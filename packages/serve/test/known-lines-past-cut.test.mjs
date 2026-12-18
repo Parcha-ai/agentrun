@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KINDS, keys, storeOf } from "./fixtures/paid-no-figure.mjs";
 import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
 import { call } from "./tool-admission-support.mjs";
 
 const { billableOfRead, knownLinesOverStore, paidPartsOverStore } = await import("../dist/store-view.js");
@@ -27,6 +28,7 @@ test("without a checked receipt or a run epoch the known lines still read the le
   const read = t.mock.method(store.settings, "get");
   assert.deepEqual(await knownLinesOverStore(store, "run_1"), { usd: 0.023, billable_usd: 0.023 });
   assert.ok(read.mock.calls.some(({ arguments: [key] }) => key === runnerLedgerKey("run_1")));
+  assert.equal((await runUsageOverStore(store, "run_1")).total.usd, null, "the subtotal cannot price the missing call");
 });
 
 test("two absorbed calls and a second model request: every known line, never a call's hold", async () => {
