@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { purgeRun } from "../dist/agent-delete.js";
 import { spendOverStore } from "../dist/store-reads/cap.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
@@ -13,7 +13,8 @@ import { readAheadOf } from "../dist/read-ahead.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { listRuns, readRun, readRunReads } from "../dist/store-reads/runs.js";
-import { viewOverStore } from "../dist/store-view.js";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { timelineOverStore, viewOverStore } from "../dist/store-view.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 async function working(t) {
@@ -75,11 +76,11 @@ async function working(t) {
       await append([user, entry(1, "agentrun.request_started", {}), { type: "submission", value: { ...input, status: "placed" } }]);
       return () => append([{ type: "submission", value: { ...input, status: "unanswered", reason: "aborted" } }]);
     },
-    async side(data) {
+    async side(data, key = "secondary") {
       const conversation = ++next;
       await append([
         { type: "conversation", value: { id: conversation } },
-        entry(1, "agentrun.session.key", { key: "secondary", conversation }),
+        entry(1, "agentrun.session.key", { key, conversation }),
         entry(conversation, "runner.request", { turn: 1, model: "other", heldUsd: 0.5, ...data }),
       ]);
       return usd => append([entry(conversation, "runner.turn", { turn: 1, usd, bookedUsd: usd, rule: "answered" })]);
@@ -127,6 +128,18 @@ async function working(t) {
         providerIds: { "request-id": String(turn) }, agentrunRequestOutcome: { kind: "answer" },
       }];
       await append([response]);
+    },
+    async park() {
+      await append([entry(1, "agentrun.budget", { pending: { kind: "budget", cap_usd: 0.4, spent_usd: 0.375, needs_usd: 0.2 }, words: "Paused at the run's cap." })]);
+      await store.release(claim, { state: "parked" });
+    },
+    async checkTimeline(usd) {
+      const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
+      for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
+        const row = rows.find(e => e.kind === "usage");
+        assert.equal(row.usage.usd, usd);
+        assert.ok(row.summary.includes(usd.toFixed(4)), row.summary);
+      }
     },
     async check(usd, known = usd) {
       const [listed] = await list();
@@ -224,13 +237,34 @@ test("replaying one booking does not erase a different turn at the same price", 
   await run.check(0.25);
 });
 
-for (const side of [{ side: true }, { host: "web_search" }]) {
-  test("a stopped turn cannot bill an earlier subtotal while a late " + (side.host ? "host" : "side") + " booking lands", async t => {
+test("a live timeline counts a booking before its answer without changing a budget pause", async t => {
+  const run = await working(t);
+  await run.startTurn();
+  await run.request(1);
+  await run.book(1, 0.25);
+  await run.answer(1, 0.25);
+  await run.request(2);
+  await run.book(2, 0.125);
+  await run.check(0.375);
+  await run.checkTimeline(0.375);
+  await run.park();
+  await run.check(0.25);
+  await run.checkTimeline(0.25);
+});
+
+const pendingKinds = ["root", "side", "host", "lookup", "compute_time", "decision"];
+for (const kind of pendingKinds) for (const answered of [false, true]) {
+  test(`a stopped turn cannot bill an earlier subtotal while a late ${kind} booking lands (answer present: ${answered})`, async t => {
     const run = await working(t);
     const abort = await run.startTurn();
     await run.request(1);
     await run.book(1, 0.25);
-    const book = await run.side(side);
+    if (answered) await run.answer(1, 0.25);
+    if (kind === "root") await run.request(2);
+    const book = kind === "root" ? usd => run.book(2, usd)
+      : kind === "decision" ? await run.side({ model: kind }, DECISION_SESSION)
+      : kind === "side" || kind === "host" ? await run.side(kind === "side" ? { side: true } : { host: "web_search" })
+      : await run.side({ model: "paid:" + kind, tool: kind, paid: true }, TOOL_SESSION);
     await run.stop();
     await abort();
     const [open, landing, closed] = await run.stopReads(book);
