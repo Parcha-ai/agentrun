@@ -88,7 +88,8 @@ fi
 
 for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
 part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.XXXXXX")
-trap 'rm -rf "$part"' EXIT
+new= new_stamp= aside=
+trap 'rm -rf "$part" "$new" "$new_stamp" "$aside"' EXIT
 url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
 say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
 curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
@@ -113,14 +114,31 @@ if command -v gpgv >/dev/null; then
 else
 	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
 fi
+
+# put FILE PATH: FILE, staged in PATH's folder, renamed over PATH, so a call that reads PATH finds the old entry or the
+# whole new file, never a gap, and of calls racing here the last one wins. mv -T replaces a file or a link itself, never
+# what a link points at, and refuses a folder: a folder at PATH is renamed aside first, as "PATH/", which the kernel
+# refuses unless PATH is still a folder then, so no call ever moves or removes a file another call just put there.
+put() {
+	for try in 1 2 3; do
+		mv -f -T "$1" "$2" 2>/dev/null && return 0
+		if [ -d "$2" ] && [ ! -L "$2" ]; then
+			aside=$(mktemp -d "$dir/.aside.XXXXXX")
+			mv -T "$2/" "$aside/gone" 2>/dev/null || true
+			rm -rf "$aside"
+		fi
+	done
+	mv -f -T "$1" "$2"
+}
 mkdir -p "$dir"
-# Whatever is at op's path and is not a regular file goes first, so mv never moves into a folder or through a link.
-if [ -L "$dir/op" ] || { [ -e "$dir/op" ] && [ ! -f "$dir/op" ]; }; then rm -rf "$dir/op"; fi
-chmod 0755 "$part/unpacked/op"
-printf '%s %s\n' "$sum" "$(wc -c <"$part/unpacked/op" | tr -d ' ')" >"$part/stamp"
-rm -f "$stamp"
-mv -f "$part/unpacked/op" "$dir/op"
-mv -f "$part/stamp" "$stamp"
+new=$(mktemp "$dir/.op.XXXXXX")
+cat "$part/unpacked/op" >"$new"
+chmod 0755 "$new"
+[ "$(sha256sum "$new" | cut -c1-64)" = "$sum" ] || { say "the copy of op in $dir does not read the pinned sha256, so nothing runs"; exit 1; }
+new_stamp=$(mktemp "$dir/.op.verified.XXXXXX")
+printf '%s %s\n' "$sum" "$(wc -c <"$new" | tr -d ' ')" >"$new_stamp"
+put "$new" "$dir/op"
+put "$new_stamp" "$stamp"
 rm -rf "$part"
 trap - EXIT
 exec "$dir/op" "$@"

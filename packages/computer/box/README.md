@@ -70,7 +70,9 @@ shim downloads the pinned release from `cache.agilebits.com` and checks three th
 SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's code-signing key, whose fingerprint
 the shim pins, from a key that hasn't expired or been revoked. Then it puts the binary in
 `$HOME/.local/share/agentrun-op` with a stamp written only after those checks. Later calls run it from there while it
-is a regular file and the stamp and its size still match; anything else is downloaded and checked again. A failed check removes the download, and
+is a regular file and the stamp and its size still match; anything else is downloaded and checked again. It installs
+the binary and the stamp by renaming a checked copy over each path, so calls racing through a first use each run a whole
+binary. A failed check removes the download, and
 nothing runs. The first call needs egress to `cache.agilebits.com`, which the server's default box allow-list doesn't
 include: add it to `AGENTRUN_BOX_ALLOW` where boxes' hosts are limited. Without egress, `op` exits 1 and says so; it
 doesn't retry.

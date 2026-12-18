@@ -354,14 +354,26 @@ function opFixture(t, { serve = {}, binSum = {}, key = { key: OP_TEST_KEY, finge
   if (key !== "1password") shim = shim.replace(/^OP_KEY_FINGERPRINT=\S+$/m, `OP_KEY_FINGERPRINT=${fingerprint ?? key.fingerprint}`).replace(/<<'KEY'\n[^]*?\nKEY\n/, `<<'KEY'\n${key.key}\nKEY\n`);
   writeFileSync(join(root, "op"), shim, { mode: 0o755 });
   const log = join(root, "curl.log");
-  writeFileSync(join(bin, "curl"), `#!/bin/sh\nfor arg; do url=$arg; done\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\necho "$url" >>"${log}"\nfile="${served}/\${url##*/}"\n[ -f "$file" ] || { echo "curl: (6) Could not resolve host: \${url#https://}" >&2; exit 6; }\ncp "$file" "$out"\n`, { mode: 0o755 });
+  // OP_TEST_DELAY holds a call's download back that many seconds; OP_TEST_BARRIER=N holds each download until N calls
+  // have reached theirs, so that many calls race through what follows it.
+  writeFileSync(join(bin, "curl"), `#!/bin/sh\nfor arg; do url=$arg; done\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\necho "$url" >>"${log}"\n[ -z "$OP_TEST_DELAY" ] || sleep "$OP_TEST_DELAY"\nif [ -n "$OP_TEST_BARRIER" ]; then mkdir -p "${root}/barrier"; : >"${root}/barrier/$$"; i=0; while [ "$(ls "${root}/barrier" | wc -l)" -lt "$OP_TEST_BARRIER" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; fi\nfile="${served}/\${url##*/}"\n[ -f "$file" ] || { echo "curl: (6) Could not resolve host: \${url#https://}" >&2; exit 6; }\ncp "$file" "$out"\n`, { mode: 0o755 });
   const run = ({ machine = "x86_64", path = `${bin}:${process.env.PATH}`, env = {} } = {}) => {
     writeFileSync(join(bin, "uname"), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
     return spawnSync("/bin/sh", [join(root, "op"), "--version"], { encoding: "utf8", env: { PATH: path, HOME: home, TMPDIR: root, ...env } });
   };
+  const start = (env = {}) =>
+    new Promise((done) => {
+      const child = spawn("/bin/sh", [join(root, "op"), "--version"], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, TMPDIR: root, ...env } });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      child.on("close", (status) => done({ status, stdout, stderr }));
+    });
+  writeFileSync(join(bin, "uname"), "#!/bin/sh\necho x86_64\n", { mode: 0o755 });
   const requests = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
   const left = () => spawnSync("/bin/sh", ["-c", `ls -A "${root}" | grep '^agentrun-op\\.' || true`], { encoding: "utf8" }).stdout;
-  return { root, bin, home, served, run, requests, left, cache: join(home, `.local/share/agentrun-op/v${OP_VERSION}`) };
+  return { root, bin, home, served, run, start, requests, left, cache: join(home, `.local/share/agentrun-op/v${OP_VERSION}`) };
 }
 const url = (arch) => `https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip`;
 
@@ -451,6 +463,61 @@ test("op caches after one verified download: later calls run the cached binary w
   assert.equal(fx.requests().length, 4);
   assert.ok(lstatSync(join(fx.cache, "op")).isFile(), "the folder is gone, op is a regular file");
   assert.ok(existsSync(join(elsewhere, "op")), "and nothing outside the cache was touched");
+});
+
+/** The cache is whole and verified: op a regular file with the pinned fake's sum, the stamp a regular file naming it, and
+ * no staged or set-aside entry left beside them. */
+function verifiedCache(fx) {
+  const op = join(fx.cache, "op");
+  assert.ok(lstatSync(op).isFile(), "op is a regular file");
+  assert.equal(sha256(readFileSync(op)), sha256(OP_FAKE.amd64.op), "op is the verified binary");
+  assert.ok(lstatSync(join(fx.cache, "op.verified")).isFile(), "the stamp is a regular file");
+  assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), `${sha256(OP_FAKE.amd64.op)} ${OP_FAKE.amd64.op.length}\n`);
+  assert.deepEqual(spawnSync("ls", ["-A", fx.cache], { encoding: "utf8" }).stdout.trim().split("\n"), ["op", "op.verified"], "nothing staged or set aside is left");
+}
+
+test("op's calls racing to repair a folder or a link at op's path each run the verified binary, and the cache ends whole", { skip: NEEDS.gpgv }, async (t) => {
+  for (const kind of ["folder", "link"]) {
+    const fx = opFixture(t);
+    const elsewhere = join(fx.root, "elsewhere");
+    mkdirSync(join(elsewhere, "inside"), { recursive: true });
+    mkdirSync(fx.cache, { recursive: true });
+    if (kind === "folder") mkdirSync(join(fx.cache, "op", "inside"), { recursive: true });
+    else symlinkSync(elsewhere, join(fx.cache, "op"));
+    const calls = await Promise.all(Array.from({ length: 8 }, () => fx.start({ OP_TEST_BARRIER: "8" })));
+    for (const call of calls) assert.deepEqual([call.status, call.stdout], [0, "fake op amd64: --version\n"], `${kind}: ${call.stderr}`);
+    verifiedCache(fx);
+    assert.ok(existsSync(join(elsewhere, "inside")), `${kind}: nothing outside the cache was touched`);
+  }
+});
+
+test("op never removes what another call just put at op's path: a call that repaired a folder there before another installed still finds a whole op to run", { skip: NEEDS.gpgv }, async (t) => {
+  // A deterministic interleaving, by an rm on PATH: B's rm of op's path, if it has one, waits until op is a regular file
+  // (A's install), removes it, says so, and holds B there until A has ended; A's last rm before it runs op (of its
+  // download folder) waits up to 1.5 s for B's word. A shim that removes op's path to repair it loses A's op in that gap,
+  // and A exits 127; one that renames over it never calls that rm.
+  const fx = opFixture(t);
+  const op = join(fx.cache, "op");
+  const mark = join(fx.root, "b-removed-op");
+  const aDone = join(fx.root, "a-done");
+  const rm = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(join(fx.bin, "rm"), `#!/bin/sh\nfor arg; do case "$arg" in "${op}") target=1 ;; "${fx.root}"/agentrun-op.*) part=1 ;; esac; done\nif [ "$OP_TEST_ROLE" = B ] && [ -n "$target" ]; then i=0; while { [ ! -f "${op}" ] || [ -L "${op}" ]; } && [ $i -lt 300 ]; do sleep 0.01; i=$((i + 1)); done; "${rm}" "$@"; status=$?; : >"${mark}"; i=0; while [ ! -e "${aDone}" ] && [ $i -lt 300 ]; do sleep 0.01; i=$((i + 1)); done; exit $status; fi\nif [ "$OP_TEST_ROLE" = A ] && [ -n "$part" ]; then i=0; while [ ! -e "${mark}" ] && [ $i -lt 150 ]; do sleep 0.01; i=$((i + 1)); done; fi\nexec "${rm}" "$@"\n`, { mode: 0o755 });
+  mkdirSync(join(op, "inside"), { recursive: true });
+  const [b, a] = await Promise.all([fx.start({ OP_TEST_ROLE: "B" }), fx.start({ OP_TEST_ROLE: "A", OP_TEST_DELAY: "0.5" }).then((call) => (writeFileSync(aDone, ""), call))]);
+  assert.deepEqual([a.status, a.stdout], [0, "fake op amd64: --version\n"], `A: ${a.stderr}`);
+  assert.deepEqual([b.status, b.stdout], [0, "fake op amd64: --version\n"], `B: ${b.stderr}`);
+  verifiedCache(fx);
+});
+
+test("op installs over a folder at its stamp's path: the stamp ends a regular file and the next call downloads nothing", { skip: NEEDS.gpgv }, (t) => {
+  const fx = opFixture(t);
+  mkdirSync(join(fx.cache, "op.verified", "inside"), { recursive: true });
+  let ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  verifiedCache(fx);
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout, ran.stderr], [0, "fake op amd64: --version\n", ""]);
+  assert.deepEqual(fx.requests(), [url("amd64")], "one download");
 });
 
 test("op refuses a good signature by a key other than the pinned fingerprint's, and one by an expired or revoked key, though gpgv exits 0 for each", { skip: NEEDS.gpgv }, (t) => {
