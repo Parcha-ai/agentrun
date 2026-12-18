@@ -22,9 +22,9 @@ export function queuedReport(reports: EndReports, amend: AmendCharge): NonNullab
 
 /** Bound only the read. A late answer has no writer attached to it. A fence
  *  still reaches the claim's own handler, and a timeout is never an empty list. */
-export async function readToolReports(settings: Store["settings"] | undefined, runId: string, waitMs?: number) {
-  const { committedReports } = await import("./runner-ledger.js");
-  const read = committedReports(settings, runId);
+export async function readReceiptReports(settings: Store["settings"] | undefined, runId: string, waitMs?: number) {
+  const { receiptReports } = await import("./runner-ledger.js");
+  const read = receiptReports(settings, runId);
   if (waitMs === undefined) return read;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -34,4 +34,8 @@ export async function readToolReports(settings: Store["settings"] | undefined, r
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function readToolReports(settings: Store["settings"] | undefined, runId: string, waitMs?: number) {
+  return (await readReceiptReports(settings, runId, waitMs)).committed;
 }

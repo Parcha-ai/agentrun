@@ -59,13 +59,13 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
-import { type AwaitingCharge, reportedTurns, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { readToolReports } from "./runner/end-reports.js";
-import { overCapMessage, SPEND_CAP_REACHED, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import type { ReceiptReports } from "./runner/runner-ledger.js";
+import { readReceiptReports } from "./runner/end-reports.js";
+import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { idleBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, sessionConversations, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -301,6 +301,9 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 
 /** The run read from the store: the row, its launch, its timeline, its agent's revision count for the version, its
  *  learning end, and the sign-in cut it serves through. Undefined for an unknown run. */
+// Shared only within one GET. A follow-up claim must read its own reports.
+export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null };
+
 interface StoreRun {
   readonly factory?: Omit<FactoryActivity, "controls" | "observation"> & { readonly observation?: FactoryActivity["observation"] };
   readonly native?: Record<string, unknown>;
@@ -386,7 +389,8 @@ interface StoreRun {
    *  longer, each counted at its hold, or unknown with none. Absent for none. */
   readonly endCuts?: number;
   /** Recheck a priced receipt after the snapshot, before showing or storing its booking. */
-  readonly checkCost?: (store: Store) => Promise<RunCost>;
+  readonly checkCost?: (store: Store) => Promise<{ endCost: RunCost; checked: CheckedReceipts }>;
+  readonly checked?: CheckedReceipts;
   /** Its runner's repair of what its end wrote unknown for want of an answer (runner/end-repair.ts endRepairStateOf):
    *  `pending` while it reads them again, `gave_up` once it stopped with one still unknown; undefined otherwise. */
   readonly repair?: "pending" | "gave_up";
@@ -458,7 +462,7 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
     outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest, withRefused), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest, withRefused), readAheadSaid("view", runId),
       FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep }));
-  const run = snapshotRun?.checkCost ? { ...snapshotRun, endCost: await snapshotRun.checkCost(store) } : snapshotRun;
+  const run = snapshotRun?.checkCost ? { ...snapshotRun, ...await snapshotRun.checkCost(store) } : snapshotRun;
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
@@ -925,7 +929,7 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
  *  run read's `billable_usd` leaves out. `absorbed_usd` is null only when an absorbed line's cost is unknown (and for an
  *  unknown run): while the run is at work it is what its journal has absorbed so far, and an imported, native or SDK run
  *  books no paid call, so it absorbed nothing (0). `tools_usd` is null in both, and while the run is at work. */
-export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null): Promise<{ tools_usd: number | null; absorbed_usd: number | null }> {
+export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null, checked?: CheckedReceipts): Promise<{ tools_usd: number | null; absorbed_usd: number | null }> {
   const runRow = await store.runs.get(runId);
   if (!runRow) return { tools_usd: null, absorbed_usd: null };
   const launch = await launchOf(store, runId);
@@ -944,7 +948,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   // A call the run ended with no figure is left out (withoutAbsorbed), but never one /usage bills: a source whose redirect
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
-  const paid = unpricedPaidCalls(entries).size > 0 ? await billedEntries(store, runId, entries) : entries;
+  const reports = checked?.epoch === runRow.epoch ? checked.reports : undefined;
+  const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(paid, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
@@ -976,7 +981,7 @@ async function absorbedOfRecords(store: Store, runId: string, records: Awaited<R
  *  a bound (an unpriced model request, a cut one booked at its hold, a CLI run's model work with nothing booked, an
  *  absorbed line of another kind with no figure),
  *  and for a run at work, an imported, native or SDK run. */
-export async function knownLinesOverStore(store: Store, runId: string): Promise<{ usd: number; billable_usd: number } | undefined> {
+export async function knownLinesOverStore(store: Store, runId: string, checked?: CheckedReceipts): Promise<{ usd: number; billable_usd: number } | undefined> {
   const runRow = await store.runs.get(runId);
   if (!runRow || !FINAL_STATES.includes(runRow.state)) return undefined;
   const launch = await launchOf(store, runId);
@@ -986,7 +991,7 @@ export async function knownLinesOverStore(store: Store, runId: string): Promise<
   if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
-  const billed = await billedEntries(store, runId, entries);
+  const billed = await billedEntries(store, runId, entries, checked?.epoch === runRow.epoch ? checked.reports : undefined);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);
   if (pending?.size) return undefined;
@@ -1024,17 +1029,17 @@ export function billableUsdOf(usd: unknown, absorbed: number | null): number | n
  *  connection, never grows with the agent's runs. `atWork`: what the view's own read found absorbed while the run was
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
  *  that ended since reads both from the snapshot. */
-export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null; known_lines?: { usd: number; billable_usd: number } }> {
+export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false, checked?: CheckedReceipts): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null; known_lines?: { usd: number; billable_usd: number } }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
-  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork, checked), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
-    const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null };
+    const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork, checked) : { tools_usd: null, absorbed_usd: null };
     // The journal can lack a figure even when the runner priced the source of a refused redirect.
     // Live usage treats that raw gap as pending, so it need not have an absorbed line.
     const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
-      ? await knownLinesOverStore(snapshot, runId) : undefined;
+      ? await knownLinesOverStore(snapshot, runId, checked) : undefined;
     return { mine, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
@@ -1044,7 +1049,7 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
  *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
  *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
  *  early returns: a run at work whose view gave `atWork` reads no journal. */
-async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined): Promise<void> {
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined, checked?: CheckedReceipts): Promise<void> {
   if (!(await runOwnOverStore(store, runId, own))) return;
   const runRow = await store.runs.get(runId);
   if (!runRow) return;
@@ -1056,7 +1061,7 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
-  if (ended) await usageReports(store, runId, jobEntriesOf(records));
+  if (ended && checked?.epoch !== runRow.epoch) await usageReports(store, runId, jobEntriesOf(records));
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
@@ -1108,36 +1113,12 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   if (!cost || row.endedAt === null || row.costAtMostUsd !== null) return;
   // Two unknown totals say nothing about the price of a receipt in the known subtotal.
   if (cost.usd !== null && row.costUsd === cost.usd) return;
-  const paid = sessionConversations(entries).get(TOOL_SESSION);
-  if (paid === undefined) return;
-  const receipts = new Map<number, { turn: number; key: string }>();
-  for (const [index, entry] of entries.entries()) {
-    if (entry.kind !== RUNNER_RECORDS.turn || entry.conversationId !== paid) continue;
-    const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
-    if (typeof data?.turn === "number" && typeof data.usd === "number" && data.awaitingCharge?.ceilingUsd === data.usd) {
-      receipts.set(index, { turn: data.turn, key: data.awaitingCharge.key });
-    }
-  }
-  if (!receipts.size) return;
+  const project = receiptProjection(entries);
+  if (!project) return;
   return async store => {
-    const reports = await readToolReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => undefined);
-    if (reports?.length === 0) return cost;
-    const prices = new Map(reports?.map(report => [report.key, report.usd]));
-    const projected = entries.slice();
-    for (const [index, receipt] of receipts) {
-      const entry = entries[index]!;
-      if (!reports) {
-        // Only the receipts awaiting a price check are unknown. Preserve
-        // the other bookings in the known subtotal.
-        projected[index] = { ...entry, data: { turn: receipt.turn, usd: null } };
-        continue;
-      }
-      const usd = prices.get(receipt.key);
-      if (usd === undefined) continue;
-      const charge = { kind: "runner.charge", data: { ...receipt, usd } };
-      projected[index] = reportedTurns([entry, charge])[0]!;
-    }
-    return bookingTotal(projected);
+    const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
+    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
+    return { endCost, checked: { epoch: row.epoch, reports } };
   };
 }
 
@@ -1179,7 +1160,7 @@ export async function healedOverStore(store: Store, runId: string): Promise<bool
     return { booked, runRow, check: reportCheck(booked, runRow, records.entries as never) };
   }, readAheadSaid("heal", runId));
   if (!candidate) return false;
-  const heal = healOf(candidate.check ? await candidate.check(store) : candidate.booked, candidate.runRow);
+  const heal = healOf(candidate.check ? (await candidate.check(store)).endCost : candidate.booked, candidate.runRow);
   return heal !== undefined && (await store.runs.healCost(runId, heal, heal));
 }
 
@@ -1212,12 +1193,13 @@ export async function statusOverStore(store: Store, runId: string, deps: ViewDep
 /** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
  *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
  *  can't be read back here), so nothing of its learning is said beside it. */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null } | undefined> {
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
   const run = await storeRunOf(store, runId, deps, false, true);
   if (!run) return undefined;
   const read = { withheld: false };
   const view = await viewOfRun(store, runId, deps, run, read);
-  return run.absorbedAtWork === undefined ? { view, withheld: read.withheld } : { view, withheld: read.withheld, absorbedAtWork: run.absorbedAtWork };
+  return { view, withheld: read.withheld, ...(run.checked && { checked: run.checked }),
+    ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }) };
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the

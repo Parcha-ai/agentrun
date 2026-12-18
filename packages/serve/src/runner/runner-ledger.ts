@@ -150,18 +150,15 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   return { row: { ...at, charges, folded }, included };
 }
 
-/** Provider dollars before the cap's rate. A settled total includes other steps and
- * cannot reconstruct these amounts for older runs. */
-export async function chargeMismatches(store: Pick<Store, "settings">, runId: string): Promise<readonly Mismatch[]> {
-  const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
-  return row?.mismatches ?? [];
+/** One read of the provider figures committed before delivery. Redirects and
+ *  outstanding reports must describe the same version of the runner ledger. */
+export async function receiptReports(settings: Store["settings"] | undefined, runId: string) {
+  const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
+  const committed = Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
+  return { committed, mismatches: row?.mismatches ?? [] };
 }
 
-/** Prices committed before delivery and still awaiting acknowledgement. */
-export async function committedReports(settings: Store["settings"] | undefined, runId: string) {
-  const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
-  return Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
-}
+export type ReceiptReports = Awaited<ReturnType<typeof receiptReports>>;
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
