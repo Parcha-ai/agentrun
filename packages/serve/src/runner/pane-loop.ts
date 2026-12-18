@@ -63,7 +63,7 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, PaneUnprepared, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
@@ -1047,10 +1047,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // What the CLI is told, said once per start (sizes and which parts, never the words): a pane that misses a layer
             // shows it here.
             paneLog(`${driver.name} is told ${Buffer.byteLength(common.instructions)} bytes of instructions: ${layersRead === undefined ? "no workspace disk" : `workspace disk layers ${common.instructions.includes(LAYERS_LEAD) ? "in" : "none"}`}`);
-            // Its start's failure is before the session: no model was called, so it is the CLI not put in place on this runner
-            // (PaneUnprepared: its jail's probe, its spawn, its initialize), never the CLI's own error nor its model's.
+            // Its start's failure is before the session: no model was called, so it is the run's setup (PaneUnstarted: its
+            // jail's probe, its spawn, its initialize), never the CLI's own error nor its model's.
             session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) }).catch((error: unknown): never => {
-              throw new PaneUnprepared(error);
+              throw new PaneUnstarted(error);
             });
             clock.touched(Date.now());
 
