@@ -1067,6 +1067,26 @@ test("a launch with its own denies has no learning start and is never drawn for 
   assert.deepEqual(await endOf("open", { learning: startAt("0".repeat(40)) }), ["audit.open"], "a learning run is drawn");
 });
 
+// A served run's egress is its shadow's: "open" as it is, none as none, and one this server does not read (a later
+// server's "open-v2", or a damaged "closed") carried as it was kept, never dropped to the list, which may reach more than
+// it: the shadow's claim then refuses it as the served run's does (workspace-computer-deps.test.mjs).
+test("a shadow keeps its served run's egress as kept: open, none, or one this server does not read, which it never drops", async () => {
+  const { startAudit } = await import("../dist/runner/audit.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { egressUnread } = await import("../dist/run-egress.js");
+  const serve = { name: "answer", digest: DIGEST };
+  for (const egress of ["open-v2", "closed", "open", undefined]) {
+    const { store, made, launches } = servedStore(3, { audit_every: 1 }, DIGEST);
+    const kept = { ...launchBody({ input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)) }), ...(egress === undefined ? {} : { egress }) };
+    const runId = `egress-${egress}`;
+    await startAudit({ store, agentId: "agent-1", revisionId: "rev-1", context: {}, shown: async () => ({ text: (text) => text }), log: () => {}, runId, launch: readLaunchBody(kept) }, serve);
+    assert.deepEqual(made, [`audit.${runId}`], String(egress));
+    const shadow = launches.get(`audit.${runId}`);
+    assert.equal(shadow.egress, egress, `${egress}: the shadow's launch keeps it as kept`);
+    assert.equal(egressUnread(shadow), egress === "open-v2" || egress === "closed", `${egress}: the shadow's claim refuses it as the served run's does`);
+  }
+});
+
 // Review on #3746 (PRRT_kwDOUmdVMs68K74_): a started line whose digest a purge took since the draw is refused in the append's
 // own transaction (appendLines' held). With no line, settleAudits would never settle a shadow, so none is made. A started
 // line already there (a crash between the line and its shadow) still makes the shadow.

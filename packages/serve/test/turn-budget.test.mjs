@@ -48,7 +48,7 @@ async function launch(store, features = {}) {
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
     body: {
       input: { content: "Start." }, title: "First", place: { mode: "runner" },
-      host_scope: scope, turn_id: "one", max_cost_usd: 8, features: { turn_budget_v1: true, ...features },
+      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features },
     },
   });
   return store.claim(id, "runner", { leaseMs: 30_000 });
@@ -440,3 +440,31 @@ for (const fields of [{ billable: false }, { absorbed: "cut_unpriced" }]) {
     assert.equal(read.body.turn_budget.guard_remaining_micros, 0);
   });
 }
+
+test("a stamped turn rates discounts and unknown providers independently of the public split", () => {
+  const stamped = { ...cut, turnBudgetV1: true, turnRates: { a: 0.5, high: 3 } };
+  const split = { rates: { a: 1, b: 1 } };
+  const { turn_budget } = turnBudget(stamped, 8, split);
+  assert.equal(turn_budget.turn_spent_micros, 62_500);
+  assert.equal(turn_budget.guard_remaining_micros, 1_000_000_000 - 62_500 - 30_000);
+  assert.equal(turn_budget.cap_remaining_micros, 8_000_000 - 1_250_000 - 2_500 - 62_500 - 30_000);
+  assert.throws(() => turnBudget({ ...stamped, turnRates: undefined }, 8, split), /usage/i);
+});
+
+test("a private turn rate uses meter, provider, default, then highest, including pending work", () => {
+  const card = { a: 1.5, "a/tokens": 2, "a/tools": 0.5, "a/compute": 3, "a/browser": 4, "*": 5, high: 6 };
+  const stamped = { ...cut, turnBudgetV1: true, turnRates: card };
+  for (const [provider, meter, rate] of [
+    ["a", "tokens", 2], ["a", "tools", 0.5], ["a", "compute_time", 3], ["a", "browser_time", 4],
+    ["high", "tools", 6], ["other", "tokens", 5], [null, "tokens", 5],
+  ]) {
+    const line = { provider, meter, turnId: "two", providerMicros: 10_000, billable: true };
+    const ask = { ...line, reservedProviderMicros: 5_000 };
+    const result = turnBudget({ ...stamped, lines: [line], unmatched: [ask] }, 1).turn_budget;
+    assert.equal(result.turn_spent_micros, rate * 10_000);
+    assert.equal(result.cap_remaining_micros, 1_000_000 - rate * 15_000);
+  }
+  const line = { provider: "a", meter: "browser_time", turnId: "two", providerMicros: 10_000, billable: true };
+  const reduced = { a: 1.5, "a/tokens": 2 };
+  assert.equal(turnBudget({ ...stamped, turnRates: reduced, lines: [line], unmatched: [] }, 1).turn_budget.turn_spent_micros, 15_000);
+});
