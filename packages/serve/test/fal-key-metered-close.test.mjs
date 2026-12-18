@@ -29,7 +29,8 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { keptMetersOverStore, listRuns } = await import("../dist/store-reads/runs.js");
 const { usageRoute } = await import("../dist/routes/usage.js");
 const { commitWrites } = await import("@earendil-works/pi-durable/testing");
-const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf } = await import("../dist/runner/metrics.js");
+const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf, stillKeyMeteredOf } = await import("../dist/runner/metrics.js");
+const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
 const { reportedTurns } = await import("@parcha/agentrun-kernel");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 const { localWorkspace } = await import("../dist/workspace/index.js");
@@ -793,6 +794,90 @@ test("rule: a person's stop after a timed-out end is still no close: the decisio
   assert.deepEqual(closeCostOf(entries, { on: true }).keyMetered, marks(1));
 });
 
+/** run-1, pinned to a revision of `kind`, whose loop books one built-in fal job on the model gateway with its answer lost,
+ *  then throws with a person's stop waiting: the runner writes that stop's end itself (runner.ts endRun), the switch on.
+ *  `lookup`: the runner's read of the run's revision "fails" or "hangs"; `refuse`: the journal refuses the end, so the
+ *  stop is written on the row alone. Returns the run's row, its newest end's mark and the paid turn. */
+async function thrownStop(t, { kind, lookup, refuse = false }) {
+  setSwitch(t, true);
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-stop-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind, body: kind === "workflow" ? { workflow: {} } : { instructions: "Answer.", tools: [] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Hi" }, title: "t", place: { mode: "runner" } } });
+  let threw = false;
+  const open = store.journal.bind(store);
+  if (refuse) store.journal = (claim) => {
+    const journal = open(claim);
+    const commit = journal.commit.bind(journal);
+    journal.commit = async (...args) => { if (threw) throw new Error("journal refuses"); return commit(...args); };
+    return journal;
+  };
+  let paid;
+  runner = startRunner({
+    store, env: { [KEY_METERED_CLOSE_ENV]: "on" }, name: "runner-a", ...TIMING,
+    createLoop: ({ journal }) => ({
+      async start(claim) {
+        const into = journal(claim);
+        const TOOLS = await into.mintId();
+        const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await into.mintId(), conversationId, kind, data } });
+        await commitWrites(into, [
+          { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: TOOLS } },
+          await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: TOOLS }),
+          await entry(TOOLS, "runner.request", { turn: 1, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal", on_model_key: true }),
+          await entry(TOOLS, "runner.turn", { turn: 1, usd: null }),
+        ], ctx);
+        paid = `${TOOLS}:1`;
+        await sendCommand(server, "run-1", { kind: "stop" });
+        if (lookup) store.agents.revision = lookup === "fails" ? async () => { throw new Error("revision read failed"); } : () => new Promise(() => {});
+        threw = true;
+        throw new DOMException("request record refused", "AbortError");
+      },
+      async stop() {},
+      async deliver() { return { taken: false }; },
+    }),
+  });
+  for (const from = Date.now(); ; ) {
+    const row = await server.runs.get("run-1");
+    if (row.state === "stopped" && row.runner === null) {
+      const entries = await journalEntries(server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+      return { row, ends: entries.filter((e) => e.kind === "agentrun.end"), mark: entries.findLast((e) => e.kind === "agentrun.end")?.data?.keyMetered, paid };
+    }
+    if (Date.now() - from > 10_000) assert.fail(`the stop never landed: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test("a runner-written person's stop of a workflow run (final) keeps its close's mark and stores the marked cost; an agentic run's drops both", async (t) => {
+  const workflow = await thrownStop(t, { kind: "workflow" });
+  assert.deepEqual(workflow.mark, { rule: KEY_METERED_RULE, turns: [workflow.paid] }, "the workflow's stop is final: its mark kept");
+  assert.equal(workflow.row.costUsd, 0, "the marked job at $0, stored");
+  const agentic = await thrownStop(t, { kind: "agentic" });
+  assert.equal(agentic.ends.length, 1);
+  assert.equal(agentic.mark, undefined, "a message opens the agentic run again: no mark");
+  assert.equal(agentic.row.costUsd, null, "unknown, unmarked");
+});
+
+for (const lookup of ["fails", "hangs"]) test(`a runner-written person's stop whose revision lookup ${lookup} keeps the unmarked default, and still ends`, async (t) => {
+  const stopped = await thrownStop(t, { kind: "workflow", lookup });
+  assert.equal(stopped.ends.length, 1, "the stop's end written");
+  assert.equal(stopped.mark, undefined, "never read as a workflow's: no mark");
+  assert.equal(stopped.row.costUsd, null, "unknown, unmarked");
+});
+
+test("a workflow run's person's stop the journal refuses is written on the row alone, with the unmarked cost", async (t) => {
+  const stopped = await thrownStop(t, { kind: "workflow", refuse: true });
+  assert.equal(stopped.ends.length, 0, "no end in the journal");
+  assert.equal(stopped.row.costUsd, null, "the row keeps no figure its mark would need");
+});
+
 /** A claude-agent run (a CLI run: its cost is its booking's) whose journal books one model request at $0.01 and one
  *  built-in fal job on the model gateway with its answer lost, ended with `mark` on its end (or none). `ended`: its row
  *  ended, else left running under its claim, as a follow-up reopened it before its first request. Returns every reader. */
@@ -836,6 +921,66 @@ async function seededCli(t, { mark, ended = true, pane, stated = false }) {
   const row = rows.findLast((each) => each.kind === "usage");
   return { view, timeline: { ...row, unworded: worded.findLast((each) => each.kind === "usage") } };
 }
+
+test("rule: of a close's marks, only a paid call's first booking still unknown stays marked; a duplicate booking and another conversation's turn do not", () => {
+  const priced = { id: 3, kind: "runner.turn", conversationId: PAID, data: { turn: 1, usd: 0.25 } };
+  const entries = journal(falRequest(2, 1), priced, unknownTurn(4, 1), falRequest(5, 2), unknownTurn(6, 2), { id: 7, kind: "runner.turn", conversationId: 8, data: { turn: 3, usd: null } });
+  assert.deepEqual([...stillKeyMeteredOf(new Set([`${PAID}:1`, `${PAID}:2`, "8:3"]), entries)], [`${PAID}:2`]);
+  assert.equal(stillKeyMeteredOf(new Set([`${PAID}:1`]), entries), undefined);
+});
+
+/** A CLI run closed with its lost fal job marked (as seededCli), whose charge came after the close (its receipt amended to
+ *  $0.30), beside a direct fal job whose $1 receipt still carries its ceiling. `unread`: its receipt reports cannot be read.
+ *  Returns its usage total and its view's cost. */
+async function amendedAfterMark(t, { unread }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-amended-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent" } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Hi" }, title: "t", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const [HARNESS, TOOLS] = [await journal.mintId(), await journal.mintId()];
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: HARNESS } }, { type: "conversation", value: { id: TOOLS } },
+    await entry(1, "agentrun.session.key", { key: "harness", conversation: HARNESS }),
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: TOOLS }),
+    await entry(1, "agentrun.message", { role: "person", text: "Hi" }),
+    await entry(HARNESS, "runner.request", { turn: 1, model: "m", heldUsd: 0.04 }),
+    await entry(HARNESS, "runner.turn", { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" }),
+    await entry(TOOLS, "runner.request", { turn: 1, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal", on_model_key: true }),
+    await entry(TOOLS, "runner.turn", { turn: 1, usd: null, awaitingCharge: { key: "k1", ceilingUsd: 1 } }),
+    await entry(TOOLS, "runner.request", { turn: 2, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal" }),
+    await entry(TOOLS, "runner.turn", { turn: 2, usd: 1, bookedUsd: 1, awaitingCharge: { key: "k2", ceilingUsd: 1 } }),
+    await entry(1, "agentrun.message", { role: "model", text: "Done." }),
+    await entry(1, "agentrun.end", { state: "ended", summary: "done", costUsd: 1.31, keyMetered: { rule: KEY_METERED_RULE, turns: [`${TOOLS}:1`] } }),
+    await entry(TOOLS, "runner.charge", { turn: 1, key: "k1", usd: 0.3 }),
+  ], ctx);
+  // Stored at its booking with the ceiling (healed since the charge), which only the receipt check can lower.
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd: 1.31, endedAt: Date.now() });
+  const get = store.settings.get.bind(store.settings);
+  if (unread) t.mock.method(store.settings, "get", async (key) => { if (key === runnerLedgerKey("run-1")) throw new Error("reports unavailable"); return get(key); });
+  // The usage total as its ended run's read reaches it (run-usage.ts usageIn: an unread report checks no receipt).
+  const entries = await journalEntries(store.journal({ runId: "run-1", runner: "reader", epoch: claim.epoch, until: 0, from: "ended" }), ctx);
+  const { total } = usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, [], entries, { ended: true, uncheckedReceipts: unread });
+  return { total, view: (await viewOverStore(store, "run-1", DEPS)).cost };
+}
+
+test("a marked call whose charge came after its close, its reports unread: both the usage total and the view read it unknown beside the ceiling's, never at the mark's $0", async (t) => {
+  const unread = await amendedAfterMark(t, { unread: true });
+  assert.deepEqual([unread.total.usd, unread.total.unpriced], [null, 2], `usage: ${JSON.stringify(unread.total)}`);
+  near(unread.total.so_far_usd, 0.01, "usage: the model request, known");
+  assert.deepEqual([unread.view.usd, unread.view.unpriced], [null, 2], `view: ${JSON.stringify(unread.view)}`);
+  near(unread.view.so_far_usd, 0.01, "view: the model request, known");
+  // Paired: its reports read, the amended price counts, beside the ceiling the reports never lowered.
+  const read = await amendedAfterMark(t, { unread: false });
+  near(read.total.usd, 1.31, `usage: ${JSON.stringify(read.total)}`);
+  near(read.view.usd, 1.31, `view: ${JSON.stringify(read.view)}`);
+});
 
 for (const [what, stated, known] of [["marked only", false, 0.01], ["mixed: a stated job beside the marked one", true, 0.43]]) test(`a CLI run closed marked, ${what}: its view reads the job at $0 by its mark; its timeline keeps it unresolved on the run's key beside the known subtotal; closed unmarked, both unknown`, async (t) => {
   const marked = await seededCli(t, { mark: true, stated });

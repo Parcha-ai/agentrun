@@ -65,7 +65,7 @@ import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, keyMeteredOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, keyMeteredOf, type RunCost, runCostOf, stillKeyMeteredOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -1139,7 +1139,7 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   if (!project) return;
   return async store => {
     const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
-    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports), keyMeteredOf(entries));
+    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports), stillKeyMeteredOf(keyMeteredOf(entries), entries));
     return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
   };
 }

@@ -21,7 +21,7 @@ import { HAND_BACK } from "./hand-back.js";
 import { KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
-import { type CloseCost, closeCostOf, cliModelWorked, endCloseOf, keyMeteredClosing, rowCostOf } from "./metrics.js";
+import { type CloseCost, closeCostOf, cliModelWorked, endCloseOf, keyMeteredClosing, personStopEnd, rowCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
 import { drainReportsFor, readToolReports } from "./end-reports.js";
@@ -819,6 +819,14 @@ export function startRunner(options: RunnerOptions): Runner {
     return Promise.race([counting.then((made) => ({ made }), (error: unknown) => ({ cause: causeOf(error) })), late]).finally(() => stop());
   };
 
+  /** Run `runId`'s pinned revision's kind (announceStart reads it so), or none when the store keeps none or the read fails
+   *  or takes past 500 ms. */
+  const revisionKindOf = async (runId: string): Promise<string | undefined> => {
+    if (!store.runs.get || !store.agents) return undefined;
+    const { made } = await within((async () => { const run = await store.runs.get!(runId); return run ? (await store.agents!.revision(run.revisionId))?.kind : undefined; })(), 500);
+    return made;
+  };
+
   /** The runs whose one census retry is under way: never two for a run. */
   const censusRetries = new Set<string>();
 
@@ -1346,7 +1354,11 @@ export function startRunner(options: RunnerOptions): Runner {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
-    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS), ...(given.state === "failed" ? { cause: isFailureCause(given.cause) ? given.cause : ("internal" as const) } : {}), ...(cost && endCloseOf(cost, given).keyMetered ? { keyMetered: cost.keyMetered } : {}), ...(cost === costUnread ? { costUnread: true as const } : {}) };
+    // A marked person's stop keeps its mark only on a workflow run, whose stop is final (personStopEnd): its pinned
+    // revision's kind, read now. A lookup that fails or takes past 500 ms keeps the default, the stop that drops the mark.
+    const kind = cost?.keyMetered && personStopEnd(given) ? await revisionKindOf(claim.runId) : undefined;
+    const close = cost && endCloseOf(cost, given, kind);
+    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS), ...(given.state === "failed" ? { cause: isFailureCause(given.cause) ? given.cause : ("internal" as const) } : {}), ...(close?.keyMetered ? { keyMetered: close.keyMetered } : {}), ...(cost === costUnread ? { costUnread: true as const } : {}) };
     // Written with no end (the catch below): the cost with no mark, as its mark has no end to be kept on.
     const rowOnly = cost && (cost.unmarked ?? rowCostOf(cost));
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
@@ -1375,7 +1387,7 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       const id = (await journal.mintId()) as unknown as EntryId;
       writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: data as unknown as JsonValue } } as StorageWrite);
-      journal.stage({ run: { state: data.state, summary: data.summary, ...(data.outcome ? { outcome: data.outcome } : {}), ...(cost ? rowCostOf(endCloseOf(cost, given)) : neverSent ? { costUsd: 0 } : {}), ...counted }, effect: id as unknown as number, ...(take.length ? { take: take.map((command) => ({ command, effect: id as unknown as number })) } : {}) });
+      journal.stage({ run: { state: data.state, summary: data.summary, ...(data.outcome ? { outcome: data.outcome } : {}), ...(close ? rowCostOf(close) : neverSent ? { costUsd: 0 } : {}), ...counted }, effect: id as unknown as number, ...(take.length ? { take: take.map((command) => ({ command, effect: id as unknown as number })) } : {}) });
       const result = await journal.commit([writes], () => {}, BACKGROUND_CONTEXT);
       if (result.stored !== 1) throw (result.kind === "refused" ? result.refused : undefined) ?? new Error("the run's end was not stored");
       landed();

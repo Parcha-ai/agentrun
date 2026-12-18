@@ -460,8 +460,18 @@ export function closeCostOf(entries: readonly EntryLike[], { unbooked = false, o
   const since = prior === undefined ? -Infinity : placeOf(prior);
   const keyed = sessionConversations(entries).get(TOOL_SESSION);
   const paid = (e: EntryLike) => Number(e.conversationId) === keyed;
-  // Each paid call booked with no known cost, by its first booking as bookedSpend reads it (a second is no booking again;
-  // reportedTurns has folded any amendment into the first).
+  const unknown = paidUnknownOf(entries, paid);
+  const fresh = on ? entries.filter((e) => e.kind === RUNNER_RECORDS.request && paid(e) && placeOf(e) > since).map(turnOf) : [];
+  const eligible = keyMeteredTurns(entries, paid);
+  const turns = [...new Set([...carried, ...fresh])].filter((turn) => eligible.has(turn) && unknown.has(turn));
+  const keyMetered = turns.length ? new Set(turns) : undefined;
+  const cost = endCostOf(runCostOf(entries, { unbooked, keyMetered }));
+  return keyMetered ? { ...cost, keyMetered: { rule: KEY_METERED_RULE, turns }, unmarked: endCostOf(runCostOf(entries, { unbooked })) } : cost;
+}
+
+/** Each paid call booked with no known cost, by its first booking as bookedSpend reads it (a second is no booking again;
+ *  reportedTurns has folded any amendment into the first). */
+function paidUnknownOf(entries: readonly EntryLike[], paid: (e: EntryLike) => boolean): Set<string> {
   const booked = new Set<string>();
   const unknown = new Set<string>();
   for (const e of entries) {
@@ -470,12 +480,18 @@ export function closeCostOf(entries: readonly EntryLike[], { unbooked = false, o
     const d = (e.data ?? {}) as Parameters<typeof turnCostOf>[0] & { givenBack?: unknown; unsent?: unknown };
     if (d.givenBack !== true && d.unsent !== true && turnCostOf(d).usd === null) unknown.add(turnOf(e));
   }
-  const fresh = on ? entries.filter((e) => e.kind === RUNNER_RECORDS.request && paid(e) && placeOf(e) > since).map(turnOf) : [];
-  const eligible = keyMeteredTurns(entries, paid);
-  const turns = [...new Set([...carried, ...fresh])].filter((turn) => eligible.has(turn) && unknown.has(turn));
-  const keyMetered = turns.length ? new Set(turns) : undefined;
-  const cost = endCostOf(runCostOf(entries, { unbooked, keyMetered }));
-  return keyMetered ? { ...cost, keyMetered: { rule: KEY_METERED_RULE, turns }, unmarked: endCostOf(runCostOf(entries, { unbooked })) } : cost;
+  return unknown;
+}
+
+/** Of a closed run's marks (keyMeteredOf), those still booked with no known cost in `entries`, its journal as read (each
+ *  charge folded in): a marked call whose charge came after its close is priced, so a projection that then drops that
+ *  price (run-usage.ts receiptProjection, its reports unread) reads it unknown, never at the mark's $0. */
+export function stillKeyMeteredOf(marks: ReadonlySet<string> | undefined, entries: readonly EntryLike[]): ReadonlySet<string> | undefined {
+  if (!marks?.size) return undefined;
+  const keyed = sessionConversations(entries).get(TOOL_SESSION);
+  const unknown = paidUnknownOf(entries, (e) => Number(e.conversationId) === keyed);
+  const still = [...marks].filter((turn) => unknown.has(turn));
+  return still.length ? new Set(still) : undefined;
 }
 
 /** What an end whose data is `data`, of a run of revision kind `kind`, writes of its close's cost: the figure and its

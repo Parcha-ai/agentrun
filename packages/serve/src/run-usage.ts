@@ -63,7 +63,7 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { PANE_SESSION } from "./runner/pane-session.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { pendingToolSteps } from "./paid-calls.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, sessionConversations, usageParts } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, sessionConversations, stillKeyMeteredOf, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -735,7 +735,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // The tools line retains the receipt while its report is unreadable. Its
   // ceiling cannot contribute to the known part of the run's total.
   const paid = options.uncheckedReceipts ? receiptProjection(entries)?.(null) ?? entries : entries;
-  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid", { keyMetered }), bookedSpend(entries, "decisions")]);
+  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid", { keyMetered: stillKeyMeteredOf(keyMetered, entries) }), bookedSpend(entries, "decisions")]);
   const unbooked = lines.filter((line) => line.usd === null && line.meter === "browser_time" && line.so_far_usd === undefined).length;
   if (!unbooked) return { lines, total };
   const known = total.usd ?? total.so_far_usd ?? 0;
