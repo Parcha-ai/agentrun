@@ -810,9 +810,14 @@ test("an owner-only pane on a host where the jail can't hold (neither tier) runs
   // Said in the runner's log too, with why, not only on the run's row.
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
-  // Its class, on the end the run's error is served from.
+  // Its class, on the end the run's error is served from: its start failed before its session, so no model was called.
+  // The run's setup failed (the computer's jail), never its CLI's or its model's error, and no model named.
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.deepEqual(failedView.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(failedView.error));
+  assert.deepEqual(failedView.error?.details, { reason: "setup" }, JSON.stringify(failedView.error));
+  assert.doesNotMatch(failedView.error?.message ?? "", /model/i, JSON.stringify(failedView.error));
+  const ends = (await failing.entries()).filter((e) => e.kind === KINDS.end);
+  assert.deepEqual(ends.map((e) => [e.data.state, e.data.cause]), [["failed", "setup"]], JSON.stringify(ends));
+  assert.doesNotMatch(ends[0].data.error, /model/i, JSON.stringify(ends));
 
   const jailed = await paneRun(t, { hosted: { serverFacts: () => ({ runner: { placement: "separate" } }) } });
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);

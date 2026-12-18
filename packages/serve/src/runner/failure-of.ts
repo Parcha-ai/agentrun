@@ -3,7 +3,7 @@
 
 import { SignInHandedTo, SignInMissing, StoreBusy, StoreClosed, StoreConstraint, StoreDeadline, StoreLaunchMissing, StoreWorkerLost } from "../store/store.js";
 import { LaunchUnreadable, UnknownHarness } from "./dispatch.js";
-import { ClaimRefused, PaneUnprepared, PlatformEnded, RunProcessDied, RunProcessGone } from "./loop-contract.js";
+import { ClaimRefused, PaneUnprepared, PaneUnstarted, PlatformEnded, RunProcessDied, RunProcessGone } from "./loop-contract.js";
 import { ChannelClosed, ChannelRefused, FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import { ReadsBusy } from "./big-reads.js";
 import type { FailureCause } from "./failure-cause.js";
@@ -33,6 +33,9 @@ export function failureOf(error: unknown, otherwise: FailureCause = "internal"):
   // A pane's CLI not put in place before its session: what the step threw, when it is of a class of its own (an install
   // error's code), else the harness not available here.
   if (error instanceof PaneUnprepared) return failureOf(error.cause, "harness_install");
+  // A pane's CLI whose start failed before its session (its jail's probe): what the start threw, when it is of a class of
+  // its own, else what the run needs before its harness starts.
+  if (error instanceof PaneUnstarted) return failureOf(error.cause, "setup");
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === "string" && INSTALL_CODE.test(code)) return "harness_install";
   return otherwise;

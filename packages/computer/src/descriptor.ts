@@ -101,6 +101,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	/** The provider may substitute these models for a generic request. Reserve the highest rate including the requested model. */
 	readonly gpuAliases?: readonly { type: string; variants: readonly string[] }[];
 	readonly billing?: string;
+	/** Scope of a vendor capacity read, or the strongest non-stock evidence. */
+	readonly availability?: "gpu" | "machine" | "quota" | "catalog";
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on
 	 * every create, the vendor's figure over the spec's. A metered provider's time is priced by that size, so one

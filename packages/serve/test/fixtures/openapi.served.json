@@ -10682,6 +10682,16 @@
             }
           },
           {
+            "name": "live",
+            "in": "query",
+            "required": false,
+            "description": "Read current vendor capacity where supported. This reserves nothing.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "gpu_type",
             "in": "query",
             "required": false,
@@ -11253,6 +11263,115 @@
                                 ],
                                 "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
                               },
+                              "availability": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "source",
+                                  "evidence",
+                                  "read_at",
+                                  "rows"
+                                ],
+                                "properties": {
+                                  "source": {
+                                    "enum": [
+                                      "vendor",
+                                      "declared"
+                                    ]
+                                  },
+                                  "evidence": {
+                                    "enum": [
+                                      "capacity",
+                                      "catalog",
+                                      "quota",
+                                      "unknown"
+                                    ]
+                                  },
+                                  "read_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "rows": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "type",
+                                        "regions_with_capacity"
+                                      ],
+                                      "properties": {
+                                        "type": {
+                                          "type": "string"
+                                        },
+                                        "regions_with_capacity": {
+                                          "type": [
+                                            "array",
+                                            "null"
+                                          ],
+                                          "items": {
+                                            "type": "string"
+                                          },
+                                          "description": "Null when unknown. An empty list means a successful check found none."
+                                        },
+                                        "startable": {
+                                          "type": "boolean",
+                                          "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                        },
+                                        "gpu": {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "type",
+                                            "count"
+                                          ],
+                                          "properties": {
+                                            "type": {
+                                              "type": "string",
+                                              "minLength": 1
+                                            },
+                                            "count": {
+                                              "type": "integer",
+                                              "minimum": 1
+                                            }
+                                          },
+                                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                        },
+                                        "aliases": {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "cpus": {
+                                          "type": "number"
+                                        },
+                                        "memory_gb": {
+                                          "type": "number"
+                                        },
+                                        "arch": {
+                                          "enum": [
+                                            "amd64",
+                                            "arm64"
+                                          ]
+                                        },
+                                        "usd_per_hour": {
+                                          "type": "number"
+                                        },
+                                        "billing": {
+                                          "type": "string"
+                                        },
+                                        "observed_at": {
+                                          "type": "string"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "error": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
                               "billing": {
                                 "type": "string",
                                 "description": "The unit and starting point of the provider’s hourly rate."
@@ -11277,6 +11396,115 @@
                               "reason": {
                                 "type": "string",
                                 "description": "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass."
+                              },
+                              "availability": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "source",
+                                  "evidence",
+                                  "read_at",
+                                  "rows"
+                                ],
+                                "properties": {
+                                  "source": {
+                                    "enum": [
+                                      "vendor",
+                                      "declared"
+                                    ]
+                                  },
+                                  "evidence": {
+                                    "enum": [
+                                      "capacity",
+                                      "catalog",
+                                      "quota",
+                                      "unknown"
+                                    ]
+                                  },
+                                  "read_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "rows": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "type",
+                                        "regions_with_capacity"
+                                      ],
+                                      "properties": {
+                                        "type": {
+                                          "type": "string"
+                                        },
+                                        "regions_with_capacity": {
+                                          "type": [
+                                            "array",
+                                            "null"
+                                          ],
+                                          "items": {
+                                            "type": "string"
+                                          },
+                                          "description": "Null when unknown. An empty list means a successful check found none."
+                                        },
+                                        "startable": {
+                                          "type": "boolean",
+                                          "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                        },
+                                        "gpu": {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "type",
+                                            "count"
+                                          ],
+                                          "properties": {
+                                            "type": {
+                                              "type": "string",
+                                              "minLength": 1
+                                            },
+                                            "count": {
+                                              "type": "integer",
+                                              "minimum": 1
+                                            }
+                                          },
+                                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                        },
+                                        "aliases": {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "cpus": {
+                                          "type": "number"
+                                        },
+                                        "memory_gb": {
+                                          "type": "number"
+                                        },
+                                        "arch": {
+                                          "enum": [
+                                            "amd64",
+                                            "arm64"
+                                          ]
+                                        },
+                                        "usd_per_hour": {
+                                          "type": "number"
+                                        },
+                                        "billing": {
+                                          "type": "string"
+                                        },
+                                        "observed_at": {
+                                          "type": "string"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "error": {
+                                    "type": "string"
+                                  }
+                                }
                               }
                             }
                           },
@@ -11792,6 +12020,115 @@
                                       ],
                                       "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
                                     },
+                                    "availability": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "source",
+                                        "evidence",
+                                        "read_at",
+                                        "rows"
+                                      ],
+                                      "properties": {
+                                        "source": {
+                                          "enum": [
+                                            "vendor",
+                                            "declared"
+                                          ]
+                                        },
+                                        "evidence": {
+                                          "enum": [
+                                            "capacity",
+                                            "catalog",
+                                            "quota",
+                                            "unknown"
+                                          ]
+                                        },
+                                        "read_at": {
+                                          "type": "string",
+                                          "format": "date-time"
+                                        },
+                                        "rows": {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": [
+                                              "type",
+                                              "regions_with_capacity"
+                                            ],
+                                            "properties": {
+                                              "type": {
+                                                "type": "string"
+                                              },
+                                              "regions_with_capacity": {
+                                                "type": [
+                                                  "array",
+                                                  "null"
+                                                ],
+                                                "items": {
+                                                  "type": "string"
+                                                },
+                                                "description": "Null when unknown. An empty list means a successful check found none."
+                                              },
+                                              "startable": {
+                                                "type": "boolean",
+                                                "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                              },
+                                              "gpu": {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": [
+                                                  "type",
+                                                  "count"
+                                                ],
+                                                "properties": {
+                                                  "type": {
+                                                    "type": "string",
+                                                    "minLength": 1
+                                                  },
+                                                  "count": {
+                                                    "type": "integer",
+                                                    "minimum": 1
+                                                  }
+                                                },
+                                                "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                              },
+                                              "aliases": {
+                                                "type": "array",
+                                                "items": {
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "cpus": {
+                                                "type": "number"
+                                              },
+                                              "memory_gb": {
+                                                "type": "number"
+                                              },
+                                              "arch": {
+                                                "enum": [
+                                                  "amd64",
+                                                  "arm64"
+                                                ]
+                                              },
+                                              "usd_per_hour": {
+                                                "type": "number"
+                                              },
+                                              "billing": {
+                                                "type": "string"
+                                              },
+                                              "observed_at": {
+                                                "type": "string"
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "error": {
+                                          "type": "string"
+                                        }
+                                      }
+                                    },
                                     "billing": {
                                       "type": "string",
                                       "description": "The unit and starting point of the provider’s hourly rate."
@@ -11816,6 +12153,115 @@
                                     "reason": {
                                       "type": "string",
                                       "description": "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass."
+                                    },
+                                    "availability": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "source",
+                                        "evidence",
+                                        "read_at",
+                                        "rows"
+                                      ],
+                                      "properties": {
+                                        "source": {
+                                          "enum": [
+                                            "vendor",
+                                            "declared"
+                                          ]
+                                        },
+                                        "evidence": {
+                                          "enum": [
+                                            "capacity",
+                                            "catalog",
+                                            "quota",
+                                            "unknown"
+                                          ]
+                                        },
+                                        "read_at": {
+                                          "type": "string",
+                                          "format": "date-time"
+                                        },
+                                        "rows": {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": [
+                                              "type",
+                                              "regions_with_capacity"
+                                            ],
+                                            "properties": {
+                                              "type": {
+                                                "type": "string"
+                                              },
+                                              "regions_with_capacity": {
+                                                "type": [
+                                                  "array",
+                                                  "null"
+                                                ],
+                                                "items": {
+                                                  "type": "string"
+                                                },
+                                                "description": "Null when unknown. An empty list means a successful check found none."
+                                              },
+                                              "startable": {
+                                                "type": "boolean",
+                                                "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                              },
+                                              "gpu": {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": [
+                                                  "type",
+                                                  "count"
+                                                ],
+                                                "properties": {
+                                                  "type": {
+                                                    "type": "string",
+                                                    "minLength": 1
+                                                  },
+                                                  "count": {
+                                                    "type": "integer",
+                                                    "minimum": 1
+                                                  }
+                                                },
+                                                "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                              },
+                                              "aliases": {
+                                                "type": "array",
+                                                "items": {
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "cpus": {
+                                                "type": "number"
+                                              },
+                                              "memory_gb": {
+                                                "type": "number"
+                                              },
+                                              "arch": {
+                                                "enum": [
+                                                  "amd64",
+                                                  "arm64"
+                                                ]
+                                              },
+                                              "usd_per_hour": {
+                                                "type": "number"
+                                              },
+                                              "billing": {
+                                                "type": "string"
+                                              },
+                                              "observed_at": {
+                                                "type": "string"
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "error": {
+                                          "type": "string"
+                                        }
+                                      }
                                     }
                                   }
                                 },
@@ -12853,6 +13299,115 @@
                                 null
                               ],
                               "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
+                            },
+                            "availability": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "source",
+                                "evidence",
+                                "read_at",
+                                "rows"
+                              ],
+                              "properties": {
+                                "source": {
+                                  "enum": [
+                                    "vendor",
+                                    "declared"
+                                  ]
+                                },
+                                "evidence": {
+                                  "enum": [
+                                    "capacity",
+                                    "catalog",
+                                    "quota",
+                                    "unknown"
+                                  ]
+                                },
+                                "read_at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "rows": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "type",
+                                      "regions_with_capacity"
+                                    ],
+                                    "properties": {
+                                      "type": {
+                                        "type": "string"
+                                      },
+                                      "regions_with_capacity": {
+                                        "type": [
+                                          "array",
+                                          "null"
+                                        ],
+                                        "items": {
+                                          "type": "string"
+                                        },
+                                        "description": "Null when unknown. An empty list means a successful check found none."
+                                      },
+                                      "startable": {
+                                        "type": "boolean",
+                                        "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                      },
+                                      "gpu": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": [
+                                          "type",
+                                          "count"
+                                        ],
+                                        "properties": {
+                                          "type": {
+                                            "type": "string",
+                                            "minLength": 1
+                                          },
+                                          "count": {
+                                            "type": "integer",
+                                            "minimum": 1
+                                          }
+                                        },
+                                        "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                      },
+                                      "aliases": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        }
+                                      },
+                                      "cpus": {
+                                        "type": "number"
+                                      },
+                                      "memory_gb": {
+                                        "type": "number"
+                                      },
+                                      "arch": {
+                                        "enum": [
+                                          "amd64",
+                                          "arm64"
+                                        ]
+                                      },
+                                      "usd_per_hour": {
+                                        "type": "number"
+                                      },
+                                      "billing": {
+                                        "type": "string"
+                                      },
+                                      "observed_at": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                },
+                                "error": {
+                                  "type": "string"
+                                }
+                              }
                             },
                             "billing": {
                               "type": "string",
@@ -60789,6 +61344,115 @@
                         "reason": {
                           "type": "string",
                           "description": "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass."
+                        },
+                        "availability": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "source",
+                            "evidence",
+                            "read_at",
+                            "rows"
+                          ],
+                          "properties": {
+                            "source": {
+                              "enum": [
+                                "vendor",
+                                "declared"
+                              ]
+                            },
+                            "evidence": {
+                              "enum": [
+                                "capacity",
+                                "catalog",
+                                "quota",
+                                "unknown"
+                              ]
+                            },
+                            "read_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "rows": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "type",
+                                  "regions_with_capacity"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "type": "string"
+                                  },
+                                  "regions_with_capacity": {
+                                    "type": [
+                                      "array",
+                                      "null"
+                                    ],
+                                    "items": {
+                                      "type": "string"
+                                    },
+                                    "description": "Null when unknown. An empty list means a successful check found none."
+                                  },
+                                  "startable": {
+                                    "type": "boolean",
+                                    "description": "False for a vendor shape this adapter cannot launch. Omitted means startable."
+                                  },
+                                  "gpu": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "type",
+                                      "count"
+                                    ],
+                                    "properties": {
+                                      "type": {
+                                        "type": "string",
+                                        "minLength": 1
+                                      },
+                                      "count": {
+                                        "type": "integer",
+                                        "minimum": 1
+                                      }
+                                    },
+                                    "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                                  },
+                                  "aliases": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "cpus": {
+                                    "type": "number"
+                                  },
+                                  "memory_gb": {
+                                    "type": "number"
+                                  },
+                                  "arch": {
+                                    "enum": [
+                                      "amd64",
+                                      "arm64"
+                                    ]
+                                  },
+                                  "usd_per_hour": {
+                                    "type": "number"
+                                  },
+                                  "billing": {
+                                    "type": "string"
+                                  },
+                                  "observed_at": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "error": {
+                              "type": "string"
+                            }
+                          }
                         }
                       }
                     }
