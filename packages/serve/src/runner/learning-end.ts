@@ -66,7 +66,7 @@ import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
 import { attemptTags } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, endedStretchSpend, journalProvenOf, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, endedStretchSpend, journalProvenOf, openRequestsOf, runCostApart, runCostOf, withoutRunnerBookings } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -430,7 +430,8 @@ export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): 
 /** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
  *  ledger's turn counter, store/turn-limits.ts readClaimBudget, read by the claim's own `reads.turnBudget`, never at the
  *  run's epoch read now, which may be a later claim's; in a run's own process, its runner's read, Held.turnBudget),
- *  what the run booked that the counter's cut does not prove yet, and what its learning work took beside it
+ *  what the run booked that the counter's cut does not prove yet (but its runner's ledger's bookings, which
+ *  `reads.openHoldsUsd` counts, held or settled, by their identity), and what its learning work took beside it
  *  (childrenBesideOf), and what its paid steps and computers hold open now (`reads.openHoldsUsd`, its ledger's: newer than the cut, so
  *  the counter holds none of it yet). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
  *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
@@ -451,12 +452,15 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
     const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
     const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
-    const counted = earlier ? all.filter((entry) => !inReflect(earlier, Number(entry.id))) : all;
+    // A request booked through the runner's ledger (its `ledgerId`) is that ledger's to count, held or settled
+    // (`reads.openHoldsUsd`), until the cut counts it by that booking: never counted here too.
+    const own = withoutRunnerBookings(all);
+    const counted = earlier ? own.filter((entry) => !inReflect(earlier, Number(entry.id))) : own;
     const booked = bookedCapSpend(counted, rateOf);
     if (booked === null) return 0;
     // What the cut proves of those bookings, as the kernel's admission credits it: never a compile round's request (a $0
     // slot in the proof), and never more than a proven request holds now.
-    const proven = journalProvenOf(all.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
+    const proven = journalProvenOf(own.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
     // What it holds open, read: with no reader of it, no room (never counted as nothing held).

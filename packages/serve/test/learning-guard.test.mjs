@@ -637,6 +637,46 @@ test("the settled read is the room's own cut's: a cut that catches up on an oper
   assert.equal(await ledger.settledSinceCutUsd(before), 550);
 });
 
+test("a paid call booked through the runner's ledger and in the run's journal counts once against the guard, by its booking, before and after the cut proves it", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { processRoomReads } = await import("../dist/runner/learning-end.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  let budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, undefined, async () => budget);
+  // The run's process books the call as its kernel does, under the runner's booking id.
+  let ledgerId;
+  const child = { admit: async (request) => ((ledgerId = request.ledgerId), { booked: true }), settle: async () => {} };
+  const paid = ledger.over(child);
+  await paid.admit({ id: "call-1", name: "a paid call", chargedBy: "parallel", tool: "web_fetch", holdUsd: 500, basis: "list price" });
+  await paid.settle("call-1", 500);
+  assert.equal(typeof ledgerId, "string");
+  const call = (n, usd, data = {}) => [
+    { id: 300 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: n, tool: "web_fetch", charged_by: "parallel", ...data } },
+    { id: 301 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: n, usd } }];
+  const { store } = storeOf();
+  const room = (journal) => {
+    const reads = processRoomReads(async () => budget, () => ledger.heldUsd(), () => new Map(), (turn) => ledger.settledSinceCutUsd(turn));
+    reads.hand(async () => ({ heldUsd: 0, stretchUsd: {} }));
+    return guardRoomOf(store, "run-1", undefined, journal, reads.roomReads);
+  };
+  // Settled on the runner, booked in the journal, the cut behind: $500 counted once, never $1000.
+  assert.equal(await room(call(1, 500, { ledgerId })), 500);
+  // A call the runner's ledger never booked is the journal's alone: counted there.
+  assert.equal(await room([...call(1, 500, { ledgerId }), ...call(2, 100)]), 400);
+  // A number the call shares with another request keeps both: never less than what is booked.
+  assert.equal(await room([...call(1, 500, { ledgerId }), ...call(1, 100)]), 0);
+  // The cut counts it now, by its booking: once, in the cut's spend.
+  budget = { ...budget, spentUsd: 500, ledgerCharges: { [ledgerId]: { turnId: "turn-1", micros: 500_000_000 } } };
+  assert.equal(await room(call(1, 500, { ledgerId })), 500);
+  // Its journal prefix proven too, beside a $100 call after it: the proof credits only what is counted here, so the $100
+  // still counts (never the call's $500 taken off it).
+  const key = { id: 299, conversationId: 2, kind: "agentrun.session.key", data: { key: "paid", conversation: 2 } };
+  budget = { ...budget, journalThrough: { paid: { through: 1, rated: 500_000_000 } } };
+  assert.equal(await room([key, ...call(1, 500, { ledgerId }), ...call(2, 100)]), 400);
+});
+
 test("on a run with a cap, the settled read counts what admission counts: the run's spend, under the same cap read", async (t) => {
   const { storeOn, queued } = await import("./store-helpers.mjs");
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
