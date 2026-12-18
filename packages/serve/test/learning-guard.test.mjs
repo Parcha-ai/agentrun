@@ -541,6 +541,35 @@ test("the process's own stretches are kept at what its ledger held, none for an 
   assert.equal(await room({ heldUsd: 400, stretchUsd: { e2b: 100 } }, async () => 30), 1000 - 200 - 30 - 370);
 });
 
+/** A computer's stretch from `from` to `to` (ms) booked at `usd` on the run's paid session (its runner's meter). */
+const PAID_KEY = { id: 100, conversationId: 2, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 2 } };
+const stretchBooked = (n, from, to, usd) => [
+  { id: 100 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: n, tool: "compute", ref: `compute:sbx-1:cpu@${from}-${to}`, tag: "cpu", charged_by: "e2b" } },
+  { id: 101 + 2 * n, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: n, usd } }];
+
+test("a computer's time the turn's cut sampled and its stretches booked counts once against the guard, never less than either", async () => {
+  const roomWith = (turn, journal) => {
+    const { store } = storeOf({ turn: { ...BUDGET, ...turn } });
+    return guardRoomOf(store, "run-1", undefined, [SESSION_KEY, PAID_KEY, ...journal], claimReads(store));
+  };
+  const sampled = (usd, through = 2000) => ({ spentUsd: usd, compute: { through, turn: usd * 1e6, run: usd * 1e6 } });
+  // $600 of computer time, sampled and booked: $400 left, never $0.
+  assert.equal(await roomWith(sampled(600), stretchBooked(1, 1000, 2000, 600)), 400);
+  // beside a $100 model request no cut proves yet: that still counts, the stretch once.
+  const model = booking(1, 100).map((e, i) => ({ id: i + 1, conversationId: 1, ...e }));
+  assert.equal(await roomWith(sampled(600), [...model, ...stretchBooked(1, 1000, 2000, 600)]), 300);
+  // Booked, not sampled yet (it ends after the cut's time): counted once, at its booking.
+  assert.equal(await roomWith({ spentUsd: 0, compute: { through: 2000, turn: 0, run: 0 } }, stretchBooked(1, 2000, 4000, 600)), 400);
+  // A stretch still open is in the sample in part ($100 of $200): only the stretch that ended is taken off it.
+  assert.equal(await roomWith(sampled(700), [...stretchBooked(1, 1000, 2000, 600), ...stretchBooked(2, 2000, 4000, 200)]), 1000 - 700 - 200);
+  // Sampled, never booked: counted once, as sampled.
+  assert.equal(await roomWith(sampled(600), []), 400);
+  // Sampled at less than its booking: only what both hold is taken off, so its booking counts in full.
+  assert.equal(await roomWith(sampled(400), stretchBooked(1, 1000, 2000, 600)), 400);
+  // A cut with no sampled time (none open, or a runner that reads none) takes nothing off.
+  assert.equal(await roomWith({ spentUsd: 600 }, stretchBooked(1, 1000, 2000, 600)), 0);
+});
+
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
   const roomy = storeOf({ turn: { ...BUDGET, spentUsd: 400 } });
   assert.equal(await keyedCapOf({ store: roomy.store, runId: "run-1", launch: guarded, roomReads: claimReads(roomy.store) }, 6), 100);

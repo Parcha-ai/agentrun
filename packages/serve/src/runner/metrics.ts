@@ -10,6 +10,8 @@ import { billedToPlan, costOfParts, type CostParts, type RateOf, ratedRecords, r
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
 import { servedProviderOfHost } from "../model-charger.js";
+import { COMPUTE_TOOL } from "../cap.js";
+import { computeStretchOf } from "../compute-cost.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 
@@ -405,6 +407,25 @@ export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<R
     proven += Math.min(current, proof[key]!.rated / 1e6);
   }
   return proven;
+}
+
+/** What `entries` booked for computers' stretches that ended by `through` (ms; a stretch's booking names its end in its
+ *  ref, compute-cost.ts computeStretchOf), as bookedCapSpend counts them: the stretches a usage cut whose sampled computer
+ *  time runs to `through` holds too, as the runner's ledger admits on (runner-ledger.ts). Null when that is unknown. */
+export function endedStretchSpend(entries: readonly EntryLike[], through: number, rateOf?: RateOf): number | null {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  const ended = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.request || Number(entry.conversationId) !== paid) continue;
+    const data = entry.data as { tool?: unknown; ref?: unknown; tag?: unknown };
+    if (data.tool !== COMPUTE_TOOL || typeof data.ref !== "string" || typeof data.tag !== "string") continue;
+    const stretch = computeStretchOf(data.ref, data.tag);
+    if (stretch && stretch.to <= through) ended.add(turnOf(entry));
+  }
+  if (!ended.size) return 0;
+  const all = bookedCapSpend(entries, rateOf);
+  const rest = bookedCapSpend(entries.filter((entry) => !ended.has(turnOf(entry))), rateOf);
+  return all === null || rest === null ? null : Math.max(0, all - rest);
 }
 
 /** The rest of the run beside the host ledger. A delegated paid tool is already held there, as is

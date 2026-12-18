@@ -66,7 +66,7 @@ import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
 import { attemptTags } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, journalProvenOf, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, endedStretchSpend, journalProvenOf, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -431,7 +431,8 @@ export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): 
  *  the counter holds none of it yet). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
  *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
  *  past the journal prefix the cut proves (its journalThrough) is counted on top, as an admission counts it (the kernel's
- *  beforeRequestOf), less the compile rounds of earlier turns, which the cut never proves (earlierRoundsOf). That can
+ *  beforeRequestOf), less the compile rounds of earlier turns, which the cut never proves (earlierRoundsOf), and less a
+ *  computer's stretches its sampled time already counts (endedStretchSpend, never more than the sample). That can
  *  only count high, never low. On a run with rates (`rateOf`), the guard counts the host's
  *  dollars, and what is left is given in the child's own dollars at the highest rate. No claim's read, a counter that
  *  can't be read (a fenced claim's), a booking of unknown cost, children whose spend is unknown, or open holds that can't
@@ -446,7 +447,8 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const all = entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT);
     const rounds = reflectRanges(await journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT), all);
     const earlier = await earlierRoundsOf(store, runId, turn.turnId, rounds);
-    const booked = bookedCapSpend(earlier ? all.filter((entry) => !inReflect(earlier, Number(entry.id))) : all, rateOf);
+    const counted = earlier ? all.filter((entry) => !inReflect(earlier, Number(entry.id))) : all;
+    const booked = bookedCapSpend(counted, rateOf);
     if (booked === null) return 0;
     // What the cut proves of those bookings, as the kernel's admission credits it: never a compile round's request (a $0
     // slot in the proof), and never more than a proven request holds now.
@@ -457,7 +459,13 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     if (!reads?.openHoldsUsd) return 0;
     const open = await reads.openHoldsUsd();
     if (open === null || !Number.isFinite(open) || open < 0) return 0;
-    const spent = turn.spentUsd + Math.max(0, booked - proven);
+    // A computer's time the cut sampled (its `compute`, through its newest open computer's `through`) is in the turn's
+    // spend, and the stretches it ran in are in `booked`, which no prefix proves: what both hold is taken off once, never
+    // more than either holds (the stretches that ended by then, against the sample), as the runner's ledger admits.
+    const stretches = endedStretchSpend(counted, turn.compute?.through ?? 0, rateOf);
+    if (stretches === null) return 0;
+    const sampled = Math.min(stretches, Math.max(0, turn.compute?.turn ?? 0) / 1e6);
+    const spent = turn.spentUsd + Math.max(0, booked - proven - sampled);
     const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - open - beside * rate) / rate;
     return Number.isFinite(left) ? left : 0;
   } catch {
