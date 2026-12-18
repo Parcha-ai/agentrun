@@ -49,7 +49,7 @@ import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
 import { pageGuardFrom, webJevOff } from "../env-switch.js";
-import { learningEndOfRun } from "./learning-end.js";
+import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
@@ -102,7 +102,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -1028,7 +1028,19 @@ interface ClaimReads {
   /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
    *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
   readonly ledgerFlushMs?: number;
+  /** While the runner closes: what is left of its close's window in ms (LoopDeps.stopLeftMs, monotonic), past which the
+   *  claim's release waits for its ledger's writes no longer, within `ledgerFlushMs`. None, or undefined: `ledgerFlushMs`
+   *  alone. */
+  readonly ledgerFlushLeftMs?: () => number | undefined;
 }
+
+/** How long a claim's release waits for its ledger's writes (ClaimReads.ledgerFlushMs, .ledgerFlushLeftMs), from its
+ *  loop's deps: the release's margin, and, once the runner closes, until the end of its close's window
+ *  (LoopDeps.stopLeftMs). */
+export const claimFlushBounds = (loopDeps: Pick<LoopDeps, "releaseMarginMs" | "stopLeftMs">): Pick<ClaimReads, "ledgerFlushMs" | "ledgerFlushLeftMs"> => ({
+  ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS,
+  ...(loopDeps.stopLeftMs ? { ledgerFlushLeftMs: loopDeps.stopLeftMs } : {}),
+});
 
 interface EarlyArchilClaim {
   readonly claim: Promise<ArchilClaim | undefined>;
@@ -1111,17 +1123,23 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
   }
 }
 
+export function isolatedHeldFor(...args: Parameters<typeof heldFor>) {
+  refuseIsolatedMoney(args[1].launch);
+  return heldFor(...args);
+}
+
+// Host bindings only. Production uses isolatedHeldFor, which refuses isolated runs with protected budgets or tools.
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, revision, claimed } = reads;
   const launch = deps.claimedPlane ? { ...reads.launch, plane: deps.claimedPlane } : reads.launch;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const binding = hostedJev(claimed);
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits),
-    launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined,
+    undefined,
     binding?.provider ? launch.limits : undefined, binding?.provider ? async () => {
       const journal = deps.store.readJournal(claim.runId);
       try {
@@ -1131,6 +1149,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         await journal.close(BACKGROUND_CONTEXT);
       }
     } : undefined);
+  // What the claim's learning work reads for its room under the turn's guard (learning-end.ts RoomReads): its own fenced
+  // turn budget, never a later claim's, and what the runner's ledger and the run's process's own (a browser session's
+  // reserve, HeldEndOfRunInput.openHolds, filled by the end step) hold open. Before the end step hands it, or where it
+  // can't be read: no room.
+  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => (ledger.heldRead ? ledger.heldRead() : ledger.heldUsd()),
+    async (turn) => (ledger.settledSinceCutRead ? ledger.settledSinceCutRead(turn) : null));
   const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
@@ -1710,6 +1734,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // None for a held run its model kept from running: its spec builds no end-of-run step, and its runner reads no saved
       // key and starts no audit for one, whatever its process asks.
       if (modelRefused) throw refusedSpend();
+      // What the process's ledger holds open, for its learning room under the turn's guard: handed first, whatever step
+      // follows.
+      handHolds(input.openHolds);
       // The step as the run's spec builds it in a runner (adapter-run-spec.ts), over the runner's reads of the claim: what
       // the run must never learn is every secret this runner holds, the keys its claim handed it, every secret the server
       // keeps sealed and its sign-in's pointers, none of which the run's process is given.
@@ -1738,7 +1765,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         stored: () => storeSecrets(store, sealKey, deps.data),
         log,
         decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(keys, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
-      }), { store, agentId: run.agentId, revisionId: run.revisionId, context: BACKGROUND_CONTEXT, shown, log, sealKey, spendOff, keyed: keyedNow(runKey), atEnd, launch, redact: cut, admitAuxiliary });
+      }), { store, agentId: run.agentId, revisionId: run.revisionId, context: BACKGROUND_CONTEXT, shown, log, sealKey, spendOff, keyed: keyedNow(runKey), atEnd, launch, redact: cut, admitAuxiliary, roomReads });
       if (!step) return undefined;
       // keptOf is the run's process's, asked over the channel: read once, for the round learningEndOfRun reads (the
       // round after the newest the run kept), before the step reads it at once.
@@ -1769,7 +1796,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const runKey = await claimModelKey(keys, claim.runId);
       const spendOff = await claimSpendOff(keys, runKey);
       const outputSchema = (revision.body as { outputSchema?: unknown }).outputSchema;
-      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, shown, spendOff, keyed: keyedNow(runKey), atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, laid);
+      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, shown, spendOff, keyed: keyedNow(runKey), atEnd, admitAuxiliary, roomReads, ...fastModelOf(deps.env) }, laid);
       learnedFlows = got.workflows;
       return cutDeep(dataOnly(got) as LearnedFirst, cut);
     })()),
@@ -1785,6 +1812,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   return {
     held,
     ledger, jev,
+    roomReads,
     inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
@@ -1807,7 +1835,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
         // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
         // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
-        await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
+        // In a close the flush shares the close's one deadline with a cut release's booking before it: its margin, cut short
+        // at the window's end (stopBy), where the claim is no longer renewed, however long the booking took. Never longer
+        // than its margin, so a release early in the close leaves the window to the claim's hand-back after it. What is
+        // left of the window is read on the monotonic clock the runner's own wait for its end runs on: a wall clock
+        // stepped forward never ends the flush while the runner still holds the claim.
+        const margin = reads.ledgerFlushMs ?? RELEASE_MARGIN_MS;
+        const left = reads.ledgerFlushLeftMs?.();
+        await ledger.flush(left === undefined ? margin : Math.min(margin, Math.max(0, left)));
       }
     })(),
     ...(projectGate ? { projectEnd: async () => {
@@ -2023,6 +2058,15 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
+/** The close's cut, said to a run's process once it is up (closing): read as it is said, not as the close began, since
+ *  the process keeps it on its own monotonic clock from when it is said (run-child.ts monotonicAt). A wall clock stepped
+ *  while the process starts moves neither side's cut. */
+export const sayClosing = (up: Promise<unknown>, releaseBy: () => number | undefined, say: (by: number) => unknown): Promise<unknown> =>
+  up.then(() => {
+    const by = releaseBy();
+    return by === undefined ? undefined : say(by);
+  });
+
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
   const program = options.argv ?? childArgv();
@@ -2399,6 +2443,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
+        refuseIsolatedMoney(launch);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.
@@ -2463,7 +2508,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const keyedRead = openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId);
         keyedRead.catch(() => undefined);
         const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
-        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, capped, revisionRow as unknown as Revision);
         const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         const keyed = (await keyedRead) !== undefined;
         // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
@@ -2516,7 +2560,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -2749,7 +2793,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           };
           // The MCP reach and whom the server serves, read for the start; then the start sent (a point).
           mark("runner.reach", at);
-          mark("child.start", stepNow());
+          const sent = stepNow();
+          mark("child.start", sent, {}, sent);
           const ended = channel.call("loop", "start", [init]) as Promise<LoopEnd>;
           // From here a command or a stop goes to the run's process, after its start on the channel.
           ready();
@@ -2933,7 +2978,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       if (releaseBy === undefined || !started) return;
       // Its stop's grace (commandGraceMs, longer than any close) ends with the close's window: its kill comes inside it.
       cutGrace?.(releaseBy + (loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS));
-      void up.then(() => (channel && !channel.closed ? channel.call("loop", "closing", [releaseBy]) : undefined)).catch(() => undefined);
+      void sayClosing(up, () => loopDeps.releaseBy?.(), (by) => (channel && !channel.closed ? channel.call("loop", "closing", [by]) : undefined)).catch(() => undefined);
     },
     // The end of the runner's close's window, this loop not ended: every process of the run killed at once, before the
     // runner exits (its stop's own kill may still be walking the tree). Under uid isolation the helper's reap of the slot,
@@ -2949,4 +2994,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       killTreeNow(root);
     },
   };
+}
+
+// The process cannot attest the price of its own requests.
+function refuseIsolatedMoney({ features: flags }: RunLaunch) {
+  if (flags?.turn_budget_v1 || flags?.tool_admission_v1) throw new Error("An isolated runner cannot enforce a protected launch.");
 }

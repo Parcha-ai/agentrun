@@ -270,11 +270,11 @@ const json = (schema: unknown, description: string) => ({ description, content: 
 const HEALTH = {
   type: "object", additionalProperties: false, required: ["status", "checks"],
   properties: {
-    status: { enum: ["ok", "degraded", "failing", "warming"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk." },
+    status: { enum: ["ok", "degraded", "failing", "warming", "standby", "draining"], description: "`degraded` (answered 200, as `ok` is): the server serves, and every runner here refused to claim any run (`checks.runner`), so a platform's health check never restarts it over a runner's setting. `failing` (503): the store or the disk. With `AGENTRUN_HANDOFF=1` on a Postgres store: `standby` (200) while another server holds the store and this one holds its requests until it takes over; `draining` (503) once asked to stop, while it hands over." },
     checks: {
       type: "object", additionalProperties: false, required: ["store", "disk"],
       properties: {
-        store: { enum: ["ok", "does_not_open", "opening"] },
+        store: { enum: ["ok", "does_not_open", "opening", "standby", "draining"] },
         disk: { enum: ["ok", "below_floor", "cannot_check"] },
         runner: { enum: ["refused"], description: "Present only while every runner here refused to claim any run (its run isolation refused): no run starts until one is started again as `runner_refused` says.", "x-agentrun-serve": "runners/1" },
       },
@@ -5633,6 +5633,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   RunCreate: {
     host_scope: HOST_SCOPE,
+    turn_rates: {
+      type: "object", minProperties: 1, additionalProperties: { type: "number", exclusiveMinimum: 0 },
+      description: "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
+      "x-agentrun-serve": "turnrates/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -5903,10 +5908,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
             path: { type: "string", description: "The run file, relative to the run's folder: read it at `GET /runs/{run_id}/files/{path}`. Absent for a report held as text (`field` names where)." },
             content_type: { type: "string", description: "The type the file is served as, when this server knows its extension." },
             size_bytes: { type: "integer", minimum: 0, description: "The file's size, on the run's own read (`GET /runs/{run_id}`), which looks for it in the run's folder; absent on every other read and for a report held as text." },
-            field: { type: "string", description: "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`), or `artifact` (a workflow's artifact node)." },
+            field: { type: "string", description: "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`, or a workflow whose last step writes its report), or `artifact` (a workflow's artifact node)." },
             title: { type: "string", description: "Its output field's schema `title`, else the file's name; absent for an untitled report." },
           },
-          description: "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal artifact node's file, else its report node's `report_markdown`. Null when the run names none, or when what it names is not shown (`problem`).",
+          description: "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal report (a report node, or a `markdown` or `report` artifact) as `final_answer`, even when `output.path` selects other data; else its terminal artifact node's file; else a `report_markdown` its output holds. Null when the run names none, or when what it names is not shown (`problem`).",
         },
         embeds: { type: "array", items: { type: "string" }, description: "The run files the run's report embeds as images (`![title](path)`), in the order it shows them, each once: its other deliverables. A URL, a path outside the run's folder or under `inputs/` is not one." },
         problem: {

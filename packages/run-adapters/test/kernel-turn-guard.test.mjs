@@ -218,6 +218,34 @@ for (const [what, proof, room] of [
   await tools.admit(step("fits", room));
 });
 
+/** A model session of three $200 requests and a turn that spent $400, its proof through all three at $500 rated (requests
+ *  1 and 3 at $250 each when it was cut, amended down to $200 since), `free` as given. */
+async function provenThree(free) {
+  const sessions = memorySessionStore();
+  await (await sessions.open("model")).append([1, 2, 3].flatMap(turn => [
+    { kind: "runner.request", data: { turn, model: "m", heldUsd: 200 } },
+    { kind: "runner.turn", data: { turn, usd: 200, bookedUsd: 200 } },
+  ]));
+  const turn = { ...cut(400), journalThrough: { model: { through: 3, rated: 500_000_000, ...(free === undefined ? {} : { free }) } } };
+  return openTools(sessions, turn, 1000);
+}
+
+test("a free slot in the proof is charged, never credited: the proof covers only the requests it proves", async () => {
+  // Free slot 2: requests 1 and 3 credited at what they hold now ($400), request 2's $200 charged: $600 spent, $400 left.
+  const slotted = await provenThree([2]);
+  await assert.rejects(slotted.admit(step("over", 400.01)), CapRefused);
+  await slotted.admit(step("fits", 400));
+  // No `free` (a proof from a runner that names none): admitted as before, the $600 prefix credited up to $500.
+  const plain = await provenThree(undefined);
+  await assert.rejects(plain.admit(step("over", 500.01)), CapRefused);
+  await plain.admit(step("fits", 500));
+});
+
+for (const free of [[0], [4], [2, 2], [1.5], "2", [null]]) test(`a proof whose free slots are ${JSON.stringify(free)} is refused, never read as none`, async () => {
+  const tools = await provenThree(free);
+  await assert.rejects(tools.admit(step("any", 1)), /Invalid journal prefix/);
+});
+
 for (const second of [1, 3]) test(`a malformed request sequence 1,${second} invalidates even a previously pinned prefix`, async () => {
   const sessions = memorySessionStore();
   const writer = await sessions.open("model");

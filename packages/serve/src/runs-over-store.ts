@@ -1,3 +1,4 @@
+import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
@@ -46,7 +47,7 @@ import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
 import { type LaunchDisk, hostScopeOf, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
-import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
+import { type LearningLoop, RUN_LEARNING_NEEDS_CAP, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
@@ -374,6 +375,14 @@ export async function message(
       return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
       if (error instanceof UsageCutUnavailable) {
+        if (completed.expectedTurnId && await (await import("./runner/runner-ledger.js"))
+            .lostFalReceipt(store, moment.id, completed.expectedTurnId).catch(() => false)) {
+          throw new ApiError("not_continuable",
+            "This run ended before the cost of a fal job could be confirmed. Start a new run to continue.", {
+              details: { reason: "fal_receipt_lost" },
+              next_action: { type: "request", method: "POST", path: `/agents/${moment.agentId}/runs`, caller_supplies: ["input", "Idempotency-Key"] },
+            });
+        }
         if (error.reason === "fal_cost_unknown") {
           throw new ApiError("not_continuable",
             "This run cannot continue while its fal cost is unknown. Start a new run or wait for the cost to be confirmed.",
@@ -780,6 +789,10 @@ export interface StartOptions {
   /** The start hands the run its own model key (model_key): a gateway's, whose budget under the run's limits is what its
    *  models may spend there (run-limits.ts modelKeyUsdOf), so the start's check reads that budget beside the cap. */
   readonly ownModelKey?: boolean;
+  /** A direct start's learning object named no cap on a server whose turn switch is on, with a host scope
+   *  (routes/run-create.ts): taken only when the start is held to its turn's guard, which is then its learning's bound
+   *  (learning-end.ts learningRoomOf), never stored as a cap; else learning_needs_cap, as the route says it. */
+  readonly learningNeedsCap?: true;
   /** The firing the run starts, in the run's own write (store.runs.create `firing`): a launch hook's host's start. */
   readonly firing?: FiringStart;
   /** The fetch group the start's AgentRun-Fetch-Group header named (fetch-group.ts), written with the run
@@ -1033,7 +1046,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends, serverToken }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1071,7 +1084,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}) });
   const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1370,7 +1383,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1446,8 +1459,17 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (scopedStart && !ownModelKey && body.hold !== true) throw keyMissing;
   const runFeatures = scopedStart ? await deps.scopedRunFeatures!() : deps.runFeatures;
   const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
+  const turnRates = turnRatesOf(body.turn_rates);
+  if (protectedTurn && !heldUsage) {
+    if (!turnRates) throw invalid([{ field: "turn_rates", reason: body.turn_rates === undefined ? "missing" : "wrong_type",
+      message: "Send a nonempty map of positive, finite turn rates." }]);
+  } else if (body.turn_rates !== undefined) {
+    throw invalid([{ field: "turn_rates", reason: "not_allowed", message: "Turn rates require a protected turn." }]);
+  }
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
+  // A learning object with no cap of its own learns under its turn's guard, or not at all (routes/run-create.ts).
+  if (learningNeedsCap && !protectedTurn) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
   // Bound by its cap or, with none, by its turn's guard: checked as a capped start is (run-launch.ts spendBound), so a
   // model or tool a capped start can't price is refused here, not at its first step.
   const bound = cap !== undefined || protectedTurn;
@@ -1587,6 +1609,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
+    ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && runFeatures && Object.keys(runFeatures).length ? { features: runFeatures } : {}),

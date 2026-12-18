@@ -192,8 +192,11 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
     '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
     "esac",
-    `O=${baked}/${version}/package/vendor/$T/bin/codex`,
-    'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    // The server's image bakes with this script (scripts/bake-pane-codex.mjs), so its copy is under `pinned/`; the E2B
+    // template (scripts/build-e2b-codex.mjs) unpacks npm's tarball in place, so its copy is under `package/`.
+    `for O in ${baked}/${version}/pinned/vendor/$T/bin/codex ${baked}/${version}/package/vendor/$T/bin/codex; do`,
+    '  if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    "done",
     `D=${root}/${version}`,
     // `pinned/` only ever appears whole, by the one rename below. Earlier versions unpacked into `package/` in place, which
     // an interrupted fetch could leave half done: it is never read or moved, so a machine fetches once more.
@@ -258,8 +261,8 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
 export type SharedBox<H = Held> = {
   get(gone: () => void): Promise<H>;
   /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
-   *  nothing). */
-  drop(why: string, only?: H): Promise<void>;
+   *  nothing). With "idle", keep it while other work is using it. */
+  drop(why: string, only?: H, when?: "idle"): Promise<void>;
 };
 
 export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
@@ -298,21 +301,23 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
       users.add(gone);
       return current;
     },
-    async drop(why, only) {
-      if (only !== undefined && settled !== only) return;
+    async drop(why, only, when) {
+      // Like get, check and change the slot synchronously. Even a user calling get from gone must see the release.
+      if ((only !== undefined && settled !== only) || (when === "idle" && clock.busy())) return;
       settled = undefined;
       clearTimeout(timer);
       timer = undefined;
       const was = current;
       current = undefined;
-      for (const gone of [...users]) gone();
+      const release = was?.then(async (made) => {
+        log?.(`the sandbox goes (${why})`);
+        await made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      }, () => undefined);
+      if (release) releasing = release;
+      const previous = [...users];
       users.clear();
-      if (!was) return;
-      const made = await was.catch(() => undefined);
-      if (!made) return;
-      log?.(`the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
-      releasing = release;
+      for (const gone of previous) gone();
+      if (!release) return;
       await release;
       if (releasing === release) releasing = undefined;
     },

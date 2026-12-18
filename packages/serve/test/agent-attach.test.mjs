@@ -413,6 +413,38 @@ test("a box whose image carries the pinned Codex under the baked folder runs tha
   assert.ok(existsSync(join(dir, "npm-called")));
 });
 
+test("a server image baked by the script itself (its copy under pinned/) runs that one and fetches nothing, ahead of a package/ copy", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const triple = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin" }[`${process.platform}-${process.arch}`];
+  if (!triple) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "baked-codex-pinned-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\ntouch "${join(dir, "npm-called")}"\nexit 9\n`, { mode: 0o755 });
+  // A folder with a space, as the root may be: the script quotes it.
+  const baked = join(dir, "baked root");
+  const at = (layout) => join(baked, "0.172.0", layout, "vendor", triple, "bin", "codex");
+  const lay = (path) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "#!/bin/sh\n", { mode: 0o755 });
+  };
+  const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(join(dir, "home")), JSON.stringify(baked))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` } });
+
+  lay(at("pinned"));
+  const used = run();
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, at("pinned"), "the baked binary's path is printed");
+  assert.ok(!existsSync(join(dir, "npm-called")), "npm is never called");
+  assert.ok(!existsSync(join(dir, "home")), "nothing is written under the root");
+
+  lay(at("package"));
+  assert.equal(run().stdout, at("pinned"), "with both, the pinned/ copy is the one run");
+  assert.ok(!existsSync(join(dir, "npm-called")));
+});
+
 /** A stand-in app-server on its stdio (the one connection the front shares, codex-upstream.ts): a thread whose folder
  *  it names, and every message it got but the connection's own initialize. `end` ends its output, as its exit does. */
 async function standInAppServer(t) {

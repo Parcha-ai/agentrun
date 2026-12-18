@@ -411,11 +411,11 @@ jobs:
 
   serve-postgres:
     # @parcha/agentrun-serve's store on Postgres (`pnpm --filter ./packages/serve run test:pg`), against a Postgres service container. verify needs
-    # it, so a red share fails the required check as a red test shard does. Four jobs, each with a database of its own and a
-    # quarter of the suite's files (`--shard`, packages/serve/scripts/test-pg-files.mjs): the suite's longest file sets
-    # how long a job's tests take, so a fifth job would not shorten them. The count here and in the step below must
+    # it, so a red share fails the required check as a red test shard does. Five jobs, each with a database of its own and a
+    # fifth of the suite's files (`--shard`, packages/serve/scripts/test-pg-files.mjs): one job for each multi-process
+    # test (*-pg.test.mjs), whose length sets how long a job's tests take. The count here and in the step below must
     # agree (scripts/ci-plan.test.mjs).
-    name: serve store on Postgres (${{ matrix.shard }}/4)
+    name: serve store on Postgres (${{ matrix.shard }}/5)
     # Left out of a release-only change (the plan job), and of a pull request that reaches neither the server nor a package
     # it depends on (the changes job). It tests the build job's output, as the test shards do.
     needs: [build, plan, changes]
@@ -426,7 +426,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     # The service container's own throwaway login, made for this job and gone with it; the test's URL is built from
     # these in its step, so no connection string with a password is written anywhere.
     env:
@@ -489,7 +489,7 @@ jobs:
         # requests. An empty path leaves the merge queue on the default, uncached execution path.
         env:
           NODE_COMPILE_CACHE: ${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}
-        run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/4
+        run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/5
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the

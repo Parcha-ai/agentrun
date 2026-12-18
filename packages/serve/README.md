@@ -858,6 +858,33 @@ entry (`max_concurrent_runs`, beside `run_memory_mib`).
 A data directory serves one AgentRun Server at a time: a second server on the same data root is refused at start
 (`server.lock`).
 
+### Handing over during a rolling deploy (Postgres)
+
+A Postgres store is served by one server at a time (its owner lock). By default a new server started beside the old one
+waits for the lock and answers 503 `warming` meanwhile, and the old one closes every connection when it stops, so
+callers see errors between the two. With `AGENTRUN_HANDOFF=1` on every server of the store, a platform that starts the
+new instance first and stops the old one once the new one reads ready (a rolling deploy: one extra instance, none
+unavailable) hands over with no failed request:
+
+1. The new server loads and waits for the lock as a standby. `GET /v2/health` answers 200 `{"status": "standby"}`, and
+   every other request it gets is held, unanswered, for up to `AGENTRUN_HANDOFF_HOLD` (default `15s`), then answered 503
+   `unavailable` with `Retry-After: 1`. With `AGENTRUN_MIGRATE=off` it first checks that its schema is migrated and
+   within the runner floor, and exits otherwise, so the old server keeps the store.
+2. The old server, sent SIGTERM, answers health 503 `{"status": "draining"}` and keeps serving for
+   `AGENTRUN_HANDOFF_LINGER` (default `2s`), each answer closing its connection, so callers reconnect to the new server.
+   Once a standby waits (or `AGENTRUN_HANDOFF_STANDBY_WAIT`, default `10s`, later) it stops accepting connections,
+   answers a further request on an open connection 503 with `Retry-After: 1` without starting it, ends its event
+   streams, waits up to `AGENTRUN_HANDOFF_DRAIN` (default `10s`) for the requests it accepted, and stops.
+3. The new server takes the lock as it is let go, finishes its start, and answers the held requests in the order they
+   came, before any new one: four at a time, or `AGENTRUN_SHED_CALLER_READS` when lower, each read keeping its place
+   until its answer ends (an event stream, a long poll, a write or an upgrade lets the next one go at once).
+
+A standby that still finds the old server holding the lock `AGENTRUN_HANDOFF_TAKEOVER` (default `30s`, longer than a
+whole drain) after it said it drains ends the old server's lock session and takes over; the old server's store then
+refuses every call and its process exits. Set the platform's grace period above that. `GET /v2/live` answers 200
+throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
+is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
+
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
 `AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
@@ -1496,6 +1523,11 @@ address that is not loopback, more than one caller), agy is off with OpenCode, G
 `AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
 The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
 `harness_not_allowed` refusal never names.
+
+Cursor is for a server its owner alone uses. Cursor's CLI takes the key itself, not a short-lived stand-in, so every run
+of Cursor holds the owner's `CURSOR_API_KEY`, and anyone who can start or message a run could have it read. Name `cursor`
+in `AGENTRUN_SERVE_HARNESSES` on a server that serves others only when everyone who reaches it may hold that key. Make a
+separate key for the server, so it can be revoked in Cursor without touching the owner's other uses.
 
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
@@ -3197,6 +3229,16 @@ is used in its place.
 - **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
   settled usage for the final charge. A host can credit the submission after the error. The tool reports
   `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
+- **Playing a generated voice.** When the run already has the fal tool, its own gateway key and a paired
+  K151 with voice playback enabled, Code Mode can use a requested WAV without a second upload. For a fresh
+  `audio` or `audio_file` result on fal storage, pass the matching `job.files[i].path.split("/").pop()` as
+  `voice_file` to `computer_wasm_run`. Use mono PCM16 at 8 or 16 kHz, at most two seconds and 66,000 bytes.
+  The compiled module with the voice must still fit in 16 KiB.
+  The runner remembers the last eight gateway submissions and up to eight WAVs during this claim.
+  It checks a private copy against its SHA-256 digest and never opens a media path for playback.
+  Kept files, direct fal jobs, unrelated request IDs and previous claims cannot supply voices.
+  An upload with the same basename makes the selection ambiguous. If unavailable, ask for a compatible
+  upload. Do not resubmit a paid job to recover a voice.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
@@ -4116,7 +4158,8 @@ agy) and pi's lines to a person's pi are cut the same way before any viewer, or 
 gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
 their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
 view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
-reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+reads itself (an @-mentioned file or a patch's read) is refused if it contains a held value; any other file is returned
+as it is, so a patch never writes `*`s over a key. That
 cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
@@ -5792,11 +5835,179 @@ workspaces named, or of a workspace and of none, is refused to every caller: `42
 `disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
 reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
-A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
-in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
-`definition.place`), nothing written; a run of an agent in a workspace whose revision names one fails its claim with
-`computer_unavailable`, in the same words. `features.computers` in a workspace's `GET /capabilities` counts no kind a
-paired computer alone offers.
+By default a workspace cannot use a computer paired with the server. Naming one as a provider or place's box
+returns `422` at `definition.computer` or `definition.place` on save. A previously saved agent is refused at start
+(`409`) and a queued run at claim (`computer_unavailable`). The paired list and pairing stay with the operator.
+A workspace's `GET /capabilities` counts no kind a paired computer alone offers.
+
+For a single embedded device in one workspace, use the following setting. For independent pairings, see
+[multiple reservations](#multiple-reservations-and-event-only-devices). Either
+[pair the computer](#a-persons-own-computer) first or reserve a fresh id to enroll a board through the API-only
+server. Set the same environment variable on the server and each runner before starting them, substituting the
+workspace name and the paired or reserved id.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANT='{"workspace":"org:one","computer":"cmp-abcdefghijkmnpqr"}'
+```
+
+When a runner runs in a separate process, give it `AGENTRUN_PUBLIC_URL` pointing to the server's HTTPS
+address. This enables the paired-computer relay. The board will reconnect as a job takes and releases
+its connection. An online board alone tells you only that the server has a connection.
+
+Set the agent's `computer` to `{"kind":"embedded","provider":"cmp-abcdefghijkmnpqr"}` and
+`definition.tool_settings.embedded.permission` to `"allow"`. A server denial overrides this grant. Only that paired driver
+can reconnect to an API-only server with its own device token. An offline device can be saved but must connect
+before the run starts. The run and agent must belong to the granted workspace. The grant cannot be used for
+held computers. Invalid or absent settings grant nothing. Remove the pairing to block new starts and claims,
+or unset the variable and restart both server and runners.
+
+On voice-capable boards, a run can play a short WAV without shell or file tools. Upload the file
+with the run at `mail.wav` or `input_files/mail.wav` and pass `voice_file: "mail.wav"` with
+`wat` to `computer_wasm_run`. Use clip 3 once. The name must select exactly one input in those
+locations. The file must be mono PCM16 at 8000 or 16000 Hz, no longer than two seconds or 66,000
+bytes. The encoded audio and program share the 16 KiB limit. An invalid file stops the invocation
+before sending a program. See the [computer package](../computer/README.md) for conversion and
+a complete call. A simulated receipt confirms execution in the simulator only.
+
+The backend can read the assignment with `GET /v2/embedded-device` on an API-only server. Send
+`AgentRun-Workspace` and a bearer token whose id is listed in `AGENTRUN_WORKSPACE_TOKENS`. Omit
+`AgentRun-Caller`. The response contains only `{"provider":"cmp-abcdefghijkmnpqr","online":true}`.
+A fresh reservation returns 404. Once revoked, the same reservation still returns 404, with
+`error.details.reason` set to `reservation_retired` and `error.details.provider` naming the retired id.
+The operator must reserve a new id before another pairing.
+`online` is true while this server has a live connection with an accepted driver handshake. An offline
+board or a connection relayed to a separate runner returns `false`. A missing grant, another workspace,
+or a missing, invalid or revoked pairing returns `404 not_found`.
+
+To enroll a StackChan K151 on an API-only server, the operator generates a unique id for this enrollment
+(`cmp-` followed by 16 random characters from `abcdefghijkmnpqrstuvwxyz23456789`) and configures the grant
+above before issuing a code. Keep the backend routes private. The board needs only the exchange and WebSocket
+routes over TLS.
+
+1. The backend uses the same headers as the assignment read to send
+   `POST /v2/embedded-device/pairings` with only `{"provider":"cmp-abcdefghijkmnpqr"}`.
+   `201` returns `code` and `expires_at` (UTC). Show the code only to the person pairing the board.
+   It expires after ten minutes, works once and replaces the previous code for that reservation.
+2. The board sends `POST /v2/embedded-device/pair` with only `code`, `name` and its `hello` object.
+   The code is the credential. Omit Authorization, cookies, workspace and caller headers. The board
+   must report protocol `0.3`, kind `embedded`, OS `esp-idf`, architecture `xtensa`, maker `M5Stack`,
+   model `StackChan K151`, only the `wasm` group and both `wasm.named` and `wasm.mic_event` enabled.
+   `201` returns `computer` and `token` to the board alone. Never log codes or tokens. Wrong, expired,
+   replaced or consumed codes return `404`. Operator pairing codes do not work here.
+3. The board connects to `/v2/embedded-device/attach` with its bearer token and the
+   `agentrun.computer.0.3` WebSocket subprotocol. It answers the same hello on each connection,
+   including when reconnecting to reach a separate runner. A hosted machine token is refused.
+4. To retire the board, the backend sends `DELETE /v2/embedded-device/cmp-abcdefghijkmnpqr` with
+   its workspace headers. A successful `204` revokes the token and closes the live socket. Both issuance
+   and removal require the exact expected provider. A stale provider returns `404`. Issuing a code for
+   an already paired or revoked id returns `409`. Use a fresh id and update the grant for a new enrollment.
+
+With the single grant and a launch hook, this same workspace backend can subscribe an assigned agent to a double clap.
+Use `POST /v2/triggers` with a `start_run` target and the following source.
+
+```json
+{"kind":"device","computer":"cmp-abcdefghijkmnpqr","event":"board.double_clap"}
+```
+
+The agent must select the reserved board and allow its embedded tools. An administrator can create
+the trigger disabled and enable it after confirming the intended run and budget. With either grant
+format, a workspace member can pause the subscription with `{"enabled":false}`. Changing run limits
+or resuming it requires the workspace backend. The API-only server refuses manual firing. A paired board can submit a double clap to
+`POST /v2/embedded-device/events` with its bearer token and
+`{"id":"0123456789abcdef0123456789abcdef","type":"board.double_clap","gap_ms":450,"peak":2000}`.
+Never send samples. If delivery is uncertain, retry promptly with the same id. Outside its visible
+history each trigger keeps up to 5,000 event keys from the past day, dropping the oldest first.
+Once the key is gone, replaying a clap can start another job. A `202` acknowledges the report
+without revealing any matching triggers. The signed launch hook identifies these starts with `source_kind: "device"`, with the payload
+marked as untrusted. A deactivated trigger, a removed assignment or a revoked board cannot authorize
+a fresh start from an earlier handoff.
+
+#### Multiple reservations and event-only devices
+
+For independent devices, use `AGENTRUN_EMBEDDED_GRANTS` **instead of** the single setting on the API-only
+server and every runner. Each entry reserves a fresh computer id before enrollment. Here is one example.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANTS='[{"workspace":"org:one","computer":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1"},{"workspace":"org:one","computer":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1"}]'
+```
+
+Choose 1 to 16 exact records. A repeated computer id, duplicate key, invalid entry, unknown profile or setting
+both variables disables all grants. Reserve a fresh, randomly generated id for each device. A change of workspace,
+profile or grant format cannot transfer a pairing. Revoke before changing a reservation.
+
+To show all reservations in one read, the API-only backend sends `GET /v2/embedded-device/reservations`
+with the same workspace token and `AgentRun-Workspace` header as the assignment read. Omit
+`AgentRun-Caller`, query parameters and the request body. The response uses `Cache-Control: no-store`
+and lists only that workspace's reservations in grant order. The single legacy setting or a workspace
+without grants returns 404. For the example above, a response could look like this.
+
+```json
+{"devices":[{"provider":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1","status":"offline"},{"provider":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1","status":"unpaired"}]}
+```
+
+Offer pairing only for `unpaired`, which means no pairing exists even if a code is pending.
+An eligible pairing is `online` after a confirmed handshake on this server and `offline` otherwise.
+A revoked pairing for this exact reservation is `retired`. Any other existing pairing is
+`unavailable`, including one whose workspace or profile changed.
+
+Use the backend headers, issuance and retirement routes above for each provider. Read status with
+`GET /v2/embedded-device?provider=cmp-aaaaaaaaaaaaaaaa`. Omitting the provider works only when that
+workspace has one reservation. The same code exchange accepts the K151 hello above for `board.v1`
+and this exact hello for `thermometer.v1`.
+
+```json
+{
+  "protocol": "0.3", "version": "0.3.0", "kind": "embedded", "os": "esp-idf", "arch": "xtensa",
+  "groups": ["events"], "device": {"maker": "Lab", "model": "Thermometer"},
+  "features": {"events.temperature_f": true}
+}
+```
+
+A thermometer bridge may instead report its own OS (`linux`, `macos`, `windows`) and architecture
+(`x64`, `arm64`, `arm`, `ia32`). Keep the other fields unchanged. A sensor can report without a socket.
+If connected, it must keep its profile. An events-only device cannot be an agent's computer.
+
+With a launch hook configured, the workspace backend can create a subscription with `POST /v2/triggers`.
+Set an appropriate budget and confirm the agent and threshold before enabling it with `PATCH /v2/triggers/{id}`.
+
+```json
+{
+  "name": "Warm room", "enabled": false,
+  "source": {
+    "kind": "device", "computer": "cmp-aaaaaaaaaaaaaaaa", "event": "sensor.reading",
+    "metric": "temperature", "unit": "F", "above": 85
+  },
+  "target": {
+    "kind": "start_run", "agent_id": "monitor",
+    "input": {"content": "Report the temperature."}, "max_cost_usd": 0.5
+  }
+}
+```
+
+For a clap, substitute `{"kind":"device","computer":"cmp-bbbbbbbbbbbbbbbb","event":"board.double_clap"}`
+and send the existing clap report. Either source can start an agent without a computer. To use a board as
+output, assign that device in the same workspace and explicitly allow its embedded tools. The source can
+be a different device. Manual firing is unavailable. The normal signed launch hook and run limits apply.
+Use the scoped backend token without a caller to start the handed firing. The API and runner recheck the
+subscription, pairing and permissions before starting work.
+
+The thermometer posts one report to `/v2/embedded-device/events` with its own bearer. Generate a new
+16-byte lowercase hex id per reading. Replace `observed_at` with its actual Unix time in milliseconds.
+
+```json
+{"type":"sensor.reading","id":"0123456789abcdef0123456789abcdef","metric":"temperature","unit":"F","value":86.5,"observed_at":1700000000000}
+```
+
+Readings must be finite, at most 120 seconds old and at most 5 seconds ahead. For each subscription the first
+reading sets the baseline. A later reading fires only when the previous reading was at or below `above`
+(−100 to 250 inclusive) and the new one is higher than that threshold. At 85°F, the sequence
+84, 85, 86, 87, 85, 86 fires on readings three and six. The baseline survives restarts. A disabled subscription
+accepts no readings and starts over when enabled. Retry an uncertain report unchanged only while fresh.
+A reading every 30 seconds stays below 5,000 keys per day, including non-crossings. Equal or earlier times
+cannot move the baseline. A `202` returns `{"firings":[]}` or matching `{"key":"fir_…"}` entries.
+A key identifies a firing. The launch hook and run history show whether a job actually started.
+
+#### Workspace callers
 
 A backend that serves many people on one server token names the person each request is for in the `AgentRun-Caller`
 header, 1 to 128 letters, digits, `:`, `.`, `_`, `@` or `-`, an opaque name the server keeps on each run that request
@@ -7180,8 +7391,22 @@ trigger create's answer is kept as a read answers it (a composio trigger's seale
 answer, a run's input among them, is kept and replayed as it was. A record an earlier server wrote with the body itself
 is rewritten at the start, and the log says how many.
 
+On Postgres (`AGENTRUN_STORE_URL`) the store keeps these answers, so every server on the schema replays them, and so does
+a server started on an empty data directory. A keyed request first writes a pending row for its key. Another request
+under the key, on any server, gets `409 idempotency_in_progress` until the first answers. If the first server goes down
+mid-request, the row stops holding the key 30 seconds after the server's last renewal, and the next retry does the work.
+A run create, a pause or resume, an SDK run start and a guarded message write their own receipt with their effect, so a
+retry after such a crash still answers what was done. Other routes do the work again, as after a restart without the
+answer. Each start imports the file's answers that are still within the window: a live answer or a request at work in
+the store wins, a pending row whose lease ran out gives way to the file's answer, and an answer naming a run or agent a
+delete forgot is not imported. The server still writes the file, so a rollback to
+a release that reads only the file replays the same answers. If that release purges a run or an agent, the next start
+of a newer server forgets the store's answers that name it.
+
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`. When an agent reaches the model's output limit, the runner can ask
+`{output: <the workflow's output>, final_answer: <terminal report or null>}`. A report or prose artifact writes
+`report_markdown` in the completed task. The run read serves that text even when `output.path` selects a different
+value. A prose artifact's `path` creates no workspace file. When an agent reaches the model's output limit, the runner can ask
 it to continue up to twice per run, in the same session and within the remaining budget. Each new request is billed
 normally. The runner joins the fragments before checking the output schema and serving `final_answer`.
 
@@ -7199,7 +7424,8 @@ deliverable a console shows first. What names it travels with the agent, never a
   report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
   that names no string property (`422`, field `definition.output_schema.x-artifact`).
 - An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
-- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report or prose artifact
+  (`field` `final_answer`).
 
 `main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
 `image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at
@@ -7235,7 +7461,11 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
   that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
   bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
   of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
-  their share of what the cap leaves, and an audit's shadow on what is left after that. A replay or a shadow that does
+  their share of what the cap leaves, and an audit's shadow on what is left after that. A start held to a turn budget
+  (`turn_budget_v1` pinned at its start) may leave out `max_cost_usd`: no cap is stored for it, and its learning work
+  shares what the turn's guard leaves instead, the guard less what the turn spent and holds (what the run booked counts
+  even before its usage catches up) and what that work took already (never what earlier turns spent, their compile turns included), with none when the turn's usage can't be read. The run's later steps, one a grade reopens on the same turn included, are admitted with what that work holds and spent, as a capped run's are. With an explicit
+  `max_cost_usd` it is bound by its cap as above. A start that is not held to a turn budget still needs both. A replay or a shadow that does
   not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
   `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended
   (which erases its key), a message to it must bring `model_key` (the run's `max_cost_usd` still caps it), else

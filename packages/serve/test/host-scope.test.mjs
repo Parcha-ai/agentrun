@@ -178,3 +178,16 @@ for (const state of ["queued", "ended"]) test(`the host sees a named error for a
   assert.equal(failure.body.error.details.reason, "invalid_host_scope");
   assert.doesNotMatch(JSON.stringify(failure.body), /scope-0042/);
 });
+
+test("only the host can stamp turn rates and only on a protected turn", async t => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, names);
+  const { api } = await serve(t, { runner: false });
+  await answered(api("POST", "/agents", agent("summary")), 201);
+  for (const [path, extra] of [[saved, {}], ["/runs", inline], ["/runs/media", {}]]) {
+    const body = { ...extra, input, turn_rates: { example: 1.2 } };
+    await answered(api("POST", path, body, { "agentrun-caller": "reader" }), 403);
+    if (path === "/runs/media") continue;
+    await answered(api("POST", path, body), 422);
+    await answered(api("POST", path, { ...body, host_scope: scope }), 422);
+  }
+});

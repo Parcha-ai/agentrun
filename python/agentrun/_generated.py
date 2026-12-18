@@ -10168,6 +10168,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     host_scope: RunCreateInlineHostScope
+    turn_rates: dict[str, float]
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -10850,6 +10851,7 @@ class RunCreate(_RunCreateRequired, total=False):
     max_cost_usd: float
     quote_id: str
     host_scope: RunCreateHostScope
+    turn_rates: dict[str, float]
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -12101,7 +12103,7 @@ class CapabilitiesSwitchesValue(TypedDict):
 
 
 class _GetHealthResponseRequired(TypedDict):
-    status: Literal["ok", "degraded", "failing", "warming"]
+    status: Literal["ok", "degraded", "failing", "warming", "standby", "draining"]
     checks: GetHealthResponseChecks
 
 
@@ -12111,7 +12113,7 @@ class GetHealthResponse(_GetHealthResponseRequired, total=False):
 
 
 class _GetHealthResponseChecksRequired(TypedDict):
-    store: Literal["ok", "does_not_open", "opening"]
+    store: Literal["ok", "does_not_open", "opening", "standby", "draining"]
     disk: Literal["ok", "below_floor", "cannot_check"]
 
 

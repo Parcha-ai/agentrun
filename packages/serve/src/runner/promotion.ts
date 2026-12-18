@@ -66,10 +66,9 @@ import { uuidv7 } from "../ids.js";
 import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstraint } from "../store/store.js";
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
-import { correctedSince, guardBound, roomAtEndOf } from "./learning-end.js";
+import { correctedSince, learningRoomOf, type RoomReads } from "./learning-end.js";
 import { workflowCallsIn } from "../learning-cost.js";
 import { WORKFLOWS_DIR } from "../learn/workflow-draft.js";
-import { rateOfLimits } from "../run-limits.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import { rootAnswerRow } from "../timeline/index.js";
 import type { McpPin } from "../mcp-gateway.js";
@@ -109,6 +108,9 @@ export interface PromotionDeps {
   readonly keyed?: () => boolean;
   /** Where the claim queues what starts at its run's end (learning-work.ts atRunEnd). */
   readonly atEnd?: AtRunEnd;
+  /** The claim's own reads for its learning work's room under its turn's guard (learning-end.ts RoomReads, guardRoomOf):
+   *  its fenced turn budget, and what its paid steps and computers hold open now. Absent: no room under the guard. */
+  readonly roomReads?: RoomReads;
   /** Set on a check started from `atEnd`: it is not queued again. */
   readonly ending?: true;
   /** Set on the check of a revision the claimed run wrote at its own end (checkWritten): that run, its answer given, is
@@ -1253,17 +1255,15 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
 /** The cap of each of `n` replay runs of a check on the claimed run's own key, at that run's end: what its learning bound
  *  leaves then (learning-end.ts roomAtEndOf: its cap and learning's runaway bound past it, less its turns, its compile
  *  turn, and the learning work it started already; a run that spent its whole cap still leaves that bound), shared among
- *  them to a millionth. Undefined for a run with no cap (its replays have none either). Null where that share is under a
- *  run's smallest cap, or for a run held to its turn's guard with no cap (learning-end.ts guardBound), whose room isn't
- *  read here: the check drops (`learning_bound`). */
-export async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
-  // Held to its turn's guard with no cap: no room is read for its replays yet, so none starts (learning_bound), never one
-  // with no cap on the run's own key.
-  if (guardBound(deps.launch)) return null;
-  const capUsd = deps.launch.maxCostUsd;
-  if (capUsd === undefined || !deps.runId) return undefined;
-  // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
-  const room = await roomAtEndOf(deps.store, deps.runId, capUsd, rateOfLimits(deps.launch.limits));
+ *  them to a millionth. A run with no cap that learns under its turn's guard shares what the guard leaves its turn
+ *  instead (learning-end.ts learningRoomOf). Undefined for a run bound by neither (its replays have no cap either). Null where that share is under a
+ *  run's smallest cap: the check drops (`learning_bound`). */
+export async function keyedCapOf(deps: Pick<PromotionDeps, "store" | "runId" | "launch" | "roomReads">, n: number): Promise<number | undefined | null> {
+  if (!deps.runId) return undefined;
+  // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf); with
+  // no cap, under its turn's guard, what the guard leaves its turn (learning-end.ts guardRoomOf).
+  const room = await learningRoomOf(deps.store, deps.runId, deps.launch, undefined, deps.roomReads);
+  if (room === undefined) return undefined;
   const each = Math.floor((room / n) * 1e6 + 1e-6) / 1e6;
   return each < RUN_CAP_MIN_USD ? null : each;
 }
