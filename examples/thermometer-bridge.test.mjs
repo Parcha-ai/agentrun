@@ -19,9 +19,12 @@ async function fixture(t) {
   const requests = [], replies = [];
   let response = 202, accept = true, previous;
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") return res.writeHead(405, { Allow: "POST" }).end();
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks));
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks)); }
+    catch { return res.writeHead(400).end(); }
     requests.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
     res.setHeader("content-type", "application/json");
     if (req.url.endsWith("/pair")) res.writeHead(201).end(JSON.stringify({ computer, token }));
@@ -66,8 +69,19 @@ async function fixture(t) {
   const pair = (url = endpoint, input = code + "\n") => run(["pair", url, computer], input);
   const stream = (text, flags) => run(["stream", computer], text, flags);
   const file = join(home, ".agentrun", "thermometers", computer + ".json");
-  return { requests, replies, file, pair, stream, refuse: () => { accept = false; }, setResponse: (status) => response = status };
+  return { endpoint, requests, replies, file, pair, stream, refuse: () => { accept = false; }, setResponse: (status) => response = status };
 }
+
+test("HTTP probes and missing JSON do not count as thermometer requests", async (t) => {
+  const { endpoint, requests } = await fixture(t);
+  for (const method of ["GET", "HEAD"]) {
+    assert.equal((await fetch(new URL("/", endpoint), { method })).status, 405);
+  }
+  for (const body of ["", "{"]) {
+    assert.equal((await fetch(endpoint + "/events", { method: "POST", body })).status, 400);
+  }
+  assert.equal(requests.length, 0);
+});
 
 test("thermometer CLI pairs once, advertises only events and sends typed readings in order", async (t) => {
   const { requests, replies, file, pair, stream } = await fixture(t);
