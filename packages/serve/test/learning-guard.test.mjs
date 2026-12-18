@@ -359,6 +359,12 @@ test("a run in its own process: its runner's room reads (run-child-host heldFor)
   await side.held.endOfRun({ runId: "run-1", agentId: "agent-1", claim, outcome: "completed", openHolds: async () => ({ heldUsd: 100, stretchUsd: {} }), signal: new AbortController().signal }).catch(() => undefined);
   assert.equal(await room(), 1000 - 200 - 300 - 100);
   assert.equal(await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads: side.roomReads }, 2), 200);
+  // An operator decision the runner admits and settles alone ($50), which the turn's counter doesn't count yet: its
+  // settled read (run-child-host's settledSinceCutUsd) takes it off too.
+  const decision = side.ledger.over(undefined);
+  await decision.admit({ id: "decision-1", name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd: 50, basis: "Jev input" });
+  await decision.settle("decision-1", 50);
+  assert.equal(await room(), 1000 - 200 - 300 - 100 - 50);
 });
 
 /** A paid ledger that admits every hold at its price and settles anything: the process's, as a stretch tracker sees it. */
