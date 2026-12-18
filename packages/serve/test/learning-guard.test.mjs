@@ -64,8 +64,9 @@ function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [], submis
 }
 
 const guarded = { features: { turn_budget_v1: true } };
-/** The room reads of the claim (epoch 3) that ends run `run-1` on `store`: its own fenced turn budget. */
-const claimReads = (store, epoch = 3) => ({ turnBudget: () => store.runs.turnBudget({ runId: "run-1", epoch }) });
+/** The room reads of the claim (epoch 3) that ends run `run-1` on `store`: its own fenced turn budget, and nothing held
+ *  open beside it. */
+const claimReads = (store, epoch = 3) => ({ turnBudget: () => store.runs.turnBudget({ runId: "run-1", epoch }), openHoldsUsd: async () => 0 });
 /** What the guard leaves run `run-1`'s learning work on `store`, read by that claim. */
 const roomOn = (store, entries) => guardRoomOf(store, "run-1", undefined, entries, claimReads(store));
 
@@ -288,6 +289,8 @@ test("a computer still held past the cut is never room for the learning work: th
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReadsOf({ paid: { capHeldUsd: () => 300 } }, turnBudget).roomReads), 500);
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReadsOf({ paid: { capHeldUsd: () => null } }, turnBudget).roomReads), 0);
   assert.deepEqual(roomReadsOf(undefined, turnBudget).roomReads, { turnBudget });
+  // With no reader of what is held open, no room: never counted as nothing held.
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, { turnBudget }), 0);
   // Settled at what it ran ($120), the stretch holds nothing more: what it spent is the counter's once a cut covers it.
   await ledger.over(undefined).settle("stretch-1", 120);
   assert.equal(await ledger.heldUsd(), 0);
@@ -329,6 +332,33 @@ test("a browser session's reserve held on the run's own process alone is never r
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
   hand(undefined);
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+});
+
+test("a run in its own process: its runner's room reads (run-child-host heldFor) take off what the runner's ledger and the process's hold open, handed by its end step whatever step follows", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { store } = await storeOn(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-1", { leaseMs: 60_000 });
+  // The turn's counter as the claim's own fenced read gives it: $200 spent. This store keeps no usage cut to read one from.
+  store.runs.turnBudget = async (asked) => {
+    assert.deepEqual([asked.runId, asked.epoch], ["run-1", claim.epoch], "read by the claim that ends the run");
+    return { ...BUDGET, spentUsd: 200 };
+  };
+  // and one turn so far: no boundary a follow-up wrote.
+  store.usageSnapshots.turns = async () => [];
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "pi", features: { turn_budget_v1: true } };
+  const side = heldFor({ store, sealKey: Buffer.alloc(32, 9), env: {}, data: "/nonexistent-data" }, { claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch, revision: { kind: "agentic", body: { instructions: "Do it." } }, claimed: {} }, heldRedactor((text) => text), () => {});
+  const room = () => guardRoomOf(store, "run-1", undefined, undefined, side.roomReads);
+  // The runner's ledger holds a priced computer's $300 stretch.
+  await side.ledger.over(undefined).admit({ id: "stretch-1", name: "computer", basis: "estimate", holdUsd: 300, owed: true, hold: true, chargedBy: "computer" });
+  // Before the process hands its holds: no room.
+  assert.equal(await room(), 0);
+  // Its end step hands them ($100, a browser session's reserve), whatever step follows (none, for this run).
+  await side.held.endOfRun({ runId: "run-1", agentId: "agent-1", claim, outcome: "completed", openHolds: async () => ({ heldUsd: 100, stretchUsd: {} }), signal: new AbortController().signal }).catch(() => undefined);
+  assert.equal(await room(), 1000 - 200 - 300 - 100);
+  assert.equal(await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads: side.roomReads }, 2), 200);
 });
 
 /** A paid ledger that admits every hold at its price and settles anything: the process's, as a stretch tracker sees it. */

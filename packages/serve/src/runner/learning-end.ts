@@ -427,7 +427,9 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const proven = journalProvenOf(all.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
-    const open = reads?.openHoldsUsd ? await reads.openHoldsUsd() : 0;
+    // What it holds open, read: with no reader of it, no room (never counted as nothing held).
+    if (!reads?.openHoldsUsd) return 0;
+    const open = await reads.openHoldsUsd();
     if (open === null || !Number.isFinite(open) || open < 0) return 0;
     const spent = turn.spentUsd + Math.max(0, booked - proven);
     const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - open - beside * rate) / rate;
