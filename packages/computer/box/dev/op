@@ -93,6 +93,7 @@ trap 'exit 1' HUP INT TERM
 # download folder. Each is named PREFIX.<pid>.XXXXXX by the call that made it; sweep FOLDER PREFIX... removes one only
 # when it is an hour old or more, its pid is no longer a process, and (in the shared temp folder) it is this user's own
 # folder. So nothing else that shares a prefix is touched, nor a call that is paused, and never op, op.sig or the stamp.
+# A sweep that fails (a folder it may no longer write) is let go: it never stops a call.
 sweep() {
 	folder=$1
 	shift
@@ -104,7 +105,7 @@ sweep() {
 			! kill -0 "$pid" 2>/dev/null || continue
 			[ -n "$(find "$entry" -prune -user "$(id -u)" -mmin +60 2>/dev/null)" ] || continue
 			case "$prefix" in agentrun-op) [ -d "$entry" ] && [ ! -L "$entry" ] || continue ;; esac
-			rm -rf "$entry"
+			rm -rf "$entry" 2>/dev/null || true
 		done
 	done
 }

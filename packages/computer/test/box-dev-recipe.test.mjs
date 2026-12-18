@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -658,6 +658,18 @@ test("op sweeps what killed calls left an hour ago or more, staged or set aside 
   for (const path of old) assert.ok(!existsSync(path), `${path} is swept`);
   for (const path of [...fresh, ...kept]) assert.ok(existsSync(path), `${path} is kept`);
   for (const name of ["op", "op.sig", "op.verified"]) assert.ok(lstatSync(join(fx.cache, name)).isFile(), `${name} is untouched`);
+  // A sweep that cannot remove what it would (a temp folder no longer writable) never stops a call.
+  const readOnly = join(fx.root, "read-only");
+  mkdirSync(join(readOnly, `agentrun-op.${dead}.eeeeee`, "inside"), { recursive: true });
+  utimesSync(join(readOnly, `agentrun-op.${dead}.eeeeee`), hourAgo, hourAgo);
+  chmodSync(readOnly, 0o555);
+  let blocked;
+  try {
+    blocked = fx.run({ env: { TMPDIR: readOnly } });
+  } finally {
+    chmodSync(readOnly, 0o755);
+  }
+  assert.deepEqual([blocked.status, blocked.stdout], [0, "fake op amd64: --version\n"], blocked.stderr);
 });
 
 test("op downloads nothing while its pins read TODO-pin: no unpinned fallback, not one request", (t) => {
