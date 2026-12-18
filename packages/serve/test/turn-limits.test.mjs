@@ -544,6 +544,24 @@ for (const reclaim of [false, true]) test(`MCP replay credits the rated provider
   assert.deepEqual(read().by, { typesafe: 600000, parallel: 200000 });
 });
 
+test("the room reads replay a durable meter as admission does: one above its quote reads at its measure, an uncertain one is refused", async () => {
+  const meters = new Map();
+  const toolAdmissions = { bookingMeters: async (_runId, ids) => new Map([...meters].filter(([id]) => ids.includes(id))) };
+  const { claim, turn } = ledgerFixture(undefined, undefined, undefined, undefined, [], toolAdmissions);
+  const ledger = claim(1);
+  await ledger.over({ admit: async () => {} }, new Map([["tool", 50000]])).admit({ ...job("tool", 0.05), chargedBy: "parallel" });
+  // Its receipt is durable after the claim loaded its row, and the local settle never ran.
+  meters.set("tool", { quote: 50000, actual: 80000 });
+  const held = await ledger.heldRead();
+  const settled = await ledger.settledSinceCutRead(turn);
+  assert.equal(Math.round((held.usd + settled.usd) * 1e6), 80000);
+  meters.set("tool", { quote: 50000, actual: 0, uncertain: true });
+  const unsure = ledgerFixture(undefined, undefined, undefined, undefined, [], toolAdmissions);
+  const other = unsure.claim(1);
+  await other.over({ admit: async () => {} }, new Map([["tool", 50000]])).admit({ ...job("tool", 0.05), chargedBy: "parallel" });
+  for (const read of [() => other.heldRead(), () => other.settledRead(), () => other.settledSinceCutRead(unsure.turn)]) await assert.rejects(read(), /unpriced/);
+});
+
 test("a fold preserves provider spend and protects exactly the undrawn allowance from operator Jev", async () => {
   const limits = { timeUsd: 0, otherUsd: 0.6, allowances: [{ provider: "parallel", usd: 0.2 }] };
   const commands = [];

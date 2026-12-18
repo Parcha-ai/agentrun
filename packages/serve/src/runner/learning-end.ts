@@ -474,8 +474,10 @@ export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, 
     const booked = bookedCapSpend(counted, rateOf);
     if (booked === null) return 0;
     // What the cut proves of those bookings, as the kernel's admission credits it: never a compile round's request (a $0
-    // slot in the proof), and never more than a proven request holds now.
-    const proven = journalProvenOf(own.filter((entry) => !inReflect(rounds, Number(entry.id))), turn.journalThrough, rateOf);
+    // slot in the proof), never more than a proven request holds now, and nothing for a session whose proof also holds a
+    // request the holds read took out.
+    const unrounded = (from: readonly EntryLike[]) => from.filter((entry) => !inReflect(rounds, Number(entry.id)));
+    const proven = journalProvenOf(unrounded(own), turn.journalThrough, rateOf, unrounded(all));
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
     // A computer's time the cut sampled (its `compute`, through its newest open computer's `through`) is in the turn's

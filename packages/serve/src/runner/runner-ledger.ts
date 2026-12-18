@@ -471,10 +471,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   }));
 
   const spentOf = (at: Row): number => at.settled + Object.values(at.open).reduce((sum, step) => sum + step.usd, 0);
-  const heldRead = async (): Promise<LedgerRead> => {
+  // The row as admission reads it (take): durable meters replayed onto it (nothing written), an unpriced one refused.
+  const readRow = async (): Promise<Row> => {
     await queue;
     await writes;
-    const at = row ?? (await load());
+    const at = row ? await replayMeters(row) : await load();
+    if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
+    return at;
+  };
+  const heldRead = async (): Promise<LedgerRead> => {
+    const at = await readRow();
     const ids = new Map<string, number>();
     for (const step of Object.values(at.open)) if (step.ledgerId) ids.set(step.ledgerId, (ids.get(step.ledgerId) ?? 0) + step.usd);
     return { usd: (spentOf(at) - at.settled) / 1e6, ids };
@@ -493,16 +499,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     return cap - reserved / 1e6;
   };
   const settledRead = async (): Promise<LedgerRead> => {
-    await queue;
-    await writes;
-    const at = row ?? (await load());
+    const at = await readRow();
     return { usd: at.settled / 1e6, ids: new Map(Object.entries(at.charges ?? {}).map(([id, charge]) => [id, charge.micros] as const)) };
   };
   const settledSinceCutRead = async (turn: Budget | undefined): Promise<LedgerRead | null> => {
     if (!turn) return null;
-    await queue;
-    await writes;
-    const at = row ?? (await load());
+    const at = await readRow();
     // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
     // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
     // never changes which of the run's or the turn's spend this reads.

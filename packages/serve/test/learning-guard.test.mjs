@@ -128,6 +128,22 @@ test("the guard's room is the guard less what the turn spent and holds and what 
 /** A model request of the run booked at `usd`, as its runner writes it (RUNNER_RECORDS request then turn). */
 const booking = (turn, usd) => [{ kind: RUNNER_RECORDS.request, data: { turn, model: "cap-model" } }, { kind: RUNNER_RECORDS.turn, data: { turn, usd } }];
 
+test("a booking the runner's ledger names takes its share of the cut's proof with it: the rest of its session is never credited with it", async () => {
+  // The cut proves $500 of the model session: request 1 ($400, a booking the runner's ledger counts) and request 2 ($100),
+  // amended to $300 since. The proof can't be split back, so request 2 counts in full on top of the cut: high, never low.
+  const named = { kind: RUNNER_RECORDS.request, data: { turn: 1, model: "cap-model", ledgerId: "booking-1" } };
+  const journal = [named, { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 400 } }, ...booking(2, 300)];
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 500, journalThrough: { model: { through: 2, rated: 500_000_000 } } }, journal });
+  const ids = new Map([["booking-1", 400_000_000]]);
+  assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, { ...claimReads(store), openHoldsUsd: async () => ({ usd: 0, ids }) }), 1000 - 500 - 300);
+  // Named by no read, the proof covers both: request 2's $200 past it counts once.
+  assert.equal(await roomOn(store), 1000 - 500 - 200);
+  // Another session's booking named (a paid tool's): the model session keeps its proof.
+  const tools = [{ id: 10, conversationId: 2, kind: "agentrun.session.key", data: { key: "tools", conversation: 2 } }, { ...named, id: 11, conversationId: 2 }, { id: 12, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 400 } }];
+  const entries = [SESSION_KEY, ...[...booking(1, 400), ...booking(2, 300)].map((e, i) => ({ id: i + 1, conversationId: 1, ...e })), ...tools];
+  assert.equal(await guardRoomOf(store, "run-1", undefined, entries, { ...claimReads(store), openHoldsUsd: async () => ({ usd: 0, ids }) }), 1000 - 500 - 200);
+});
+
 test("what the run booked past the prefix the turn's cut proves counts against the guard: a refresh behind its last requests never frees room", async () => {
   // The cut proves $200 of the run's journal and counts it as the turn's spend; the run booked $100 more after it.
   const behind = storeOf({

@@ -411,15 +411,21 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): 
 /** What of `entries`' bookings a usage cut's journal proof `proof` covers, as the kernel's admission credits it
  *  (run-adapters/src/kernel/cap/port.ts): for each session it proves, the figures its requests in the proven prefix hold now, at `rateOf`
  *  as bookedCapSpend reads them, never more than the proof's own amount. A booking amended down since the cut is credited
- *  at its figure now, never at what the cut saw. Sessions are named by the journal's session keys. */
-export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<Record<string, { through: number; rated: number }>> | undefined, rateOf?: RateOf): number {
+ *  at its figure now, never at what the cut saw. Sessions are named by the journal's session keys. A session where a
+ *  request of `whole` (the entries before the caller took some out) left out of `entries` is in the proven prefix is
+ *  credited nothing: the proof holds that request too, and its share can't be split back here. */
+export function journalProvenOf(entries: readonly EntryLike[], proof: Readonly<Record<string, { through: number; rated: number }>> | undefined, rateOf?: RateOf, whole?: readonly EntryLike[]): number {
   if (!proof) return 0;
   let proven = 0;
+  const kept = new Set(entries);
   const seen = new Set<string>();
   for (const e of entries) {
     const { key, conversation } = (e.kind === KINDS.sessionKey ? e.data ?? {} : {}) as { key?: unknown; conversation?: unknown };
     if (typeof key !== "string" || seen.has(key) || !Object.hasOwn(proof, key)) continue;
     seen.add(key);
+    // Numbered as sessionSpendOf numbers them (a request's own turn, else its place in the session).
+    const requests = (whole ?? []).filter((r) => Number(r.conversationId) === Number(conversation) && r.kind === RUNNER_RECORDS.request);
+    if (requests.some((r, i) => !kept.has(r) && ((r.data as { turn?: number } | null)?.turn ?? i + 1) <= proof[key]!.through)) continue;
     const records = entries.filter((r) => Number(r.conversationId) === Number(conversation) && r.kind !== KINDS.sessionKey).map((r) => ({ kind: r.kind, data: (r.data ?? null) as SessionRecord["data"] }));
     const { figures } = sessionSpendOf(rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records);
     const current = figures.reduce((sum, { turn, usd }) => (turn <= proof[key]!.through && usd !== null ? sum + usd : sum), 0);
