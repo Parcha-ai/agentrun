@@ -287,6 +287,51 @@ for (const [stepMs, words] of [[-8_000, "back 8 s"], [0, "not at all"], [2_000, 
   });
 }
 
+// A lost create's recovery under way as its runner closes, deaf to its signal and bounded far past the close's window
+// (recoveriesDone): the close waits for it no later than that window's end, read off the close's monotonic clock as its
+// wait for its loops is. A wall clock stepped back while the close reads its runs' ends never keeps the claim held and
+// renewed past that end, after the run's processes are killed; forward or not at all, the close ends there too.
+for (const [stepMs, words] of [[-8_000, "back 8 s"], [0, "not at all"], [2_000, "forward 2 s"]]) {
+  test(`a recovery that never ends, with the wall clock stepped ${words} while the close reads its runs' ends, gives the claim up at the window's end`, options, async (t) => {
+    const { recoverCreate } = await import("@parcha/agentrun-computer");
+    const asked = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    let closing;
+    const { close, tick, deps, trace, end } = await fixture(t, {
+      async commandsOf() {
+        if (closing) { asked.resolve(); await held.promise; }
+        return new Map();
+      },
+    });
+    const ticks = Date.now.bind(Date);
+    t.mock.method(performance, "now", () => ticks());
+    // Its search answers only once the test is over, whatever its signal says: the recovery outlives the close's window.
+    const answer = Promise.withResolvers();
+    const recovering = recoverCreate("browser", () => answer.promise, async () => ({ ok: true, value: undefined }), async () => {}, 600_000).catch(() => {});
+    t.after(async () => { answer.resolve({ ok: true, value: [] }); await recovering; });
+    closing = close();
+    await tick(1_000);
+    await tick(1_000);
+    await asked.promise;
+    t.mock.method(Date, "now", () => ticks() + stepMs);
+    held.resolve();
+    await turn();
+    for (let i = 0; i < 5; i++) await tick(1_000);
+    await tick(999);
+    assert.equal(deps.stillHolds(), true, "still held 1 ms before the window's end");
+    await tick(1);
+    // Mocked timers run one due now only on a tick: tick(0) runs the close's last waits, never anything later.
+    for (let i = 0; i < 20 && !trace.some(([, what]) => what === "closed"); i++) await tick(0);
+    const at = (what) => trace.findIndex(([, one]) => one === what);
+    assert.ok(at("closed") >= 0, `the close ended at the window's end, the recovery still under way: ${JSON.stringify(trace.slice(-6))}`);
+    assert.equal(deps.stillHolds(), false, "its claim given up");
+    assert.ok(at("kill loop") < at("unwatch") && at("unwatch") < at("closed"), "the run's processes killed, then its timers stopped and the close ended");
+    assert.equal(trace.slice(at("kill loop")).filter(([, what]) => what === "renew").length, 0, "no renewal after the kill");
+    await closing;
+    end.resolve({ state: "interrupted" });
+  });
+}
+
 test("kill stops timers without a graceful write even if the loop answers later", options, async (t) => {
   const { runner, server, trace, attempts, tick, end, writes, deps } = await fixture(t);
   const before = await server.runs.get(id);

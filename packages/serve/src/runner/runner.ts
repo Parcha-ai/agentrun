@@ -2697,8 +2697,9 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of replaced) held.loop.killNow?.();
       // A lost create's recovery in this process (one under way at the close's start, or one a create the stop cut began)
       // ends before the close does, so the browser it finds is released before the process goes: each waited for to
-      // its own bound from the close's start, or the drain, whichever is later, and its margin, within the window.
-      await recoveriesDone(closedAt, drainMs, stopBy, releaseMarginMs);
+      // its own bound from the close's start, or the drain, whichever is later, and its margin, within the window: its end
+      // read off the close's monotonic clock as stopWithin's is, so a wall clock stepped back never holds the claim past it.
+      await recoveriesDone(closedAt, drainMs, Date.now() + (shutdown.stopLeftMs() ?? stopBy - Date.now()), releaseMarginMs);
       // A loop still going at the window's end (one a stop row stops, whose signal was kept whole for its end) has its
       // signal aborted before its claim is given up: no request of it outlives the close.
       for (const held of live) if (!held.fence.state.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
