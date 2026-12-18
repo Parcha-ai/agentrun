@@ -790,3 +790,19 @@ test("an operator ranking without a host handle refuses before admission and can
   });
   assert.deepEqual(events, []);
 });
+
+test("a reported zero counts one operator decision and a gateway refusal counts none", async t => {
+  const gateway = { cost: 0, exhausted: [] };
+  const f = await fixture(t, { gateway });
+  assert.equal(await f.start(({ decide, outcome }) => outcome(decide())), "ok");
+  gateway.exhausted.push("operator-test");
+  assert.equal((await f.start(({ decide, outcome }) => outcome(decide()))).code, "payment_required");
+  assert.equal(f.gw.requests.length, 2);
+  assert.equal(await f.customer(), 0);
+  assert.equal((await f.operator()).spent, 0);
+  await f.store.runs.update(await f.store.claim("run", "runner"), { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  assert.deepEqual(usage.lines.map(line => [line.charged_by, line.unit, line.quantity, line.usd, line.basis]),
+    [["typesafe", "call", 1, 0, "reported"]]);
+  assert.deepEqual(usage.total, { usd: 0 });
+});
