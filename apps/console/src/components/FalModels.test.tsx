@@ -67,6 +67,36 @@ async function render(initial: ToolSettings, pages: (FalModelsPage | Error | ((s
 }
 
 describe("FalModels", () => {
+  it("can check an incomplete first page again even without a next cursor", async () => {
+    const page = await render({}, [
+      { route: "direct", models: [], note: "Some video models still need checking." },
+      { route: "direct", models: [{ id: "new-video" }] },
+    ]);
+    expect(page.host.textContent).not.toContain("no priced image");
+    expect(page.byText("More models")).toBeUndefined();
+    await click(page.byText("Check this page again")!);
+    expect(page.asked).toEqual([{}, {}]);
+    expect(page.row("new-video")).toBeTruthy();
+    expect(page.byText("Check this page again")).toBeUndefined();
+  });
+
+  it("rechecks the current cursor, keeps earlier results once and still advances with More models", async () => {
+    const page = await render({}, [
+      DIRECT,
+      { route: "direct", models: [{ id: "first-video" }], note: "Partial page", next_cursor: "Mw" },
+      { route: "direct", models: [{ id: "first-video" }, { id: "second-video" }], next_cursor: "Mw" },
+      { route: "direct", models: [{ id: "last-video" }] },
+    ]);
+    await click(page.byText("More models")!);
+    await click(page.byText("Check this page again")!);
+    expect(page.host.querySelectorAll('[data-model="first-video"]')).toHaveLength(1);
+    expect(page.row("fal-ai/flux/schnell")).toBeTruthy();
+    expect(page.row("second-video")).toBeTruthy();
+    await click(page.byText("More models")!);
+    expect(page.asked).toEqual([{}, { cursor: "Mg" }, { cursor: "Mg" }, { cursor: "Mw" }]);
+    expect(page.row("last-video")).toBeTruthy();
+  });
+
   it("takes no price anywhere: the section has no input but its search", async () => {
     const page = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings);
     const inputs = [...page.host.querySelectorAll("input")];

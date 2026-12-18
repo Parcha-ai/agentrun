@@ -18838,7 +18838,7 @@
                     },
                     "note": {
                       "type": "string",
-                      "description": "Why no model, or only the operator's, is offered: operator prices that do not read or a catalog fal did not answer on the gateway, or no route to fal."
+                      "description": "On a direct listing, some video models could not be checked. Repeat the same query and cursor to check that page again. Otherwise, a problem with the catalog, operator prices or route."
                     }
                   }
                 }

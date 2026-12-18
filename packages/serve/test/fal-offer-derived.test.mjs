@@ -49,6 +49,7 @@ test("the listing offers a per-second video model whose OpenAPI gives a length r
   const page = catalog([entry(FLASH, "text-to-video"), entry(V4, "text-to-video"), entry(NO_DURATION, "image-to-video"), entry("fal-ai/new-image", "text-to-image")]);
   const answer = await falModelOptions(new URLSearchParams("q=video"), KEY, { fetch: page, lengths: rules });
   assert.deepEqual(ids(answer), [`${FLASH}:length`, `${V4}:length`, "fal-ai/new-image:count"]);
+  assert.equal(answer.note, undefined, "a known refusal needs no retry");
   assert.deepEqual(reads.sort(), [NO_DURATION, FLASH].sort(), "Kling v4 already has a rate table");
 });
 
@@ -82,16 +83,40 @@ test("at most FAL_OFFER_LOOKUPS models are read a listing; the rest are left out
   const first = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
   assert.equal(reads.length, FAL_OFFER_LOOKUPS);
   assert.equal(first.models.length, FAL_OFFER_LOOKUPS, "only the models read are offered");
-  const second = await falModelOptions(new URLSearchParams("q=b"), KEY, { fetch: page, lengths: rules });
+  assert.match(first.note, /check this page again/i);
+  const second = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
   assert.equal(reads.length, extra.length, "the next listing reads the rest");
   assert.equal(second.models.length, extra.length);
+  assert.equal(second.note, undefined);
+});
+
+test("an incomplete middle page keeps fal's next cursor and can be retried at its own cursor", async () => {
+  forgetFalCatalog();
+  const docs = {};
+  const { reads, rules } = recorded(docs);
+  const fetch = async () => json({ models: [entry(FLASH, "text-to-video")], has_more: true, next_cursor: "Mw" });
+  const list = () => falModelOptions(new URLSearchParams("q=flash&cursor=Mg"), KEY, { fetch, lengths: rules });
+  const first = await list();
+  assert.deepEqual(first.models, []);
+  assert.match(first.note, /check this page again/i);
+  assert.equal(first.next_cursor, "Mw");
+  docs[FLASH] = DOCS[FLASH];
+  const retry = await list();
+  assert.deepEqual(ids(retry), [`${FLASH}:length`]);
+  assert.equal(retry.note, undefined);
+  assert.equal(retry.next_cursor, "Mw");
+  assert.deepEqual(reads, [FLASH, FLASH]);
 });
 
 test("a failed read leaves the model out and the listing answers; the next listing reads it again", async () => {
   forgetFalCatalog();
   const { reads, rules } = recorded({});
   const page = catalog([entry(FLASH, "text-to-video"), entry("fal-ai/new-image", "text-to-image")]);
-  for (const q of ["q=a", "q=b"]) assert.deepEqual(ids(await falModelOptions(new URLSearchParams(q), KEY, { fetch: page, lengths: rules })), ["fal-ai/new-image:count"]);
+  for (const q of ["q=a", "q=b"]) {
+    const answer = await falModelOptions(new URLSearchParams(q), KEY, { fetch: page, lengths: rules });
+    assert.deepEqual(ids(answer), ["fal-ai/new-image:count"]);
+    assert.match(answer.note, /check this page again/i);
+  }
   assert.deepEqual(reads, [FLASH, FLASH]);
 });
 
@@ -102,6 +127,7 @@ test("models whose reads keep failing don't take every listing's reads: a model 
   const page = catalog([...failing, FLASH].map((id) => entry(id, "text-to-video")));
   const first = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
   assert.deepEqual(first.models, [], "the first listing reads the six that fail");
+  assert.match(first.note, /check this page again/i, "an empty partial page is not a completed search");
   const second = await falModelOptions(new URLSearchParams("q=b"), KEY, { fetch: page, lengths: rules });
   assert.deepEqual(ids(second), [`${FLASH}:length`], "the next listing reads the model not tried before");
   assert.equal(reads.slice(FAL_OFFER_LOOKUPS).includes(FLASH), true);

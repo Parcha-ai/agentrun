@@ -45,7 +45,7 @@ export function FalModels({ settings, onChange, search }: {
   const before = falPricedBefore(settings);
   const [text, setText] = useState("");
   const [query, setQuery] = useState<FalModelsQuery>({});
-  const [found, setFound] = useState<{ page: FalModelsPage; models: FalModel[]; next?: string } | null>(null);
+  const [found, setFound] = useState<{ page: FalModelsPage; models: FalModel[]; cursor?: string } | null>(null);
   // The operator's prices as the listing last answered them, by id: the agent's own models are shown at these.
   const [prices, setPrices] = useState<Map<string, number>>(new Map());
   // The server's route as the listing last answered it, kept while a new search loads or fails: the controls it shows
@@ -66,7 +66,7 @@ export function FalModels({ settings, onChange, search }: {
     search(query, controller.signal).then(
       (page) => {
         if (controller.signal.aborted) return;
-        setFound({ page, models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) });
+        setFound({ page, models: page.models });
         setRoute(page.route);
         // A search or a category answers part of the operator's list: the prices it names are added to those known.
         if (page.route === "gateway") setPrices((was) => new Map([...(query.q || query.category ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
@@ -76,13 +76,21 @@ export function FalModels({ settings, onChange, search }: {
     return () => controller.abort();
   }, [search, query]);
 
-  const nextPage = () => {
+  // A partial listing can be retried at the current cursor, including on the first or last page.
+  const readPage = (cursor?: string) => {
     const controller = listing.current;
-    if (!search || !found?.next || !controller) return;
+    if (!search || more || !controller) return;
     setMore(true);
     setFailed(undefined);
-    search({ ...query, cursor: found.next }, controller.signal).then(
-      (page) => { if (!controller.signal.aborted) setFound((was) => ({ page, models: [...(was?.models ?? []), ...page.models.filter((m) => !was?.models.some((w) => w.id === m.id))], ...(page.next_cursor ? { next: page.next_cursor } : {}) })); },
+    search(cursor ? { ...query, cursor } : query, controller.signal).then(
+      (page) => {
+        if (controller.signal.aborted) return;
+        setFound((was) => ({
+          page,
+          ...(cursor ? { cursor } : {}),
+          models: [...(was?.models ?? []), ...page.models.filter((m) => !was?.models.some((w) => w.id === m.id))],
+        }));
+      },
       (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
     ).finally(() => { if (!controller.signal.aborted) setMore(false); });
   };
@@ -177,7 +185,10 @@ export function FalModels({ settings, onChange, search }: {
               })}
             </ul>
           )}
-          {found?.next && <Button type="button" size="sm" variant="ghost" disabled={more} onClick={nextPage}>{more ? "Reading…" : "More models"}</Button>}
+          {found?.page.route === "direct" && found.page.note && (
+            <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(found.cursor)}>Check this page again</Button>
+          )}
+          {found?.page.next_cursor && <Button type="button" size="sm" variant="ghost" disabled={more} onClick={() => readPage(found.page.next_cursor)}>{more ? "Reading…" : "More models"}</Button>}
         </div>
       )}
     </section>

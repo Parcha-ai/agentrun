@@ -200,11 +200,10 @@ export type FalPricedModel = { id: string; price_usd: number };
  *  or one the operator prices that the page does not list. */
 export type FalGatewayModel = (FalOfferedModel & { price_usd?: number }) | FalPricedModel;
 /** GET /settings/fal/models: the server's route to fal (falRouteOf), how each job on it is priced (`pricing`, absent on
- *  `none`), the models offered, `next_cursor` on a catalog page with more after it, and `note` where nothing can be
- *  offered (no operator prices that read, or no route to fal). */
+ *  `none`), the models offered, `next_cursor` for the next catalog page, and `note` for a partial page or a route issue. */
 export type FalModelOptions =
   | { route: "gateway"; pricing: string; models: FalGatewayModel[]; next_cursor?: string; note?: string }
-  | { route: "direct"; pricing: string; models: FalOfferedModel[]; next_cursor?: string }
+  | { route: "direct"; pricing: string; models: FalOfferedModel[]; next_cursor?: string; note?: string }
   | { route: "none"; models: []; note: string };
 
 /** A catalog model as offered on a server's own fal key, or none where serve can't price a job of it: its rate is not
@@ -228,7 +227,7 @@ const TRIED_MAX = 2000;
  *  `lengths`: the reading kept for it (an hour) when there is one, else at most FAL_OFFER_LOOKUPS read anew, together,
  *  within FAL_OFFER_LOOKUP_MS, those never tried or tried longest ago first. A model whose reading is not known (past the
  *  cap, or a read that failed) is left out, and a later listing reads it. */
-async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLengthRules, signal?: AbortSignal): Promise<FalOfferedModel[]> {
+async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLengthRules, signal?: AbortSignal): Promise<{ models: FalOfferedModel[]; note?: string }> {
   const needs = models.filter((model) => falPricedBy(model.id) === "count" && model.category.endsWith("-to-video") && derivesLength(model.id, "seconds"));
   const derived = new Map<string, FalDerived>();
   for (const model of needs) {
@@ -250,7 +249,15 @@ async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLen
     // A read that fails gives words, never a rule, and is not kept: the model is left out of this listing.
     await Promise.all(reads.map(async (model) => derived.set(model.id, await lengths.ruleFor(model.id, bound))));
   }
-  return models.flatMap((model) => offerOf(model, derived.get(model.id)) ?? []);
+  // A schema that rules out a model is cached. A failed or cancelled read, like a deferred one, needs another look.
+  const incomplete = needs.some(({ id }) => {
+    const reading = derived.get(id);
+    return !reading || ("why" in reading && lengths.known && !lengths.known(id));
+  });
+  return {
+    models: models.flatMap((model) => offerOf(model, derived.get(model.id)) ?? []),
+    ...(incomplete ? { note: "Some video models could not be checked. Check this page again to look for more models." } : {}),
+  };
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
@@ -297,7 +304,8 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
   }
   if (route === "direct") {
     const page = await falCatalogModels(params, deps);
-    return { route, pricing: DIRECT_PRICING, models: await offeredModels(page.models, deps.lengths ?? FAL_LENGTH_RULES, deps.signal), ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
+    const offered = await offeredModels(page.models, deps.lengths ?? FAL_LENGTH_RULES, deps.signal);
+    return { route, pricing: DIRECT_PRICING, ...offered, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
   }
   falCatalogQuery(params);
   return { route: "none", models: [], note: NO_ROUTE };
