@@ -325,3 +325,25 @@ test("a format this installer does not unpack is refused before anything downloa
   await assert.rejects(installArchive(cursorOf(served.url, release, { format: "7z" }), dir, { platform: PLATFORM }), (error) => error.code === "HARNESS_PLATFORM_UNSUPPORTED" && /tar\.bz2, tar\.gz and zip/.test(error.message));
   assert.deepEqual(served.asked, []);
 });
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), every folder an install makes holds no group or other write: the harnesses folder it makes too", async (t) => {
+  const release = await fakeRelease(t);
+  const served = await origin(t, release.bytes);
+  const { harnesses, dir } = await place(t);
+  assert.equal(existsSync(harnesses), false, "the install makes the harnesses folder");
+  const done = await underUmask(0o002, () => installArchive(harnessOf(served.url, release), dir, { platform: PLATFORM }));
+  assert.deepEqual(done, { installed: "now", binary: join(dir, "goose") });
+  assert.equal(statSync(harnesses).mode & 0o022, 0, `the harnesses folder: ${(statSync(harnesses).mode & 0o777).toString(8)}`);
+  assert.equal(statSync(dir).mode & 0o022, 0, "the install's folder");
+  assert.equal(statSync(done.binary).mode & 0o022, 0, "its binary");
+});

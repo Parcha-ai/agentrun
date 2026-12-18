@@ -1797,6 +1797,19 @@ const HELD_NETWORK = {
   ],
   description: "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot.",
 };
+const HELD_CAPACITY_ROW = closedWith({
+  type: { type: "string" },
+  regions_with_capacity: { type: ["array", "null"], items: { type: "string" }, description: "Null when unknown. An empty list means a successful check found none." },
+}, {
+  startable: { type: "boolean", description: "False for a vendor shape this adapter cannot launch. Omitted means startable." },
+  gpu: HELD_GPU, aliases: { type: "array", items: { type: "string" } },
+  cpus: { type: "number" }, memory_gb: { type: "number" }, arch: { enum: ["amd64", "arm64"] },
+  usd_per_hour: { type: "number" }, billing: { type: "string" }, observed_at: { type: "string" },
+});
+const HELD_AVAILABILITY = closedWith({
+  source: { enum: ["vendor", "declared"] }, evidence: { enum: ["capacity", "catalog", "quota", "unknown"] },
+  read_at: { type: "string", format: "date-time" }, rows: { type: "array", items: HELD_CAPACITY_ROW },
+}, { error: { type: "string" } });
 const HELD_PICK = closedWith({
   network: HELD_NETWORK,
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
@@ -1818,8 +1831,8 @@ const HELD_PICK = closedWith({
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
-}, { billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
-const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+}, { availability: HELD_AVAILABILITY, billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
+const HELD_SKIPPED = closedWith({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } }, { availability: HELD_AVAILABILITY });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
 const HELD_TRIED = {
@@ -2385,6 +2398,7 @@ const RUN_LEARNING = {
         promoted: { type: ["boolean", "null"], description: "Whether the kept draft serves the agent's runs, from its promotion records (GET /agents/{agent_id}/learning/promotions): true once promoted, false while held, null while it is checked, before its first claim decides it, or when no attempt passed." },
       }, {
         stopped: { const: "learning_bound", description: "Present only when a request of the turn was refused at learning's safety bound for the run (its cap and max($2, 2x the cap) past it), by the run's model key, or at its free-request limit: its last attempt's error says so in the refusal's words. Never the run's cap alone, which bounds the agent's work and not its learning." },
+        repick: { ...closedWith({ outcome: { enum: ["rewritten", "unreached", "refused"] } }, { rules: { type: "array", items: { type: "string" }, description: "With `refused`: the rules the checks refused the rewrite by (`too_large`, `workflow`, ...)." } }), description: "Present only when the agent's `learning.repick` was on and the kept draft has an answer re-pick loop: what became of that loop. `rewritten`: committed with its second pass reading the run's fetched pages. `unreached`: the loop is not one the rewrite reaches (its body is not one model step writing the answer, or a name the rewrite adds is taken). `refused`: the rewrite failed the checks the draft passed. With `unreached` and `refused` the draft is committed as compiled, and its re-pick reads its own facts alone.", "x-agentrun-serve": "repickstatus/1" },
       }), { type: "null" }], description: "The run's compile turn, when its end-of-run step wrote the agent's job as a learned workflow (the agent has its `draft_after` completed runs, its `serve_after` when that is left out, and no learned workflow yet, or its workflow's promotion held it, once per hold); null when the run compiled nothing." },
       draft_errors: { type: "array", items: { type: "string" }, description: "What the checks refused of a compiled draft that never passed after its retries, cut of the host's secrets; empty when none." },
       compile: { oneOf: [
@@ -3575,6 +3589,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "region", in: "query", required: false, description: "Where the caller is: rows measured there rank first.", schema: { type: "string", minLength: 1 } },
         { name: "image", in: "query", required: false, description: "An image the computer starts from: only providers that may start it are picked (a pick's `images`).", schema: { type: "string", minLength: 1 } },
         { name: "isolation", in: "query", required: false, schema: HELD_ISOLATION },
+        { name: "live", in: "query", required: false, description: "Read current vendor capacity where supported. This reserves nothing.", schema: { type: "boolean", default: false } },
         { name: "gpu_type", in: "query", required: false, description: "With gpu_count: a GPU type a provider declares.", schema: { type: "string", minLength: 1 } },
         { name: "gpu_count", in: "query", required: false, description: "With gpu_type: how many.", schema: { type: "integer", minimum: 1 } },
         { name: "size", in: "query", required: false, description: "A sandbox's size by name: only providers that have one of that name are picked.", schema: HELD_SIZE_NAME },

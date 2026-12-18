@@ -1,3 +1,4 @@
+import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
@@ -31,7 +32,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -63,7 +64,7 @@ import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, PaneUnprepared, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { closeCostOf, endCloseOf, keyMeteredClosing, runCostOf } from "./metrics.js";
@@ -76,12 +77,13 @@ import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import type { PaneSlot } from "./run-child-host.js";
+import { bindDirectWeb } from "../web-run.js";
+import { directFor } from "../direct-tools.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
-import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
-import { bashPolicyOf } from "../bash-read-only.js";
+import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -407,6 +409,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await Promise.allSettled([...bookings]);
           };
+          const reports = drainReportsFor(launch.features) ? new EndReports(deps.signal) : undefined;
           const settlePaid = async () => {
             boxPaid.never();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
@@ -691,6 +694,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // server's git and GitHub on the agent's behalf. modelEnv's own properties are copied whole (a key read later is
             // a getter), and modelEnv itself stays the model's alone.
             const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
+            bindDirectWeb(webEnv, directFor(host, launch, claim));
             Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
             // Each web call and each call of an agent's server asked of the run's one gate first, as a headless run's is
             // (adapter-run-spec.ts adapterRunGate): the tool settings read at each call (a deny saved since stops it; an MCP
@@ -798,7 +802,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
@@ -840,9 +844,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
             panePaid = {
+              ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: async (key, price) => (await openTools()).amend?.(key, price),
+              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -1003,10 +1009,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
-            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
-            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
+            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
+            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
+            const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
@@ -1056,7 +1063,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // What the CLI is told, said once per start (sizes and which parts, never the words): a pane that misses a layer
             // shows it here.
             paneLog(`${driver.name} is told ${Buffer.byteLength(common.instructions)} bytes of instructions: ${layersRead === undefined ? "no workspace disk" : `workspace disk layers ${common.instructions.includes(LAYERS_LEAD) ? "in" : "none"}`}`);
-            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) });
+            // Its start's failure is before the session: no model was called, so it is the run's setup (PaneUnstarted: its
+            // jail's probe, its spawn, its initialize), never the CLI's own error nor its model's.
+            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) }).catch((error: unknown): never => {
+              throw new PaneUnstarted(error);
+            });
             clock.touched(Date.now());
 
             // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
@@ -1176,6 +1187,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped();
             await settlePaid();
+            if (reports) await reports.finish();
             const closed = closedCost();
             const patch = { costUsd: closed.costUsd };
             if (stop.snapshot.reason?.kind === "command") {
@@ -1208,6 +1220,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
+            if (reports) await reports.finish();
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;

@@ -810,9 +810,14 @@ test("an owner-only pane on a host where the jail can't hold (neither tier) runs
   // Said in the runner's log too, with why, not only on the run's row.
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
-  // Its class, on the end the run's error is served from.
+  // Its class, on the end the run's error is served from: its start failed before its session, so no model was called.
+  // The run's setup failed (the computer's jail), never its CLI's or its model's error, and no model named.
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.deepEqual(failedView.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(failedView.error));
+  assert.deepEqual(failedView.error?.details, { reason: "setup" }, JSON.stringify(failedView.error));
+  assert.doesNotMatch(failedView.error?.message ?? "", /model/i, JSON.stringify(failedView.error));
+  const ends = (await failing.entries()).filter((e) => e.kind === KINDS.end);
+  assert.deepEqual(ends.map((e) => [e.data.state, e.data.cause]), [["failed", "setup"]], JSON.stringify(ends));
+  assert.doesNotMatch(ends[0].data.error, /model/i, JSON.stringify(ends));
 
   const jailed = await paneRun(t, { hosted: { serverFacts: () => ({ runner: { placement: "separate" } }) } });
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
@@ -1883,6 +1888,39 @@ async function paidSearch(t, { capUsd, fees, collect }) {
   const parts = await paidPartsOverStore(server, RUN);
   return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
 }
+
+test("a live pane stop waits for an accepted price before its end", { timeout: 120_000 }, async t => {
+  const { EndReports } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const price = Promise.withResolvers(), ready = Promise.withResolvers();
+  const finish = EndReports.prototype.finish;
+  t.mock.method(EndReports.prototype, "finish", function () {
+    const done = finish.call(this);
+    setImmediate(() => price.resolve(0.25));
+    return done;
+  });
+  let reported;
+  const { server, entries } = await paneRun(t, {
+    instructions: "Code. Then call web_search.",
+    launched: { max_cost_usd: 5, host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { live_usage_v1: true } },
+    hosted: { paneWeb: () => ({
+      web_search: async () => {
+        const paid = paidLedger();
+        await paid.admit({ id: "job", name: "search", holdUsd: 1, basis: "estimate" });
+        await paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
+        reported = paid.amend("receipt", () => { ready.resolve(); return price.promise; });
+        reported.catch(() => {});
+        return { ok: true, text: "found" };
+      },
+      web_fetch: async () => ({ ok: true, text: "page" }),
+    }) },
+  });
+  await ready.promise;
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", "pane stopped");
+  assert.deepEqual((await entries()).filter(e => e.kind === "runner.charge").map(e => e.data.usd), [0.25]);
+  assert.equal(await reported, 0.25);
+  assert.equal((await paidPartsOverStore(server, RUN)).tools_usd, 0.25);
+});
 
 test("a pane forwards a later reported price to its paid session", { timeout: 120_000 }, async (t) => {
   const collect = async (paid) => {

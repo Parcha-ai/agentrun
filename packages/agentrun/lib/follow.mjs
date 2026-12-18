@@ -390,10 +390,10 @@ async function* events(body, heard) {
 const LINE_MAX = 200;
 /** Characters a row's text loses before it reaches a terminal: C0 and C1 controls (escape sequences among them), line
  *  and paragraph separators, and bidirectional overrides and isolates, each run of them one space. */
-const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
+export const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
 /** A row's text made safe to print on one line: the run's text (a model's, a tool's, a person's) never moves the cursor
  *  or recolours the terminal. */
-const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,}/g, " ").trim();
+export const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,}/g, " ").trim();
 /** Dollars to four places; `upper_bound` (a request counted at the most it could have cost) reads "at most". */
 const money = (usd, upperBound) => `${upperBound === true ? "at most " : ""}$${usd.toFixed(4)}`;
 

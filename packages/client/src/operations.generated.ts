@@ -3388,6 +3388,7 @@ export interface ListComputerProvidersParams {
   region?: string;
   image?: string;
   isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+  live?: boolean;
   gpu_type?: string;
   gpu_count?: number;
   size?: string;
@@ -3475,11 +3476,55 @@ export type ListComputerProvidersResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
     billing?: string;
   }>;
   skipped: Array<{
     provider: string;
     reason: string;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
   }>;
 } | {
   kinds: Array<{
@@ -3562,11 +3607,55 @@ export type ListComputerProvidersResponse = {
       } | null;
       volumes: string | null;
       ports: "provider_token" | null;
+      availability?: {
+        source: "vendor" | "declared";
+        evidence: "capacity" | "catalog" | "quota" | "unknown";
+        read_at: string;
+        rows: Array<{
+          type: string;
+          regions_with_capacity: Array<string> | null;
+          startable?: boolean;
+          gpu?: {
+            type: string;
+            count: number;
+          };
+          aliases?: Array<string>;
+          cpus?: number;
+          memory_gb?: number;
+          arch?: "amd64" | "arm64";
+          usd_per_hour?: number;
+          billing?: string;
+          observed_at?: string;
+        }>;
+        error?: string;
+      };
       billing?: string;
     }>;
     skipped: Array<{
       provider: string;
       reason: string;
+      availability?: {
+        source: "vendor" | "declared";
+        evidence: "capacity" | "catalog" | "quota" | "unknown";
+        read_at: string;
+        rows: Array<{
+          type: string;
+          regions_with_capacity: Array<string> | null;
+          startable?: boolean;
+          gpu?: {
+            type: string;
+            count: number;
+          };
+          aliases?: Array<string>;
+          cpus?: number;
+          memory_gb?: number;
+          arch?: "amd64" | "arm64";
+          usd_per_hour?: number;
+          billing?: string;
+          observed_at?: string;
+        }>;
+        error?: string;
+      };
     }>;
   }>;
 };
@@ -3757,6 +3846,28 @@ export type StartHeldComputerResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    availability?: {
+      source: "vendor" | "declared";
+      evidence: "capacity" | "catalog" | "quota" | "unknown";
+      read_at: string;
+      rows: Array<{
+        type: string;
+        regions_with_capacity: Array<string> | null;
+        startable?: boolean;
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        aliases?: Array<string>;
+        cpus?: number;
+        memory_gb?: number;
+        arch?: "amd64" | "arm64";
+        usd_per_hour?: number;
+        billing?: string;
+        observed_at?: string;
+      }>;
+      error?: string;
+    };
     billing?: string;
   } | "named" | "volumes" | "replayed";
   tried: Array<{
@@ -6826,6 +6937,10 @@ export type GetRunLearningResponse = {
     digest: string | null;
     promoted: boolean | null;
     stopped?: "learning_bound";
+    repick?: {
+      outcome: "rewritten" | "unreached" | "refused";
+      rules?: Array<string>;
+    };
   } | null;
   draft_errors: Array<string>;
   compile: {
@@ -9576,7 +9691,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","live","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pushHeldComputer: {"method":"POST","path":"/computers/held/{id}/push","pathParams":["id"],"multiSegment":[],"query":["to","ignore","force"],"headers":[],"body":{"required":true,"types":["application/x-tar","application/gzip","application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

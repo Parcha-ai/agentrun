@@ -4501,6 +4501,10 @@ export interface operations {
         digest: string | null;
         promoted: boolean | null;
         stopped?: "learning_bound";
+        repick?: {
+          outcome: "rewritten" | "unreached" | "refused";
+          rules?: string[];
+        };
       } | null;
       draft_errors: string[];
       compile: {
@@ -5997,11 +6001,55 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
         billing?: string;
       }[];
       skipped: {
         provider: string;
         reason: string;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
       }[];
     } | {
       kinds: {
@@ -6084,11 +6132,55 @@ export interface operations {
           } | null;
           volumes: string | null;
           ports: "provider_token" | null;
+          availability?: {
+            source: "vendor" | "declared";
+            evidence: "capacity" | "catalog" | "quota" | "unknown";
+            read_at: string;
+            rows: {
+              type: string;
+              regions_with_capacity: string[] | null;
+              startable?: boolean;
+              gpu?: {
+                type: string;
+                count: number;
+              };
+              aliases?: string[];
+              cpus?: number;
+              memory_gb?: number;
+              arch?: "amd64" | "arm64";
+              usd_per_hour?: number;
+              billing?: string;
+              observed_at?: string;
+            }[];
+            error?: string;
+          };
           billing?: string;
         }[];
         skipped: {
           provider: string;
           reason: string;
+          availability?: {
+            source: "vendor" | "declared";
+            evidence: "capacity" | "catalog" | "quota" | "unknown";
+            read_at: string;
+            rows: {
+              type: string;
+              regions_with_capacity: string[] | null;
+              startable?: boolean;
+              gpu?: {
+                type: string;
+                count: number;
+              };
+              aliases?: string[];
+              cpus?: number;
+              memory_gb?: number;
+              arch?: "amd64" | "arm64";
+              usd_per_hour?: number;
+              billing?: string;
+              observed_at?: string;
+            }[];
+            error?: string;
+          };
         }[];
       }[];
     };
@@ -9170,6 +9262,28 @@ export interface operations {
         } | null;
         volumes: string | null;
         ports: "provider_token" | null;
+        availability?: {
+          source: "vendor" | "declared";
+          evidence: "capacity" | "catalog" | "quota" | "unknown";
+          read_at: string;
+          rows: {
+            type: string;
+            regions_with_capacity: string[] | null;
+            startable?: boolean;
+            gpu?: {
+              type: string;
+              count: number;
+            };
+            aliases?: string[];
+            cpus?: number;
+            memory_gb?: number;
+            arch?: "amd64" | "arm64";
+            usd_per_hour?: number;
+            billing?: string;
+            observed_at?: string;
+          }[];
+          error?: string;
+        };
         billing?: string;
       } | "named" | "volumes" | "replayed";
       tried: {

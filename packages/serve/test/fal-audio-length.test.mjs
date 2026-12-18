@@ -263,3 +263,15 @@ test("the per-minute endpoints billed by their input media are held in whole min
   const named = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry.named]));
   for (const endpoint of ["fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"]) assert.ok(named.get(endpoint).includes("BILLING_STEP"), endpoint);
 });
+
+test("clean audio rounds to seconds before started minutes, only for this endpoint", async () => {
+  const { falQuote } = await load();
+  for (const [seconds, minutes] of [[60, 1], [60.25, 1], [60.499, 1], [60.5, 2], [119.9, 2], [120.4, 2], [120.5, 3], [181, 4], [1800, 30]]) {
+    const quote = await falQuote(CLEAN, { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.0125 }, { media: readers(seconds), lengths: NO_RULES });
+    assert.equal(quote.units, minutes, String(seconds));
+    assert.equal(quote.usd, Number((minutes * 0.0125).toFixed(6)));
+    assert.ok(quote.words.includes(`${seconds} s as it plays`));
+  }
+  const other = await falQuote(SCRIBE_2, { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.008 }, { media: readers(60.25), lengths: NO_RULES });
+  assert.equal(other.usd, 0.016);
+});

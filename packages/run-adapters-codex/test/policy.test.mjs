@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { after, test } from 'node:test';
-import { modelPortFor } from '@parcha/agentrun-kernel';
+import { modelPortFor, toolArgumentProblems } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
 import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
 
@@ -868,4 +868,65 @@ test("the #1592 walk on codex: a request at $100 a million output tokens under a
 test("the #1592 walk on codex at a catalog price: $10 a million output tokens under a $0.05 cap, stopped after 1,170 characters after the echo, counts that text and the allowance, far below its hold, and 'Go on.' is admitted", async () => {
   const run = await codexWalk({ perMillion: 10, cap: 0.05, chars: 1_170 });
   assert.deepEqual(run.seen, run.want, 'the text and the allowance, $0.02194 of the $0.05 cap, and "Go on." goes');
+});
+
+// The Responses compiler can reject every tool in the request over one pattern intersected
+// with a length range. Model that refusal at the provider boundary, before any tool call.
+for (const mode of [{ strict: true }, {}, { strict: null }]) {
+  test(`Responses can offer a catalog cursor alongside another tool (strict ${String(mode.strict)})`, async () => {
+    const name = 'monid__example__videos__search';
+    const token = { type: 'string', pattern: '^ct2_[A-Za-z0-9_-]{100,}$', minLength: 1, maxLength: 32768 };
+    const parameters = { type: 'object', properties: { page_token: token } };
+    const catalog = { type: 'function', name, parameters, ...mode };
+    const other = { type: 'function', name: 'lookup', parameters: { type: 'object', properties: {} } };
+    const { p, forwarded } = await proxy({ tools: [name, 'lookup'], answer() {
+      const field = forwarded.at(-1).body.tools[0].parameters.properties.page_token;
+      if (field.pattern && field.maxLength) return Response.json({ error: { message: 'Cannot compile pattern and length' } }, { status: 400 });
+      return new Response(RECORDED_STREAM, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const res = await send(p.url, { body: { ...RECORDED_REQUEST, tools: [catalog, other] } });
+    assert.equal(res.status, 200);
+    assert.equal(forwarded.length, 1);
+    assert.deepEqual(forwarded[0].body.tools, [
+      { ...catalog, parameters: { ...parameters, properties: { page_token: { type: 'string', minLength: 1, maxLength: 32768 } } } },
+      other,
+    ]);
+  });
+}
+
+test('Responses only changes paired keywords at schema positions in strict catalog tools', () => {
+  const pair = { type: 'string', minLength: 2, pattern: '^ok' };
+  const literal = { pattern: 'keep', maxLength: 8 };
+  const props = { pattern: pair, nested: { type: 'array', items: { anyOf: [pair, { type: 'null' }] } } };
+  const parameters = { type: 'object', properties: props, $defs: { field: pair }, propertyNames: { ...pair, pattern: "^[a-z]" }, default: literal, examples: [literal] };
+  const mcp = { type: 'function', name: 'mcp__example__search', parameters, strict: true };
+  const untouched = [
+    { ...mcp, strict: false },
+    { ...mcp, name: 'lookup' },
+    { ...mcp, parameters: { type: 'object', properties: { key: { pattern: '^ok' }, text: { maxLength: 8 } } } },
+  ];
+  const policy = codexPolicy({ model: 'model', tools: [mcp.name, 'lookup'] });
+  const input = { ...RECORDED_REQUEST, tools: [mcp, ...untouched] };
+  const before = JSON.stringify(input);
+  const [sent, ...same] = policy.apply(input).tools;
+  assert.equal(JSON.stringify(same), JSON.stringify(untouched));
+  assert.equal(JSON.stringify(input), before);
+  const plain = { type: 'string', minLength: 2 };
+  assert.deepEqual(sent.parameters, { ...parameters, properties: {
+    pattern: plain, nested: { type: 'array', items: { anyOf: [plain, { type: 'null' }] } },
+  }, $defs: { field: plain }, propertyNames: plain });
+  assert.ok(toolArgumentProblems(parameters, { pattern: 'no' }).length, 'original schema still rejects the argument');
+  assert.deepEqual(toolArgumentProblems(parameters, { pattern: 'ok' }), []);
+});
+
+test('a catalog tool loaded later in a Responses tool search gets the same schema as an initial offer', () => {
+  const name = 'mcp__example__list';
+  const field = { type: 'string', pattern: '^[a-z]+$', maxLength: 18 };
+  const tool = { name, type: 'function', parameters: { type: 'object', properties: { key: field } }, defer_loading: true };
+  const item = { type: 'tool_search_output', tools: [tool, { ...tool, strict: false }] };
+  const policy = codexPolicy({ model: 'model', tools: [name] });
+  const out = policy.apply({ ...RECORDED_REQUEST, input: [item] });
+  assert.deepEqual(out.input[0].tools[0].parameters.properties.key, { type: 'string', maxLength: 18 });
+  assert.deepEqual(out.input[0].tools[1], item.tools[1]);
+  assert.equal(item.tools[0].parameters.properties.key.pattern, '^[a-z]+$');
 });
