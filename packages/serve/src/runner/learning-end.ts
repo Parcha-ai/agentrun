@@ -245,10 +245,12 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
 }
 
 /** What every cap gate of run `runId` reads as spent beside it on its behalf (adapter-loop.ts RunCapConfig.beside): the
- *  learning work it started (childrenBesideOf), for a capped run with a learning start, the only run whose claims may
- *  start any; none for any other, whose gates read only its own sessions. */
+ *  learning work it started (childrenBesideOf), for a run with a learning start bound by its cap or by its turn's guard
+ *  (guardBound), the only runs whose claims may start any. A step a grade reopens on the same turn is then admitted
+ *  with the replays its end started, never on the room they hold. None for any other, whose gates read only its own
+ *  sessions. */
 export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "settings">, runId: string): (() => Promise<number | null>) | undefined {
-  if (launch.maxCostUsd === undefined || !learningStartOf(launch)) return undefined;
+  if (!learningStartOf(launch) || (launch.maxCostUsd === undefined && !guardBound(launch))) return undefined;
   return () => childrenBesideOf(store, runId);
 }
 
