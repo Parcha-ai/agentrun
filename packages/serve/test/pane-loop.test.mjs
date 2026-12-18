@@ -3217,7 +3217,9 @@ test("an open-egress pane woken after Archil is turned off is told the instructi
 test("an open-egress pane whose desk/AGENTS.md holds a key the runner holds but the run does not carry keeps it cut and tells its CLI the cut words", { timeout: 120_000 }, async (t) => {
   const held = (process.env.AGENTRUN_ROW_HELD_TOKEN = "row-held-0123456789abcdef0123456789");
   t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
-  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), `Say MARK-FIRST, then ${held}.`);
+  const disk = new FakeArchilDisk(), { agentFolderKey } = await import("../dist/workspace/workspace-disk.js");
+  await disk.putObject(`${agentFolderKey("agent-1")}/AGENTS.md`, Buffer.from(`Agent rules: ${held}.`));
+  const { entries, told, said } = await openLayersPane(t, disk, `Say MARK-FIRST, then ${held}.`);
   await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
   const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => e.data.workspace);
   assert.equal(kept.length, 1, "one snapshot");
