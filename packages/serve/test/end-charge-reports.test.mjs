@@ -505,6 +505,27 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
       if (mode === "above" || end === "unread report") {
         assert.equal(refused, end === "unread report");
         assert.equal(row.costUsd, refused ? null : 2.6);
+        if (heal === "sample") {
+          const { from } = await receiptRead(store, true);
+          await assert.rejects(usageJournalSample(from, runId, clock.now), /report unavailable/);
+          const sample = await usageJournalSample(store, runId, clock.now);
+          assert.equal(sample.complete, true);
+          assert.deepEqual(sample.lines.map(line => [line.meter, line.providerMicros]), [["tools", 1_500_000]]);
+          return;
+        }
+        if (heal === "stored") {
+          // The close kept the receipt's ceiling before the lower price arrived.
+          assert.ok(await store.runs.healCost(runId, { epoch: row.epoch, endedAt: row.endedAt }, { costUsd: 2.6, costUpperBound: false }));
+          const fields = async unavailable => {
+            const { cost } = await receiptRead(store, unavailable);
+            return [cost.usd, cost.so_far_usd, cost.unpriced, cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd];
+          };
+          assert.deepEqual(await fields(true), [null, 0, 1, 2.6, null, null]);
+          const price = mode === "above" ? 2.6 : 1.5;
+          assert.deepEqual(await fields(false), [price, undefined, undefined, price, price, price]);
+          assert.equal((await store.runs.get(runId)).costUsd, 2.6);
+          return;
+        }
         if (heal === "unread") {
           await checkReceiptRead(store, 2.6, true);
           assert.equal((await store.runs.get(runId)).costUsd, null);
@@ -638,6 +659,12 @@ for (const end of ["stop", "failure"]) {
 }
 test("a failed loop leaves cost unknown when the committed report cannot be read",
   t => retryEnd(t, false, "report", "unread report"));
+test("a final sample waits for the committed tool price when delivery was lost",
+  t => retryEnd(t, true, "report", "unread report", "sample"));
+for (const mode of ["report", "above"]) {
+  test("GET checks a stored receipt ceiling without rewriting it, report " + mode,
+    t => retryEnd(t, false, mode, "unread report", "stored"));
+}
 test("an unread report keeps the priced tool receipt in the run and usage reads",
   t => retryEnd(t, false, "report", "unread report", "unread"));
 for (const missing of ["unpriced model", "unbooked CLI", "unpriced receipt"]) {
