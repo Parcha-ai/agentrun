@@ -612,3 +612,44 @@ test("a result check takes its identity from the claim even when the call names 
   assert.deepEqual(sent.arguments, args);
   assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
 });
+
+test("MCP reports temporary moderation pressure and delivers the next explicit read after the hold settles", async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { heldJev } = await import("../dist/runner/held-jev.js");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { jevHoldUsd } = await import("../dist/decision-cap.js");
+  const { pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-a", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run-a", agentId: "agent-a", revisionId: "rev" });
+  const claim = await store.claim("run-a", "runner");
+  const page = "notice ".repeat(800);
+  const hold = Math.ceil(jevHoldUsd(pageGuardRequest("about:blank", 200, page)) * 1e6);
+  const env = { AGENTRUN_JEV_OPERATOR_RUN_USD: String(hold / 1e6) };
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let sends = 0;
+  const binding = { route: "operator_gateway", async guard() {
+    sends++;
+    started.resolve();
+    await release.promise;
+    return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+  } };
+  const jev = heldJev(binding, store, claim, env, runnerLedger(store, claim, 1), () => {}, async () => true);
+  const { gateway, fake } = await setup(t, { resultGuard: { ...identity, mode: "gate", decider: jev.host } });
+  const read = () => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: t.signal });
+  const calls = () => fake.log.filter(entry => entry.tool === "add").length;
+  const pending = jev.page(page, t.signal);
+  await started.promise;
+  try {
+    const answer = await read();
+    assert.equal(answer.isError, true);
+    assert.match(textOf(answer), /already ran; run it again only if it only reads data mcp:fake\/add/);
+    assert.deepEqual([calls(), sends], [1, 1]);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(calls(), 1, "settling never replays the tool");
+  assert.equal(textOf(await read()), "5");
+  assert.deepEqual([calls(), sends], [2, 2]);
+});

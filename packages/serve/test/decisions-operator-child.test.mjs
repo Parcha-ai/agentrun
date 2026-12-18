@@ -20,9 +20,9 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { searchFor } from "../dist/web-search.js";
 import { gatewayJevProvider } from "../dist/decisions.js";
 import { jevProvider, JEV_PUBLISHED_PRICING } from "@parcha/agentrun-jev";
-import { deciderFrom } from "@parcha/agentrun-web/server";
+import { deciderFrom, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { bindJev, hostedJev } from "../dist/jev-operator.js";
-import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { protectedLedger, runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
 
@@ -30,7 +30,7 @@ const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, ques
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { ceiling, turnRoom, turnRates = { "*": 1 }, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
   const { store, dir: data } = await storeOn(t);
@@ -38,7 +38,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
-        turnRates: { "*": 1 },
+        turnRates,
         ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
@@ -99,8 +99,8 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   return { gw, start, firstClaim, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
-test("an isolated protected turn refuses before sending or booking an operator decision", async t => {
-  const f = await fixture(t, { turnRoom: hold });
+for (const limited of [false, true]) test("an isolated protected turn refuses before an operator booking, limited: " + limited, async t => {
+  const f = await fixture(t, { turnRoom: hold, live: limited, ...(limited && { limits: providerLimits("parallel", 0.4) }) });
   await assert.rejects(f.start(({ decide }) => decide(), undefined, { isolated: true }), /isolated runner cannot enforce a protected launch/);
   assert.equal(f.gw.requests.length, 0);
   assert.equal(await f.ledger(), undefined);
@@ -242,14 +242,16 @@ test("a child cannot name its price or model, and two concurrent calls share the
   assert.equal(answers[0].code, "invalid_request");
   assert.equal(f.gw.requests.length, 1);
   assert.equal(answers.filter(a => a === "ok").length, 1);
-  const failure = answers.find(a => a.code === "payment_required");
+  const failure = answers.find(a => a.code === "operator_jev_ceiling");
+  assert.ok(failure, "the simultaneous refusal is temporary");
   assert.match(failure.message, /operator.*ceiling/i);
   assert.equal(failure.unsent, true);
-  assert.equal(failure.retryable, false);
+  assert.equal(failure.retryable, true);
   assert.equal((await f.operator()).spent, 6, "120 trusted input tokens, rounded up");
   assert.equal(await f.customer(), 5);
   const again = await f.start(({ decide, outcome }) => outcome(decide()));
   assert.equal(again.code, "payment_required");
+  assert.equal(again.retryable, false);
   assert.equal(f.gw.requests.length, 1);
   assert.equal(f.lines.filter(line => line.includes("event=operator_jev_ceiling")).length, 1);
 });
@@ -818,4 +820,312 @@ test("an operator ranking without a host handle refuses before admission and can
     code: "operator_jev_unavailable", unsent: true, retryable: true,
   });
   assert.deepEqual(events, []);
+});
+
+test("a live guard holds the ceiling only until it settles, without latching Web ranking", async t => {
+  const { heldOnRefusal } = await import("../../web/dist/decide/record.js");
+  const text = "plain text ".repeat(500);
+  const guardMicros = Math.ceil(jevHoldUsd(pageGuardRequest("about:blank", 200, text)) * 1e6);
+  const rank = siftRequest("trees", [{ title: "Trees", url: "https://example.org", snippet: "Oak" }]);
+  assert.ok(jevHoldUsd(rank) < guardMicros / 1e6);
+  const f = await fixture(t, { ceiling: String(guardMicros / 1e6) });
+  const claim = await f.firstClaim();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let decisions = 0, guards = 0;
+  const binding = {
+    ...hostedJev(f.env),
+    guard: async () => {
+      guards++;
+      started.resolve();
+      await release.promise;
+      return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+    },
+    provider: { id: "jev", async decide() { decisions++; return { cost_usd: 0.000001 }; } },
+  };
+  const ledger = runnerLedger(f.store, claim, 1);
+  const held = heldJev(binding, f.store, claim, f.env, ledger, () => {}, async () => true);
+  const watched = heldOnRefusal({
+    id: "jev",
+    async sift() {
+      const handle = await held.child.ranking();
+      return handle.decide(rank, { decisionId: "sift", signal: t.signal, deadlineMs: 5000 });
+    },
+  });
+  const first = held.page(text, t.signal);
+  await started.promise;
+  try {
+    const concurrent = await Promise.allSettled([watched.sift(), held.page(text, t.signal), watched.sift()]);
+    assert.deepEqual([decisions, guards, (await f.operator()).spent], [0, 1, guardMicros]);
+    for (const result of concurrent) {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason.unsent, true);
+      assert.equal(result.reason.retryable, true);
+    }
+  } finally {
+    release.resolve();
+    await first;
+  }
+  await watched.sift();
+  await ledger.flush(5000);
+  assert.deepEqual([decisions, guards, (await f.operator()).spent, await f.customer()], [1, 1, 2, 1]);
+});
+
+const providerLimits = (provider, usd) => ({ timeUsd: 0, otherUsd: 1 - usd, allowances: [{ provider, usd }] });
+
+function journalCharge(provider, usd, { turn = 1, ledgerId, servedHost, open = false } = {}) {
+  return [
+    { conversationId: 2, kind: "runner.request", data: { turn, charged_by: provider, heldUsd: usd, ledgerId } },
+    ...open ? [] : [{ conversationId: 2, kind: "runner.turn", data: { turn, usd, bookedUsd: usd, rule: "answered", servedHost } }],
+  ];
+}
+
+const jevStep = (id, holdUsd) => ({
+  id, name: "Jev decision", tag: "operator_jev", chargedBy: "typesafe", holdUsd, basis: "test",
+});
+
+for (const [why, provider, allowance, entries, room, rate] of [
+  ["Parallel uses its allowance", "parallel", 0.4, journalCharge("parallel", 0.4), 0.6],
+  ["the model leaves the shared pool intact", "openai", 0.5, journalCharge("openai", 0.5), 0.5],
+  ["an outstanding model hold", "openai", 0.5, journalCharge("openai", 0.25, { open: true }), 0.5],
+  ["served deployment overrides the fallback", "azure", 0.5, journalCharge("openai", 0.25, { servedHost: "demo.openai.azure.com" }), 0.5],
+  ["a different provider keeps its reserve", "openai", 0.5, journalCharge("parallel", 0.2), 0.3],
+  ["only the amount spent is credited", "parallel", 0.4, journalCharge("parallel", 0.1), 0.6],
+  ["excess spend draws on the pool", "parallel", 0.4, journalCharge("parallel", 0.5), 0.5],
+  ["an exact microdollar survives conversion", "parallel", 0.4, journalCharge("parallel", 0.000249), 0.6],
+  ["rated amounts count in host dollars", "parallel", 0.4, journalCharge("parallel", 0.2), 0.6, 2],
+  ["absorbed work spends no allowance", "parallel", 0.4, journalCharge("sponsored", 0.2), 0.6],
+]) test(`operator decision room beside child spend: ${why}`, async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const f = await fixture(t);
+  const rateOf = name => name === provider ? rate ?? 1 : 1;
+  let reads = 0;
+  const ledger = runnerLedger(f.store, await f.firstClaim(), 1, undefined, rateOf, undefined,
+    providerLimits(provider, allowance), async by => {
+      reads++;
+      return besideHostSpend(entries, new Set(["sponsored"]), rateOf, by);
+    });
+  const paid = ledger.over(undefined);
+  await assert.rejects(paid.admit(jevStep("above", room + 0.000001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", room));
+  assert.equal(reads, 2, "one journal snapshot per admission");
+  assert.equal(await ledger.spentUsd(), room, "the host does not book the child's charge again");
+});
+
+for (const rate of [1, 2]) test("open, settled and mirrored host bookings draw the allowance once at rate " + rate, async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const f = await fixture(t);
+  const entries = [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 2 } }];
+  const rateOf = name => name === "parallel" ? rate : 1;
+  const ledger = runnerLedger(f.store, await f.firstClaim(), 1, undefined, rateOf, undefined,
+    providerLimits("parallel", 0.5), async by => besideHostSpend(entries, new Set(), rateOf, by));
+  const child = {
+    async admit({ ledgerId }) {
+      assert.ok(ledgerId);
+      entries.push(...journalCharge("parallel", 0.05, { ledgerId }));
+      return { booked: true };
+    },
+    async settle() {},
+  };
+  const host = ledger.over(child);
+  await host.admit({ id: "search", name: "Search", chargedBy: "parallel", holdUsd: 0.05, basis: "test" });
+  await host.settle("search", 0.05);
+  entries.push(...journalCharge("parallel", 0.05, { turn: 2 }));
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: "open", name: "Search", chargedBy: "parallel", holdUsd: 0.05, basis: "test" });
+  await assert.rejects(paid.admit(jevStep("above", 0.500001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", 0.5));
+  assert.equal(await ledger.spentUsd(), rate === 2 ? 0.7 : 0.6);
+});
+
+test("the launch channel makes the last shared dollars available after the model spends its own allowance", async t => {
+  const f = await fixture(t, { limits: providerLimits("openai", 0.5) });
+  const result = await f.start(({ decide, outcome }) => outcome(decide()), async (store, claim) => {
+    const journal = store.journal(claim);
+    const conversationId = await journal.mintId();
+    const writes = [{ type: "conversation", value: { id: conversationId } }];
+    for (const entry of journalCharge("openai", 0.5)) {
+      writes.push({ type: "entry", value: { ...entry, conversationId, id: await journal.mintId() } });
+    }
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  });
+  assert.equal(result, "ok");
+  assert.equal(f.gw.requests.length, 1);
+});
+
+async function protectedRun(t, limits, turnRates = { "*": 1 }) {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, limits, turnRates });
+  const claim = await f.firstClaim();
+  const launch = { maxCostUsd: 1, limits, turnRates, features: { turn_budget_v1: true } };
+  const { usageSnapshots: usage, runs } = f.store;
+  const cut = await usage.cut("run", 6);
+  const owner = () => protectedLedger(f.store, claim, launch);
+  return { f, claim, launch, usage, runs, cut, owner };
+}
+
+for (const [provider, meter, allowance, amount, room, rate] of [
+  ["openai", "tokens", 0.5, 0.5, 0.5],
+  ["parallel", "tools", 0.4, 0.2, 0.6],
+  ["parallel", "tools", 0.4, 0.65, 0.35],
+  ["parallel", "tools", 0.4, 0.0001, 0.6, 0.29],
+]) test(`protected admission credits only the pinned ${provider} journal amount of ${amount}`, async t => {
+  const limits = providerLimits(provider, allowance);
+  const { claim, usage, cut, owner } = await protectedRun(t, limits, { "*": 1, [provider + "/" + meter]: rate ?? 1 });
+  const sample = {
+    runId: "run", source: "journal", turnId: "one", revision: 7, claimEpoch: claim.epoch,
+    observedThrough: cut.observedThrough, complete: true, unmatched: [],
+    lines: [{ sourceLineId: "charge", turnId: "one", meter, provider, charged_by: provider, model: null,
+      billable: true, unit: "call", basis: "reported", quantity: "1", providerMicros: Math.round(amount * 1e6), attempt: 1 }],
+  };
+  assert.equal(await usage.recordSource(sample), "stored");
+  const ledger = owner();
+  const paid = ledger.over(undefined);
+  await assert.rejects(paid.admit(jevStep("above", room + 0.000001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", room));
+});
+
+test("a protected cut releases only the child share of a mixed tool line, before and after folding", async t => {
+  const { journalBookings } = await import("../dist/runner/runner-ledger.js");
+  const limits = providerLimits("parallel", 0.4);
+  const { f, claim, usage, runs, cut, owner } = await protectedRun(t, limits);
+  const ledger = owner();
+  let id;
+  const search = ledger.over({ admit: async step => { id = step.ledgerId; }, settle: async () => {} });
+  await search.admit({ id: "search", name: "Search", chargedBy: "parallel", holdUsd: 0.1, basis: "test" });
+  await search.settle("search", 0.1);
+  await ledger.flush(5000);
+  assert.ok(id);
+  for (const revision of [7, 8]) {
+    const proof = await journalBookings(f.store, "run", [
+      { entry: 10, id, turnId: "one", provider: "parallel", providerMicros: 100000 },
+    ]);
+    assert.equal(proof.ledgerCharges?.length ?? 0, revision === 7 ? 1 : 0);
+    const sample = {
+      runId: "run", source: "journal", turnId: "one", revision, claimEpoch: claim.epoch,
+      observedThrough: cut.observedThrough, complete: true, unmatched: [], ...proof,
+      lines: [{ sourceLineId: "tools", turnId: "one", meter: "tools", provider: "parallel", charged_by: "parallel",
+        billable: true, unit: "call", basis: "reported", quantity: "2", providerMicros: 250000, attempt: 1 }],
+    };
+    assert.equal(await usage.recordSource(sample), "stored");
+    const paid = ledger.over(undefined);
+    await assert.rejects(paid.admit(jevStep("above", 0.600001)), { name: "CapRefusal" });
+    await paid.admit(jevStep("fits" + revision, 0.6));
+    await paid.settle("fits" + revision, 0, { givenBack: true });
+    await ledger.flush(5000);
+    assert.equal((await runs.turnBudget(claim)).spentUsd, 0.25, "the measured amount does not change");
+    assert.equal(await ledger.spentUsd(), 0.1, "journal credit never books a second host charge");
+  }
+});
+
+test("protected admission only credits rated billable journal spend with a known child share", async t => {
+  const { claim, usage, runs, cut: { observedThrough }, owner } = await protectedRun(t,
+    providerLimits("parallel", 0.4), { "*": 1, "parallel/tools": 2 });
+  const common = { runId: "run", turnId: "one", claimEpoch: claim.epoch, observedThrough, complete: true, unmatched: [] };
+  const line = { turnId: "one", meter: "tools", provider: "other", charged_by: "parallel", model: null,
+    billable: true, unit: "call", basis: "reported", quantity: "1", providerMicros: 50000, attempt: 1 };
+  assert.equal(await usage.recordSource({ ...common, source: "gateway", revision: 7,
+    lines: [{ ...line, sourceLineId: "gateway" }] }), "stored");
+  const ledger = owner();
+  const paid = ledger.over(undefined);
+  for (const [revision, room] of [[8, 0.4], [9, 0.5]]) {
+    // Both cuts measure $0.20. A folded proof without mirror totals cannot
+    // establish how much belongs to the child. The next sample proves $0.10.
+    assert.equal(await usage.recordSource({ ...common, source: "journal", revision,
+      ...(revision === 8 && { ledgerProof: { count: 1, hash: "folded" } }),
+      lines: [{ ...line, sourceLineId: "child" }, { ...line, sourceLineId: "free", billable: false },
+        { ...line, sourceLineId: "absorbed", absorbed: true }] }), "stored");
+    assert.equal((await runs.turnBudget(claim)).spentUsd, 0.2);
+    await assert.rejects(paid.admit(jevStep("above", room + 0.000001)), { name: "CapRefusal" });
+    await paid.admit(jevStep("fits" + revision, room));
+    await paid.settle("fits" + revision, 0, { givenBack: true });
+  }
+});
+
+function sampleOf({ claim, cut }, revision, lines) {
+  return { runId: "run", source: "journal", turnId: "one", revision, claimEpoch: claim.epoch,
+    observedThrough: cut.observedThrough, complete: true, unmatched: [], lines };
+}
+
+const parallelLine = (amount, meter = "tools") => ({
+  sourceLineId: meter, turnId: "one", meter, provider: "parallel", charged_by: "parallel", model: null,
+  billable: true, unit: "call", basis: "reported", quantity: "1", providerMicros: amount, attempt: 1,
+});
+
+test("a tools mirror cannot cancel a token charge at the same provider, even after folding", async t => {
+  const { journalBookings } = await import("../dist/runner/runner-ledger.js");
+  const run = await protectedRun(t, providerLimits("parallel", 0.4), { "*": 1, "parallel/tokens": 2 });
+  const owner = run.owner();
+  const { id } = await owner.reserveTurn({ meter: "tools", provider: "parallel", holdUsd: 0.1 });
+  await owner.settleTurn(id, 0.1);
+  await owner.flush(5000);
+  const paid = owner.over(undefined);
+  for (const revision of [7, 8]) {
+    const proof = await journalBookings(run.f.store, "run", [
+      { entry: 10, id, turnId: "one", provider: "parallel", providerMicros: 100000 },
+    ]);
+    assert.equal(proof.ledgerCharges?.length ?? 0, revision === 7 ? 1 : 0);
+    const sample = sampleOf(run, revision, [parallelLine(100000), parallelLine(100000, "tokens")]);
+    assert.equal(await run.usage.recordSource({ ...sample, ...proof }), "stored");
+    assert.equal((await run.runs.turnBudget(run.claim)).spentUsd, 0.3);
+    await assert.rejects(paid.admit(jevStep("above", 0.600001)), { name: "CapRefusal" });
+    await paid.admit(jevStep("fits", 0.6));
+    await paid.settle("fits", 0, { givenBack: true });
+    await owner.flush(5000);
+  }
+});
+
+test("bounded admission credits the selected journal, counts unknown room and overlaps its booking once", async t => {
+  const run = await protectedRun(t, providerLimits("parallel", 0.4));
+  const owner = run.owner();
+  const { id } = await owner.reserveTurn({ meter: "tools", provider: "other", holdUsd: 0.1 });
+  await owner.settleTurn(id, null);
+  await owner.flush(5000);
+  assert.equal(await run.usage.recordSource(sampleOf(run, 7, [parallelLine(300000)])), "stored");
+  const missing = { ...sampleOf(run, 8, []), complete: false,
+    admissionJournal: { lines: [parallelLine(100000)], reserved: 150000, overlap: { [id]: 100000 } } };
+  assert.equal(await run.usage.recordSource(missing), "stored");
+  const cut = await run.usage.cut("run", 8);
+  assert.equal(cut.lines.find(line => line.sourceLineId === "tools").providerMicros, 300000);
+  const live = turnBudget(cut.admission, 1).turn_budget;
+  assert.equal(live.turn_spent_micros, null);
+  assert.equal(live.cap_remaining_micros, 750000);
+  const paid = owner.over(undefined);
+  await assert.rejects(paid.admit(jevStep("above", 0.450001)), { name: "UsageCutUnavailable" });
+  await paid.admit(jevStep("fits", 0.45));
+});
+
+test("concurrent Jev decisions share the kernel owner's open hold and allowance", async t => {
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const run = await protectedRun(t, providerLimits("parallel", 0.4));
+  assert.equal(await run.usage.recordSource(sampleOf(run, 7, [parallelLine(100000)])), "stored");
+  const budget = await turnAdmission(run.launch, run.f.store, run.claim).turnBudget();
+  const ticket = await budget.reserve({ meter: "tokens", provider: "other", holdUsd: 0.15 });
+  const answers = await Promise.allSettled(["first", "second"].map(id =>
+    run.owner().over(undefined).admit(jevStep(id, 0.225001))));
+  assert.equal(answers.filter(a => a.status === "fulfilled").length, 1);
+  assert.equal(answers.find(a => a.status === "rejected").reason.name, "CapRefusal");
+  await ticket.settle(0);
+  await run.owner().over(undefined).admit(jevStep("released", 0.374999));
+});
+
+for (const path of ["redirect", "amend", "recover"]) test("provider reserves follow a corrected host booking: " + path, async t => {
+  const run = await protectedRun(t, providerLimits("parallel", 0.4), { "*": 1, "parallel/tokens": 2 });
+  let owner = run.owner();
+  const { id } = await owner.reserveTurn({ meter: "tokens", provider: path === "amend" ? "parallel" : "other", holdUsd: 0.15 });
+  if (path === "amend") {
+    await owner.settleTurn(id, 0.15, undefined, false, true);
+    await owner.amendSettled(id, 0.05);
+  } else {
+    if (path === "recover") {
+      await owner.flush(5000);
+      await run.f.store.release(run.claim);
+      const next = await run.f.store.claim("run", "runner");
+      owner = protectedLedger(run.f.store, next, run.launch);
+    }
+    await owner.settleTurn(id, 0.05, "parallel", path === "recover");
+  }
+  assert.equal(await owner.spentUsd(), 0.1);
+  const paid = owner.over(undefined);
+  await assert.rejects(paid.admit(jevStep("above", 0.600001)), { name: "CapRefusal" });
+  await paid.admit(jevStep("fits", 0.6));
 });

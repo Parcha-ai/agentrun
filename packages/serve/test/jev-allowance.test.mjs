@@ -30,6 +30,8 @@ test("only reservations that can still settle make the operator ceiling retryabl
   const refused = (book, retryable) => assert.rejects(book(0.01), { code: "operator_jev_ceiling", retryable });
   await settle(0.25);
   await refused(reserve, true);
+  // The settled quarter stays spent even if the live call returns its entire hold.
+  await assert.rejects(reserve(0.250001), { code: "operator_jev_ceiling", retryable: false });
   await unknown(null);
   await refused(reserve, false);
   await store.release(claim);
