@@ -30,10 +30,11 @@ import { FAUX_ENV } from "../dist/model.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { searchFor } from "../dist/web-search.js";
-import { gatewayJevProvider } from "../dist/decisions.js";
+import { claimSecrets } from "../dist/runner/claim-secrets.js";
+import { decisionProvidersIn, withJevRunKey, gatewayJevProvider } from "../dist/decisions.js";
 import { jevProvider, JEV_PUBLISHED_PRICING } from "@parcha/agentrun-jev";
 import { deciderFrom } from "@parcha/agentrun-web/server";
-import { bindJev, hostedJev } from "../dist/jev-operator.js";
+import { bindJev, childJev, hostedJev } from "../dist/jev-operator.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
@@ -1140,6 +1141,90 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding admission/);
   assert.deepEqual(await f.ledger(), ledger);
   assert.deepEqual(await f.operator(), row);
+});
+
+for (const admittedBefore of [true, false]) test(`a live learning settlement returns only unused room (admittedBefore=${admittedBefore})`, async t => {
+  const f = await fixture(t, { ceiling: "0.03" });
+  const claim = await f.firstClaim();
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  decisionTurn(f, claim);
+  const reserve = jevAllowance(f.store, claim, f.env, () => {});
+  if (!admittedBefore) await appendJobEnd(journal);
+  const first = await reserve(0.02, true);
+  if (admittedBefore) await appendJobEnd(journal);
+  assert.equal(await first(0.01, true), true);
+  await first(0.01, true);
+  const row = await f.operator();
+  assert.equal(row.spent, 10_000);
+  assert.deepEqual(row.late[first.id], { epoch: claim.epoch, usd: 0.01, billable: false });
+  assert.deepEqual(row.pending, {});
+  const second = await reserve(0.02, true);
+  assert.equal(second.operatorOnly, true);
+  assert.equal((await f.operator()).spent, 30_000);
+  await assert.rejects(reserve(0.000001, true), { code: "operator_jev_ceiling" });
+  await second(null, true);
+  assert.equal((await f.operator()).spent, 30_000);
+  assert.equal(await f.customer(), 0);
+});
+
+for (const resume of ["operator", "run key", "never bound", "completed"]) test(`learning across bindings keeps the original payer boundary (${resume})`, async t => {
+  const server = await storeOn(t);
+  const f = await fixture(t, { server, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const bound = resume === "run key";
+  decisionTurn(bound ? f : { ...f, env: {} }, claim);
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal);
+  assert.equal(!!(await f.operator())?.learning, bound);
+  if (resume === "completed") {
+    const entry = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end", data: { state: "ended" } };
+    await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
+    await f.store.runs.update(claim, { state: "ended", costUsd: 0 });
+    await f.store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } });
+  } else server.clock.now = claim.until + 1;
+  const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
+  const next = await store.claim("run", "recovery");
+  if (resume === "operator" || resume === "completed") {
+    const answer = await explicitCapTurn({ ...f, store }, next).held.child.provider.decide(ask,
+      { decisionId: "new", signal: t.signal, deadlineMs: 5000 });
+    const post = resume === "operator";
+    assert.equal(answer.cost_usd, post ? 0 : 0.01);
+    assert.equal(answer.operator_paid, post ? true : undefined);
+    const row = await f.operator();
+    assert.equal(row.spent, 10_000);
+    assert.equal(Object.keys(row.late ?? {}).length, Number(post));
+    await store.runs.update(next, { state: "ended", costUsd: 0 });
+    assert.equal((await store.runs.get("run")).costUsd, post ? 0 : 0.01);
+    assert.equal((await f.operator()).learning, undefined);
+  } else {
+    const env = await claimSecrets({ store, env: { AGENT_MODEL_BASE_URL: f.gw.url } },
+      { kind: "agentic", body: { tools: ["web_search"] } }, {}, "run");
+    const { held } = decisionTurn({ store, env }, next);
+    assert.equal(held.child?.provider, undefined);
+    const registry = await decisionProvidersIn(withJevRunKey(env, () => "run-test"));
+    const judge = judgeFromProviders(registry ?? { providers: {}, default: "jev" });
+    const call = judge({ ...ask, provider: "jev", decisionId: "new", signal: t.signal });
+    if (bound) {
+      await assert.rejects(call, { code: "configuration" });
+      const child = childJev({ TYPESAFE_API_KEY: JEV_KEY }, held.child);
+      assert.equal((await decisionProvidersIn(child))?.providers.jev, undefined);
+      const { jevWebOf, webPay } = await import("../dist/web-run.js");
+      assert.equal(jevWebOf(child), undefined);
+      let sent = 0;
+      await assert.rejects(webPay(child, false)({ by: "jev", usd: 0.01 }, async () => { sent++; }),
+        /operator.*unavailable/i);
+      assert.equal(sent, 0);
+      assert.equal(f.gw.requests.length, 0);
+      assert.equal(await f.customer(), 0);
+      assert.deepEqual((await runUsageOverStore(store, "run")).lines, []);
+    } else {
+      assert.equal((await call).cost_usd, 0.01);
+      assert.equal(f.gw.requests.length, 1);
+      assert.equal(await f.operator(), undefined);
+    }
+  }
 });
 
 test("a job-end marker with no operator binding writes no Jev settings row", async t => {
