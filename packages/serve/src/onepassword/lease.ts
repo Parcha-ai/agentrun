@@ -13,7 +13,7 @@
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "../redact/secrets.js";
-import { openSealed } from "../server-keys.js";
+import { getSealedKey, openSealed } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
 import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
@@ -39,6 +39,7 @@ export interface LeaseDeps {
 /** The connection a lease read with: its token and which version of it (the sealed row's digest, or the environment's). */
 type Connection = { token: string; version: string; reader: VaultReader; replacedGeneration: number | undefined };
 const sealedVersion = (row: Uint8Array) => createHash("sha256").update(row).digest("hex");
+const maskableToken = (token: string) => token.length >= MIN_SECRET && /^[\x21-\x7e]+$/.test(token);
 
 /** Why no value is granted while no token is set. */
 export const NOT_CONNECTED = "this server has no 1Password connected (Settings → API Keys → 1Password)";
@@ -99,6 +100,21 @@ export class VaultLease {
     }
   }
 
+  /** A default pane can display a token saved in the workspace. Read it only for masking, without opening a
+   *  vault client or making named grants wait behind this lookup. */
+  async maskPaneToken(mask: (value: string) => void): Promise<void> {
+    if (this.dropped) return;
+    const { env, store, sealKey } = this.deps;
+    const token = env[TOKEN_ENV] || (sealKey && await getSealedKey(store, sealKey, TOKEN_ENV));
+    if (!this.dropped && token && maskableToken(token)) mask(token);
+  }
+
+  /** A named read may have opened the connection while the independent mask lookup stalled or failed. */
+  maskConnectedToken(mask: (value: string) => void): void {
+    const token = this.connection?.token;
+    if (token && maskableToken(token)) mask(token);
+  }
+
   /** Only for a pane the host opted in. Recheck the same connection as grant() at every command, even inside the
    *  reference TTL. Never forward a storage error or a value that cannot be masked in command output. */
   async paneToken(): Promise<Granted> {
@@ -114,7 +130,7 @@ export class VaultLease {
     }
     if (this.dropped) return ended;
     if (!connection || this.connection !== connection) return { refused: NOT_CONNECTED };
-    if (connection.token.length < MIN_SECRET || !/^[\x21-\x7e]+$/.test(connection.token)) {
+    if (!maskableToken(connection.token)) {
       return { refused: "the 1Password connection is not a maskable service account token" };
     }
     return { value: connection.token };

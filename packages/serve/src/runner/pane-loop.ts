@@ -1033,7 +1033,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
               clearTimeout(timer);
               if (launch.tokenInBox && (!primed || primed.missingGrants)) throw new ClaimRefused(PANE_PRIME_FAILED);
-              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              if (!primed) paneLog(`some masks were still loading after ${PRIME_MS / 1000} s. Saved workspace values may be visible until their masks load.`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
             const common = {

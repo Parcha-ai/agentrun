@@ -115,14 +115,77 @@ const GRANTS = [
   { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
 ];
 
-test("the connection stays out of a default pane, including commands that request a named key", async (t) => {
-  const { fx, secrets, carried } = await paneKeys(t, GRANTS);
+for (const source of ["saved", "environment"]) {
+  test(`a later default pane masks the ${source} connection left in the workspace by an opted-in command`, async (t) => {
+    const { putSealedKey } = await import("../dist/server-keys.js");
+    const fx = onePasswordFixture(await scratch(t)), sealKey = randomBytes(32);
+    let row;
+    const store = { sealedKeys: { get: async () => row, put: async (_name, value) => { row = value; } } };
+    const env = source === "environment" ? { OP_SERVICE_ACCOUNT_TOKEN: fx.token } : {};
+    if (source === "saved") await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+    const lease = () => new VaultLease({ store, env, sealKey, maker: fakeMaker(fx.path) });
+    const earlier = lease(), end = new AbortController();
+    const { secrets: opted } = await paneKeys(t, [], [], { lease: () => earlier, tokenInBox: end.signal });
+    const { sh, root } = await bridged(t, opted);
+    await opted.prime();
+    assert.deepEqual(await sh("printenv OP_SERVICE_ACCOUNT_TOKEN > saved.env"), { code: 0, out: "" });
+    assert.ok(readFileSync(join(root, "saved.env"), "utf8") === fx.token + "\n");
+    end.abort();
+    earlier.drop();
+
+    const later = lease();
+    const { secrets, audit, carried } = await paneKeys(t, [], [], { lease: () => later });
+    assert.deepEqual(await secrets.prime(), { held: [], unread: [] });
+    const next = await bridged(t, secrets, () => realProcesses(fakeComputer(root), root).client);
+    const masked = "*".repeat(fx.token.length) + "\n";
+    assert.deepEqual(await next.sh("cat saved.env"), { code: 0, out: masked });
+    const read = await next.call("/read", { path: "/workspace/saved.env", shown: true });
+    assert.equal(Buffer.concat(read.output).toString(), masked);
+    assert.ok(readFileSync(join(root, "saved.env"), "utf8") === fx.token + "\n");
+    assert.deepEqual(await next.sh("printenv OP_SERVICE_ACCOUNT_TOKEN"), { code: 1, out: "" });
+    assert.deepEqual(await secrets.names(), []);
+    assert.ok(secrets.shown().includes(fx.token) && carried.includes(fx.token));
+    assert.deepEqual(audit, []);
+  });
+}
+
+test("a default pane uses masks from named reads during a slow token lookup and ignores late results after drop", async (t) => {
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  for (const outcome of ["late", "dropped", "unavailable", "named"]) {
+    const named = outcome === "named";
+    const { secrets, fx, carried, audit } = await paneKeys(t, named ? [GRANTS[0]] : [], [], { lease: () => lease });
+    const sealKey = randomBytes(32), pending = Promise.withResolvers();
+    let row, reads = 0;
+    const store = { sealedKeys: {
+      put: async (_name, value) => { row = value; },
+      get: async () => ++reads === 1 ? pending.promise : row,
+    } };
+    await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+    const lease = new VaultLease({ env: {}, store, sealKey, maker: fakeMaker(fx.path) });
+    const priming = secrets.prime();
+    await new Promise(setImmediate);
+    assert.equal(secrets.shown().includes(fx.values.github), named);
+    assert.equal(secrets.shown().includes(fx.token), named);
+    if (outcome === "dropped") lease.drop();
+    if (outcome === "unavailable" || named) pending.reject(new Error("store unavailable"));
+    else pending.resolve(row);
+    assert.deepEqual(await priming, { held: named ? ["GH_TOKEN"] : [], unread: [] });
+    assert.equal(secrets.shown().includes(fx.token), named || outcome === "late");
+    assert.equal(carried.includes(fx.token), named || outcome === "late");
+    assert.deepEqual(audit, []);
+  }
+});
+
+test("the connection stays out of default pane commands, including those that request a named key", async (t) => {
+  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
   const { sh } = await bridged(t, secrets);
+  assert.ok(!carried.includes(fx.token) && !secrets.shown().includes(fx.token));
+  await secrets.prime();
   for (const prefix of ["", "agentrun-secret exec --keys GH_TOKEN -- "]) {
     assert.deepEqual(await sh(prefix + "printenv OP_SERVICE_ACCOUNT_TOKEN"), { code: 1, out: "" });
   }
-  assert.ok(!carried.includes(fx.token));
-  assert.ok(!secrets.shown().includes(fx.token));
+  assert.ok(carried.includes(fx.token) && secrets.shown().includes(fx.token));
+  assert.deepEqual(audit.map((line) => line.name), ["GH_TOKEN"]);
 });
 
 test("a bridge grant survives failed sandbox acquisition without auditing an undispatched command", async (t) => {
@@ -694,10 +757,10 @@ test("a pane that reads other agents' workspaces (a workspace disk's /ws) cuts e
   // Another agent's grant of a name this agent has too is read under its own name; one the service account can't read is
   // named, as this agent's own are.
   assert.deepEqual(primed, { held: ["GH_TOKEN", "GH_TOKEN (agent someone-else)", "LINEAR_API_KEY"], unread: ["OPS_KEY (agent someone-else)"] });
-  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear, fx.values.shared].sort());
+  assert.deepEqual([...new Set(carried)].sort(), [fx.token, fx.values.github, fx.values.envLinear, fx.values.shared].sort());
   // This agent's own values are carried on their own, before any other agent's is read: a slow read of another agent's
   // never holds this agent's masks back past the pane's start.
-  assert.deepEqual(events.map((e) => [...e.carried].sort()), [[fx.values.github, fx.values.envLinear].sort(), [fx.values.shared]]);
+  assert.deepEqual(events.map((e) => [...e.carried].sort()), [[fx.token], [fx.values.github, fx.values.envLinear].sort(), [fx.values.shared]]);
   assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
   const read = await sh("cat other.env");
   assert.equal(read.out, `SHARED=${"*".repeat(fx.values.shared.length)}\n`);
@@ -793,17 +856,17 @@ test("a new claim cuts every value granted to the agent from the start: a key an
   assert.deepEqual(secrets.shown(), [], "nothing given yet in this claim");
   const primed = await secrets.prime();
   assert.deepEqual(primed, { held: ["GH_TOKEN", "LINEAR_API_KEY"], unread: ["BROKEN"] }, "another agent's OPS_KEY is not read");
-  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each carried into the run's redactor");
+  assert.deepEqual([...new Set(carried)].sort(), [fx.token, fx.values.github, fx.values.envLinear].sort(), "each carried into the run's redactor");
   assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
   const read = await sh("cat saved.env");
   assert.equal(read.out, `GH_TOKEN=${"*".repeat(fx.values.github.length)}\nLINEAR=${"*".repeat(fx.values.envLinear.length)}\n`);
   assert.deepEqual(await sh("printenv GH_TOKEN; echo end"), { code: 0, out: "end\n" }, "a command that does not ask has none");
   // The file keeps the value: only what leaves the sandbox toward the CLI is cut.
   assert.equal(readFileSync(join(root, "saved.env"), "utf8").includes(fx.values.github), true);
-  // A claim of an agent granted nothing reads nothing.
-  const { secrets: none, carried: noneCarried } = await paneKeys(t, []);
+  // A claim with no named grants masks only the connection.
+  const { fx: noGrants, secrets: none, carried: noneCarried } = await paneKeys(t, []);
   assert.deepEqual(await none.prime(), { held: [], unread: [] });
-  assert.deepEqual(noneCarried, []);
+  assert.deepEqual(noneCarried, [noGrants.token]);
 });
 
 test("a grant taken back while the claim runs reads as refused on the timeline, once; given back, granted again; a name never granted here stays off it", async (t) => {

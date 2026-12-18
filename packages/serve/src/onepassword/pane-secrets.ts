@@ -128,16 +128,16 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   const given = new Set<string>();
   const held = new Set<string>();
   const { tokenInBox } = deps;
+  const maskConnection = (value: string) => {
+    if (!held.has(value)) deps.carry([value]);
+    held.add(value); // Keep earlier values masked across rotations.
+  };
   const connection = async (lease: VaultLease): Promise<Granted> => {
     const ended = { refused: "the pane has ended" };
     if (!tokenInBox || tokenInBox.aborted) return ended;
     const got = await lease.paneToken();
     if (tokenInBox.aborted) return ended;
-    if ("value" in got && !held.has(got.value)) {
-      // Old values stay masked for late output from an earlier command after rotation or removal.
-      deps.carry([got.value]);
-      held.add(got.value);
-    }
+    if ("value" in got) maskConnection(got.value);
     return got;
   };
   return {
@@ -149,22 +149,22 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const primeNamed = async () => {
         const grants = await readGrants(deps.settings);
         const own = grantedTo(grants, deps.agentId);
-        // Seeing other agents' workspaces, every other grant too (another agent's, or one this agent's own grant of the
-        // name shadows), under `NAME (agent <id>)`: two grants of one name are both read, and this agent's keep their names.
+        // Also mask other agents' grants, including any shadowed by this agent's own grant of the same name.
         const others = new Map<string, string>();
         if (deps.seesOtherAgents) for (const grant of grants) if (own.get(grant.name) !== grant.reference) others.set(`${grant.name} (agent ${grant.agent})`, grant.reference);
-        // This agent's own first, carried as soon as they are read: another agent's slow read never holds them back past
-        // the pane's start (pane-loop.ts PRIME_MS).
+        // Carry this agent's keys first so a slow read for another agent cannot delay them past startup.
         for (const slots of [own, others]) {
           if (!slots.size) continue;
-          const got = await resolveSlots(Object.fromEntries(slots), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
+          const lease = deps.lease();
+          const got = await resolveSlots(Object.fromEntries(slots), { lease, carry: deps.carry, to: PANE_TO });
+          if (!tokenInBox) lease.maskConnectedToken(maskConnection);
           for (const value of Object.values(got.values)) held.add(value);
           heldNames.push(...Object.keys(got.values));
           unread.push(...Object.keys(got.refused));
         }
       };
       // Both reads share one startup deadline. Each carries its values as they arrive.
-      const primeConnection = async () => tokenInBox && connection(deps.lease());
+      const primeConnection = async () => tokenInBox ? connection(deps.lease()) : deps.lease().maskPaneToken(maskConnection);
       const [, token] = await Promise.all([
         primeNamed().catch(() => unread.push("(the grants could not be read)")),
         primeConnection().catch(() => undefined),
