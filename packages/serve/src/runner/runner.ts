@@ -1482,7 +1482,22 @@ export function startRunner(options: RunnerOptions): Runner {
   const bookedOf = async (claim: Claim, cutModels = true): Promise<EndCost> => {
     try {
       if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
-      const entries = inLogOrder(await journalEntries(store.journal(claim), BACKGROUND_CONTEXT));
+      const read = () => journalEntries(store.journal(claim), BACKGROUND_CONTEXT);
+      // Retry only the queued claim's read, once inside the same deadline. Never repeat a cut.
+      const entries = inLogOrder(await read().catch(error => {
+        if (cutModels || claim.from !== "queued" || isFenced(error)) throw error;
+        return read();
+      }));
+      // An external job runs outside this journal. Its completion and booking land together
+      // (sdk-loop.ts). Until then, an empty booking says nothing about the application's spend.
+      for (const source of ["agentrun.sdk", "agentrun.cli"]) {
+        if (entries.some(e => e.kind === `${source}.started`) && !entries.some(e => e.kind === `${source}.completion`)) return costUnread;
+      }
+      // A failed inbox read can prevent even the start marker from landing before the retries run out.
+      if (!cutModels && !entries.length && claim.selfCloses) {
+        const launch = readLaunchBody((await store.runs.launch?.(claim.runId))?.body);
+        if (launch?.sdk || launch?.cli_learning) return costUnread;
+      }
       return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) }));
     } catch {
       return costUnread;
@@ -1490,7 +1505,7 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   // A runner ending a failed loop or retrying a stop reads the whole booking without cutting
-  // requests. A stalled read leaves the cost unknown until a later read can heal it.
+  // requests. A stalled read leaves this end's cost unknown.
   const readEndCost = async (claim: Claim): Promise<EndCost> =>
     (await within(bookedOf(claim, false), END_PATCH_MS)).made ?? costUnread;
 
@@ -1503,7 +1518,7 @@ export function startRunner(options: RunnerOptions): Runner {
   /** A claim of a run whose stopped end was refused (its untaken stop row has tries): it only ends the run, with no loop,
    *  so no turn, model request or tool runs on a run that is stopping. `booked`: a learning child past its deadline, which
    *  an earlier claim's loop may have spent on before its runner went (its spend booked in its journal): its end stores
-   *  that booking as its cost (bookedOf), so what it spent stays its run's, never an unknown no read heals. */
+   *  that booking as its cost (bookedOf) when the journal can be read. */
   const endRetried = async (claim: Claim, stop: Command, booked: boolean, liveUsage: boolean) => {
     // Renewed with the held claims (renewAll) until its end lands: its end waits for the run's census too.
     const only: EndOnly = { claim, landed: false, renewing: false };
@@ -1738,10 +1753,9 @@ export function startRunner(options: RunnerOptions): Runner {
       if (threw && end.state === "failed") {
         // A loop that failed with no end written: a person's stop waiting now is the run's end (stopped, its row taken),
         // never refused as a failed run's; else the run ends failed with why. Either way its end is in the journal.
-        const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
-        // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
-        // and says so.
         const cost = await readEndCost(claim);
+        // Delivery is sealed. Include a stop or cancel that arrived during the booking read.
+        const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
         const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
           if (!(await endStopped(claim, stop, landed, cost))) return;
