@@ -14,9 +14,11 @@
 // - archilAgain: whether a write is worth another try. That is a call that got no answer (no HTTP status; a network code
 //   on it or its cause, or undici's "fetch failed"), or a 429 or 5xx after the SDK's own short retries. A 4xx is never
 //   tried again: Archil refused that write and would again.
+// - markPassing / archilPassing: a disk failure in serve's words that may pass on its own (archilAgain's, but a 501, which
+//   no wait mends: the file API does not do that call), so a request that met it answers 503, never 500 (agents.ts).
 // - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs), and a write made
 //   again on those pauses until it lands, fails otherwise, or the next try would start past its deadline.
-import { isWorkspaceError } from "./workspace.js";
+import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
 import { ArchilDiskMissing } from "./archil-disk.js";
 
@@ -112,6 +114,20 @@ export function archilAgain(error: unknown): boolean {
   }
   return false;
 }
+
+/** The WorkspaceErrors made of an Archil failure that may pass on its own (markPassing). */
+const passing = new WeakSet<WorkspaceError>();
+
+/** `why`, the WorkspaceError archil.ts made of Archil's `error`, marked when the same call may succeed later: Archil
+ *  throttled it (a 429, a 503 SlowDown), failed (any other 5xx but 501, a call its file API does not do) or never
+ *  answered. A WorkspaceError another site makes of it (an append that may have landed) carries no mark. */
+export function markPassing(why: WorkspaceError, error: unknown): WorkspaceError {
+  if (archilAgain(error) && answeredStatus(error) !== 501) passing.add(why);
+  return why;
+}
+
+/** Whether `error` is a disk failure that may pass on its own (markPassing): its request may be sent again. */
+export const archilPassing = (error: unknown): error is WorkspaceError => error instanceof WorkspaceError && passing.has(error);
 
 /** The pauses between tries: from `baseMs`, doubling, at most `capMs`. */
 export type Backoff = { readonly baseMs: number; readonly capMs: number };
