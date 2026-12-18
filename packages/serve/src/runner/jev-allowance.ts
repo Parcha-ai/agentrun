@@ -59,6 +59,15 @@ function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision
     ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
 }
 
+// A job end changes the payer, independently of whether the claim still
+// holds the run. Record the actual on the original turn in either case.
+function recordFrozen(row: JevAllowanceRow, id: string, epoch: number, cutoff: { turnId?: string }, decision: Decision) {
+  row.late = { ...row.late, [id]: { epoch, ...cutoff, usd: decision.usd, billable: false } };
+  const usage = row.decisions?.[epoch];
+  if (usage && decision.digest) row.decisions = { ...row.decisions,
+    [epoch]: { ...usage, operatorPaid: [...(usage.operatorPaid ?? []), decision.digest] } };
+}
+
 /** A late answer consumes only its own persisted admission. A stale runner can add evidence
  *  and an overrun, but cannot lower the ceiling total or change the current epoch. */
 export function lateDecision(value: unknown, id: string, epoch: number, decision: Decision) {
@@ -69,14 +78,8 @@ export function lateDecision(value: unknown, id: string, epoch: number, decision
   if (!Number.isSafeInteger(spent)) throw new Error("Invalid operator Jev spend");
   const next = { ...row, pending: { ...row.pending }, write: randomUUID(), spent };
   delete next.pending[id];
-  if (held.frozen) {
-    // The host keeps the cost, including an explicit unknown, separate from
-    // every turn's customer lines. Reopening cannot move it to a new payer.
-    next.late = { ...row.late, [id]: { epoch, ...held.frozen, usd: decision.usd, billable: false } };
-    const usage = row.decisions?.[epoch];
-    if (usage && decision.digest) next.decisions = { ...row.decisions,
-      [epoch]: { ...usage, operatorPaid: [...(usage.operatorPaid ?? []), decision.digest] } };
-  } else recordDecision(next, epoch, decision);
+  if (held.frozen) recordFrozen(next, id, epoch, held.frozen, decision);
+  else recordDecision(next, epoch, decision);
   return next;
 }
 
@@ -99,7 +102,10 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const prior = await store.settings.get(key) as JevAllowanceRow | undefined;
         // The job end leaves the learning claim live. A lost compare-and-set
         // retries here and sees the marker even if the epoch did not change.
-        if (decision && prior && (prior.epoch > claim.epoch || prior.pending?.[id]?.frozen)) return late(decision);
+        if (decision && prior && prior.epoch > claim.epoch) return late(decision);
+        // Only a successful fenced write may return unused room. On a lost
+        // claim the stale path below keeps the hold, including for a frozen id.
+        const frozen = prior?.pending?.[id]?.frozen;
         if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
           throw new Error("Operator Jev spend is unavailable");
         }
@@ -120,7 +126,8 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           delete pending[id];
         }
         next.pending = pending;
-        if (decision) recordDecision(next, claim.epoch, decision);
+        if (decision && frozen) recordFrozen(next, id, claim.epoch, frozen, decision);
+        else if (decision) recordDecision(next, claim.epoch, decision);
         if (refused || prior?.reported) next.reported = true;
         if (!Number.isSafeInteger(next.spent) || next.spent < 0) throw new Error("Invalid operator Jev spend");
         let written;
@@ -138,7 +145,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
           throw jevCeilingError(live > 0);
         }
         if (reserve) live++;
-        return reserve && prior?.learning !== undefined;
+        return reserve ? prior?.learning !== undefined : !!(decision && frozen);
       }
       throw new Error("Operator Jev booking is busy");
     });
