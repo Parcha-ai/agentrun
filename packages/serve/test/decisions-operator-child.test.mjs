@@ -700,7 +700,8 @@ test("without operator decisions the bill still excludes absorbed browser time o
   await f.store.runs.update(claim, { state: "ended", costUsd: null, metrics: { path: "agent" } });
   assert.equal((await f.operator())?.decisions, undefined);
   assert.deepEqual(await knownLinesOverStore(f.store, "run"), { usd: 0.006, billable_usd: 0.001 });
-  assert.equal((await server.api("GET", "/runs/run")).body.cost.billable_usd, 0.001);
+  const { body: { cost } } = await server.api("GET", "/runs/run");
+  assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.billable_usd], [null, 0.006, 1, 0.001]);
 });
 
 for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
