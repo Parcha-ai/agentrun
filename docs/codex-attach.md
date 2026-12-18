@@ -1,0 +1,69 @@
+# Design note: the Codex TUI attached to a Codex-harness run
+
+Status: proposed, 2026-12-18. This page replaces the pane path (`runner/pane-loop.ts`, `codex-attach.ts`,
+`codex-front.ts`, `codex-upstream.ts`) for Codex. Pi, Claude Code and agy panes are out of scope.
+
+**The rule.** One run is one session, whatever the client (the Codex TUI, the console, MCP). It has one durable
+history: the run's journal. Every client starts, attaches to, or continues the same run, and reads the same history.
+
+## What already holds for a Codex-harness run
+
+`@parcha/agentrun-harness-codex` keeps a run's Codex thread in the run's journal: a `codex.thread` record and one
+`rollout:<thread>` record per rollout line (`src/rollout.ts`). Each drive rebuilds `CODEX_HOME` from those records, starts
+`codex app-server` and calls `thread/resume`. Each submission becomes `turn/start` (or `turn/steer` mid-turn), its
+intent durable first. So a follow-up from the console or the API (`POST /v2/runs/{id}/messages`) already continues the
+same thread. Status, cost, timeline and console come from that path. What is missing is a second client on the live
+app-server.
+
+## Decisions
+
+1. **The harness owns app-server, and the session owns the attach point.** The drive spawns and talks to app-server as
+   it does today, over stdio. Clients never get a connection to it. The adapter session holds a `CodexAttachHub`. A
+   client (the host's WebSocket to the TUI) joins the hub, and the hub talks to whichever drive is live. The hub keeps
+   the session's clients across drives, so an app-server restart or a new drive is a relink and the TUI does not see it.
+2. **Every turn has one door.** A client's `turn/start` and `turn/steer` are never forwarded raw. The hub hands their
+   text to the host's door (the run's message queue, the same one the console posts to), under the client's
+   `clientUserMessageId`. The host sends it to the session as a follow-up, and the drive places the submission
+   (durable) before it calls `turn/start` itself. The hub answers the client's `turn/start` with that turn once the
+   drive has started it. So the harness drives every turn. No turn is "observed": recovery after a crash sees a placed
+   submission and an intent for every effect, exactly as for a console turn.
+3. **One run, one thread.** `thread/start` and `thread/fork` are refused ("a new conversation is a new run").
+   `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers only that
+   thread, so `codex resume --last` finds it. `turn/interrupt` is the host's interrupt of the run's turn (the console's
+   stop-turn). A short list of read-only methods (models, config, account, skills) passes. Every other method is refused.
+4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every attached
+   client, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls, approvals) are
+   answered by the harness's existing rules, never by a client. With built-ins on (step 2 below), an approval the rules
+   leave open becomes the run's ask, answerable from any client.
+5. **Hold and attach without a turn.** While a client is attached, a drive whose inbox is empty keeps app-server up and
+   waits for the next submission instead of exiting. It lets go when the last client has been gone for a grace period
+   (default 30 s), or near the invocation's deadline, after which the hub relinks the next drive. A client that
+   attaches to an idle session starts a drive with no turn: it rebuilds the home from the journal, resumes the thread
+   and holds. A fresh thread is given its rollout at once (an `other` item, which Codex keeps out of the model's input),
+   so the client can resume it before the first turn.
+6. **Detach and reattach.** Detaching drops a client and nothing else. A turn in flight goes on and is journaled. A
+   client that reattaches, to the same drive or a later one, resumes the run's thread and sees every turn: its own, the
+   console's and MCP's.
+7. **Cost is the run's.** Every model request of a client's turn goes through the drive's model proxy and the session's
+   booking hooks (`io.models`), the same as any turn. There is no second meter.
+
+## Carry-over from the pane path (later steps, same shape)
+
+- **exec-server in the box.** The TUI expects Codex's own shell and `apply_patch`. An attach session runs the harness
+  with built-ins on. Its `environments.toml` names a loopback WebSocket that relays to `codex exec-server --listen stdio`
+  in the run's box, made on the first command and released when idle (today's `codex-attach.ts` relay, moved behind
+  the session machine). Each command and patch is journaled from `item/*` as a call, its intent durable before the
+  approval is accepted (the harness's existing `BuiltinCalls` path), so the timeline shows them. The TUI's `!command`
+  and `command/exec` run in the box the same way.
+- **Jail and Landlock.** app-server runs on the runner, as today, under the pane jail: its install readable, its home
+  and folder writable, only its proxy and relay ports reachable, none of the runner's environment. The jail becomes the
+  `confine` prefix the local machine already takes, so the same `agentrun-jail` binary and Landlock rules wrap the
+  harness's app-server instead of the pane's.
+- **Model key.** Unchanged: app-server holds only the drive's proxy key. The provider credential stays in the proxy.
+
+## Rollout
+
+Behind one capability. The adapter's `attach` option is off unless the host sets it, and serve sets it only under its
+attach flag, so the pane path keeps working until it is deleted. Order: (1) this hub, the hold and the one door, in the
+harness; (2) serve's front, hand-over and attach route for Codex-harness runs, and `agentrun codex` creating a regular
+run; (3) built-ins through exec-server with the jail; (4) delete the Codex pane path.
