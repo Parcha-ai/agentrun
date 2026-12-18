@@ -912,7 +912,7 @@ for (const related of [true, false]) test("ordinary paid tool overlap requires t
 // `listed`: the row already lists the open step's id in `booked` when the reclaims start (a write retried after it landed).
 // `given`: the step carries its own booking id, as a turn's child asks do (runner-ledger.ts take), on any run.
 // `kept`: the row is left as a runner from before `booked` wrote it, the tool's charge in `settled` and its id nowhere.
-async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = true, reclaims = 0, listed = false, given, kept = false } = {}) {
+async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = true, reclaims = 0, listed = false, given, kept = false, holdUsd = 0.4 } = {}) {
   const { besideHostSpend } = await import("../dist/runner/metrics.js");
   const { journalEntries } = await import("../dist/runner/journal-reader.js");
   const f = await fixture(t);
@@ -936,8 +936,8 @@ async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = 
     },
     settle: (...args) => paid.settle(...args),
   });
-  await parent.admit({ ...toolStep("lookup", 0.4), ...(given && { ledgerId: given }) });
-  if (settle) await parent.settle("lookup", 0.4);
+  await parent.admit({ ...toolStep("lookup", holdUsd), ...(given && { ledgerId: given }) });
+  if (settle) await parent.settle("lookup", holdUsd);
   // The host names a paid tool's booking only for a cap that reads the child's spend beside it.
   assert.equal(hostId !== undefined, bound || given !== undefined);
   if (listed) await f.store.settings.put(runnerLedgerKey("run"), { ...(await f.ledger()), booked: [hostId] });
@@ -951,7 +951,7 @@ async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = 
     claim = await f.store.claim("run", "runner", { leaseMs: 180_000 });
     ledger = ledgerOf(claim);
     // Its first read takes over the row: the earlier claim's open step closed at its hold, written under this claim.
-    assert.equal(await ledger.spentUsd(), 0.4);
+    assert.equal(await ledger.spentUsd(), holdUsd);
   }
   const operator = ledger.over(undefined);
   // The operator's room is `usd`: a hold a micro above it is refused, one at it is taken.
@@ -974,6 +974,12 @@ for (const given of [undefined, "given"]) test("a run whose cap reads no child s
   const { room, row } = await paidToolThenRoom(t, { bound: false, given });
   assert.equal("booked" in (await row()), false);
   await room(0.6);
+});
+
+test("a tool held at 0 and still open at a reclaim keeps its host booking id", async t => {
+  const { hostId, room, row } = await paidToolThenRoom(t, { settle: false, holdUsd: 0, reclaims: 1 });
+  assert.deepEqual((await row()).booked, [hostId]);
+  await room(1);
 });
 
 for (const [why, options] of [["settled before them", { settle: true }], ["open at the first", { settle: false }],
@@ -1043,19 +1049,19 @@ test("a tool held at 0 whose report is refused on another receipt keeps its host
   const { ids, room, row } = await zeroHoldAmended(t, { redirect: true });
   // The host counts "c" at 0.1 and the source at its refused report's 0.4; the child wrote nothing on the source.
   await room(0.5);
-  assert.deepEqual((await row()).booked, [ids.c, ids.lookup]);
+  assert.deepEqual((await row()).booked, [ids.lookup, ids.c]);
 });
 
-test("one tool's amended charge books only its own host booking id", async t => {
+test("two tools held at 0, one amended to a charge: each id is booked once and the charge counted once", async t => {
   const { ids, room, row } = await zeroHoldAmended(t, { other: true });
   await room(0.6);
-  assert.deepEqual((await row()).booked, [ids.second]);
+  assert.deepEqual((await row()).booked, [ids.lookup, ids.second]);
 });
 
-test("a tool held at 0 and amended to 0 books nothing", async t => {
-  const { room, row } = await zeroHoldAmended(t, { amount: 0 });
+test("a tool held at 0 and amended to 0 counts nothing beside the host", async t => {
+  const { ids, room, row } = await zeroHoldAmended(t, { amount: 0 });
   await room(1);
-  assert.equal("booked" in (await row()), false);
+  assert.deepEqual((await row()).booked, [ids.lookup]);
 });
 
 test("a turn's tool held at 0 and amended keeps its charge under the turn, not in booked", async t => {
@@ -1063,4 +1069,44 @@ test("a turn's tool held at 0 and amended keeps its charge under the turn, not i
   const at = await row();
   assert.equal("booked" in at, false);
   assert.equal(at.charges?.[ids.lookup]?.micros, 400_000);
+});
+
+
+// A priced call not sent settles at 0 on the host, then on the child, whose write can still be on its way or fail. The
+// host's id is its booking whatever it closed at, so the child's hold under it is not counted as spend meanwhile.
+for (const child of ["still writing", "failed"]) test("a paid tool settled at 0 keeps its host booking id while its child's settle is " + child, async t => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const f = await fixture(t);
+  const claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const beside = async host => {
+    const journal = f.store.readJournal("run");
+    try { return besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), undefined, host); }
+    finally { await journal.close(BACKGROUND_CONTEXT); }
+  };
+  const ledger = runnerLedger(f.store, claim, 1, undefined, undefined, undefined, undefined, beside);
+  let hostId;
+  let release;
+  const written = new Promise(resolve => { release = resolve; });
+  const parent = ledger.over({
+    admit: request => { hostId = request.ledgerId; return paid.admit(request); },
+    async settle(...args) {
+      if (child === "failed") throw new Error("the child's settle could not be written");
+      await written;
+      return paid.settle(...args);
+    },
+  });
+  await parent.admit(toolStep("lookup", 0.4));
+  const settling = parent.settle("lookup", 0).catch(() => {});
+  await ledger.flush(5000);
+  assert.deepEqual((await f.ledger()).booked, [hostId]);
+  const operator = ledger.over(undefined);
+  await assert.rejects(operator.admit({ id: "above", name: "Jev decision", tag: "operator_jev", chargedBy: "typesafe",
+    holdUsd: 1.000001, basis: "test" }), { name: "CapRefusal" });
+  await assert.doesNotReject(operator.admit({ id: "fits", name: "Jev decision", tag: "operator_jev", chargedBy: "typesafe",
+    holdUsd: 1, basis: "test" }), "the child's hold under the host's id is not spend");
+  release();
+  await settling;
 });
