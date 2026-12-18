@@ -1120,7 +1120,11 @@ __all__ = [
     "OpenHeldComputerPortBody",
     "OpenHeldComputerPortResponse",
     "OpenHeldComputerPortResponseAuth",
+    "PauseRunBody",
+    "PauseRunBodyObject2",
     "PauseRunResponse",
+    "PauseRunResponseObject1",
+    "PauseRunResponseObject2",
     "PersonAction",
     "PollRemoteConnectorBody",
     "PollRemoteConnectorBodyActiveItem",
@@ -1248,7 +1252,13 @@ __all__ = [
     "RestoreSuggestionResponseIntegration",
     "RestoreSuggestionResponseIntegrationCallSite",
     "RestoreSuggestionResponseScan",
+    "ResumeRunBody",
+    "ResumeRunBodyObject2",
     "ResumeRunResponse",
+    "ResumeRunResponseObject1",
+    "ResumeRunResponseObject2",
+    "ResumeRunResponseObject2HostScope",
+    "ResumeRunResponseObject2TurnBudget",
     "ReviewSourceProjectBody",
     "ReviewSourceProjectBodyReceiptsItem1",
     "ReviewSourceProjectBodyReceiptsItem2",
@@ -1349,10 +1359,11 @@ __all__ = [
     "RunPending1",
     "RunPending2",
     "RunPending3",
-    "RunPending3Allowance",
     "RunPending4",
+    "RunPending4Allowance",
     "RunPending5",
     "RunPending6",
+    "RunPending7",
     "RunPlace1",
     "RunPlace2",
     "RunRecordingsItem",
@@ -1392,10 +1403,11 @@ __all__ = [
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
-    "RunSummaryPending3Allowance",
     "RunSummaryPending4",
+    "RunSummaryPending4Allowance",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending7",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -3965,7 +3977,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     error: RunError | None
     learning: RunSummaryLearning | None
     review: RunSummaryReview | None
-    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | None
+    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | RunSummaryPending7 | None
     imported_from: RunSummaryImportedFrom | None
     trigger: RunSummaryTrigger | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
@@ -4335,31 +4347,35 @@ class RunSummaryPending2(_RunSummaryPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunSummaryPending3Required(TypedDict):
+class RunSummaryPending3(TypedDict):
+    kind: Literal["balance"]
+
+
+class _RunSummaryPending4Required(TypedDict):
     kind: Literal["budget"]
     cap_usd: float
     said: str
     at: str
 
 
-class RunSummaryPending3(_RunSummaryPending3Required, total=False):
+class RunSummaryPending4(_RunSummaryPending4Required, total=False):
     limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
-    allowance: RunSummaryPending3Allowance
+    allowance: RunSummaryPending4Allowance
     node: str | None
 
 
-class RunSummaryPending3Allowance(TypedDict):
+class RunSummaryPending4Allowance(TypedDict):
     provider: str | None
     allowance_left_usd: float | None
     pool_left_usd: float
 
 
-class RunSummaryPending4(TypedDict):
+class RunSummaryPending5(TypedDict):
     kind: Literal["browser"]
     instruction: str
     completion_condition: str
@@ -4367,7 +4383,7 @@ class RunSummaryPending4(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending5(TypedDict):
+class RunSummaryPending6(TypedDict):
     kind: Literal["computer"]
     computer: Literal["desktop", "phone"]
     instruction: str
@@ -4376,7 +4392,7 @@ class RunSummaryPending5(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending6(TypedDict):
+class RunSummaryPending7(TypedDict):
     kind: Literal["stopped"]
 
 
@@ -7878,7 +7894,7 @@ class Run(_RunRequired, total=False):
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
-    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | None
+    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | RunPending7 | None
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
@@ -7888,6 +7904,7 @@ class Run(_RunRequired, total=False):
     workflow_calls: list[RunWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
     host_scope: RunHostScope
+    pause_id: str
 
 
 class _RunResultRequired(TypedDict):
@@ -8211,31 +8228,35 @@ class RunPending2(_RunPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunPending3Required(TypedDict):
+class RunPending3(TypedDict):
+    kind: Literal["balance"]
+
+
+class _RunPending4Required(TypedDict):
     kind: Literal["budget"]
     cap_usd: float
     said: str
     at: str
 
 
-class RunPending3(_RunPending3Required, total=False):
+class RunPending4(_RunPending4Required, total=False):
     limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
-    allowance: RunPending3Allowance
+    allowance: RunPending4Allowance
     node: str | None
 
 
-class RunPending3Allowance(TypedDict):
+class RunPending4Allowance(TypedDict):
     provider: str | None
     allowance_left_usd: float | None
     pool_left_usd: float
 
 
-class RunPending4(TypedDict):
+class RunPending5(TypedDict):
     kind: Literal["browser"]
     instruction: str
     completion_condition: str
@@ -8243,7 +8264,7 @@ class RunPending4(TypedDict):
     expires_at: str
 
 
-class RunPending5(TypedDict):
+class RunPending6(TypedDict):
     kind: Literal["computer"]
     computer: Literal["desktop", "phone"]
     instruction: str
@@ -8252,7 +8273,7 @@ class RunPending5(TypedDict):
     expires_at: str
 
 
-class RunPending6(TypedDict):
+class RunPending7(TypedDict):
     kind: Literal["stopped"]
 
 
@@ -10766,10 +10787,27 @@ class MessageResult(TypedDict):
     poll_after_ms: int
 
 
-class PauseRunResponse(TypedDict):
+PauseRunBody: TypeAlias = "dict[str, Any] | PauseRunBodyObject2"
+
+
+class PauseRunBodyObject2(TypedDict):
+    expected_turn_id: str
+    stop_id: str
+
+
+PauseRunResponse: TypeAlias = "PauseRunResponseObject1 | PauseRunResponseObject2"
+
+
+class PauseRunResponseObject1(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class PauseRunResponseObject2(TypedDict):
+    run_id: str
+    pause_id: str
+    paused: Literal[True]
 
 
 class RaiseRunCapBody(TypedDict, total=False):
@@ -10818,10 +10856,46 @@ class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class ResumeRunResponse(TypedDict):
+ResumeRunBody: TypeAlias = "dict[str, Any] | ResumeRunBodyObject2"
+
+
+class ResumeRunBodyObject2(TypedDict):
+    expected_turn_id: str
+    pause_id: str
+
+
+ResumeRunResponse: TypeAlias = "ResumeRunResponseObject1 | ResumeRunResponseObject2"
+
+
+class ResumeRunResponseObject1(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class ResumeRunResponseObject2(TypedDict):
+    run_id: str
+    resumed: bool
+    status: Literal["queued", "input_required", "completed"]
+    state: Literal["working", "waiting", "idle"]
+    host_scope: ResumeRunResponseObject2HostScope
+    turn_budget: ResumeRunResponseObject2TurnBudget
+
+
+class ResumeRunResponseObject2HostScope(TypedDict):
+    source: str
+    kind: str
+    id: str
+    version: str
+
+
+class ResumeRunResponseObject2TurnBudget(TypedDict):
+    turn_id: str
+    baseline_sequence: int
+    usage_sequence: int
+    turn_spent_micros: int
+    guard_remaining_micros: int
+    cap_remaining_micros: int | None
 
 
 class ListRunRolloutsResponse(TypedDict):
@@ -11266,7 +11340,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race", "cut_unpriced"]
+    absorbed: Literal["create_race", "cut_unpriced", "funding_drain"]
     held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
@@ -15683,10 +15757,10 @@ OPERATIONS: dict[str, Operation] = {
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "sendMessage": Operation(method="POST", path="/runs/{run_id}/messages", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
-    "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -16547,9 +16621,9 @@ class RunsResource(Group):
         """Send the run a message (POST /runs/{run_id}/messages)."""
         return self._call("sendMessage", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def pause(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> PauseRunResponse:
-        """Pause a workflow run (POST /runs/{run_id}/pause)."""
-        return self._call("pauseRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+    def pause(self, run_id: str, body: PauseRunBody | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> PauseRunResponse:
+        """Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause)."""
+        return self._call("pauseRun", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def raise_cap(self, run_id: str, body: RaiseRunCapBody, *, timeout: float | None = None) -> RaiseRunCapResponse:
         """Raise a run's spend cap (PATCH /runs/{run_id})."""
@@ -16563,9 +16637,9 @@ class RunsResource(Group):
         """One file's raw bytes (GET /runs/{run_id}/files/{path})."""
         return self._call("readRunFile", (run_id, path), None, {"download": download, "Range": range, "cut": cut}, timeout=timeout, stream=stream)
 
-    def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
-        """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
-        return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+    def resume(self, run_id: str, body: ResumeRunBody | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
+        """Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume)."""
+        return self._call("resumeRun", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def rollouts(self, run_id: str, *, after: str | None = None, limit: int | None = None, timeout: float | None = None) -> ListRunRolloutsResponse:
         """EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts)."""

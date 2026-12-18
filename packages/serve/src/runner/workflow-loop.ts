@@ -463,6 +463,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   async function run(claim: Claim): Promise<LoopEnd> {
     runId = claim.runId;
     const claimedAt = Date.now();
+    let settingUp = true;
     try {
     // A step the cap holds parks the run: `park` keeps the refusal and aborts this controller, which ends the held step's
     // wait (its node's signal) and the workflow's invocation, leaving the task pending for a later claim; the loop then
@@ -513,11 +514,15 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const registry = createRegistry();
     for (const extension of extensions) registry.install(extension);
     registry.install(workflows.extension);
+    // A funding stop during setup has no harness to close yet.
+    if (deps.signal.aborted) return { state: "interrupted" };
     harness = await Harness.open(deps.journal(claim), { models: spec.models, registry, onReport: () => {}, ...(spec.restartLimit !== undefined ? { settings: { restartLimit: spec.restartLimit } } : {}) }, context);
     harnessClosed = false;
+    if (deps.signal.aborted) return { state: "interrupted" };
     // The run's model booking lives on the Harness (the journal's sessions), so it is wired now, before the workflow's
     // first model request goes through the proxy. A resume rebuilds it on the reopened Harness.
     await spec.harnessReady?.(harness, context);
+    settingUp = false;
 
     // A cancel the runner handed over before the Harness opened: take it now the workflow is about to run.
     if (stop.snapshot.reason?.kind === "command") requestCancel();
@@ -590,6 +595,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       return await writeEnd(endJournal, context, { ...carry, review: { kind: escalation?.kind ?? null, node: escalation?.label ?? escalatedAt?.label ?? null, reason: escalation?.summary ?? carry.summary } });
     }
     return await writeEnd(endJournal, context, carry);
+    } catch (error) {
+      if (settingUp && deps.signal.aborted) return { state: "interrupted" };
+      throw error;
     } finally {
       // The claim is done however it ended (ended, stopped, failed, parked, interrupted): its Harness is closed (once: every
       // path closed it already but a throw before the workflow ran), which is what a step that asked for a pause waits

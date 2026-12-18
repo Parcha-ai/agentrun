@@ -1,6 +1,8 @@
 import type { BoundTimer } from "./runner/loop.js";
 import type { RunnerStore } from "./runner/store-port.js";
 import { StoreLaunchMissing, type Store } from "./store/store.js";
+import { unheldBrowserTag } from "./cap.js";
+import type { ReleaseRecord } from "./store/balance-control.js";
 import type { TimeSource } from "./store/usage-snapshots.js";
 
 const PERIOD_MS = 5000;
@@ -18,6 +20,48 @@ async function enabled(store: Reader, runId: string) {
     if (error instanceof StoreLaunchMissing) return false;
     throw error;
   }
+}
+
+export async function browserEnds(store: Store, runId: string) {
+  const ends = new Map<string, number | undefined>();
+  for (const command of await store.commands(runId, 0)) {
+    if (command.kind !== "balance_pause" && command.kind !== "resource_release") continue;
+    for (const r of (command.body as ReleaseRecord).resources ?? []) {
+      if (r.kind === "browser" && !unheldBrowserTag(r.id) && ends.get(r.id) === undefined) ends.set(r.id, r.closedAt);
+    }
+  }
+  return ends;
+}
+
+/** Browser custody and charge records live only on the root. A broken read
+ * must leave the last evidence alone, never replace it with an empty list. */
+export async function browserEntries(store: Store, runId: string) {
+  const entries = await store.usageSnapshots.browserEntries(runId);
+  // A journal end can mean only that deletion was requested. During
+  // balance cleanup use the provider proof, including after a runner crash.
+  if (!entries.length) return entries;
+  const ends = await browserEnds(store, runId);
+  if (!ends.size) return entries;
+  const kind = "agentrun.browser_session_ended";
+  // Keep the first journal end's session evidence. Only the billing
+  // boundary belongs to the provider, including while confirmation is pending.
+  const seen = new Set<string>();
+  const result: typeof entries[number][] = [];
+  for (const entry of entries) {
+    const data = entry.data as { tag: string };
+    if (entry.kind !== kind || !ends.has(data.tag)) {
+      result.push(entry);
+      continue;
+    }
+    if (seen.has(data.tag)) continue;
+    seen.add(data.tag);
+    const at = ends.get(data.tag);
+    result.push({ ...entry, data: { ...data, ended_at: at === undefined ? null : new Date(at).toISOString() } });
+  }
+  for (const [tag, at] of ends) if (at !== undefined && !seen.has(tag)) {
+    result.push({ ...entries[0]!, kind, data: { tag, ended_at: new Date(at).toISOString() } });
+  }
+  return result;
 }
 
 async function publish(store: Reader, runId: string, source: TimeSource, now: () => number, env: NodeJS.ProcessEnv, epoch?: number) {
@@ -39,7 +83,7 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
         ? computeTime({ ...history, holds: await snapshot.usageSnapshots.computeHolds(runId),
           activeEpoch: run.claimedUntil != null && run.claimedUntil >= through ? run.epoch : null },
           await snapshot.computerIntervals.forRun(runId), head.turnBudgetV1)
-        : browserTime(history, await snapshot.usageSnapshots.browserEntries(runId));
+        : browserTime(history, await browserEntries(snapshot, runId));
       return { observation: { ...evidence, observedThrough: new Date(through).toISOString() }, pending };
     });
     // A failed compare requires an entirely new observation, including time.

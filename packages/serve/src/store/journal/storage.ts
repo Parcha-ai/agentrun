@@ -1,3 +1,4 @@
+import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 // One run's journal in the one store: pi-durable 1.5's `Storage` over the store's connection, scoped by run_id. A port of
 // pi-durable's own SqliteStorage (MIT, see NOTICE): the same checks, writes and reads, with run_id on every row and in
 // every query (its tables are PI_DDL in store/schema.ts), the run's own id and seq namespaces (pi_metadata, one row per
@@ -6,8 +7,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
-import { requireTimeSample, indexBrowser } from "../time-evidence.js";
-import { createHash } from "node:crypto";
+import { browserKey, unfinished } from "../balance-control.js";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -382,7 +382,7 @@ export class RunStorage implements Journal {
   }
 
   /** One transaction of the store's connection, its work stepping only its own statements (it holds every other call). */
-  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
+  #transaction<R>(work: (tx: Tx) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
     return this.#db.transaction((tx) => work(tx), options);
   }
 
@@ -534,13 +534,16 @@ export class RunStorage implements Journal {
           if (kind !== "agentrun.browser_session_open" && kind !== "agentrun.browser_session_ended") continue;
           const tag = (data as { tag?: unknown } | null)?.tag;
           if (typeof tag !== "string") continue;
-          const key = "usage-browser." + createHash("sha256").update(JSON.stringify([this.#runId, tag])).digest("hex");
+          const { provider, opened_at: startedAt } = data as { provider: string; opened_at: number };
+          const key = browserKey(this.#runId, tag);
           if (kind === "agentrun.browser_session_ended") {
             await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
-            await writer.run("DELETE FROM settings WHERE key = ?", key);
+            await writer.run(`DELETE FROM settings WHERE key = ?
+            AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(this.#dialect)})`, key, this.#runId);
           } else await writer.run(`INSERT INTO settings (key, value, updated_at)
-            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL
-            ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId }), this.#now(), this.#runId);
+            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND (${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL
+              OR ${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "turn_budget_v1"])} IS NOT NULL)
+            ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId, provider, tag, startedAt }), this.#now(), this.#runId);
         }
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));

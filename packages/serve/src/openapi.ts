@@ -545,7 +545,7 @@ const RUN_USAGE_LINE = {
     unit: { enum: ["token", "call", "second", "vcpu_second", "gib_second", "gpu_second", "gb_month"] },
     basis: { enum: ["reported", "estimate", "unpriced"], description: "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null." },
     ...ATTEMPT_FIELDS,
-    absorbed: { enum: ["create_race", "cut_unpriced"], description: "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.", "x-agentrun-serve": "runusage/7" },
+    absorbed: { enum: ["create_race", "cut_unpriced", "funding_drain"], description: "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. `funding_drain` on `tokens` marks a request interrupted by a funding stop and retried on the same turn. Absent on every other line.", "x-agentrun-serve": "runusage/7" },
     held_usd: { type: ["number", "null"], minimum: 0, description: "On a `cut_unpriced` line: what the run's cap held for its calls, summed. Never their cost: a hold is the most the cap let a call spend, not what its provider charged. Null when one was held at none (a run with no cap).", "x-agentrun-serve": "runusage/12" },
     on_model_key: { const: true, description: "On `tools`: these charges were sent through the model gateway on the run's own model key (`model_key`): a job of the built-in `fal` tool, held at fal's list price for its input (or the operator's price for its model where AGENT_FAL_PRICES names one) and booked at what the gateway's answer says it charged the key (x-litellm-response-cost), else at that hold. The gateway bills that key for them beside the run's model requests, so a caller that bills the key's spend at its gateway has billed them already. Booked on the run's ledger (its cap holds them) and in `total` and `cost.usd`, never in `cost.tools_usd`; a line of its own beside the same charger's other calls. Absent on every other line.", "x-agentrun-serve": "runusage/9" },
     usd: { type: ["number", "null"], minimum: 0, description: "The line's cost on this server, as booked, joined by the rule `cost.usd` is (float noise rounded off at 1e-12). Null when a charge of it is unknown: never $0 for unknown." },
@@ -1245,6 +1245,24 @@ const SLACK_ATTEMPT = closed({
   error: { type: ["string", "null"], description: "Why the try failed: Slack's status and its word (`answered 404 no_service`), no answer in 15 s, not reached, or Slack removed or off. Never the URL." },
   retry_at: { type: ["string", "null"], format: "date-time", description: "When the message is tried again after this one, if it is." },
   redelivery: { type: "boolean", description: "Sent again by POST .../redeliver." },
+});
+const balanceId = { type: "string", minLength: 1, maxLength: 512, pattern: "\\S" };
+const balanceBody = (field: "stop_id" | "pause_id") => {
+  const control = closed({ expected_turn_id: balanceId, [field]: balanceId });
+  const schema = { oneOf: [closed({}), control] };
+  return {
+    required: false,
+    description: "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
+    content: { "application/json": { schema } },
+  };
+};
+const balancePaused = closed({ run_id: { type: "string" }, pause_id: balanceId, paused: { type: "boolean", enum: [true] } });
+const balanceResumed = closed({
+  run_id: { type: "string" }, resumed: { type: "boolean" },
+  status: { type: "string", enum: ["queued", "input_required", "completed"] }, state: { type: "string", enum: ["working", "waiting", "idle"] },
+  host_scope: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string" } }),
+  turn_budget: closed({ turn_id: balanceId, baseline_sequence: { type: "integer" }, usage_sequence: { type: "integer" },
+    turn_spent_micros: { type: "integer" }, guard_remaining_micros: { type: "integer" }, cap_remaining_micros: { type: ["integer", "null"] } }),
 });
 const PAUSED = { type: "object", additionalProperties: false, required: ["run_id", "paused", "status"], properties: { run_id: { type: "string" }, paused: { type: "boolean" }, status: ref("schemas/RunStatus") } };
 
@@ -3570,19 +3588,21 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   "/runs/{run_id}/pause": {
     post: {
-      operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow run",
-      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second pause, so it never undoes a resume sent since.",
+      operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow or request a verified balance stop",
+      description: "Without a body, pause a workflow after in-flight work finishes. With a body, a verified balance stop interrupts the current turn and starts resource release. Keep the returned pause_id for resume.",
       parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
-      responses: { "200": json(PAUSED, "The run, paused."), ...errors(401, 404, 409, 429, 500, 501) },
+      requestBody: balanceBody("stop_id"),
+      responses: { "200": json(PAUSED, "The workflow is paused."), "202": json(balancePaused, "The balance stop was accepted."), ...errors(400, 401, 403, 404, 409, 422, 429, 500, 501, 503) },
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
   "/runs/{run_id}/resume": {
     post: {
-      operationId: "resumeRun", tags: ["runs"], summary: "Resume a paused workflow run",
-      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second resume, so it never undoes a pause sent since.",
+      operationId: "resumeRun", tags: ["runs"], summary: "Resume a workflow or lift a verified balance stop",
+      description: "Without a body, resume a paused workflow. To lift a balance stop, send the pause_id and expected turn with an Idempotency-Key. The host must verify funding. Retry release_pending after resource closure. Independent stops remain in force.",
       parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
-      responses: { "200": json(PAUSED, "The run, going again."), ...errors(401, 404, 409, 429, 500, 501) },
+      requestBody: balanceBody("pause_id"),
+      responses: { "200": json({ oneOf: [PAUSED, balanceResumed] }, "Workflow status or the result of lifting a balance stop."), ...errors(400, 401, 403, 404, 409, 422, 429, 500, 501, 503) },
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
@@ -5379,6 +5399,10 @@ const PENDING: Json = {
       "x-agentrun-serve": "approvals/1",
     },
     {
+      type: "object", additionalProperties: false, required: ["kind"], properties: { kind: { const: "balance" } },
+      description: "The host must confirm funding before the run can continue.",
+    },
+    {
       type: "object", additionalProperties: false, required: ["kind", "cap_usd", "said", "at"],
       properties: {
         kind: { const: "budget" },
@@ -6816,7 +6840,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   (schemas.Run as { properties: Json }).properties.host_scope = {
     ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
   };
-  fields.push("Run.host_scope");
+  (schemas.Run as { properties: Json }).properties.pause_id = {
+    ...balanceId, "x-agentrun-serve": "balance/1", description: "On a trusted run read during a balance pause. Send this ID with the expected turn to resume.",
+  };
+  fields.push("Run.host_scope", "Run.pause_id");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, mcp_grants: _paneGrants, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };

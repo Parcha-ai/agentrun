@@ -991,8 +991,8 @@ async function followUp(t, f) {
   await f.reopen();
 }
 
-for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balance_during_budget", "wrong_turn", "follow_up"]) {
-  const balanceDuringBudget = status === "balance_during_budget";
+for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balance_before_claim", "balance_during_budget", "wrong_turn", "follow_up"]) {
+  const balanceDuringBudget = status === "balance_during_budget" || status === "balance_before_claim";
   const raising = status === "raise" || status === "raise_limits";
   const scenario = status === "fit" ? "pause_budget until room returns" : status;
   test("protected media loop keeps the original input through " + scenario, async t => {
@@ -1074,8 +1074,18 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
       if (balanceDuringBudget) {
         assert.equal(end.wakeAt, f.clock.now + 5000);
         await f.release(end);
-        await f.store.command("run-1", { kind: "balance_pause", body: { pause_id: "pause", turn_id: "first" } });
-        funding = await f.start();
+        const pause = () => f.store.command("run-1", { kind: "balance_pause", body: { pause_id: "pause", turn_id: "first" } });
+        if (status === "balance_before_claim") {
+          const due = await f.store.claim("run-1", "due", { leaseMs: 60_000 });
+          assert.ok(due, "the budget poll permits a fresh claim before the stop");
+          await f.store.release(due, { state: "parked", wakeAt: f.clock.now });
+          await pause();
+          assert.equal(await f.store.claim("run-1", "next", { leaseMs: 60_000 }), null);
+          assert.deepEqual([decisions.length, sends.length], [1, 0]);
+          return;
+        }
+        // A pause can also land between acquiring the claim and retrying the intent.
+        funding = await f.start(false, pause);
         assert.equal(funding.state, "parked");
         assert.deepEqual([decisions.length, sends.length], [1, 0]);
       }

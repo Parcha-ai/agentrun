@@ -103,6 +103,7 @@ export interface RunAttemptRow {
   /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); null while it holds the
    *  run, and when it ended the turn (an answer, a park, the run's end) or died without a word. */
   readonly cut: Exclude<AttemptCause, "crash"> | null;
+  readonly fundingDrain?: true;
   readonly runner: string;
   readonly from: RunState;
   readonly journalFrom: number;
@@ -2515,6 +2516,7 @@ export interface Store {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly balance: ReturnType<typeof import("./balance-control.js").balanceControls>;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
   /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps

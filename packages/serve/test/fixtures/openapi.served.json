@@ -593,6 +593,7 @@
         "DefinitionInput.tool_settings.fal.models",
         "DefinitionInput.tool_settings.fal.only_listed",
         "Run.host_scope",
+        "Run.pause_id",
         "Run.learning_work.dropped",
         "Run.learning_work.shadow",
         "TimelineKind.decision",
@@ -630,6 +631,8 @@
         "ErrorCode.agent_archived",
         "ErrorCode.request_timeout",
         "ErrorCode.key_set_by_server",
+        "ErrorCode.balance_stop_unverified",
+        "ErrorCode.release_pending",
         "ErrorCode.budget_reached",
         "ErrorCode.webhook_off",
         "ErrorCode.slack_off",
@@ -7614,9 +7617,10 @@
                           "absorbed": {
                             "enum": [
                               "create_race",
-                              "cut_unpriced"
+                              "cut_unpriced",
+                              "funding_drain"
                             ],
-                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.",
+                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. `funding_drain` on `tokens` marks a request interrupted by a funding stop and retried on the same turn. Absent on every other line.",
                             "x-agentrun-serve": "runusage/7"
                           },
                           "not_metered_calls": {
@@ -7860,9 +7864,10 @@
                           "absorbed": {
                             "enum": [
                               "create_race",
-                              "cut_unpriced"
+                              "cut_unpriced",
+                              "funding_drain"
                             ],
-                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.",
+                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. `funding_drain` on `tokens` marks a request interrupted by a funding stop and retried on the same turn. Absent on every other line.",
                             "x-agentrun-serve": "runusage/7"
                           },
                           "held_usd": {
@@ -9775,8 +9780,8 @@
         "tags": [
           "runs"
         ],
-        "summary": "Pause a workflow run",
-        "description": "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second pause, so it never undoes a resume sent since.",
+        "summary": "Pause a workflow or request a verified balance stop",
+        "description": "Without a body, pause a workflow after in-flight work finishes. With a body, a verified balance stop interrupts the current turn and starts resource release. Keep the returned pause_id for resume.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
@@ -9785,9 +9790,49 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "description": "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "expected_turn_id",
+                      "stop_id"
+                    ],
+                    "properties": {
+                      "expected_turn_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      },
+                      "stop_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "The run, paused.",
+            "description": "The workflow is paused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9813,8 +9858,47 @@
               }
             }
           },
+          "202": {
+            "description": "The balance stop was accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id",
+                    "pause_id",
+                    "paused"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "type": "string"
+                    },
+                    "pause_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "\\S"
+                    },
+                    "paused": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -9825,6 +9909,9 @@
           "410": {
             "$ref": "#/components/responses/Gone"
           },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
@@ -9833,6 +9920,9 @@
           },
           "501": {
             "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
@@ -9846,8 +9936,8 @@
         "tags": [
           "runs"
         ],
-        "summary": "Resume a paused workflow run",
-        "description": "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second resume, so it never undoes a pause sent since.",
+        "summary": "Resume a workflow or lift a verified balance stop",
+        "description": "Without a body, resume a paused workflow. To lift a balance stop, send the pause_id and expected turn with an Idempotency-Key. The host must verify funding. Retry release_pending after resource closure. Independent stops remain in force.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
@@ -9856,36 +9946,184 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "description": "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "expected_turn_id",
+                      "pause_id"
+                    ],
+                    "properties": {
+                      "expected_turn_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      },
+                      "pause_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "The run, going again.",
+            "description": "Workflow status or the result of lifting a balance stop.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "run_id",
-                    "paused",
-                    "status"
-                  ],
-                  "properties": {
-                    "run_id": {
-                      "type": "string"
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "run_id",
+                        "paused",
+                        "status"
+                      ],
+                      "properties": {
+                        "run_id": {
+                          "type": "string"
+                        },
+                        "paused": {
+                          "type": "boolean"
+                        },
+                        "status": {
+                          "$ref": "#/components/schemas/RunStatus"
+                        }
+                      }
                     },
-                    "paused": {
-                      "type": "boolean"
-                    },
-                    "status": {
-                      "$ref": "#/components/schemas/RunStatus"
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "run_id",
+                        "resumed",
+                        "status",
+                        "state",
+                        "host_scope",
+                        "turn_budget"
+                      ],
+                      "properties": {
+                        "run_id": {
+                          "type": "string"
+                        },
+                        "resumed": {
+                          "type": "boolean"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "queued",
+                            "input_required",
+                            "completed"
+                          ]
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "working",
+                            "waiting",
+                            "idle"
+                          ]
+                        },
+                        "host_scope": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "source",
+                            "kind",
+                            "id",
+                            "version"
+                          ],
+                          "properties": {
+                            "source": {
+                              "type": "string"
+                            },
+                            "kind": {
+                              "type": "string"
+                            },
+                            "id": {
+                              "type": "string"
+                            },
+                            "version": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "turn_budget": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "turn_id",
+                            "baseline_sequence",
+                            "usage_sequence",
+                            "turn_spent_micros",
+                            "guard_remaining_micros",
+                            "cap_remaining_micros"
+                          ],
+                          "properties": {
+                            "turn_id": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 512,
+                              "pattern": "\\S"
+                            },
+                            "baseline_sequence": {
+                              "type": "integer"
+                            },
+                            "usage_sequence": {
+                              "type": "integer"
+                            },
+                            "turn_spent_micros": {
+                              "type": "integer"
+                            },
+                            "guard_remaining_micros": {
+                              "type": "integer"
+                            },
+                            "cap_remaining_micros": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            }
+                          }
+                        }
+                      }
                     }
-                  }
+                  ]
                 }
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -9896,6 +10134,9 @@
           "410": {
             "$ref": "#/components/responses/Gone"
           },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
@@ -9904,6 +10145,9 @@
           },
           "501": {
             "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
@@ -62995,6 +63239,8 @@
           "agent_archived",
           "request_timeout",
           "key_set_by_server",
+          "balance_stop_unverified",
+          "release_pending",
           "budget_reached",
           "webhook_off",
           "slack_off",
@@ -71074,6 +71320,19 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "balance"
+                  }
+                },
+                "description": "The host must confirm funding before the run can continue."
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
                   "kind",
                   "cap_usd",
                   "said",
@@ -72178,6 +72437,14 @@
             },
             "description": "Original run reference on a trusted server-token read without AgentRun-Caller.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "pause_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S",
+            "x-agentrun-serve": "balance/1",
+            "description": "On a trusted run read during a balance pause. Send this ID with the expected turn to resume."
           }
         }
       },
@@ -73480,6 +73747,19 @@
                 },
                 "description": "A tool call set to ask waits for the owner's approval (status input_required, state waiting): POST /runs/{run_id}/approvals/{id} answers it.",
                 "x-agentrun-serve": "approvals/1"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "balance"
+                  }
+                },
+                "description": "The host must confirm funding before the run can continue."
               },
               {
                 "type": "object",

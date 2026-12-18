@@ -7,6 +7,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
+import { appliedBalancePause } from "./store/balance-control.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
@@ -59,7 +60,9 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { browserEnds } from "./usage-sampler.js";
+import { browserResiduals, withResidual } from "./browser-residual.js";
+import { jobSessions, absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -758,7 +761,13 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
   const cancelling = !terminal && (await commandsNow()).some((command) => command.kind === "cancel" && command.refused === null);
+  const balance = appliedBalancePause(commands);
   const view: RunView = {
+    ...(balance ? { balance: true } : {}),
+    ...(budget?.kind === "budget" && budget.limit ? {
+      protectedBudget: true,
+      raisingBudget: commands.some(command => command.kind === "raise" && pending(command)),
+    } : {}),
     ...(launch?.mediaProgram ? { mediaProgram: true } : {}),
     id: row.id,
     agentId: row.agent,
@@ -938,7 +947,7 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
  *  run read's `billable_usd` leaves out. `absorbed_usd` is null only when an absorbed line's cost is unknown (and for an
  *  unknown run): while the run is at work it is what its journal has absorbed so far, and an imported, native or SDK run
  *  books no paid call, so it absorbed nothing (0). `tools_usd` is null in both, and while the run is at work. */
-export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null, checked?: CheckedReceipts): Promise<{ tools_usd: number | null; absorbed_usd: number | null }> {
+export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null, checked?: CheckedReceipts): Promise<{ tools_usd: number | null; absorbed_usd: number | null; extra?: number | null }> {
   const runRow = await store.runs.get(runId);
   if (!runRow) return { tools_usd: null, absorbed_usd: null };
   const launch = await launchOf(store, runId);
@@ -963,7 +972,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const billable = withoutAbsorbed(paid, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
-  return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
+  const extra = launch?.features?.turn_budget_v1 ? browserResiduals(entries, jobSessions(entries, records.entries as unknown as EntryLike[]), await browserEnds(store, runId)).usd : 0;
+  return { tools_usd: words.upper_bound ? null : withResidual(words.usd, extra), absorbed_usd, ...(extra !== 0 && { extra }) };
 }
 
 /** A run's job and follow-up turns (each round's end-of-run turn left out), as its `usd` reads them (learn/ledger.ts
@@ -983,9 +993,8 @@ async function absorbedOfRecords(store: Store, runId: string, records: Awaited<R
 }
 
 /** The known lines of an ended run `runId` whose every unknown part is a paid call it absorbs with no figure (run-usage.ts
- *  unpricedPaidCalls, a `cut_unpriced` line): `billable_usd`, its job's booking by the one rule its cost is (metrics.ts
- *  runCostOf) over its job entries less each absorbed one (withoutAbsorbed), and `usd`, that and its other absorbed
- *  lines' known cost, its `usd` as it would read with those calls left out (what its learning's room is read against).
+ *  unpricedPaidCalls, a `cut_unpriced` line). Keep priced browser races and funding drains in the known total,
+ *  then subtract their cost once for the bill.
  *  Its `usd` and `unpriced` stay as they are. Undefined when it absorbs no such call, when any other part is unknown or
  *  a bound (an unpriced model request, a cut one booked at its hold, a CLI run's model work with nothing booked, an
  *  absorbed line of another kind with no figure),
@@ -1006,17 +1015,17 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (reports === null) return undefined;
   const billed = await billedEntries(store, runId, entries, reports);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(billed, true, pending);
+  const priced = withoutAbsorbed(billed, true, pending, "priced");
   if (pending?.size) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
-  const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
+  const known = runCostOf(priced, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   const absorbed = absorbedUsdOf(billed, attempts, true, "cut_unpriced", launch);
   if (absorbed === null) return undefined;
-  return { usd: Math.round((known.usd + absorbed) * 1e12) / 1e12, billable_usd: known.usd };
+  return { usd: known.usd, billable_usd: billableUsdOf(known.usd, absorbed)! };
 }
 
 /** The run read's `cost.billable_usd` and the job's figure its learning's room is read against (`usd`): `usd` less
@@ -1059,7 +1068,10 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   const all = read.mine && await runAllInOf(store, read.mine);
-  return { all: all && read.unchecked ? { ...all, usd: null, all_in_usd: null } : all, tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
+  const { extra = 0, known_lines } = read;
+  return { all: all && read.unchecked ? { ...all, usd: null, all_in_usd: null } : all && extra !== 0 ? { ...all, usd: withResidual(all.usd, extra), all_in_usd: withResidual(all.all_in_usd, extra) } : all,
+    tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(known_lines && extra !== null && { known_lines: {
+      usd: withResidual(known_lines.usd, extra)!, billable_usd: withResidual(known_lines.billable_usd, extra)! } }) };
 }
 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
@@ -1074,6 +1086,7 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (runRow.importedFrom || launch?.native || launch?.sdk) return;
   const ended = FINAL_STATES.includes(runRow.state);
   if (!ended && atWork !== undefined) return;
+  if (ended && launch?.features?.turn_budget_v1) await store.commands(runId, 0);
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
@@ -1304,7 +1317,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A turn a person stopped reads kind stopped (stoppedTurn, which the run.needs_input webhook reads through this field):
   // it holds none of the run's words, so a withheld run says it too.
   const redactor = redactorOf(values);
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? view.balance ? { kind: "balance" } : (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 

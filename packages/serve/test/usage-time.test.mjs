@@ -173,6 +173,7 @@ function driver() {
     },
     runAttempts: { forRun: async () => history.attempts },
     computerIntervals: { forRun: async () => [{ ...open, endedAt: epoch === 1 ? null : now }] },
+    commands: async () => [],
     snapshot: fn => fn(store),
     usageSnapshots: {
       computeHolds: async () => history.holds,

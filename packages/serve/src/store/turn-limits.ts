@@ -27,7 +27,7 @@ async function current(tx: Tx, runId: string) {
     throw new UsageCutUnavailable(runId);
   }
   const stopped = row.state !== "running" || row.runner === null ||
-    !!await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop','cancel','pause') LIMIT 1", runId) ||
+    !!await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop','cancel','pause','resource_release') LIMIT 1", runId) ||
     await hasActiveBalanceStop(tx, runId);
   if (head.turnBudgetV1) {
     turnRate(launch.turn_rates, runId);

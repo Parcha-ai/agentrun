@@ -24,6 +24,8 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
+import { balanceControls, captureFinalReleases, parkBalance, unfinished, type ReleaseRecord } from "../balance-control.js";
+import { BalancePauseActive, hasActiveBalanceStop } from "../balance-stop.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
@@ -276,7 +278,16 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
-      AND NOT ${pin.sql}` : ""}))))`,
+      AND NOT ${pin.sql}` : ""}))))
+  AND ((NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind = 'resource_release' AND ${unfinished(d)})
+    AND NOT EXISTS (
+    SELECT 1 FROM commands p WHERE p.run_id = runs.id AND p.kind = 'balance_pause' AND p.refused IS NULL
+      AND p.id = (SELECT MAX(id) FROM commands WHERE run_id = runs.id AND kind = 'balance_pause' AND refused IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM commands r WHERE r.run_id = runs.id AND r.kind = 'balance_resume'
+        AND r.refused IS NULL AND r.taken_at IS NOT NULL AND r.id > p.id
+        AND ${d.jsonText(readableJson(d, "r.body"), ["turn_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["turn_id"])}
+        AND ${d.jsonText(readableJson(d, "r.body"), ["pause_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["pause_id"])})))
+    OR EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind IN ('stop','cancel') AND taken_at IS NULL))`,
     params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
   };
 };
@@ -445,9 +456,14 @@ const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, seale
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
 type ComputerIntervalRecord = { run_id: string; provider: string; provider_id: string; kind: string | null; gpu_type: string | null; gpu_count: number | string | null; cpus: number | string | null; memory_mb: number | string | null; disk_gb: number | string | null; started_at: number | string; kept: number | string; ended_at: number | string | null; booked_ms: number | string };
 const orNull = (value: number | string | null): number | null => (value === null ? null : Number(value));
-type RunAttemptRecord = { run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cause: string | null; cut: string | null; runner: string; from_state: string; journal_from: number | string; claimed_at: number | string };
+// A command taken by this exact drain distinguishes a funding interruption from an ordinary shutdown.
+const fundingDrain = (d: Dialect, run: string, epoch: string) => `EXISTS (SELECT 1 FROM commands c
+  WHERE c.run_id = ${run} AND c.kind IN ('balance_pause','resource_release') AND c.taken_at IS NOT NULL
+  AND c.refused IS NULL AND CAST(${d.jsonText(readableJson(d, "c.body"), ["drain_epoch"])} AS TEXT) = CAST(${epoch} AS TEXT))`;
+type RunAttemptRecord = { funding_drain: boolean | number; run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cause: string | null; cut: string | null; runner: string; from_state: string; journal_from: number | string; claimed_at: number | string };
 const attemptOf = (r: RunAttemptRecord): RunAttemptRow => ({
   runId: r.run_id, epoch: Number(r.epoch), turn: Number(r.turn), attempt: Number(r.attempt), cause: r.cause as AttemptCause | null, cut: r.cut as RunAttemptRow["cut"],
+  ...(r.funding_drain && { fundingDrain: true as const }),
   runner: r.runner, from: r.from_state as RunState, journalFrom: Number(r.journal_from), claimedAt: Number(r.claimed_at),
 });
 
@@ -1096,10 +1112,13 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
+  if (await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
+    throw new StoreConstraint("The run still has pending provider releases.");
+  }
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await dropTimeEvidence(tx, runId);
-  await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
+  await tx.run(`DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
@@ -1167,6 +1186,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly balance: Store["balance"];
   readonly usageSnapshots: Store["usageSnapshots"];
   readonly mcp: Mcp;
   readonly live: Live;
@@ -1913,6 +1933,8 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.usageSnapshots = usageSnapshots(db);
+    this.balance = balanceControls(db, now, (runId, what) => wakeCommands(this.where, { runId, what }),
+      runId => this.#sampleReleased(runId));
     this.runs = {
       timeSources: async () => {
         const at = clock();
@@ -2484,11 +2506,13 @@ class SqliteStore implements Store, LeaseStore {
                 receipt.scope !== turnScope(runId) || receipt.lifetimeMs !== null || firing ||
                 kind !== "steer" || epoch === undefined || endedAt === undefined) throw new TurnConflict();
           }
+          const paused = head?.turnBudgetV1 && await hasActiveBalanceStop(tx, runId);
           let acknowledgement;
           if (turn && epoch !== undefined && endedAt !== undefined) {
             if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended' AND epoch = ? AND ended_at = ? AND purged_at IS NULL", runId, epoch, endedAt)) {
               throw new TurnConflict();
             }
+            if (paused) throw new BalancePauseActive();
             const advanced = await consumeUsageEndCut(tx, {
               runId, turnId: turn.expectedTurnId, completedTurn: `${epoch}.${endedAt}`, nextTurnId: randomUUID(),
             });
@@ -2497,6 +2521,7 @@ class SqliteStore implements Store, LeaseStore {
           }
           const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
+          if (paused) await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           const written = now();
@@ -3301,11 +3326,19 @@ class SqliteStore implements Store, LeaseStore {
       },
       ended: async (provider, providerId, at) => {
         const ended = await db.transaction(async tx => {
-          const row = await tx.get<{ run_id: string }>(
-            "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id",
-            at, provider, providerId);
-          if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
-          return row;
+          const row = await tx.get<{ run_id: string; started_at: number }>("SELECT run_id, started_at FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL", provider, providerId);
+          if (!row) return;
+          await d.lockRow(tx, "runs", "id", row.run_id, "update");
+          // Before the runner parks, a delete can race a start that missed
+          // the initial capture. Preserve the handle until billing is confirmed.
+          await captureFinalReleases(tx, row.run_id);
+          const pending = await tx.all<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND ${unfinished(d)}`, row.run_id);
+          if (pending.some(p => (JSON.parse(p.body) as ReleaseRecord).resources.some(r => r.kind !== "browser" &&
+            r.provider === provider && r.id === providerId && r.startedAt === Number(row.started_at)))) return;
+          const closed = await tx.get<{ run_id: string }>(`UPDATE computer_intervals SET ended_at = ?
+            WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id`, at, provider, providerId);
+          if (closed) await requireTimeSample(tx, d, closed.run_id, "compute_time", now());
+          return closed;
         }, { full: true });
         if (ended) await this.#sampleReleased(ended.run_id);
       },
@@ -3342,6 +3375,8 @@ class SqliteStore implements Store, LeaseStore {
         }),
     };
 
+    const attemptSql = `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at,
+      cut = 'drain' AND ${fundingDrain(d, "a.run_id", "a.epoch")} AS funding_drain FROM run_attempts a`;
     this.runAttempts = {
       lapsed: async (runId, epoch) => {
         await db.transaction(async (tx) => {
@@ -3354,12 +3389,12 @@ class SqliteStore implements Store, LeaseStore {
         });
       },
       forRun: async (runId) =>
-        (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+        (await db.all<RunAttemptRecord>(`${attemptSql} WHERE run_id = ? ORDER BY epoch`, runId)).map(attemptOf),
       forRuns: async (runIds) => {
         const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
         if (runIds.length === 0) return out;
         const rows = await db.all<RunAttemptRecord>(
-          `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
+          `${attemptSql} WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
           ...runIds,
         );
         for (const row of rows.map(attemptOf)) out.get(row.runId)?.push(row);
@@ -3812,8 +3847,10 @@ class SqliteStore implements Store, LeaseStore {
       const lostOf = (state: RunState, held: string | null) => (state === "running" && held !== null ? held : undefined);
       const attempts = await this.#attemptsAt(tx, runner, stamp, picked.map(({ id, state, runner: held }) => ({ runId: id, epoch: epochs.get(id)!, from: state, lost: lostOf(state, held) !== undefined })));
       return picked.map(({ id, state, runner: held, started_at }) => {
-        const lost = lostOf(state, held);
         const at = attempts.get(id);
+        // A balance reaper has already cleared runs.runner. Count that
+        // lease loss after assigning the attempt at the released epoch.
+        const lost = lostOf(state, held) ?? at?.lapsedRunner;
         return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, startedAt: Number(started_at), ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
       });
     });
@@ -3829,13 +3866,13 @@ class SqliteStore implements Store, LeaseStore {
    *  epoch - 1 (its lease ran out) or epoch - 2 (released). A row further back belongs to an earlier claim, past one that
    *  wrote none (a runner of an earlier build, beside this server): that unrecorded claim's turn is not that row's, so this
    *  claim starts a new turn, and nothing that row's claim did is read as redone. */
-  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>> {
-    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>();
+  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number; lapsedRunner?: string }>> {
+    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number; lapsedRunner?: string }>();
     if (claims.length === 0) return out;
     const ids = claims.map((claim) => claim.runId);
     const marks = ids.map(() => "?").join(", ");
-    const before = new Map((await tx.all<{ run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cut: string | null }>(
-      `SELECT run_id, epoch, turn, attempt, cut FROM run_attempts a WHERE run_id IN (${marks}) AND epoch = (SELECT max(epoch) FROM run_attempts b WHERE b.run_id = a.run_id)`, ...ids,
+    const before = new Map((await tx.all<{ run_id: string; epoch: number | string; turn: number | string; attempt: number | string; runner: string; cut: string | null }>(
+      `SELECT run_id, epoch, turn, attempt, runner, cut FROM run_attempts a WHERE run_id IN (${marks}) AND epoch = (SELECT max(epoch) FROM run_attempts b WHERE b.run_id = a.run_id)`, ...ids,
     )).map((row) => [row.run_id, row]));
     // How many claims of each run's latest turn let it go because its process died (run_attempts.died), on any runner:
     // read under this claim's hold of the run's row, so no death's hand-back lands between the count and the claim.
@@ -3855,12 +3892,15 @@ class SqliteStore implements Store, LeaseStore {
       const prev = before.get(claim.runId);
       // The claim taken over is the latest row's only at epoch - 1 (lost: no release moved it) or epoch - 2 (released, cut).
       const replaced = prev !== undefined && Number(prev.epoch) === claim.epoch - (claim.lost ? 1 : 2) ? prev : undefined;
-      const redone = claim.from === "running" && replaced !== undefined && (claim.lost || replaced.cut !== null) ? replaced : undefined;
+      const resumedDrain = claim.from === "parked" && replaced?.cut === "drain" &&
+        await tx.get(`SELECT 1 WHERE ${fundingDrain(tx.dialect, "?", "?")}`, claim.runId, String(replaced.epoch));
+      const redone = (claim.from === "running" || resumedDrain) && replaced !== undefined && (claim.lost || replaced.cut !== null) ? replaced : undefined;
       const turn = prev === undefined ? 1 : Number(prev.turn) + (redone ? 0 : 1);
       const attempt = redone ? Number(redone.attempt) + 1 : 1;
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
       const counted = redone ? counts.get(claim.runId) : undefined;
-      out.set(claim.runId, { turn, attempt, deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
+      out.set(claim.runId, { turn, attempt, ...(redone?.cut === "lease_lapse" && { lapsedRunner: redone.runner }),
+        deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
       rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, version, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
     }
     await tx.run(
@@ -3995,6 +4035,12 @@ class SqliteStore implements Store, LeaseStore {
       if (final && isFinalRunState(final.state) && final.runner === null) return;
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
+      if (await parkBalance(tx, claim.runId, this.#now(), state === "parked" || final?.state === "parked", cut === "drain" ? claim.epoch : undefined)) {
+        // Keep the attempt cut. A funded retry redoes the interrupted request
+        // on this same turn, so the first copy is infrastructure usage.
+        state = "parked";
+        backoffUntil = null;
+      }
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
       // Why the claim let its run go unfinished, on its own row, in the release's transaction: the next claim reads it.
       // A death's hand-back says how the run's process died on the same row, in this same write (after the fenced move of

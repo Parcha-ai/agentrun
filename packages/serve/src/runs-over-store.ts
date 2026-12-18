@@ -2,6 +2,7 @@ import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
+import { BalancePauseActive } from "./store/balance-stop.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -374,6 +375,7 @@ export async function message(
       });
       return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
+      if (error instanceof BalancePauseActive) throw new ApiError("unavailable", "Clear the balance pause on this turn before retrying the follow-up.");
       if (error instanceof UsageCutUnavailable) {
         if (error.reason === "fal_cost_unknown") {
           throw new ApiError("not_continuable",

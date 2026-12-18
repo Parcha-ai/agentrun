@@ -51,7 +51,7 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
     else spent += rated;
   }
   for (const line of cut.lines) {
-    if (!line.billable || line.absorbed) continue;
+    if (line.absorbed !== "funding_drain" && (!line.billable || line.absorbed)) continue;
     // An on-key tool still draws on the cap once. Its gateway attribution
     // affects settlement only.
     add(line.turnId, line.charged_by ?? line.provider, line.providerMicros, false, line.meter);

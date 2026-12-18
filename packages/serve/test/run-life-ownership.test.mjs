@@ -70,14 +70,17 @@ async function record(dialect) {
   return calls;
 }
 
-// Captured before extracting the writes. Include SQL whitespace, locks,
-// parameters in bind order, fence expectations and transaction options.
+// Include SQL whitespace, locks, parameters in bind order, fence expectations
+// and transaction options, including the pending cleanup check on release.
 for (const [dialect, expected] of [
-  [SQLITE, "9c70974e7b5604bea93375a608369782a10c80cf3eaba3b716f672ae0504299e"],
-  [postgresDialect("ownership"), "5f1453398c4d2a430928d0235cf61ca0021e0b8c7a24ed393782304ae20dcf86"],
+  [SQLITE, "6c0df3ca51e12c839ea1e0f220449530069d7eaee619ed3d1ffbd789b51b5c23"],
+  [postgresDialect("ownership"), "a5d9697124c0941dd5c64a02ca410ec8cd55bbd5c8cbb62764ff97e38788c4ec"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
+    const checks = calls.filter(([op, sql]) => op === "all" && sql.startsWith("SELECT id, body FROM commands"));
+    assert.deepEqual(checks.map(([, , id]) => id), [runId, "run-2"]);
+    for (const [, sql] of checks) assert.match(sql, /taken_at IS NULL.*refused IS NULL.*'balance_pause','resource_release'/s);
     assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
   });
 }

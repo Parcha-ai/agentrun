@@ -670,7 +670,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked" | "pane_limit";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "balance_stop_unverified" | "release_pending" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked" | "pane_limit";
   ExternalRef: {
     source: string;
     kind: string;
@@ -1287,6 +1287,8 @@ export interface components {
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
     } | {
+      kind: "balance";
+    } | {
       kind: "budget";
       limit?: "user" | "guard";
       cap_usd: number;
@@ -1449,6 +1451,7 @@ export interface components {
       id: string;
       version: string;
     };
+    pause_id?: string;
   };
   RunCreate: {
     input: Record<string, unknown>;
@@ -1901,6 +1904,8 @@ export interface components {
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
+    } | {
+      kind: "balance";
     } | {
       kind: "budget";
       limit?: "user" | "guard";
@@ -4081,7 +4086,7 @@ export interface operations {
         gpu_type?: string | null;
         unheld_quantity?: string | null;
         on_model_key?: true;
-        absorbed?: "create_race" | "cut_unpriced";
+        absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
         not_metered_calls?: number;
         open_computers?: number;
         measured_to?: string;
@@ -4701,7 +4706,7 @@ export interface operations {
         basis: "reported" | "estimate" | "unpriced";
         attempt: number | null;
         billable: boolean;
-        absorbed?: "create_race" | "cut_unpriced";
+        absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
         held_usd?: number | null;
         on_model_key?: true;
         usd: number | null;
@@ -7730,11 +7735,18 @@ export interface operations {
     };
   };
   pauseRun: {
-    body: never;
+    body: Record<string, never> | {
+      expected_turn_id: string;
+      stop_id: string;
+    };
     answer: {
       run_id: string;
       paused: boolean;
       status: components["RunStatus"];
+    } | {
+      run_id: string;
+      pause_id: string;
+      paused: true;
     };
   };
   pollRemoteConnector: {
@@ -8582,11 +8594,33 @@ export interface operations {
     };
   };
   resumeRun: {
-    body: never;
+    body: Record<string, never> | {
+      expected_turn_id: string;
+      pause_id: string;
+    };
     answer: {
       run_id: string;
       paused: boolean;
       status: components["RunStatus"];
+    } | {
+      run_id: string;
+      resumed: boolean;
+      status: "queued" | "input_required" | "completed";
+      state: "working" | "waiting" | "idle";
+      host_scope: {
+        source: string;
+        kind: string;
+        id: string;
+        version: string;
+      };
+      turn_budget: {
+        turn_id: string;
+        baseline_sequence: number;
+        usage_sequence: number;
+        turn_spent_micros: number;
+        guard_remaining_micros: number;
+        cap_remaining_micros: number | null;
+      };
     };
   };
   retireLearningFile: {

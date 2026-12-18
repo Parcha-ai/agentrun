@@ -1,6 +1,6 @@
 import { UsageCutUnavailable, turnRatesOf, type TurnRates } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
-import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
+import { acknowledgeTime, hasPendingTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
@@ -431,10 +431,22 @@ export function recordUsageTimeSample(tx: Tx, sample: UsageTimeSample): Promise<
 }
 
 /** The caller resolves receipt replay first and owns the command and run locks. */
-export async function advanceUsageControl(tx: Tx, runId: string, turnId: string): Promise<PinnedUsageCut> {
+export async function advanceUsageControl(tx: Tx, runId: string, turnId: string,
+  released?: readonly { kind: string; closedAt?: number }[]): Promise<PinnedUsageCut> {
   const value = await requireSaved(tx, runId);
   const cut = pinned(value);
   if (cut.turnId !== turnId || !cut.complete) throw new UsageCutUnavailable(runId);
+  if (released) {
+    // Even a sample stamped at the instant of closure may predate the release transaction.
+    if (await hasPendingTime(tx, runId)) throw new UsageCutUnavailable(runId);
+    for (const resource of released) {
+      const source = resource.kind === "browser" ? "browser_time" : "compute_time";
+      const part = value.evidence[source];
+      if (!part || resource.closedAt === undefined || Date.parse(part.observedThrough) < resource.closedAt) {
+        throw new UsageCutUnavailable(runId);
+      }
+    }
+  }
   value.head = { ...value.head, sequence: cut.sequence + 1 };
   await save(tx, value);
   return pinned(value);
