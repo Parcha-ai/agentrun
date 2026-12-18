@@ -52,6 +52,71 @@ test("a $10 cap with rates {openai: 2, daytona: 8} admits $5 of model cost with 
   assert.match(more.refuse, /cap is \$10\./, "the cap in its words is the host's $10");
 });
 
+test("a lost route changes only the model key's prior spend, with independent rates and provider exclusions", async () => {
+  const sessions = memorySessionStore();
+  const writer = await sessions.open(MODEL_SESSION);
+  const records = [];
+  function book(model, rule, charged_by = "openai", paid = false, servedHost) {
+    const turn = records.length / 2 + 1;
+    records.push(
+      { kind: RUNNER_RECORDS.request, data: { turn, model, charged_by, heldUsd: 1, paid } },
+      { kind: RUNNER_RECORDS.turn, data: { turn, usd: null, bookedUsd: 1, rule, servedHost } },
+    );
+  }
+  book("m", "lost:error_after");
+  book("m", "answered");
+  book("m", "stopped");
+  book("decision:judge", "lost:gateway_timeout");
+  book("paid:search", "lost:gateway_timeout", "openai", true);
+  book("m", "lost:gateway_timeout", "absorbed", false, "absorbed.example");
+  book("m", "lost:gateway_timeout", "other", false, "other.example");
+  await writer.append(records);
+  const run = capOf(sessions, 100, {
+    rateOf: () => 0.5, keyRateOf: rateOfMap({ openai: 1, azure: 3 }), servedBy: host => host.split(".")[0],
+    modelKeyUsd: () => 8, offModelKey: by => by === "other", absorbs: by => by === "absorbed",
+    judged(request) {
+      assert.equal(request.keySpentUsd, 7, "only the lost model answer draws three dollars");
+      assert.equal(request.spentUsd, 3.5);
+      assert.deepEqual(request.spentByUsd, { openai: 2.5, absorbed: 0.5, other: 0.5 });
+    },
+  });
+  assert.ok(refused(await ask(run, 8, 1.01)));
+  near((await ask(run, 8, 1)).holdUsd, 1, "one key dollar fits");
+});
+
+for (const exclusion of ["absorbed", "off-key"]) for (const rated of [true, false]) {
+  test(`only a known deployment proves a lost model charge is ${exclusion} (rates: ${rated})`, async () => {
+    const sessions = memorySessionStore();
+    const lost = (turn, servedHost) => [
+      { kind: RUNNER_RECORDS.request, data: { turn, model: "routed", heldUsd: 1, charged_by: "anthropic" } },
+      { kind: RUNNER_RECORDS.turn, data: { turn, usd: null, bookedUsd: 1, rule: "lost:gateway_timeout", servedHost } },
+    ];
+    const first = await sessions.open(MODEL_SESSION);
+    const second = await sessions.open("other");
+    await first.append([
+      ...lost(1, "unmapped.example"),
+      { kind: RUNNER_RECORDS.request, data: { turn: 2, model: "paid:search", paid: true, charged_by: "openai" } },
+      { kind: RUNNER_RECORDS.turn, data: { turn: 2, usd: 1 } },
+      ...lost(3, "unmapped.example"),
+    ]);
+    await second.append(lost(1, "api.anthropic.com"));
+    const expected = 2 * (rated ? 3 : 1) + 1;
+    const run = capOf(sessions, 100, {
+      ...(rated && { rateOf: rateOfMap({ openai: 1, anthropic: 1, azure: 3 }) }),
+      servedBy: host => host === "api.anthropic.com" ? "anthropic" : undefined,
+      absorbs: by => exclusion === "absorbed" && by === "anthropic",
+      offModelKey: by => exclusion === "off-key" && by === "anthropic",
+      modelKeyUsd: () => expected + 1,
+      judged(request) {
+        assert.equal(request.keySpentUsd, expected, "two unresolved deployments and one paid tool, mapped turn 1 excluded");
+        assert.deepEqual(request.spentByUsd, { anthropic: 3, openai: 1 });
+      },
+    });
+    assert.ok(refused(await ask(run, 4, 1.01)));
+    near((await ask(run, 4, 1)).holdUsd, 1, "one key dollar fits");
+  });
+}
+
 test("without rates, the same $10 cap admits $10 of model cost, as ever", async () => {
   const ten = await verdictOf(10, {}, 10);
   assert.ok(!refused(ten), JSON.stringify(ten));

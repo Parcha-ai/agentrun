@@ -53,6 +53,7 @@
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
 import { type BeforeRequest, chargersOf, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
+import { DECISION_KEY } from "./kernel/cap/port.js";
 import type { PendingCharges } from "./reported-charge.js";
 import type { SessionRecord } from "./types.js";
 
@@ -69,7 +70,7 @@ export interface RunSessions {
 }
 
 export interface RunBookingOptions {
-  /** Read provider records once when the key and the turn use distinct prices. */
+  /** Read provider records once when the key and the run can count a request at different rates. */
   keyPricing?: { turn: RateOf; key: RateOf };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
@@ -137,6 +138,27 @@ export function bookingNumbersValid(turns: readonly number[]): boolean {
 /** The error a waiter leaves with when its client goes. */
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
 
+/** A lost model answer proves no serving rate unless the gateway named a known deployment.
+ *  Keep the primary for attribution. Only the model key's check needs the highest rate. */
+function lostRoutes(records: readonly SessionRecord[], turns: readonly number[], servedBy: NonNullable<RunBookingOptions["servedBy"]>) {
+  const lost = new Set<number>();
+  const models = new Set<number>();
+  let index = 0;
+  for (const record of records) {
+    if (record.kind === RUNNER_RECORDS.request) {
+      const { paid, model } = (record.data ?? {}) as { paid?: unknown; model?: unknown };
+      const turn = turns[index++]!;
+      if (!paid && typeof model === "string" && !model.startsWith(DECISION_KEY)) models.add(turn);
+    } else if (record.kind === RUNNER_RECORDS.turn) {
+      const { turn, rule, servedHost } = (record.data ?? {}) as { turn?: unknown; rule?: unknown; servedHost?: unknown };
+      if (typeof turn !== "number" || !models.delete(turn)) continue;
+      if (typeof rule !== "string" || !(rule === "lost" || rule.startsWith("lost:"))) continue;
+      if (typeof servedHost !== "string" || !servedBy(servedHost)) lost.add(turn);
+    }
+  }
+  return lost;
+}
+
 /** A request in the line, and how to cut its wait short (the line's first left, its signal aborted). `under`: a paid
  *  call whose own session had a request in flight as it came, which goes ahead of the steps that are not. */
 type Place = { wake?: () => void; under?: true };
@@ -184,10 +206,14 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
-        const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
-        if (prices) for (const { turn, usd } of sessionSpendOf(raw).figures) {
-          if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
-          if (usd !== null) keySpentUsd += usd * prices.key(chargers?.get(turn));
+        const chargers = charging || prices ? chargersOf(records, options.servedBy) : undefined;
+        if (prices) {
+          const lost = options.servedBy && lostRoutes(raw, spend.turns, options.servedBy);
+          for (const { turn, usd } of sessionSpendOf(raw).figures) {
+            if (usd === null || (!spend.answered.has(turn) && admitted.has(idOf(key, turn)))) continue;
+            // An excluded primary does not prove the deployment that served a lost request was excluded.
+            keySpentUsd += usd * prices.key(lost?.has(turn) ? undefined : chargers?.get(turn));
+          }
         }
         const proven = journal && bookingNumbersValid(spend.turns);
         for (const { turn, usd } of spend.figures) {
