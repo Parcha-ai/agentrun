@@ -953,8 +953,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 await persistAdmission(at, at, await checkReceipts(at, request.id), request.id);
               });
             } catch (error) {
-              try { await child!.settle(request.id, 0, { givenBack: true }); }
-              finally { await close(request.id, 0, { givenBack: true }); }
+              // This admission never reached dispatch. A failed child write
+              // keeps the same step open, so retry only its give-back once.
+              const giveBack = async () => child!.settle(request.id, 0, { givenBack: true });
+              try { await giveBack(); }
+              catch (failure) {
+                if (await store.runs?.heldAt(claim.runId) !== claim.epoch) throw failure;
+                await giveBack();
+              } finally { await close(request.id, 0, { givenBack: true }); }
               throw error;
             }
           }

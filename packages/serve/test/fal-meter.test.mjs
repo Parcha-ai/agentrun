@@ -3221,6 +3221,53 @@ for (const conflict of [false, true]) test(`a binding tail never repeats child a
   assert.equal(row.settled, conflict ? 0 : 1000000);
 });
 
+for (const failure of ["once", "twice", "lost reply", "expired"]) test(`a refused binding retries only the unsent child give-back (${failure})`, async t => {
+  const run = await protectedRun(t);
+  const writes = [];
+  const paid = run.ledger.over({ ...run.child, async settle(...args) {
+    writes.push(args);
+    if (writes.length === 1) {
+      if (failure === "lost reply") await run.child.settle(...args);
+      if (failure === "expired") run.clock.now += 251;
+      throw new Error("child unavailable");
+    }
+    if (failure === "twice") throw new Error("child unavailable");
+    return run.child.settle(...args);
+  } });
+  // Exhaust the binding fence with unrelated traffic, without leaving
+  // another receipt that would independently block the next admission.
+  const counts = onAdmission(t, run, n => n > 1 && n <= 6 && appendTail(run));
+  let sends = 0;
+  const result = await paidStep(paid, "step", { name: "first", holdUsd: 1, basis: "estimate", by: "fal" },
+    async () => ++sends, () => 1);
+  assert.equal(sends, 0);
+  assert.equal(counts.attempts, 6);
+  assert.ok(result.refused);
+  assert.deepEqual(writes[0].slice(1), [0, { givenBack: true }]);
+  if (failure === "expired") {
+    assert.equal(writes.length, 1);
+    assert.match(result.refused, /child unavailable/);
+    assert.equal(await run.store.runs.heldAt(runId), undefined);
+    return;
+  }
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0], writes[1]);
+  const { row, child } = await run.snapshot(false);
+  assert.deepEqual(row.open, {});
+  assert.equal(row.settled, 0);
+  assert.equal(child, failure === "twice" ? 1 : 0);
+  if (failure !== "twice") {
+    if (failure === "once") assert.match(result.refused, /Nothing was sent/);
+    const turns = (await run.writer.read()).filter(e => e.kind === "runner.turn");
+    assert.deepEqual(turns.map(e => [e.data.usd, e.data.givenBack]), [[0, true]]);
+    await spend(run.paid, 1);
+    assert.equal((await run.snapshot(false)).row.settled, 1000000);
+  } else {
+    assert.match(result.refused, /child unavailable/);
+    await assert.rejects(spend(run.paid, 1), /still unknown/);
+  }
+});
+
 for (const before of [true, false]) test(`a receipt arriving between parent take and dispatch blocks the send (before child=${before})`, async t => {
   const run = await protectedRun(t);
   const booking = run.ledger.over({ ...run.child, admit: async request => {
@@ -3428,6 +3475,13 @@ test("a confirmed ceiling can be lowered once while independent work proceeds", 
   const run = await protectedRun(t);
   await run.paid.admit({ ...another("priced", 3), chargedBy: "fal" });
   await run.paid.settle("priced", 3, { awaitingCharge: { key: "priced", ceilingUsd: 3 } });
+  const { row } = await run.snapshot(false);
+  const id = row.awaiting.priced.ledgerId;
+  assert.ok(id);
+  assert.equal(row.charges[id].amendRate, undefined);
+  const turn = (await run.writer.read()).find(e => e.kind === "runner.turn");
+  assert.equal(turn.data.awaitingCharge.key, "priced");
+  assert.equal(turn.data.reservationId, undefined);
   await spend(run.paid, 1);
   await run.paid.amend("priced", () => 2);
   await run.paid.amend("priced", () => assert.fail("priced twice"));
