@@ -65,7 +65,7 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
     [one.callId, one.reservedProviderMicros! * (rate(one.charged_by ?? one.provider ?? undefined, channel(one.meter))) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
-    ...(reservations && { reservationOverlap: reservations.overlap }),
+    ...(reservations && { reservationOverlap: reservations.overlap, raiseUnavailable: () => new UsageCutUnavailable(claim.runId) }),
     compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
     ...(cut.journalThrough && { journalThrough: cut.journalThrough }),
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),

@@ -506,6 +506,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           if (typeof least === "number" && Number.isFinite(least) && least >= 0 && reservationMicros(least, rate) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
             const { text, figures } = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
+            if (turn?.raiseUnavailable) throw Object.assign(turn.raiseUnavailable(), { figures });
             throw new CapRefusal(text, figures);
           }
         }

@@ -232,7 +232,11 @@ export function runCap(options: RunCapOptions): RunCap {
     const turn = options.turnBudget && !request.paid?.owed ? await options.turnBudget() : undefined;
     const rule = turn ? makeRule(turn) : ordinary;
     const answer = await rule(request);
-    if (answer && "refuse" in answer) return { ...(await roomOf(request, answer, rule, turn)), limit: "usd" };
+    if (answer && "refuse" in answer) {
+      const refusal = await roomOf(request, answer, rule, turn);
+      if (turn?.raiseUnavailable && refusal.figures && !refusal.waits) throw turn.raiseUnavailable();
+      return { ...refusal, limit: "usd" };
+    }
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.

@@ -22,8 +22,8 @@ const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.c
 /** A single cumulative reading at admission. Earlier turns still draw on
  * an explicit run limit. The guard belongs to the current user turn only. */
 export interface TurnBudget {
-  /** Optional host-owned admission, after the key and allowance checks. */
-  /** Null is an unpriced request. It needs exclusive use of the remaining room. */
+  raiseUnavailable?(): Error;
+  /** Host admission after key and allowance checks. A null price needs the remaining room exclusively. */
   reserve?(ask: { holdUsd: number | null; meter: RateMeter; provider?: string; routed?: true; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
