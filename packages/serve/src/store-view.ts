@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { billAtBound, billedEntries, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { billAtBound, billedEntries, includeOperatorDecisions, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports as LedgerReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -973,7 +973,12 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const operator = checkBound ? await operatorDecisions(store, runId) : undefined;
   const rows = checkBound && store.computerIntervals ? await store.computerIntervals.forRun(runId) : [];
   const computers = { rows, at: Date.now() };
-  const book = (journal: EntryLike[]) => usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator });
+  const book = (journal: EntryLike[]) => {
+    const absorbedRanks = new Map<number, Set<string>>();
+    const booked = { absorbedRanks, ...usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator, absorbedRanks }) };
+    includeOperatorDecisions(booked, operator, attempts);
+    return booked;
+  };
   const booked = checkBound ? book(paid) : undefined;
   const whole = booked && entries.length !== full.length ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
   const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
@@ -988,7 +993,10 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(paid, true, pending);
+  // A fully priced journal's gross cost applies committed ceiling reductions only.
+  // Check redirects for the bound above, but keep this split on the same basis as gross.
+  const tools = !rawGap && reports && hasRedirect(reports) ? receiptProjection(entries)?.(reports) ?? entries : paid;
+  const billable = withoutAbsorbed(tools, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}) };

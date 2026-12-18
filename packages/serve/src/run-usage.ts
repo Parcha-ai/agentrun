@@ -47,7 +47,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -895,6 +895,7 @@ export function nonBillableUsdOf(entries: readonly EntryLike[], attempts: readon
 export function retriesPriced(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], holds: number): boolean {
   const claimAt = lastAtOrBelow([...attempts].sort((a, b) => a.epoch - b.epoch), row => row.journalFrom);
   const sent = new Map<string, RunAttemptRow>();
+  const booked = new Set<string>();
   const priced = new Map<string, number>();
   const cuts: { session: string; attempt: number }[] = [];
   for (const entry of entries) {
@@ -907,6 +908,7 @@ export function retriesPriced(entries: readonly EntryLike[], attempts: readonly 
       if (claim && !data.paid) sent.set(key, claim);
       continue;
     }
+    if (rebooked(booked, key)) continue;
     const claim = sent.get(key);
     if (!claim || data.unsent || data.givenBack) continue;
     const session = `${entry.conversationId}:${claim.turn}`;
@@ -1134,7 +1136,7 @@ function reportedTools(entries: EntryLike[], mismatches: ReceiptReports["mismatc
 /** The host settles every operator decision. An ordinary workflow also records its tokens and a
  *  ranking records a paid call. Keep those details and supply only the missing calls from the
  *  same attempt's host total. Only priced, billable settlements carry booking evidence. */
-function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { absorbedRanks: ReadonlyMap<number, ReadonlySet<string>> }, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
+export function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { absorbedRanks: ReadonlyMap<number, ReadonlySet<string>> }, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
   const charges: LedgerCharge[] = [];

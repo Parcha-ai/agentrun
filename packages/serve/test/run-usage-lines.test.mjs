@@ -901,7 +901,7 @@ test("a retry bound including learning keeps an acknowledged tool charge beside 
 });
 
 // Keep the retry, the job's other bookings and a separate learning turn in one stored bound.
-async function retryBill(t, extra, prepare, learning = []) {
+async function retryBill(t, extra, prepare, learning = [], { streamed = false, duplicate = false } = {}) {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { queued, storeOn } = await import("./store-helpers.mjs");
@@ -916,12 +916,15 @@ async function retryBill(t, extra, prepare, learning = []) {
     await commitWrites(journal, writes, BACKGROUND_CONTEXT);
   };
   const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const cut = () => e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" });
   await append(first, [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
-    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })],
+    cut()],
   [1, 7, 8, 9].map(id => ({ type: "conversation", value: { id } })));
   await store.release(first, { cut: "drain" });
   const next = await store.claim(runId, "second", { leaseMs: 60_000 });
-  await append(next, [...reported(7, 2, "m", 0.25, usage(2, 1)), ...await prepare(store, next),
+  const retry = reported(7, 2, "m", 0.25, usage(2, 1));
+  if (streamed) Object.assign(retry[1].data, { rule: "stopped", usd: null, streamed: true });
+  await append(next, [...(duplicate ? [cut()] : []), ...retry, ...await prepare(store, next),
     e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }), ...learning,
     ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })]);
   const usd = 1.75 + extra;
@@ -930,6 +933,23 @@ async function retryBill(t, extra, prepare, learning = []) {
   const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
   return { store, runId, parts, usage: await runUsageOverStore(store, runId) };
 }
+
+test("a retry after a duplicate cut has just one hold to prove", async t => {
+  const { parts, usage } = await retryBill(t, 0, () => [], [], { duplicate: true });
+  assert.equal(usage.total.unpriced, 1);
+  assert.deepEqual(parts.exactBill, { usd: 1.25, billable_usd: 0.25 });
+});
+
+for (const actual of [0.125, null]) test(`a streamed retry cannot certify a bound missing a host decision (${actual})`, async t => {
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { parts, usage } = await retryBill(t, 0, async (store, claim) => {
+    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
+    await settle(actual, true);
+    return [];
+  }, [], { streamed: true });
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").usd, actual);
+  assert.equal(parts.exactBill, undefined);
+});
 
 test("a job with an unpriced tool keeps its journal split for a same-receipt mismatch", async t => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
@@ -1012,6 +1032,7 @@ test("a redirected estimate cannot prove a retry bill without the destination's 
   });
   assert.equal(usage.lines.find(l => l.meter === "tools").usd, null);
   assert.equal(parts.exactBill, undefined);
+  assert.equal(parts.tools_usd, 0.5, "the tool split follows the journal when both receipts have a price");
 });
 
 test("a priced request proves a resend only in the cut session and logical turn", async () => {
