@@ -1,21 +1,28 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { wellFormed } from "@parcha/agentrun-harness-codex";
 import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
-export async function openCodex(t, command, args) {
+export async function openCodex(t, command, args, wellFormed) {
   const { spawn } = await import("node:child_process");
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
-  let app;
-  t.after(() => {
-    // A descendant can keep the pipes open after the CLI exits, even when the test timed out.
+  let app, group;
+  // Stop pipe holders immediately on CLI exit. Never signal the same group id again at teardown.
+  const stopGroup = () => {
+    const pid = group;
+    group = undefined;
+    if (pid === undefined) return;
     try {
-      if (app?.pid !== undefined) process.kill(-app.pid, "SIGKILL");
+      process.kill(-pid, "SIGKILL");
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
+    }
+  };
+  t.after(() => {
+    try {
+      stopGroup();
     } finally {
       for (const pipe of app?.stdio ?? []) pipe.destroy();
       rmSync(home, { recursive: true, force: true });
@@ -24,6 +31,8 @@ export async function openCodex(t, command, args) {
   // No turn runs, so the provider is never called: nothing listens on its port.
   writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
   app = spawn(command, args, { detached: true, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" }, stdio: ["pipe", "pipe", "pipe"] });
+  group = app.pid;
+  app.once("exit", stopGroup);
   const stderr = [];
   app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
   const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });
@@ -34,6 +43,7 @@ export async function openCodex(t, command, args) {
   const answer = async (id, ms = 8_000) => {
     for (const until = Date.now() + ms; !t.signal.aborted && Date.now() < until; ) {
       if (got.has(id)) return got.get(id);
+      if (app.stdout.readableEnded || app.stdout.destroyed) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return undefined;
@@ -52,9 +62,9 @@ if (import.meta.main) {
     while read -r request; do
       echo "$request" >> "$1"
       case "$request" in
-        *"$2"*) wait; break ;;
+        *"$2"*) if [ "$3" = exit ]; then exit; fi; wait; break ;;
         *'"initialize"'*) echo '{"id":"agentrun-upstream-initialize","result":{}}' ;;
       esac
     done`;
-  test("stalled app-server", { timeout: 1500 }, t => openCodex(t, "/bin/sh", ["-c", stub, "codex", ...process.argv.slice(2)]));
+  test("stalled app-server", { timeout: 1500 }, t => openCodex(t, "/bin/sh", ["-c", stub, "codex", ...process.argv.slice(2)], value => value));
 }

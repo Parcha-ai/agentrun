@@ -8,9 +8,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openCodex } from "./fixtures/codex-upstream.mjs";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { openCodex } from "./fixtures/codex-upstream.mjs";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
 import { codexBinary, verifyCodexBinary, wellFormed } from "@parcha/agentrun-harness-codex";
 
@@ -449,7 +449,7 @@ test("well formed: a cancel, rewritten to name its request as app-server knows i
 
 test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 120_000, skip: codexSkip }, async (t) => {
   const { RECORD_CHARS, userShellRecord } = await import("../dist/runner/codex-front.js");
-  const { client, threadId, answer, stderr } = await openCodex(t, codexPath, ["app-server"]);
+  const { client, threadId, answer, stderr } = await openCodex(t, codexPath, ["app-server"], wellFormed);
   const inject = (id, text) => client.send({ id, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
 
   const record = userShellRecord("cat notes.md", 0, 12, `${"a".repeat(RECORD_CHARS - 1)}${EMOJI} and more`);
@@ -464,13 +464,17 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
 });
 
-for (const phase of ["initialize", "thread/start"]) test(`timing out at ${phase} stops Codex and its pipe holder`, { timeout: 20_000 }, async (t) => {
+for (const [scenario, phase, early] of [
+  ["timeout at initialize", "initialize", false],
+  ["timeout at thread/start", "thread/start", false],
+  ["early CLI exit", "thread/start", true],
+]) test(`Codex cleanup on ${scenario} leaves no pipe holder`, { timeout: 20_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-upstream-timeout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "requests");
   // Let a separate test runner fail on its real deadline. Bound even a regression that leaves its pipes open.
   const fixture = fileURLToPath(new URL("./fixtures/codex-upstream.mjs", import.meta.url));
-  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase],
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase, early ? "exit" : "wait"],
     { env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 8000, killSignal: "SIGKILL" });
   const [first, ...requests] = readFileSync(log, "utf8").trim().split("\n");
   const pids = first.split(" ").map(Number);
@@ -492,7 +496,8 @@ for (const phase of ["initialize", "thread/start"]) test(`timing out at ${phase}
   assert.ok(requests.some(line => JSON.parse(line).method === phase), phase);
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stdout, /testTimeoutFailure/);
+  // When the CLI exits, losing the reply should fail the thread assertion before the timeout.
+  assert.match(result.stdout, early ? /app-server started a thread/ : /testTimeoutFailure/);
   for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 20));
-  assert.deepEqual(pids.filter(alive), [], "neither process outlives the timeout");
+  assert.deepEqual(pids.filter(alive), [], "neither process outlives the test");
 });
