@@ -1048,6 +1048,7 @@ test("a staged end prices the host decision beside a model request in that same 
   const f = await fixture(t);
   const claim = await f.firstClaim();
   await (await jevAllowance(f.store, claim, {}, () => {})(0.01))(0.01, true);
+  const late = await jevAllowance(f.store, claim, {}, () => {})(0.01);
   const journal = f.store.journal(claim);
   const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
   const request = await entry("runner.request", { turn: 1, model: "reader", heldUsd: 0.02 });
@@ -1055,6 +1056,8 @@ test("a staged end prices the host decision beside a model request in that same 
   const end = await entry("agentrun.end", { state: "ended", costUsd: 0.02 });
   journal.stage({ run: end.value.data, effect: end.value.id });
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, request, turn, end], BACKGROUND_CONTEXT);
+  await late(0.01, true);
+  assert.equal(Object.values((await f.operator()).late)[0].usd, 0.01);
   assert.equal((await f.store.runs.get("run")).costUsd, 0.03);
   assert.equal((await runUsageOverStore(f.store, "run")).total.usd, 0.03);
 });

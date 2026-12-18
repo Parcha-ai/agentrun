@@ -25,17 +25,22 @@ function jevCeilingError(retryable = false) {
 
 type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[] };
 type Decision = { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string };
-type Row = { pending?: Record<string, { epoch: number; hold: number }>; write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
+export type JevAllowanceRow = {
+  write: string; epoch: number; spent: number; reported?: true;
+  pending?: Record<string, { epoch: number; hold: number; frozen?: { turnId?: string } }>;
+  decisions?: Record<number, Usage>;
+  late?: Record<string, { epoch: number; turnId?: string; usd: number | null; billable: false }>;
+};
 
 export const jevAllowanceKey = (runId: string) => `runner-jev.${runId}`;
 
 export async function operatorDecisions(store: Pick<Store, "settings">, runId: string) {
-  const row = await store.settings?.get(jevAllowanceKey(runId)) as Row | undefined;
+  const row = await store.settings?.get(jevAllowanceKey(runId)) as JevAllowanceRow | undefined;
   return row?.decisions;
 }
 
 // Keep exact provider dollars beside the rounded ceiling, grouped by the claim that spent them.
-function recordDecision(next: Row, epoch: number, decision: Decision) {
+function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision) {
   const prev = next.decisions?.[epoch];
   const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
   const unpriced = (prev?.unpriced ?? 0) + (decision.usd === null ? 1 : 0);
@@ -51,14 +56,18 @@ function recordDecision(next: Row, epoch: number, decision: Decision) {
 /** A late answer consumes only its own persisted admission. A stale runner can add evidence
  *  and an overrun, but cannot lower the ceiling total or change the current epoch. */
 export function lateDecision(value: unknown, id: string, epoch: number, decision: Decision) {
-  const row = value as Row | undefined;
+  const row = value as JevAllowanceRow | undefined;
   const held = row?.pending?.[id];
   if (!row || !held || held.epoch !== epoch) throw new Error("Operator decision has no outstanding admission");
   const spent = row.spent + Math.max(0, micros(decision.usd ?? 0) - held.hold);
   if (!Number.isSafeInteger(spent)) throw new Error("Invalid operator Jev spend");
   const next = { ...row, pending: { ...row.pending }, write: randomUUID(), spent };
   delete next.pending[id];
-  recordDecision(next, epoch, decision);
+  if (held.frozen) {
+    // The host keeps the cost, including an explicit unknown, separate from
+    // every turn's customer lines. Reopening cannot move it to a new payer.
+    next.late = { ...row.late, [id]: { epoch, ...held.frozen, usd: decision.usd, billable: false } };
+  } else recordDecision(next, epoch, decision);
   return next;
 }
 
@@ -71,16 +80,20 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   const change = (id: string, delta: number, reserve: boolean, decision?: Decision) => {
     const turn = queue.then(async () => {
       if (!reserve) live--;
-      const late = (answer: Decision) => store.settings.settleLateDecision(claim.runId, id, claim.epoch, answer);
+      const late = async (answer: Decision) => {
+        if (await store.settings.settleLateDecision(claim.runId, id, claim.epoch, answer)) {
+          log(`event=operator_jev_late run_id=${claim.runId} epoch=${claim.epoch} payer=operator cost_usd=${answer.usd ?? "unknown"}`);
+        }
+      };
       for (let tries = 0; tries < 8; tries++) {
-        const prior = await store.settings.get(key) as Row | undefined;
+        const prior = await store.settings.get(key) as JevAllowanceRow | undefined;
         if (decision && prior && prior.epoch > claim.epoch) return late(decision);
         if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
           throw new Error("Operator Jev spend is unavailable");
         }
         const spent = prior?.spent ?? 0;
         const refused = reserve && spent + delta > limit;
-        const next: Row = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
+        const next: JevAllowanceRow = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
         const pending = { ...prior?.pending };
         if (reserve && !refused) pending[id] = { epoch: claim.epoch, hold: delta };
         if (!reserve) {
@@ -94,7 +107,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         let written;
         try {
           written = prior === undefined
-            ? (await store.settings.putIfAbsent(key, next, undefined, claim) as Row).write === next.write
+            ? (await store.settings.putIfAbsent(key, next, undefined, claim) as JevAllowanceRow).write === next.write
             : await store.settings.replaceIf(key, prior, next, claim);
         } catch (error) {
           if (decision && error instanceof Fenced) return late(decision);

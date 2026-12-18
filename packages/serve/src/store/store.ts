@@ -1848,8 +1848,8 @@ export type AgentComputerRecordChange =
 export const OBSERVATION_MEASUREMENT_PREFIX = "observation.measurement.";
 
 export interface Settings {
-  /** Consume a previously admitted decision after its run has moved on, under the run lock. */
-  settleLateDecision(runId: string, id: string, epoch: number, decision: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }): Promise<void>;
+  /** Consume a previously admitted decision under the run lock. True if the operator pays after the cutoff. */
+  settleLateDecision(runId: string, id: string, epoch: number, decision: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }): Promise<boolean>;
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
