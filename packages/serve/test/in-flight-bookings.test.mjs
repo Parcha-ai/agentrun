@@ -7,7 +7,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { purgeRun } from "../dist/agent-delete.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
-import { spendOverStore } from "../dist/store-reads/cap.js";
+import { metersOverStore, spendOverStore } from "../dist/store-reads/cap.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { readAheadOf } from "../dist/read-ahead.js";
@@ -42,15 +42,27 @@ async function working(t) {
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
-    async decision(parallel) {
+    meters: () => metersOverStore(store, id, context),
+    async decisions(...charges) {
       const doc = (kind, key, value) => ({
         type: "document.create", record: { id: ++next, kind, scope: { kind: "session" }, history: "latest", fork: "asOf", key },
         content: { kind: "base", version: 1, value },
       });
-      const receipt = { id: "one", provider: "parallel", cost_basis: parallel ? "estimate" : "reported" };
-      await append([doc("agentrun.decisions.count", undefined, { count: 1 }), doc("agentrun.decisions", decisionKey(0), receipt)]);
-      const book = await this.side({ model: "decision:one" }, DECISION_SESSION);
-      await book(0.125);
+      const conversation = ++next;
+      await append([
+        { type: "conversation", value: { id: conversation } },
+        entry(1, "agentrun.session.key", { key: DECISION_SESSION, conversation }),
+        doc("agentrun.decisions.count", undefined, { count: charges.length }),
+      ]);
+      for (const [i, { parallel, usd }] of charges.entries()) {
+        const turn = i + 1;
+        const receipt = { id: String(turn), provider: "parallel", cost_basis: parallel ? "estimate" : "reported" };
+        await append([
+          doc("agentrun.decisions", decisionKey(i), receipt),
+          entry(conversation, "runner.request", { turn, model: "decision:" + receipt.id, heldUsd: 0.5 }),
+          entry(conversation, "runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }),
+        ]);
+      }
     },
     async checkReplayCache(listFirst) {
       // Both the raw and deduplicated journal now end on the same entry.
@@ -205,11 +217,21 @@ for (const parallel of [false, true]) {
     const run = await working(t);
     await run.request(1);
     await run.book(1, null);
-    await run.decision(parallel);
+    await run.decisions({ parallel, usd: 0.125 });
     const lines = await run.check(null, 0.125);
     assert.deepEqual([lines.tokens, lines.tools ?? 0], parallel ? [0, 0.125] : [0.125, 0]);
   });
 }
+
+test("mixed decisions leave an exact token subtotal before usage rounds its lines", async t => {
+  const run = await working(t);
+  await run.request(1);
+  await run.book(1, null);
+  await run.decisions({ parallel: false, usd: 0.1 }, { parallel: true, usd: 0.2 });
+  const meters = await run.meters();
+  assert.equal(meters.known.tokens, 0.1);
+  assert.equal(meters.tools, 0.2);
+});
 
 test("a cut request is unpriced from the abort until its booking arrives", async t => {
   const run = await working(t);
