@@ -41,7 +41,7 @@ export async function openToolSession(store, runId, epoch) {
   const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
   const sessions = journalSessions(harness, ctx, store);
   const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  return { sessions, paid, close: () => harness.close(ctx) };
+  return { sessions, paid, harness, close: () => harness.close(ctx) };
 }
 
 export async function finishUsage(store, clock, epoch, costUsd) {
