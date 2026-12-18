@@ -5,9 +5,10 @@
 // and OP_SERVICE_ACCOUNT_TOKEN both set is refused, and so are writes of this server's own 1Password token and grants.
 // A host on 127.0.0.1, fixture tokens and values only: no network, no 1Password.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { createServer } from "node:http";
 import { mkdir } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
@@ -15,10 +16,12 @@ import { secretsMain } from "../dist/onepassword/connect-command.js";
 import { dropLease, HOST_NO_ENVIRONMENT, HOST_ONLY, leaseFor, NOT_CONNECTED, VaultLease } from "../dist/onepassword/lease.js";
 import { sdkLoadCount, TOKEN_ENV } from "../dist/onepassword/vault.js";
 import { runnerMain } from "../dist/runner/main.js";
-import { forRun, RUN_ENV_NAMES } from "../dist/runner/run-env.js";
+import { forRun, RUN_ENV_NAMES, runEnv } from "../dist/runner/run-env.js";
 import { RUN_SECRETS } from "../dist/run-secrets.js";
+import { SECRET_NAMES, withSecrets } from "../dist/secrets.js";
 import { askHost, HOST_MANAGED, hostKeysRefusal, SECRET_ANSWER_MAX_BYTES, SECRET_HOOK_RETRY_MS, secretHookFrom, valuesOf } from "../dist/secret-hook.js";
 import { getSealedKey } from "../dist/server-keys.js";
+import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/open.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
@@ -124,6 +127,34 @@ test("a 5xx or no answer is tried once more after a second; a 4xx or a redirect 
   const stop = new AbortController();
   const held = await host(t, secret, () => (stop.abort(), new Promise(() => {})));
   assert.deepEqual(await askHost(held.hook, asker, ask, stop.signal, Date.now, sleep), { failed: "the ask was cut before the host answered", late: true });
+});
+
+test("a 200 whose body is cut part way is tried once more within the ask's time, and the second answer is used", async (t) => {
+  const secret = mintSecret();
+  const value = `v_${randomBytes(12).toString("hex")}`;
+  const whole = JSON.stringify({ values: { GH_TOKEN: value }, refs: {}, mask: [], refused: {} });
+  const slept = [];
+  const cut = await host(t, secret, (res, _sent, n) => {
+    if (n > 1) return void res.writeHead(200, json).end(whole);
+    // The headers and half the body, then the connection closes.
+    res.writeHead(200, { ...json, "content-length": String(Buffer.byteLength(whole)) });
+    res.write(whole.slice(0, 20));
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  const ask = { kind: "secret_values", purpose: "command", names: ["GH_TOKEN"], refs: [] };
+  const got = await askHost(cut.hook, { ...CLAIM, agentId: AGENT }, ask, undefined, Date.now, async (ms) => void slept.push(ms));
+  assert.deepEqual(got, { answer: JSON.parse(whole) });
+  assert.equal(cut.got.length, 2, "the cut answer was tried again");
+  assert.deepEqual(slept, [SECRET_HOOK_RETRY_MS]);
+
+  // Cut on both tries: refused in words, with no value in them.
+  const twice = await host(t, secret, (res) => {
+    res.writeHead(200, { ...json, "content-length": String(Buffer.byteLength(whole)) });
+    res.write(whole.slice(0, 20));
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  assert.deepEqual(await askHost(twice.hook, { ...CLAIM, agentId: AGENT }, ask, undefined, Date.now, async () => {}), { failed: "the host's answer was cut off" });
+  assert.equal(twice.got.length, 2);
 });
 
 test("an answer gives only what was asked: a value shaped like an account token or an inference key is refused, one not answered is refused", () => {
@@ -238,12 +269,51 @@ test("a start with the secret hook and OP_SERVICE_ACCOUNT_TOKEN both set is refu
   assert.ok(!said.join("\n").includes(ACCOUNT_TOKEN));
 });
 
-test("a run's process is never started with the 1Password token or the secret hook, and no run is handed the token", () => {
+test("a run's process is never started with the 1Password token or the secret hook, and no run is handed the token or the hook's secret", () => {
   for (const name of [TOKEN_ENV, "AGENTRUN_SECRET_HOOK_URL", "AGENTRUN_SECRET_HOOK_SECRET"]) {
     assert.ok(!RUN_ENV_NAMES.has(name), `${name} is not among the names a run's process starts with`);
     assert.equal(forRun(name, "set"), false, `${name} never passes to a run's process`);
   }
   assert.ok(!RUN_SECRETS.includes(TOKEN_ENV), "no run's secrets pipe carries the token");
+  assert.ok(SECRET_NAMES.includes("AGENTRUN_SECRET_HOOK_SECRET"), "the launcher holds the hook's secret apart from the environment and hands it over its pipe");
+  assert.ok(!RUN_SECRETS.includes("AGENTRUN_SECRET_HOOK_SECRET"), "no run's secrets pipe carries the hook's secret");
+});
+
+test("the runner's loops and a child they launch get neither the secret hook's secret nor its URL", (t) => {
+  const hook = { AGENTRUN_SECRET_HOOK_URL: "https://host.example/secret-hook", AGENTRUN_SECRET_HOOK_SECRET: mintSecret() };
+  withEnv(t, hook);
+  const loops = runEnv();
+  for (const name of Object.keys(hook)) assert.equal(loops[name], undefined, `${name}: not in the loops' environment, not even by name`);
+  const child = JSON.parse(execFileSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"], { env: loops, encoding: "utf8" }));
+  for (const [name, value] of Object.entries(hook)) {
+    assert.equal(child[name], undefined, `${name}: not in a launched child's environment`);
+    assert.ok(!Object.values(child).some((one) => one.includes(value)), `${name}'s value is in no variable of the child`);
+  }
+});
+
+test("host-keys mode: a 1Password token saved in Settings is never opened, so no reading of the server's environment gets it; outside host-keys mode it is", async (t) => {
+  const dir = await scratch(t);
+  const fx = onePasswordFixture(dir);
+  const key = randomBytes(32).toString("base64");
+  const data = join(dir, "agents");
+  await mkdir(data, { recursive: true });
+  withEnv(t, { AGENTRUN_SEAL_KEY: key, AGENTRUN_1PASSWORD_FAKE: fx.path }, ["OP_SERVICE_ACCOUNT_TOKEN", "AGENTRUN_SECRET_HOOK_URL", "AGENTRUN_SECRET_HOOK_SECRET"]);
+  const io = { stdin: Readable.from([Buffer.from(fx.token)]), out: () => {}, err: () => {}, env: process.env };
+  assert.equal(await secretsMain(["connect", "1password"], () => data, io), 0);
+  const host = { AGENTRUN_SECRET_HOOK_URL: "https://host.example/secret-hook", AGENTRUN_SECRET_HOOK_SECRET: mintSecret() };
+  const store = await openStore({ dataDir: data, role: "runner" });
+  t.after(() => store.close());
+  const read = async (env) => {
+    const keys = toolKeysOverStore(store, env, () => {});
+    await keys.load();
+    // As the server reads its environment (server.ts readEnv and keyEnv): its own, with its saved keys by name.
+    return { value: keys.value(TOKEN_ENV), values: keys.values(), env: withSecrets({}, "all", (name) => keys.value(name))[TOKEN_ENV] };
+  };
+  const hostMode = await read({ AGENTRUN_SEAL_KEY: key, ...host });
+  assert.deepEqual(hostMode, { value: undefined, values: {}, env: undefined }, "host-keys mode: the saved token stays sealed");
+  const own = await read({ AGENTRUN_SEAL_KEY: key });
+  assert.deepEqual(own, { value: fx.token, values: { [TOKEN_ENV]: fx.token }, env: fx.token }, "the control: the same saved token, read outside host-keys mode");
+  assert.equal(await getSealedKey(store, Buffer.from(key, "base64"), TOKEN_ENV), fx.token, "it stays saved until a DELETE removes it");
 });
 
 test("host-keys mode: Settings lists the 1Password connection as the host's, and refuses saving a token or grants (409 host_managed)", async (t) => {

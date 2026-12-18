@@ -28,7 +28,7 @@ test("a GET of a run that wrote 48 MiB of files through its tools: its median ti
   const secrets = Object.fromEntries(
     SECRET_NAMES.map((name, i) => [
       name,
-      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `fat:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`.slice(0, 43)) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : name === "AGENTRUN_SEAL_KEY" || name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
+      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `fat:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`.slice(0, 43)) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : name === "AGENTRUN_SEAL_KEY" || name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_SECRET_HOOK_SECRET" ? undefined : `${canary}-${i}`,
     ]),
   );
   const env = { ...process.env, ...LAUNCH_HOOK_URL, ...EMAIL_HOOK_URL, ...WEBHOOK_URL, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };

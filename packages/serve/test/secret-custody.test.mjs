@@ -161,9 +161,10 @@ function canaries() {
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   // The seal key's must be a key the server takes (43 base64url characters: it never starts on a bad one), and is still a
   // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
-  // The relay signing key's is an Ed25519 PEM led by its canary.
+  // The relay signing key's is an Ed25519 PEM led by its canary. The secret hook's is left out: with its URL it refuses a
+  // start beside OP_SERVICE_ACCOUNT_TOKEN, and without it is refused alone; its own start is the test after Archil's.
   const sealKey = (value) => (assert.ok(value.length <= 43, value), value.padEnd(43, "k"));
-  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
+  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].filter((name) => name !== "AGENTRUN_SECRET_HOOK_SECRET").map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
 }
 
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
@@ -377,6 +378,17 @@ test("started by its launcher with every computer provider's key and ARCHIL_API_
   const archil = await api("GET", "/workspace/archil");
   assert.equal(archil.status, 200);
   assert.deepEqual([archil.body.secret.set, archil.body.secret.source], [true, "env"], "Archil reads the account key the server was started with");
+});
+
+test("started by its launcher with the secret hook set, its secret is in no process's environment or command line, and the hook's mode is on", { timeout: 120_000 }, async (t) => {
+  const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
+  const { root, api } = await launched(t, { AGENTRUN_TOKEN: `${canary}-AGENTRUN_TOKEN-${"t".repeat(16)}`, AGENTRUN_STORE_URL: undefined, OP_SERVICE_ACCOUNT_TOKEN: undefined, AGENTRUN_SECRET_HOOK_URL: "https://host.example/secret-hook", AGENTRUN_SECRET_HOOK_SECRET: launchHookCanary(`${canary}-hook`) });
+  const environ = read(`/proc/${root}/environ`).toString().split("\0");
+  assert.ok(!environ.some((entry) => entry.startsWith("AGENTRUN_SECRET_HOOK_SECRET=")), "no hook secret in the server's environment");
+  noSecretAnywhere(root, canary);
+  // The server read it where the launcher handed it: Settings lists the 1Password connection as the host's.
+  const row = (await api("GET", "/settings/tool-keys")).body.keys.find((key) => key.id === "onepassword");
+  assert.equal(row.fields[0].source, "host");
 });
 
 // The Composio account key a Composio MCP server saved with api_key_env reads (composio-made.ts COMPOSIO_KEY_ENV): on the

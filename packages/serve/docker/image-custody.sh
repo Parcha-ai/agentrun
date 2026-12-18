@@ -113,6 +113,9 @@ for n in $names; do
     # None: the server takes only an Ed25519 or ML-DSA-65 PEM, which has spaces and newlines this word list cannot carry, and starts
     # without one (no signed proofs). Its custody under the launcher is run-custody.test.mjs's and secret-custody.test.mjs's.
     AGENTRUN_RELAY_SIGNING_KEY) continue ;;
+    # None: with its URL the secret hook refuses a start beside OP_SERVICE_ACCOUNT_TOKEN, which this list sets, and alone it
+    # is refused. Its custody under the launcher is secret-custody.test.mjs's.
+    AGENTRUN_SECRET_HOOK_SECRET) continue ;;
     # A whsec_ secret the server takes (a 32-byte key: 43 base64url characters) that still holds its canary, and the hook's
     # URL it needs beside it (a port nothing answers: no trigger fires here).
     AGENTRUN_LAUNCH_HOOK_SECRET) value="whsec_$(printf '%-43s' "$canary-$i" | tr ' ' k)"; secrets="$secrets -e AGENTRUN_LAUNCH_HOOK_URL=http://127.0.0.1:9/firings" ;; # key-gate: loopback-rule the hook URL the server needs beside its secret, a port nothing answers inside its container

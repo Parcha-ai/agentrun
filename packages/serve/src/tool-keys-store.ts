@@ -60,6 +60,8 @@ class ToolKeysOverStore {
   private readonly sealCheck: string;
   private said = "";
   private snapshot: Snapshot = { fields: new Map(), checks: new Map(), seals: new Map(), changed: new Map() };
+  /** The fields saved in the store and never opened: a 1Password token in host-keys mode (load). */
+  private readonly sealedOnly = new Set<string>();
   /** The checks of the keys the server was started with, by key id, each once it answered (checkServer). In memory only. */
   private readonly started: Record<string, StartCheck> = {};
   /** When this server began: a refusal of the key it was started with is of this start's key once heard since (view's
@@ -74,17 +76,28 @@ class ToolKeysOverStore {
   }
 
   /** Reads the store once into the snapshot: each sealed field opened now, the checks and the fingerprints beside them.
-   *  Awaited once at start, before the first read. */
+   *  Awaited once at start, before the first read. In host-keys mode a saved 1Password token is never opened: it is
+   *  kept as saved (`sealedOnly`), read by nothing, until a DELETE removes it. */
   async load(): Promise<void> {
     const { checks, seals } = this.readChecks(await this.store.settings.get(TOOL_KEY_CHECKS_KEY));
     const fields = new Map<string, Opened>();
     const changed = new Map<string, number>();
+    this.sealedOnly.clear();
     for (const row of await this.store.sealedKeys.all()) {
       if (!FIELDS.includes(row.name)) continue; // the sealed_keys table also holds Archil's keys, which are not tool keys
+      if (this.hostVault(row.name)) {
+        this.sealedOnly.add(row.name);
+        continue;
+      }
       fields.set(row.name, openSealed(this.key, row.name, row.sealed, seals.get(row.name)));
       changed.set(row.name, row.updatedAt);
     }
     this.snapshot = { fields, checks, seals, changed };
+  }
+
+  /** Whether `name` is a 1Password field in host-keys mode: the host's connection, never this server's. */
+  private hostVault(name: string): boolean {
+    return hostKeysOn(this.env) && TOOL_KEYS.some((row) => row.kind === "vault" && (row.fields as readonly string[]).includes(name));
   }
 
   /** The checks and fingerprints the settings row holds, failing closed (an unreadable row reads as none, so no value is
@@ -226,9 +239,11 @@ class ToolKeysOverStore {
   async remove(id: string): Promise<void> {
     const row = this.row(id);
     if (row.fields.every((name) => this.env[name])) this.notServers(row.fields);
-    if (!row.fields.some((name) => this.snapshot.fields.has(name))) return;
+    const saved = (name: string) => this.snapshot.fields.has(name) || this.sealedOnly.has(name);
+    if (!row.fields.some(saved)) return;
     for (const name of row.fields) {
-      if (this.snapshot.fields.has(name)) await removeSealedKey(this.store, name);
+      if (saved(name)) await removeSealedKey(this.store, name);
+      this.sealedOnly.delete(name);
       this.snapshot.fields.delete(name);
       this.snapshot.seals.delete(name);
       this.snapshot.changed.delete(name);

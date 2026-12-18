@@ -142,8 +142,9 @@ export type HostAnswer = { readonly answer: Record<string, unknown> } | { readon
 
 type Try = HostAnswer | { readonly again: string };
 
-/** The first SECRET_ANSWER_MAX_BYTES of `res` as a JSON object; undefined when it is longer, empty or not one. */
-async function bodyOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<Record<string, unknown> | undefined> {
+/** The first SECRET_ANSWER_MAX_BYTES of `res` as a JSON object; undefined when it is longer, empty or not one; `cut`
+ *  when the body stopped before its end (the connection closed, or the try's time ran out, while it was read). */
+async function bodyOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<Record<string, unknown> | "cut" | undefined> {
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -156,6 +157,10 @@ async function bodyOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<Rec
       }
       chunks.push(value);
     }
+  } catch {
+    return "cut";
+  }
+  try {
     const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
     return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
@@ -176,10 +181,13 @@ async function tryOnce(hook: SecretHook, id: string, body: string, left: number,
   if (res.status >= 200 && res.status <= 299) {
     const answer = await bodyOf(res);
     if (stop?.aborted) return { failed: "the ask was cut before the host answered", late: true };
+    // A body cut part way is no answer the host gave: tried again, as a try that got none, within the ask's time.
+    if (answer === "cut") return { again: signal.aborted ? `the host did not answer within ${Math.round(left / 1000)} s` : "the host's answer was cut off" };
     return answer ? { answer } : { failed: `the host's answer was not a JSON object of at most ${SECRET_ANSWER_MAX_BYTES / 1024} KiB` };
   }
   if (res.status >= 400 && res.status <= 499) {
-    const code = (await bodyOf(res))?.code;
+    const read = await bodyOf(res);
+    const code = typeof read === "object" ? read.code : undefined;
     return typeof code === "string" && CODE.test(code) ? { failed: `the host refused the ask (${code})`, code } : { failed: `the host refused the ask (${res.status})` };
   }
   await res.body?.cancel().catch(() => undefined);
