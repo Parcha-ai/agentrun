@@ -279,7 +279,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       // A header saved as a 1Password reference: resolved through the claim's one lease (shared with its other uses),
       // carried into the run's redactor before it is sent, and each grant or refusal on the run's timeline.
       vault: {
-        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: vaultEnv }),
+        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: vaultEnv, agentId: async () => (await options.store.runs.get(options.claim.runId))?.agentId }),
         carry: (values) => redact.carry(options.claim.runId, values),
         audit: (lines) => void writeAudit(lines),
       },

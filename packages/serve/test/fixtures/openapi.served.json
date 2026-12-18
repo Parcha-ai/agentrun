@@ -630,6 +630,7 @@
         "ErrorCode.agent_archived",
         "ErrorCode.request_timeout",
         "ErrorCode.key_set_by_server",
+        "ErrorCode.host_managed",
         "ErrorCode.budget_reached",
         "ErrorCode.webhook_off",
         "ErrorCode.slack_off",
@@ -19401,9 +19402,10 @@
                                   "enum": [
                                     "server",
                                     "stored",
+                                    "host",
                                     null
                                   ],
-                                  "description": "`server`: the server is started with it (its launcher), and that one wins; `stored`: saved here, sealed; null: neither."
+                                  "description": "`server`: the server is started with it (its launcher), and that one wins; `stored`: saved here, sealed; `host`: the 1Password connection is its host's, per run (AGENTRUN_SECRET_HOOK_URL), and none is saved or read here (a PUT or DELETE of it is 409 host_managed); null: neither."
                                 },
                                 "stored_unreadable": {
                                   "type": "boolean",
@@ -31351,6 +31353,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "415": {
             "$ref": "#/components/responses/UnsupportedMediaType"
@@ -62995,6 +63000,7 @@
           "agent_archived",
           "request_timeout",
           "key_set_by_server",
+          "host_managed",
           "budget_reached",
           "webhook_off",
           "slack_off",

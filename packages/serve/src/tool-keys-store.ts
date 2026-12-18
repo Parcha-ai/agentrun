@@ -11,6 +11,7 @@ import { decisionsOf } from "./decisions.js";
 import { ApiError, invalid } from "./errors.js";
 import { checkKey, type CheckOutcome, type KeyCheck } from "./key-check.js";
 import { checkVaultToken } from "./onepassword/check.js";
+import { hostKeysOn, hostManaged } from "./secret-hook.js";
 import { type KeptRefusal, keyVersion } from "./key-refusals.js";
 import { type Opened, openSealed, putSealedKey, removeSealedKey, sealFingerprint, UNREADABLE, type Unreadable } from "./server-keys.js";
 import { rowSecrets, rowUnlocks, SEAL_KEY_ENV, sealKeyIn, type StartCheck, TOOL_KEYS } from "./tool-keys.js";
@@ -123,6 +124,8 @@ class ToolKeysOverStore {
     const providers = decisionsOf(this.env);
     const keys = TOOL_KEYS.map((row) => {
       const fields = row.fields.map((name) => {
+        // Host-keys mode: the 1Password connection is the host's, per run; this server's own is never read.
+        if (row.kind === "vault" && hostKeysOn(this.env)) return { name, set: false, source: "host" as const };
         if (this.env[name]) return { name, set: true, source: "server" as const };
         const opened = this.snapshot.fields.get(name);
         if (opened && "value" in opened) return { name, set: true, source: "stored" as const };
@@ -221,6 +224,7 @@ class ToolKeysOverStore {
   /** DELETE: the key's stored fields gone, and its check. Refused only when the server sets every field of it. */
   async remove(id: string): Promise<void> {
     const row = this.row(id);
+    if (row.kind === "vault" && hostKeysOn(this.env)) throw hostManaged();
     if (row.fields.every((name) => this.env[name])) this.notServers(row.fields);
     if (!row.fields.some((name) => this.snapshot.fields.has(name))) return;
     for (const name of row.fields) {
@@ -243,6 +247,7 @@ class ToolKeysOverStore {
    *  holds a value. */
   private admit(id: string, body: Record<string, unknown>) {
     const row = this.row(id);
+    if (row.kind === "vault" && hostKeysOn(this.env)) throw hostManaged();
     const issues = unknownFields(body, BODY_FIELDS.saveToolKey);
     const values = isObject(body.values) ? body.values : {};
     if (!Object.keys(values).length) issues.push({ field: "values", reason: body.values === undefined ? "missing" : "wrong_type", message: `values holds one or more of ${row.fields.join(", ")}, by name` });

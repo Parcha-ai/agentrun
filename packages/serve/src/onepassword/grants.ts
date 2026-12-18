@@ -10,6 +10,7 @@ import { invalid, type InputIssue } from "../errors.js";
 import { registerSecretPage, registerSecretWrite } from "../secret-writes.js";
 import type { Settings } from "../store/index.js";
 import { ID, isObject, unknownFields } from "../validate.js";
+import { hostManaged } from "../secret-hook.js";
 import { parseRef } from "./refs.js";
 
 // A write of the list is a secret write as a whole: the owner's session alone. Its page is the keys page's 1Password row.
@@ -71,9 +72,11 @@ export function checkGrants(body: Record<string, unknown>): SecretGrant[] {
 }
 
 /** GET and PUT /v2/settings/secret-grants: the list read, or replaced whole. The PUT is a secret write (the owner's session
- *  alone reaches it). */
-export async function secretGrantsRoute(settings: Pick<Settings, "get" | "put">, request: { method: "GET" } | { method: "PUT"; body: () => Promise<Record<string, unknown>> }): Promise<{ grants: SecretGrant[] }> {
-  if (request.method === "GET") return { grants: await readGrants(settings) };
+ *  alone reaches it). `hostKeys`: the server's runs take their values from its host (secret-hook.ts), whose grants are its
+ *  own: the GET lists none here and the PUT is 409 host_managed. */
+export async function secretGrantsRoute(settings: Pick<Settings, "get" | "put">, request: { method: "GET" } | { method: "PUT"; body: () => Promise<Record<string, unknown>> }, hostKeys = false): Promise<{ grants: SecretGrant[] }> {
+  if (request.method === "GET") return { grants: hostKeys ? [] : await readGrants(settings) };
+  if (hostKeys) throw hostManaged();
   const grants = checkGrants(await request.body());
   await settings.put(SECRET_GRANTS_KEY, { grants });
   return { grants };

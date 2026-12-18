@@ -13,6 +13,7 @@ import { withSecrets } from "../secrets.js";
 import { openStore } from "../store/open.js";
 import type { Store } from "../store/store.js";
 import { toolKeysOverStore } from "../tool-keys-store.js";
+import { HOST_MANAGED, hostKeysOn } from "../secret-hook.js";
 import { TOKEN_ENV } from "./vault.js";
 
 const USAGE = `agentrun-serve secrets connect 1password [--data DIR]      the service account token on stdin
@@ -43,6 +44,11 @@ export async function secretsMain(args: readonly string[], dataOf: () => string,
   if ((verb !== "connect" && verb !== "disconnect") || vault !== "1password" || rest.length) {
     io.err(USAGE);
     return 2;
+  }
+  // Host-keys mode: the host keeps each workspace's connection, and this server saves none.
+  if (hostKeysOn(io.env)) {
+    io.err(`agentrun-serve secrets: ${HOST_MANAGED}`);
+    return 1;
   }
   // The launcher hands its secrets apart from the environment (secrets.ts): read as the server reads them.
   const handed = withSecrets(io.env);

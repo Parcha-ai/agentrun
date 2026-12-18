@@ -26,6 +26,7 @@ import { SECRET_NAMES, secret } from "../secrets.js";
 import { SEAL_KEY_ENV } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { EMAIL_HOOK_SECRET_ENV } from "../email-hook.js";
+import { SECRET_HOOK_SECRET_ENV } from "../secret-hook.js";
 import { WEBHOOK_SECRET_ENV } from "../webhooks.js";
 import { RELAY_SIGNING_KEY_ENV } from "../live-reach.js";
 import { SECOND_LOGS_ENDPOINT } from "../otel/logs-on.js";
@@ -168,7 +169,7 @@ export function forRun(name: string, value: string | undefined, faux = false): b
 
 /** The runner's own secrets, which a run never gets, not even in the runner's in-process environment: the server's
  *  tokens (the token and the token list) and API key, the seal key (the runner holds it as its sealKey), the store's connection (its URL holds a
- *  database password), the launch hook's signing secret (the server's alone), and the Composio account key, which the
+ *  database password), the launch hook's signing secret (the server's alone), the secret hook's (secret-hook.ts reads it from the runner's own process), and the Composio account key, which the
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
@@ -176,7 +177,7 @@ export function forRun(name: string, value: string | undefined, faux = false): b
  *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
  *  operator's project. And the second logs endpoint (otel/logs-on.ts SECOND_LOGS_ENDPOINT), the operator's own collector:
  *  a run neither learns its address nor sends it anything. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_EMBEDDED_GRANT" || name === "AGENTRUN_EMBEDDED_GRANTS" || name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_EMBEDDED_GRANT" || name === "AGENTRUN_EMBEDDED_GRANTS" || name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === SECRET_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name

@@ -258,6 +258,7 @@ import { mcpReadRoutes } from "./routes/mcp-reads.js";
 import { getMcpServer } from "./mcp-store.js";
 import { saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
+import { hostKeysOn } from "./secret-hook.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { expandMcpGrants, type McpPin } from "./mcp-gateway.js";
 import { LOOPBACK } from "./mcp-oauth.js";
@@ -2317,7 +2318,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     settings, recompose, log,
     readTools: () => loadToolSettings(store),
     wake: (read, before) => wakeAnsweredBySetting(store, read, before),
-    grants: (request) => secretGrantsRoute(store.settings, request),
+    grants: (request) => secretGrantsRoute(store.settings, request, hostKeysOn(base)),
     email: (name, body) => emailRoute({ store, sealKey }, name, body),
     calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
     gateway: (name, body) => modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, name,

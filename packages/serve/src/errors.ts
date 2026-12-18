@@ -39,6 +39,8 @@ export const ERROR_STATUS = {
   // one once its cap is raised, a saved sign-in forgotten while a run holds its save lease (sign-ins-store.ts), and an
   // answer to a browser hand-over that already has a different one (browser-person.ts).
   key_set_by_server: 409,
+  // A write of this server's own 1Password token or grants while its runs take their values from its host (secret-hook.ts).
+  host_managed: 409,
   budget_reached: 409,
   webhook_off: 409,
   slack_off: 409,
