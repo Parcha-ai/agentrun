@@ -1264,6 +1264,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!type) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): artifact type must be a non-empty string`);
         for (const key of ["instructions", "state", "sopSection", "tools", "effort", "thinking"] as const) if (node[key] !== undefined) fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${label}): ${key} is a prose-artifact field; a ${type ?? "file"} artifact has no model in the loop`);
         if (typeof node.path !== "string" || !node.path.trim() || node.path.startsWith("/") || node.path.split("/").includes("..")) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path must be a workspace-relative file`);
+        // A call's produces are interpolated when it runs; an artifact's path never is, so a placeholder in it names a
+        // file no run makes, even when a produces entry spells the same template.
+        else if (placeholdersOf(node.path).length) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path "${node.path}" holds a placeholder, and an artifact's path is never filled in: name the fixed file an earlier shell call produces`);
         else if (!producedFiles.has(node.path)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`);
         checkRequires({ label, requires: node.requires }, path);
         if (reachability) { produce("artifact"); typedOutputs.delete("artifact"); }

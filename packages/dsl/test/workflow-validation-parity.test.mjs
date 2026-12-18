@@ -177,6 +177,23 @@ test('nonexecuting validation invokes neither factory nor probe, including a chi
   }
 });
 
+test('a placeholder in a file artifact\'s path is refused, even when a produces entry spells the same template', async () => {
+  const templated = 'out/{name}.pdf';
+  const shell = { node: 'call', label: 'render', via: 'shell', command: 'render', as: 'render', produces: [templated], deadline_s: 5 };
+  for (const path of [templated, '{file}', '{file?}']) {
+    await refused(`templated artifact ${path}`, doc([shell, { ...artifact, path }]), result => {
+      assert.equal(result.issues[0].code, 'NODE_FIELD_INVALID');
+      assert.equal(result.issues[0].path, '/root/steps/1');
+      assert.ok(result.errors[0].includes(`"${path}"`) && result.errors[0].includes('placeholder'), result.errors[0]);
+    });
+  }
+  // A templated produces entry stays a shell call's own: the artifact names a fixed file that another entry declares.
+  const fixed = { ...shell, produces: [templated, artifact.path] };
+  const deps = { runNode: async () => ({}), runEffect: async () => ({ code: 0, stdout: '', stderr: '' }) };
+  assert.deepEqual(validateWorkflow(doc([fixed, artifact])), { ok: true });
+  assert.equal((await runWorkflow(doc([fixed, artifact]), { name: 'acme' }, deps)).state.artifact.path, artifact.path);
+});
+
 test('a path on a prose artifact warns at the original step without changing its output', async () => {
   for (const type of ['markdown', 'report']) {
     const workflow = doc([agent, { ...prose, type, path: 'result.md' }], { output: { schemaId: 'Any', path: 'answer' } });

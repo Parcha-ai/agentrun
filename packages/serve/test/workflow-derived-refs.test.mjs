@@ -36,6 +36,18 @@ test("a stored file artifact with no producer names the missing file at launch",
   assert.ok(issues.some(issue => issue.message.includes("STATE_PATH_UNPRODUCED")));
 });
 
+test("a stored file artifact whose path holds a placeholder names that path at launch", async () => {
+  const { inputIssuesOf } = await import("../dist/routes/run-input.js");
+  const workflow = renamed();
+  workflow.root.steps = [
+    { node: "call", label: "render", via: "shell", command: "render", as: "render", produces: ["out/{name}.pdf"], deadline_s: 5 },
+    { node: "artifact", label: "invoice", type: "pdf", path: "out/{name}.pdf" },
+  ];
+  workflow.output = { schemaId: "Llm", path: "artifact" };
+  const issues = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Do not echo this input.", name: "acme" });
+  assert.deepEqual(issues.map(issue => issue.message), ['The artifact\'s path "out/{name}.pdf" holds a placeholder, which is never filled in. Name the fixed file an earlier shell call produces.']);
+});
+
 test("validate warns on a read of a key no earlier step writes, the save takes the workflow, and the start with the real input refuses it", async (t) => {
   const { api } = await serve(t);
   const checked = await api("POST", "/workflows/validate", { workflow: renamed(), tools: ["llm"] });

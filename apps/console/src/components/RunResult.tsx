@@ -91,14 +91,15 @@ function RunReport({ run, rows, files = [], onOpen, schema, shared = false, file
 
 /** A workflow's output. It can carry written reports (a text field of several lines): each reads as Markdown under its
  *  field's name, and the rest of the output stays JSON. Under the run's report (`answer`), whatever repeats that report
- *  word for word (the whole output, or one written field) is left out; nothing left draws nothing. */
+ *  word for word (the whole output, or one written field) is left out; an output that held only that draws nothing. An
+ *  output with no fields at all still reads as `{}`. */
 function WorkflowOutput({ output, answer, open, linked }: { output: unknown; answer?: string | null; open: ReturnType<typeof openLinkedFile>; linked: Parameters<typeof markdown>[1] }) {
   const report = answer?.trim();
   if (report && typeof output === "string" && output.trim() === report) return null;
   const fields = output && typeof output === "object" && !Array.isArray(output) ? Object.entries(output as Record<string, unknown>) : null;
   const repeats = ([, v]: [string, unknown]) => !!report && typeof v === "string" && v.trim() === report;
   const kept = fields ? fields.filter((e) => !repeats(e)) : null;
-  if (kept && fields && kept.length === 0) return null;
+  if (fields?.length && kept?.length === 0) return null;
   const written = kept ? kept.filter((e): e is [string, string] => typeof e[1] === "string" && e[1].includes("\n") && e[1].length > 80) : [];
   const rest = kept ? Object.fromEntries(kept.filter(([k]) => !written.some(([w]) => w === k))) : output;
   return (

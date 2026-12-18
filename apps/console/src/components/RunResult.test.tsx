@@ -28,6 +28,16 @@ describe("RunResult", () => {
     expect(fieldHtml.match(/One item was counted/g)).toHaveLength(1);
     expect(fieldHtml).toContain("&quot;count&quot;: 2");
   });
+  it("still draws a workflow's empty output, with or without a report", () => {
+    const bare = { kind: "workflow", status: "completed", result: { final_answer: null, output: {} } } as unknown as Run;
+    const bareHtml = renderToStaticMarkup(<RunResult run={bare} rows={[]} />);
+    expect(bareHtml).toContain("workflow-output");
+    expect(bareHtml).toContain(">{}<");
+    const reported = { kind: "workflow", status: "completed", result: { final_answer: "# Summary\n\nNothing was counted.", output: {} } } as unknown as Run;
+    const reportedHtml = renderToStaticMarkup(<RunResult run={reported} rows={[]} />);
+    expect(reportedHtml).toContain("Nothing was counted.");
+    expect(reportedHtml).toContain(">{}<");
+  });
   it("reads the root's answer from the rows, never a sub-agent's that came after it", () => {
     const run = { kind: "agentic", status: "running", result: null } as unknown as Run;
     const rows = [

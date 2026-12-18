@@ -131,13 +131,17 @@ type RunOptions = {
  *  nodes that completed and the node it failed at), not a model's or a provider's. */
 export const WORKFLOW_FAILED_REASON = "workflow_failed";
 
-/** A stored file declaration can predate the producer check. Name only the declared file, never run input. */
+/** A stored file declaration can predate the producer and placeholder checks. Name only the declared file, never run input. */
 export function missingArtifact(workflow: Workflow, issue: WorkflowIssue | undefined): string | undefined {
-  // A missing requires key on the same node also has this code.
-  if (issue?.code !== "STATE_PATH_UNPRODUCED" || !issue.message.includes("is not produced by any earlier shell call")) return;
+  if (!issue) return;
   const node = nodeAt(workflow, issue.path);
-  if (node?.node === "artifact" && node.type !== "markdown" && node.type !== "report" && typeof node.path === "string") {
+  if (node?.node !== "artifact" || node.type === "markdown" || node.type === "report" || typeof node.path !== "string") return;
+  // A missing requires key on the same node also has this code.
+  if (issue.code === "STATE_PATH_UNPRODUCED" && issue.message.includes("is not produced by any earlier shell call")) {
     return `No earlier shell call declares "${node.path}". Add it to the producing call's produces list.`;
+  }
+  if (issue.code === "NODE_FIELD_INVALID" && issue.message.includes("holds a placeholder")) {
+    return `The artifact's path "${node.path}" holds a placeholder, which is never filled in. Name the fixed file an earlier shell call produces.`;
   }
 }
 

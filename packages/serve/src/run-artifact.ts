@@ -1,8 +1,9 @@
 // A run's main artifact: the one deliverable a console shows first, a report or one of the run's files, named
 // by what travels with the agent, never guessed from a file's name. An agentic agent's output schema names the field in
 // `x-artifact` (built as `x-carried` is: a root keyword, checked at save); without it, its first Markdown field is the
-// report. A workflow's terminal `artifact` node leaves its file at the output's `artifact`, a `report` node its text at
-// `report_markdown`. A run with no schema is its answer, a report. The report's embedded run files (`![t](path)`) are
+// report. A workflow's terminal `artifact` node leaves its file at the output's `artifact`; a terminal report (a `report`
+// node, or a prose artifact) is the run's final answer, read from its `report_markdown` whatever the output selects. A run
+// with no schema is its answer, a report. The report's embedded run files (`![t](path)`) are
 // the other deliverables, in the order it shows them. A path is checked by its shape here; whether the file is there is
 // the run read's (store-view's `artifactFile`), the only read that opens the run's folder for it.
 import { typeOf } from "./file-types.js";
