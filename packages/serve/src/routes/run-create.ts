@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
@@ -154,6 +155,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
+    // A pane never learns (paneIssues): refused first, so it is never sent to add a cap it couldn't use.
+    const paneLearning = isObject(raw) ? paneIssues(raw).filter((issue) => issue.field === "learning") : [];
+    if (paneLearning.length) throw invalid(paneLearning);
     // With the turn switch on, a host-scoped one with no cap is left to its start, which takes it only when the run is
     // held to its turn's guard ($1,000, learning's bound then; prepareLaunch learningNeedsCap): never a cap stored.
     const guardLater = isObject(raw) && isObject(raw.learning) && turnSwitch === true && raw.host_scope !== undefined && capOfBody(raw) === undefined;

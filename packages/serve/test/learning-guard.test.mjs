@@ -1026,16 +1026,16 @@ test("while it learns, an uncapped protected run is admitted up to the guard, ne
 });
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "claude-sonnet-5-5", AGENT_MODEL_PRICE: "1,2" };
-const SWITCHES = ["AGENTRUN_LIVE_USAGE_V1", "AGENTRUN_TURN_BUDGET_V1", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE"];
+const SWITCHES = ["AGENTRUN_LIVE_USAGE_V1", "AGENTRUN_TURN_BUDGET_V1", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"];
 
 /** The refusal a learning start with a run key and no cap gets on a server with the turn switch `on` (host-scoped) or
  *  off (a server with every switch off takes no host scope), its request id left out. */
-async function refusedAt(t, on) {
-  withEnv(t, { ...(on ? { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1" } : {}), ...GATEWAY }, SWITCHES);
+async function refusedAt(t, on, pane) {
+  withEnv(t, { ...(on ? { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1" } : {}), ...(pane === "on" ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}), ...GATEWAY }, SWITCHES);
   const { api, store } = await serve(t, { learning: "on", runner: false, faux: undefined });
   await answered(api("POST", "/agents", agent("summary", { model: "agent-model/claude-sonnet-5-5" })), 201);
-  const body = { input: { content: "Summarize." }, ...(on ? { host_scope: SCOPE } : {}), model_key: "not-a-secret-run", learning: LEARNING };
-  const refused = await answered(api("POST", "/agents/summary/runs", body, { "idempotency-key": "learn" }), 400);
+  const body = { input: { content: "Summarize." }, ...(on ? { host_scope: SCOPE } : {}), ...(pane ? { pane: "codex" } : {}), model_key: "not-a-secret-run", learning: LEARNING };
+  const refused = await answered(api("POST", "/agents/summary/runs", body, { "idempotency-key": "learn" }), pane === "on" ? 422 : 400);
   assert.equal((await store.runs.list({ agentId: "summary" })).length, 0, "nothing was made");
   const { request_id, ...error } = refused.body.error;
   assert.ok(request_id);
@@ -1050,4 +1050,13 @@ test("a start that asks to learn with no cap gets learning_needs_cap with the tu
 test("with the turn switch on, a host-scoped start the server pins no turn budget for is refused in the same words", async (t) => {
   const off = { code: "learning_needs_cap", message: (await import("../dist/learning-setting.js")).RUN_LEARNING_NEEDS_CAP, retryable: false };
   assert.deepEqual(await refusedAt(t, true), off);
+});
+
+test("with the pane experiment on, a pane start that asks to learn with no cap is refused on learning, never sent to add a cap", async (t) => {
+  const refused = await refusedAt(t, false, "on");
+  assert.deepEqual([refused.code, refused.fields?.map((f) => [f.field, f.reason])], ["input_invalid", [["learning", "not_an_option"]]]);
+});
+
+test("with the pane experiment off, the same pane start that asks to learn with no cap gets learning_needs_cap, as on main", async (t) => {
+  assert.equal((await refusedAt(t, false, "off")).code, "learning_needs_cap");
 });

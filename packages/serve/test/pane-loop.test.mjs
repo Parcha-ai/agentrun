@@ -130,6 +130,11 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
   assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  // A pane's loop never learns: a learning start is refused, capped or held to its turn's guard with no cap.
+  for (const body of [{ max_cost_usd: 5 }, { host_scope: {}, turn_rates: { "*": 1 } }]) {
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, on).map((i) => [i.field, i.reason]), [["learning", "not_an_option"]]);
+    assert.deepEqual(paneIssues({ pane: "codex", learning: { settings: {} }, model_key: "k", ...body }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]], "experiment off: as before");
+  }
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
   assert.equal(paneOf({}, "sandbox"), undefined);
