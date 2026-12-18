@@ -330,7 +330,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
       { admissionJournal: {
         ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
         ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
-        ...(sample.journalThrough && { journalThrough: sample.journalThrough }),
+        ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
       } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),

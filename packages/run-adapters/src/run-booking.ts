@@ -239,6 +239,20 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           // Whose allowance its hold counts against, on a run with allowances.
           ...(chargedBy === undefined ? {} : { chargedBy }),
         });
+        // If the request never reaches the journal, the normal sweep
+        // cannot remove its flight. The host reservation is its proof.
+        const reservation = verdict?.reservation;
+        if (reservation) {
+          const key = idOf(request.key, request.turn);
+          const flight = admitted.get(key);
+          return { verdict: { ...verdict, reservation: {
+            id: reservation.id,
+            async settle(usd: number | null, by?: string) {
+              await reservation.settle(usd, by);
+              if (usd === 0 && admitted.get(key) === flight) admitted.delete(key);
+            },
+          } }, settling };
+        }
       }
       return { verdict, settling };
     });

@@ -879,7 +879,6 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
                   // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures.
                   if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
-                  if (answer?.reservation) reservations.set(next, answer.reservation);
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
@@ -895,8 +894,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     stoppedPrices.delete(next);
                     noUsages.delete(next);
                     clock.work.end(Date.now());
+                    await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });

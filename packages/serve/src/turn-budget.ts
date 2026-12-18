@@ -72,7 +72,6 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
 }
 
 export function turnBudget(cut: PinnedUsageCut, capUsd: number | undefined, limits: RunLimits | undefined) {
-  cut = cut.admission ?? cut;
   const { runMicros, turnMicros, spentMicros } = ratedTurn(cut, limits);
   return {
     host_scope: cut.hostScope,

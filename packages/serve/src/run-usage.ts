@@ -587,12 +587,14 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
         let left = actualMicros(billed) ?? 0;
         for (const entry of requests) {
           if (unused.has(turnOf(entry))) continue;
-          const data = entry.data as { ledgerId?: string; usd?: number };
+          const data = entry.data as { ledgerId?: string; usd?: number; streamed?: boolean };
           if (entry.kind === RUNNER_RECORDS.request && typeof data.ledgerId === "string") ids.set(turnOf(entry), data.ledgerId);
           const id = ids.get(turnOf(entry));
           const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
-          if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn || typeof data.usd !== "number") continue;
-          const providerMicros = Math.min(left, actualMicros(data.usd) ?? 0);
+          if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn) continue;
+          const amount = data.streamed && options.unknowns ? turnCostOf(data).usd : data.usd;
+          if (typeof amount !== "number") continue;
+          const providerMicros = Math.min(left, actualMicros(amount) ?? 0);
           if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }) });
           left -= providerMicros;
         }
@@ -645,8 +647,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
         for (const entry of requests) {
           const key = turnOf(entry);
           const data = entry.data as { ledgerId?: string; heldUsd?: number; usd?: number };
-          if (entry.kind === RUNNER_RECORDS.request && data.ledgerId && (data.heldUsd ?? 0) > 0) pending.set(key, data.ledgerId);
-          if (entry.kind === RUNNER_RECORDS.turn && typeof data.usd === "number") pending.delete(key);
+          if (unused.has(key)) continue;
+          if (entry.kind === RUNNER_RECORDS.request) {
+            // Keep a gap for an unbacked request. No other reservation can fill it.
+            pending.set(key, data.ledgerId && (data.heldUsd ?? 0) > 0 ? data.ledgerId : "");
+          }
+          if (entry.kind === RUNNER_RECORDS.turn && turnCostOf(data).usd !== null) pending.delete(key);
         }
         options.unknowns.set(line, [...pending.values()]);
       }
@@ -980,7 +986,12 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
   const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }) });
-  if (prefixes) prefixes.write(entries, journalThrough!);
+  if (prefixes) {
+    prefixes.write(entries, journalThrough!);
+    if (unknowns instanceof AdmissionSteps && unknowns.size) {
+      unknowns.through = overlap => prefixes.write(entries, Object.create(null), overlap);
+    }
+  }
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
@@ -1080,6 +1091,10 @@ function actualMicros(usd: number): number | null {
 /** Use the same corrected records and billed groups as the journal observation.
  * Only a contiguous prefix survives in a cut. Concurrent replies may leave a
  * hole, in which case later bookings stay unproven until it closes. */
+class AdmissionSteps extends Map<RunUsageLine, string[]> {
+  through?: (overlap: Record<string, number>) => JournalThrough;
+}
+
 class JournalPrefixes {
   private readonly figures = new Map<number, Map<number, number>>();
   constructor(private readonly rateOf: Rate | undefined) {}
@@ -1108,22 +1123,32 @@ class JournalPrefixes {
     }
   }
 
-  write(entries: readonly EntryLike[], result: JournalThrough) {
+  write(entries: readonly EntryLike[], result: JournalThrough, overlap?: Record<string, number>) {
     const requests = new Map<number, number[]>();
+    const seen = new Set<number>();
     for (const e of entries) {
       if (e.kind !== RUNNER_RECORDS.request || e.conversationId === undefined) continue;
       const numbers = requests.get(e.conversationId) ?? [];
-      numbers.push((e.data as { turn?: number })?.turn ?? NaN);
+      const { turn, ledgerId } = e.data as { turn?: number; ledgerId?: string };
+      numbers.push(turn ?? NaN);
+      // Only a reservation proved by this observation bridges a gap. The
+      // ordinary journal prefix still stops at the first unknown turn.
+      if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
+        const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
+        if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
+        this.figures.set(e.conversationId, figures);
+      }
       requests.set(e.conversationId, numbers);
     }
     for (const [key, id] of sessionConversations(entries)) {
       const figures = this.figures.get(id);
-      if (!bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
+      if (seen.has(id) || !bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
+      seen.add(id);
       let through = 0, rated = 0;
       while (figures.has(through + 1)) rated += figures.get(++through)!;
       if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
-      this.figures.delete(id);
     }
+    return result;
   }
 }
 
@@ -1144,7 +1169,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
     const known = actualMicros(source.so_far_usd ?? 0);
     if (known === null) return;
     const ids = unknowns.get(source);
-    if (ids?.length === count) {
+    if (ids?.length === count && ids.every(Boolean)) {
       for (const id of ids) {
         const amount = charges.get(id);
         if (!amount || overlap[id]) return;
@@ -1203,7 +1228,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const ledgerCharges: LedgerCharge[] = [];
     const journalThrough: JournalThrough = Object.create(null);
     const pending: string[] = [];
-    const unknowns = head.turnBudgetV1 && run.endedAt === null ? new Map<RunUsageLine, string[]>() : undefined;
+    const unknowns = head.turnBudgetV1 && run.endedAt === null ? new AdmissionSteps() : undefined;
     const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough, unknowns);
     let complete = !!usage?.lines;
     if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId, pending)) complete = false;
@@ -1230,7 +1255,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const admissionJournal = unknowns && !complete && usage?.lines
       ? await boundedJournal(snapshot, runId, head.turnId, boundaries, lines, originals, unknowns) : undefined;
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
-      ...(admissionJournal && { admissionJournal }),
+      ...(admissionJournal && { admissionJournal: { ...admissionJournal,
+        ...(unknowns?.through && { journalThrough: unknowns.through(admissionJournal.overlap) }) } }),
       observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }), ...await journalBookings(snapshot, runId, ledgerCharges) };
   });
 }

@@ -212,17 +212,22 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-// A claim object belongs to one run and epoch. Its isolated child calls
-// back to this same owner. A different claim must load and fence anew.
-const protectedLedgers = new WeakMap<Claim, RunnerLedger & TurnReservations>();
+// Renewal replaces the Claim object. A store's channels share one queue
+// through the whole epoch, including a parent admission across renewal.
+// Completed claims must not keep a store or its journal alive.
+type Owner = RunnerLedger & TurnReservations;
+const owners = new WeakMap<Store["settings"], Map<string, WeakRef<Owner>>>();
 export function protectedLedger(store: Pick<Store, "runs" | "settings" | "commands">, claim: Claim,
     launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd">, log?: (line: string) => void) {
-  const rate = turnRate(launch.turnRates, claim.runId);
-  let ledger = protectedLedgers.get(claim);
-  if (!ledger) {
-    ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim));
-    protectedLedgers.set(claim, ledger);
-  }
+  const rate = turnRate(launch.turnRates, claim.runId, true);
+  const key = JSON.stringify([claim.runId, claim.epoch]);
+  let ledgers = owners.get(store.settings);
+  if (!ledgers) owners.set(store.settings, ledgers = new Map());
+  const active = ledgers.get(key)?.deref();
+  if (active) return active;
+  if (ledgers.size > 64) for (const [id, ref] of ledgers) if (!ref.deref()) ledgers.delete(id);
+  const ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim));
+  ledgers.set(key, new WeakRef(ledger));
   return ledger;
 }
 
@@ -426,7 +431,6 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             : Math.min(run.micros, sample?.run ?? measured);
         }
         const settledCredit = Math.min(included + covered, own, measured);
-        const settled = measured + own - settledCredit;
         // A reclaim can keep a hold open after the journal billed that booking.
         // Credit only the part already in this cap's spend, leaving the hold releasable.
         let openCredit = 0;
@@ -446,7 +450,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const charge = at.charges?.[id];
           if (charge && charge.turnId === turn?.turnId) reserved += Math.min(amount, charge.micros);
         }
-        const spent = settled + open + heldElsewhere - Math.min(reserved, own - settledCredit);
+        // The projection includes both the known retries and the missing
+        // answer. Remove their duplicate from our tally, never from holds.
+        const settled = measured + own - settledCredit - Math.min(reserved, own - settledCredit);
+        const spent = settled + open + heldElsewhere;
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
         if (bookedMicros > room) {
           const least = request.least?.usd;

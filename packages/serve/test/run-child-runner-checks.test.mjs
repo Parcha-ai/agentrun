@@ -407,7 +407,6 @@ test("a fixed-price monid call whose price can't be read before it is sent never
 test("a protected computer holds one stretch across both meters, before the child is ready too", async t => {
   const { turnAdmission } = await import("../dist/runner/turn-limits.js");
   const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
-  const { setHeld } = await import("../dist/runner/held.js");
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
   const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
   const claim = { runId: "run-own", epoch: 1, until: 5000 };
@@ -416,8 +415,6 @@ test("a protected computer holds one stretch across both meters, before the chil
     spentUsd: 0, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 });
   const store = { ...storeWith(), runs: { turnBudget } };
   const ledger = protectedLedger(store, claim, launch);
-  setHeld({ turnBudget, reserveTurn: ledger.reserveTurn, settleTurn: ledger.settleTurn });
-  t.after(() => setHeld(undefined));
   const policy = turnAdmission(launch, store, claim);
   const sessions = memorySessionStore();
   const cap = runCap({ ...policy, sessions, modelOf: () => undefined, capUsd: () => launch.maxCostUsd });

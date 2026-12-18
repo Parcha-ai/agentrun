@@ -524,7 +524,7 @@ function sharedRoom(maxCostUsd = 0.1, rates) {
   const launch = { features: { turn_budget_v1: true }, maxCostUsd: maxCostUsd ?? undefined,
     turnRates: rates ?? { "*": 3, "a/tools": 2, "a/tokens": 1, "a/browser": 4, "a/compute": 5 } };
   const claim = epoch => turnAdmission(launch, store, { runId: "r", runner: "runner", epoch, until: 60_000, from: "queued" });
-  return { turn, claim, read: () => row };
+  return { turn, claim, store, launch, read: () => row };
 }
 
 const askModel = { key: "root", label: "example", model: "example", turn: 1, maxTurns: null,
@@ -618,12 +618,10 @@ test("shared rated model reservations follow the journal and the logical turn ac
 });
 
 test("shared rated parent and child share the exact booking only", async t => {
-  const { setHeld } = await import("../dist/runner/held.js");
-  const { claim, turn, read } = ledgerFixture(undefined, 0.1, () => 2);
-  const parent = claim(1);
-  setHeld({ turnBudget: async () => turn, reserveTurn: parent.reserveTurn, settleTurn: parent.settleTurn });
-  t.after(() => setHeld(undefined));
-  const policy = sharedRoom().claim(1);
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { turn, store, launch, claim, read } = sharedRoom(0.1);
+  const parent = protectedLedger(store, { runId: "r", runner: "runner", epoch: 1, until: 30000 }, launch);
+  const policy = claim(1);
   const sessions = memorySessionStore();
   const child = await runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 }).tools(await sessions.open(TOOL_SESSION));
   const { reserve } = await policy.turnBudget();
@@ -737,9 +735,9 @@ test("review: the ordinary turn response never substitutes the admission project
   assert.equal(turnBudget({ ...cut, admission: { ...cut, complete: true } }, 1).turn_budget.cap_remaining_micros, 0);
 });
 
-test("review: no protected reservation can be handed to an isolated process", async () => {
+for (const flag of ["turn_budget_v1", "live_usage_v1", "tool_admission_v1"]) test("no protected reservation can be handed to an isolated process with " + flag, async () => {
   const { heldFor } = await import("../dist/runner/run-child-host.js");
-  const launch = { features: { turn_budget_v1: true }, turnRates: { "*": 1 } };
+  const launch = { features: { [flag]: true }, turnRates: { "*": 1 } };
   assert.throws(() => heldFor({ store: {} }, { claim: { runId: "run", epoch: 1 }, launch, run: {}, revision: { body: {} } }),
     /isolated runner/i);
 });

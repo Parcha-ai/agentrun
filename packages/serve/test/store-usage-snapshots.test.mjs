@@ -614,6 +614,7 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
     const local = runCap({ ...policy, sessions, capUsd: () => cap, modelOf: () => undefined });
     const tools = await local.tools(writer);
     await tools.admit({ ...basis, id: "unrelated tool", holdUsd: 50 / 1e6 });
+    await tools.settle("unrelated tool", 50 / 1e6);
     await assert.rejects(tools.admit({ ...basis, id: "one more", holdUsd: 1 / 1e6 }), { code: "spend_cap_reached" });
   }
   await assert.rejects(ask("over", 1), { code: "spend_cap_reached" });
@@ -658,7 +659,10 @@ test("a missing operator answer shares one epoch with a priced retry and a separ
   const read = await store.runs.turnBudget(claim);
   assert.equal(read.spentUsd, 0.02);
   assert.equal(read.heldUsd, 50 / 1e6);
-  const ask = (id, micros) => paid.admit({ id, name: "other", basis: "estimate", holdUsd: micros / 1e6 });
+  // With no provider the reservation must allow for the highest rate.
+  await assert.rejects(paid.admit({ id: "unknown", name: "other", basis: "estimate", holdUsd: 50 / 1e6 }),
+    error => error.code === "spend_cap_reached" && error.figures.spentUsd === 0.02 && error.figures.heldUsd === 50 / 1e6);
+  const ask = (id, micros) => paid.admit({ id, name: "other", chargedBy: "example", basis: "estimate", holdUsd: micros / 1e6 });
   await ask("fits", 50);
   await assert.rejects(ask("exhausted", 1), { code: "spend_cap_reached" });
   assert.equal((await liveUsageOverStore(store, runId, T0)).final, false);

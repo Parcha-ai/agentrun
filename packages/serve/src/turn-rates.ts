@@ -19,12 +19,14 @@ export function turnRatesOf(value: unknown): TurnRates | undefined {
   return Object.fromEntries(entries);
 }
 
-export function turnRate(value: unknown, runId: string): Rate {
+export function turnRate(value: unknown, runId: string, reserving = false): Rate {
   const card = turnRatesOf(value);
   if (!card) throw new UsageCutUnavailable(runId);
-  const fallback = card["*"] ?? Object.values(card).reduce((a, b) => Math.max(a, b));
+  const highest = Object.values(card).reduce((a, b) => Math.max(a, b));
+  const fallback = card["*"] ?? highest;
   return (provider, meter) => {
-    if (!provider) return fallback;
+    // An unnamed reservation can later be attributed to any vendor.
+    if (!provider) return reserving ? highest : fallback;
     const key = provider + "/" + meter;
     if (meter && Object.hasOwn(card, key)) return card[key]!;
     return !provider.includes("/") && Object.hasOwn(card, provider) ? card[provider]! : fallback;

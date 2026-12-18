@@ -14,14 +14,13 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
     if (claim.epoch === undefined) throw new Error("Missing turn claim.");
     return store.runs.turnBudget({ runId: claim.runId, epoch: claim.epoch });
   };
-  // Isolated calls use the parent ledger alongside the runner's own holds.
+  if (held()) throw new Error("An isolated runner cannot enforce a protected turn budget.");
   // An in-process claim owns just one ledger across all its sessions.
   let local: Promise<TurnReservations> | undefined;
   return { rateOf, turnBudget: async () => {
-    const host = held();
-    const budget = await (host ? host.turnBudget() : read());
+    const budget = await read();
     const reserve = async (ask: TurnAsk) => {
-      const ledger = host ?? await (local ??= import("./runner-ledger.js").then(({ protectedLedger }) => {
+      const ledger = await (local ??= import("./runner-ledger.js").then(({ protectedLedger }) => {
         if (!("until" in claim)) throw new Error("Missing turn claim.");
         return protectedLedger(store, claim, launch);
       }));
