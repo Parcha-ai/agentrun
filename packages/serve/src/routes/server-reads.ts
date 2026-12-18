@@ -23,7 +23,7 @@ import { within, type WrappedRead, WRAPPED_WAIT_MS, wrappedView, wrappedYearBoun
 interface ServerReadDeps {
   readonly store: Store;
   ownershipIssues(): string[];
-  readWrapped(year: number, timezone: string): Promise<WrappedRead>;
+  readWrapped(year: number, timezone: string, refresh?: boolean): Promise<WrappedRead>;
   wrappedWaitMs(): number | undefined;
   runningViews(shared?: Store): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
@@ -52,9 +52,11 @@ export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedW
     const year = given === null ? currentYear : Number(given);
     if (given !== null && !/^[1-9]\d{3}$/.test(given)) throw new ApiError("bad_request", "year is a four-digit year");
     if (year > currentYear) throw new ApiError("bad_request", "year is this year or an earlier one");
+    const requestedRefresh = url.searchParams.get("refresh");
+    if (requestedRefresh !== null && requestedRefresh !== "1") throw new ApiError("bad_request", "refresh is 1 when a new completed snapshot is required");
     // A long home is read on, shared, past the wait: the answer says when to ask again rather than hold the request.
     // A failed read is kept for its minute (keptReads): each ask in it is this 500, the reason in the server's log.
-    const read = await within(readWrapped(year, timezone), wrappedWaitMs() ?? WRAPPED_WAIT_MS).catch(() => {
+    const read = await within(readWrapped(year, timezone, requestedRefresh === "1"), wrappedWaitMs() ?? WRAPPED_WAIT_MS).catch(() => {
       throw new ApiError("internal", `This machine's session history for ${year} could not be read: the server's log says why. Ask again in a minute to read it again.`);
     });
     if (!read) throw new ApiError("unavailable", `This machine's session history for ${year} is still being read: ask again in a few seconds.`, { retry_after_ms: 5_000 });

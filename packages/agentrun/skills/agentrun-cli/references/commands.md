@@ -2165,3 +2165,4 @@ Route: `GET /wrapped`.
 
 - `--year INTEGER` (integer): A four-digit year, in the server's local zone. Default the current year.
 - `--timezone STRING` (string): The IANA time zone used for year, month, day, hour and weekday boundaries. Default the server's local zone.
+- `--refresh INTEGER` (integer): Set to 1 to start a new read after any completed cached read. An in-progress read is always shared.

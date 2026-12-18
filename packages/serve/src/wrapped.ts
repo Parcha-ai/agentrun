@@ -127,8 +127,10 @@ export function wrappedView(wrapped: Wrapped, imported: readonly { source: strin
   };
 }
 
-/** A read of the current year is kept for a minute after it ends: a whole home is a long read. */
-const KEEP_MS = 60_000;
+/** A complete current-year read is kept for a day: a large home can take minutes and an explicit refresh is available. */
+export const WRAPPED_CURRENT_KEEP_MS = 24 * 60 * 60_000;
+/** Failed or incomplete reads are held briefly so repeated page requests do not immediately repeat the same work. */
+const WRAPPED_RETRY_KEEP_MS = 60_000;
 /** How long GET /v2/wrapped waits for a read before it answers 503 with a retry (the read goes on). */
 export const WRAPPED_WAIT_MS = 15_000;
 /** A year's wrappedHome over this machine's home, and how many session files it could not read (one gone since it was
@@ -138,11 +140,12 @@ export type WrappedRead = { wrapped: Wrapped; unread: number };
 /** `read` (one year's read, on the server's import worker), each year's shared: a read still going, or waiting its turn,
  *  is shared however long it takes; once it ends, a year already over when its read began is kept until the server stops
  *  (its requests were all in), and any other (this year's, one that ended while it was read, or an incomplete source
- *  snapshot) for a minute. One read at
+ *  snapshot) for a day when complete, or a minute when failed or incomplete. `refresh` starts a new completed read but
+ *  still shares one in progress. One read at
  *  a time: each is a worker holding a year's sessions, so a year asked while another is read waits for it to end. A read
  *  that fails frees the turn and is kept for a minute too, whatever its year: an ask within it gets the same failure, not
  *  another read of a home that fails it (one past the worker's heap would fail each one). One per server. */
-export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: number) => Promise<WrappedRead> {
+export function keptReads(read: (year: number) => Promise<WrappedRead>, currentYear: () => number = () => new Date().getFullYear()): (year: number, refresh?: boolean) => Promise<WrappedRead> {
   type Entry = { read: Promise<WrappedRead>; began?: number; at?: number; failed?: boolean; incomplete?: boolean };
   const kept = new Map<number, Entry>();
   // The read whose turn it is or the last one given a turn, until it ends: the next starts after it.
@@ -159,13 +162,15 @@ export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: 
     });
     return started;
   };
-  return (year) => {
+  return (year, refresh = false) => {
     const held = kept.get(year);
     const now = Date.now();
-    if (held && (held.at === undefined || (!held.failed && !held.incomplete && year < held.began!) || now - held.at < KEEP_MS)) return held.read;
+    const keepMs = held?.failed || held?.incomplete ? WRAPPED_RETRY_KEEP_MS : WRAPPED_CURRENT_KEEP_MS;
+    const rolledOver = held && !held.failed && !held.incomplete && year === held.began && year < currentYear();
+    if (held && (held.at === undefined || (!refresh && !rolledOver && ((!held.failed && !held.incomplete && year < held.began!) || now - held.at < keepMs)))) return held.read;
     const entry: Entry = {} as Entry;
     entry.read = inTurn(() => {
-      entry.began = new Date(Date.now()).getFullYear();
+      entry.began = currentYear();
       return read(year);
     });
     kept.set(year, entry);
@@ -185,12 +190,13 @@ export function keptReads(read: (year: number) => Promise<WrappedRead>): (year: 
 
 /** keptReads over `read`, with each failed read given to `log` once, as it fails: the ask that started it may have had its
  *  answer (a 503) long before, and the asks in the minute it is kept get the same failure, not another read or log. */
-export function loggedReads(read: (year: number) => Promise<WrappedRead>, log: (year: number, error: Error) => void): (year: number) => Promise<WrappedRead> {
-  return keptReads((year) =>
-    read(year).catch((error: Error) => {
-      log(year, error);
-      throw error;
-    }),
+export function loggedReads(read: (year: number) => Promise<WrappedRead>, log: (year: number, error: Error) => void, currentYear?: () => number): (year: number, refresh?: boolean) => Promise<WrappedRead> {
+  return keptReads(
+    (year) => read(year).catch((error: Error) => {
+        log(year, error);
+        throw error;
+      }),
+    currentYear,
   );
 }
 

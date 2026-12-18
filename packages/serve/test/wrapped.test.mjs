@@ -152,6 +152,8 @@ test("an invalid year or IANA timezone is 400; no year uses the current year in 
     const refused = await api("GET", `/wrapped?timezone=${encodeURIComponent(timezone)}`);
     assert.deepEqual([refused.status, refused.body.error?.code], [400, "bad_request"], `${timezone}: ${JSON.stringify(refused.body)}`);
   }
+  const badRefresh = await api("GET", "/wrapped?refresh=0");
+  assert.deepEqual([badRefresh.status, badRefresh.body.error?.code], [400, "bad_request"], JSON.stringify(badRefresh.body));
   const now = await api("GET", "/wrapped");
   assert.equal(now.status, 200);
   assert.equal(now.body.year, new Date().getFullYear());
@@ -358,7 +360,7 @@ function keptOver() {
 const READ = { wrapped: {}, unread: 0 };
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
-test("keptReads shares a read still going however long it takes, keeps the current year a minute after it ends, then reads again", async (t) => {
+test("keptReads shares an active read, keeps a complete current year for a day, and refreshes explicitly", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 5, 1).getTime() });
   const { calls, kept } = keptOver();
   const first = kept(2026);
@@ -368,11 +370,13 @@ test("keptReads shares a read still going however long it takes, keeps the curre
   calls[0].resolve(READ);
   await first;
   await settled();
-  t.mock.timers.tick(59_000);
-  assert.equal(kept(2026), first, "kept within the minute after it ended");
-  t.mock.timers.tick(2_000);
-  assert.notEqual(kept(2026), first, "read again past the minute");
+  t.mock.timers.tick(23 * 60 * 60_000);
+  assert.equal(kept(2026), first, "kept within the day after it ended");
+  const refreshed = kept(2026, true);
+  assert.notEqual(refreshed, first, "refresh starts a new completed read before the day ends");
   assert.deepEqual(calls.map((call) => call.year), [2026, 2026]);
+  calls[1].resolve(READ);
+  await refreshed;
 });
 
 test("keptReads keeps a year already over until the server stops, and reads each year once", async (t) => {

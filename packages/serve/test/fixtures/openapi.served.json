@@ -5685,7 +5685,7 @@
           "runs"
         ],
         "summary": "A year of the work under this machine's session files",
-        "description": "Reads the Claude Code, Codex, pi and other session files under the home of the machine this server runs on, and answers numbers and names only (no prompt, title, path or project). Everything is bucketed by each request's time in the requested IANA zone, or the server's local zone when none is given, so a session that spans New Year splits; a session counts for the year of its first request. Answered only by one owner's server on their own machine, reached at a loopback name: one bound past loopback, with a public URL, the API-only profile, more than one API token, an API key made in the console for an app, or a Postgres store is 403. The home is read on a worker thread; a read not done within 15 seconds is 503 `unavailable` with `retry_after_ms` while it goes on. Reads are shared and kept separately by year and time zone. A year after the current one is 400.",
+        "description": "Reads the Claude Code, Codex, pi and other session files under the home of the machine this server runs on, and answers numbers and names only (no prompt, title, path or project). Everything is bucketed by each request's time in the requested IANA zone, or the server's local zone when none is given, so a session that spans New Year splits; a session counts for the year of its first request. Answered only by one owner's server on their own machine, reached at a loopback name: one bound past loopback, with a public URL, the API-only profile, more than one API token, an API key made in the console for an app, or a Postgres store is 403. The home is read on a worker thread; a read not done within 15 seconds is 503 `unavailable` with `retry_after_ms` while it goes on. Complete current-year reads are kept for 24 hours, separately by year and time zone; `refresh=1` starts a new read after a completed one but shares an in-progress read. Failed or incomplete reads are retried after one minute. A year after the current one is 400.",
         "parameters": [
           {
             "name": "year",
@@ -5706,6 +5706,18 @@
             "schema": {
               "type": "string",
               "example": "America/Los_Angeles"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "description": "Set to 1 to start a new read after any completed cached read. An in-progress read is always shared.",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                1
+              ]
             }
           }
         ],

@@ -204,6 +204,10 @@ total time while discovery or one file finishes within each two-minute stall win
 finished file reads each reset that window. A source that stops making progress
 is marked `timed_out`, and the other sources finish.
 
+A complete current-year snapshot is kept for 24 hours, separately for each year and time zone. Send `refresh=1` to start
+a new read after the cached one has completed. A refresh never duplicates a read that is still running. Failed or
+incomplete snapshots are kept for one minute before they can be retried.
+
 ## Sandbox in 60 seconds
 
 An agent with a shell, in a Docker container of its own: on a machine with Docker, in a checkout built as above, with

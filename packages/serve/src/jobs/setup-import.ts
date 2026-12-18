@@ -47,16 +47,17 @@ export function setupImport({ data, closing, launch, answerCall }: {
   // up a request; shared and kept as keptReads says. A read the close ended answers `stopped`, a failure like any other. A
   // failure is logged here, once per read: the ask that started it may have had its 503 long before.
   const readsByTimezone = new Map<string, ReturnType<typeof loggedReads>>();
-  const readWrapped = (year: number, timezone: string) => {
+  const readWrapped = (year: number, timezone: string, refresh = false) => {
     let read = readsByTimezone.get(timezone);
     if (!read) {
       read = loggedReads(
         (one) => onWorker("wrapped", undefined, one, timezone).then((answer) => ("wrapped" in answer ? answer : Promise.reject(new Error("the server stopped before this machine's session history was read")))),
         (one, error) => void (closing() || process.stderr.write(`agentrun-serve: the read of this machine's session history for ${one} in ${timezone} failed: ${error.message}\n`)),
+        () => Number(new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric" }).format(Date.now())),
       );
       readsByTimezone.set(timezone, read);
     }
-    return read(year);
+    return read(year, refresh);
   };
   // The count of what setup would import: started once (at start, or by the page's first read), read as it stands. One
   // stopped (by close, or by setup) starts again on the next read; one that failed stays failed.

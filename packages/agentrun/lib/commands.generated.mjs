@@ -6370,6 +6370,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The IANA time zone used for year, month, day, hour and weekday boundaries. Default the server's local zone."
+      },
+      {
+        "name": "refresh",
+        "type": "integer",
+        "required": false,
+        "description": "Set to 1 to start a new read after any completed cached read. An in-progress read is always shared."
       }
     ],
     "headers": [],
