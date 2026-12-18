@@ -86,6 +86,8 @@ const refusedOf = (error: unknown, call: string, by: string): PaidCallRefused =>
 /** The kernel cap's booking of a run's paid calls (RunTools), as a paid request uses it. */
 export type PaidBooking = {
   amend?: AmendCharge;
+  /** Register at queue entry. Only the runner's turn can supply the price callback. */
+  queuedAmend?(key: string, ready: () => Promise<Parameters<AmendCharge>[1] | undefined>): ReturnType<AmendCharge>;
   rememberCharge?(id: string, receipt: AwaitingCharge): Promise<void>;
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
@@ -106,6 +108,7 @@ export type PaidBooking = {
  *  original booking, including when a later poll settles the step. */
 export function trackOverage(paid: PaidBooking): PaidBooking {
   return {
+    ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
     amend: async (key, price) => paid.amend?.(key, price),
     rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     admit: (request) => paid.admit(request),
@@ -184,6 +187,7 @@ export const carriedLedger = (): Ledger | undefined => {
       admit: (request) => paid.admit(request),
       settle: (id, usd, options) => paid.settle(id, usd, options),
       amend: async (key, price) => paid.amend?.(key, price),
+      ...(paid.queuedAmend && { queuedAmend: paid.queuedAmend }),
       rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
     } } : {}),
     ...(pause ? { pause } : {}),

@@ -1,3 +1,4 @@
+import { drainReportsFor } from "./end-reports.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The runner builds the spec for a Claude Agent, Codex or OpenCode run from its launch record and revision. Dispatch
 // passes the CLI spec builder to the kernel's adapter loop, alongside the corresponding builder for pi in
@@ -951,6 +952,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // kernel runCap from these over the run's own sessions; the spec carries no beforeRequest of its own.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    drainReports: drainReportsFor(launch.features),
     ...turnAdmission(launch, deps.store, claim),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so

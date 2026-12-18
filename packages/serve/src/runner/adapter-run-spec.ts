@@ -1,3 +1,4 @@
+import { drainReportsFor } from "./end-reports.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
 // tools, model route, spend cap and end metrics to the adapter loop.
@@ -1146,6 +1147,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // priced as that route books it: one id the run's model and a tier share is priced apart, never at the other's price.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    drainReports: drainReportsFor(launch.features),
     ...turnAdmission(launch, deps.store, claim),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so

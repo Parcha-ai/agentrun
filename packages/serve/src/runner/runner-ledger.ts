@@ -23,12 +23,31 @@
 // run is billed for more than either ledger counted: the run's cap can be passed by at most that amount less the hold.
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { evidenceOf, limitsOf, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
 import { computeStretchOf } from "../compute-cost.js";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
 import type { LedgerCharge, LedgerProof } from "../store/usage-snapshots.js";
 import type { Claim } from "./loop-contract.js";
+
+/** Announce the report before it waits behind another amendment. Keep the
+ *  price callback behind all the existing receipt and claim checks. A stale
+ *  or duplicate report releases its place without opening a child session. */
+function beforeQueue(child: PaidBooking | undefined, apply: (key: string, price: Parameters<AmendCharge>[1], deliver: AmendCharge) => ReturnType<AmendCharge>): AmendCharge {
+  return (key, price) => {
+    if (typeof child?.amend !== "function") return Promise.resolve(undefined);
+    if (typeof child.queuedAmend !== "function") return apply(key, price, child.amend.bind(child));
+    type Price = Parameters<AmendCharge>[1];
+    let release!: (fn?: Price) => void;
+    const ready = new Promise<Price | undefined>(resolve => { release = resolve; });
+    const accepted = child.queuedAmend(key, () => ready);
+    accepted.catch(() => {}); // observed in turn, possibly after a channel loss
+    return apply(key, price, (_, fn) => {
+      release(fn);
+      return accepted;
+    }).finally(() => release());
+  };
+}
 
 /** The store row of the runner's ledger of run `runId`. */
 export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId}`;
@@ -130,6 +149,12 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
 export async function chargeMismatches(store: Pick<Store, "settings">, runId: string): Promise<readonly Mismatch[]> {
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   return row?.mismatches ?? [];
+}
+
+/** Prices committed before delivery and still awaiting acknowledgement. */
+export async function committedReports(settings: Store["settings"] | undefined, runId: string) {
+  const row = await settings?.get(runnerLedgerKey(runId)) as Row | undefined;
+  return Object.entries(row?.awaiting ?? {}).flatMap(([key, step]) => step.reported === undefined ? [] : [{ key, usd: step.reported }]);
 }
 
 /** A claim's ledger of the runner's paid steps for its run. */
@@ -471,8 +496,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         },
         // Only a receipt kept by this runner and a price read by this runner
         // can change its spend. Ignore any rate supplied by the child.
-        amend: (key, price) => inTurn(async () => {
-          if (typeof child?.amend !== "function") return;
+        amend: beforeQueue(child, (key, price, deliver) => inTurn(async () => {
           const at = row ?? await load();
           const held = at.awaiting?.[key];
           if (!held) return;
@@ -488,7 +512,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           for (const begun of amendBegun) begun();
           let waiting = true;
           try {
-            const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
+            const accepted = await chargeWithin(deliver(key, async (_, receipt) => {
               if (!live || matched !== undefined) return;
               matched = typeof receipt === "string" ? receipt : key;
               // Another receipt this runner holds beside a known charge (priced, its ceiling that charge) takes no other
@@ -598,7 +622,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             live = false;
             await writing;
           }
-        }),
+        })),
         async admit(request) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };

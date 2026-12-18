@@ -458,6 +458,38 @@ export function sessionSpendOf(records: readonly SessionRecord[]): { turns: numb
   return { turns, held, hosts, answered, openHolds, pending, spentUsd, chargedUsd, figures, cost: costOfParts([{ known, bounded, atMost, unpriced }]) };
 }
 
+function pendingRecord(turn: number, usd: number | null, receipt?: AwaitingCharge): SessionRecord {
+  const data = usd === null
+    ? { turn, usd, ...(receipt ? { awaitingCharge: receipt } : {}) }
+    : { turn, usd, bookedUsd: usd, rule: PENDING_AT_HOLD, ...(receipt?.ceilingUsd === usd ? { awaitingCharge: receipt } : {}) };
+  return { kind: RUNNER_RECORDS.turn, data };
+}
+
+/** An end-only claim has no session to resume. Apply the pending booking rule
+ *  only where a priced receipt confirms the open step's exact price. No model
+ *  cuts, hold releases or inferred prices for other jobs in the session. */
+export async function bookPendingReceipts(writer: SessionWriter): Promise<void> {
+  const rows = await writer.read();
+  const { pending, held } = sessionSpendOf(rows);
+  const eligible = new Set<number>();
+  const receipts = new Map<number, AwaitingCharge>();
+  for (const row of rows) {
+    const data = row.data as { turn?: number; paid?: boolean; pendingEstimate?: boolean; owed?: boolean; awaitingCharge?: AwaitingCharge } | undefined;
+    if (typeof data?.turn !== "number" || !pending.has(data.turn)) continue;
+    if (row.kind === RUNNER_RECORDS.request && data.paid && !data.owed && !data.pendingEstimate) eligible.add(data.turn);
+    if (row.kind === "runner.pending" && data.awaitingCharge?.key && eligible.has(data.turn)) receipts.set(data.turn, data.awaitingCharge);
+  }
+  const charges: SessionRecord[] = [];
+  for (const [turn, receipt] of receipts) {
+    const usd = held.get(turn);
+    if (usd !== undefined && pricedReceipt(receipt, usd)) charges.push(pendingRecord(turn, usd, receipt));
+  }
+  if (charges.length) {
+    await writer.append(charges);
+    await writer.sync();
+  }
+}
+
 /** A cost's parts, each charge counted by turnCostOf: `known`, the sum of the figures that are a charge's own; `bounded`,
  *  the sum of those that are a cut request's hold (CUT_AT_HOLD), the most each can have cost, and `atMost`, how many those
  *  are; `unpriced`, how many charges have no figure at all. */
@@ -1072,13 +1104,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       }
     }
     if (pending.length) {
-      await book(pending.map((turn) => {
-        const receipt = receipts.get(turn);
-        const data: SessionRecord["data"] = estimates.has(turn)
-          ? { turn, usd: null, ...(receipt ? { awaitingCharge: receipt } : {}) }
-          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD, ...(receipt && receipt.ceilingUsd === held.get(turn) ? { awaitingCharge: receipt } : {}) };
-        return { kind: RUNNER_RECORDS.turn, data };
-      }));
+      await book(pending.map(turn => pendingRecord(turn, estimates.has(turn) ? null : held.get(turn)!, receipts.get(turn))));
       for (const turn of pending) {
         answered.add(turn);
         const hosted = hosts.get(turn);
