@@ -992,7 +992,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     return;
                   }
                   await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
-                  await reservations.get(at)?.settle(usage.usd ?? booking?.usd ?? null, by);
+                  await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
                   reservations.delete(at);
                   flying.delete(at);

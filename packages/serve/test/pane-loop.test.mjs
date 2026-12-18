@@ -3710,25 +3710,38 @@ test("review: a refused pane request write gives back its reservation before a s
   assert.equal(requests.length, 0);
 });
 
-test("a protected pane books the serving provider's token rate", { timeout: 120_000 }, async t => {
+for (const [lost, host, rate] of [
+  [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
+]) nodeTest(`a protected pane books the serving provider's token rate (lost=${lost}, host=${host})`, { timeout: 120_000 }, async t => {
   const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const schema = onPostgres ? await freshSchema() : undefined;
   const { entries, store } = await paneRun(t, {
     launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
-      turn_rates: { "*": 1, "azure/tokens": 3 }, features: { turn_budget_v1: true } },
+      turn_rates: { "*": 1, "azure/tokens": 3, "anthropic/tokens": 2 }, features: { turn_budget_v1: true } },
     storeOpen: async options => {
-      const db = await openSqliteStore(options);
+      const db = await openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
       db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
       return db;
     },
     chargedBy: "openai",
     answer(res) {
-      res.setHeader("x-litellm-model-api-base", "https://example.openai.azure.com/v1");
+      if (host) res.setHeader("x-litellm-model-api-base", `https://${host}/v1`);
+      if (lost) return res.writeHead(504).end();
       return false;
     },
   });
+  if (schema) t.after(() => dropSchema(schema));
   const row = () => store.settings.get(runnerLedgerKey(RUN));
   await until(async () => (await row())?.settled > 0, "the serving deployment's charge");
   const turn = (await entries()).find(e => e.kind === "runner.turn").data;
+  if (lost) {
+    assert.equal(turn.rule, "lost:gateway_timeout");
+    assert.equal(turn.usd, null);
+    assert.equal(turn.servedHost, host);
+    assert.equal(turn.bookedUsd, (await entries()).find(e => e.kind === "runner.request").data.heldUsd);
+    assert.equal((await row()).settled, Math.round(turn.bookedUsd * rate * 1e6));
+    return;
+  }
   assert.equal(turn.usd, 0.00014);
   assert.equal((await row()).settled, 420);
   assert.equal(turn.servedHost, "example.openai.azure.com");
