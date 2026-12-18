@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { purgeRun } from "../dist/agent-delete.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
 import { spendOverStore } from "../dist/store-reads/cap.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
@@ -133,6 +134,9 @@ async function working(t) {
       await append([entry(1, "agentrun.budget", { pending: { kind: "budget", cap_usd: 0.4, spent_usd: 0.375, needs_usd: 0.2 }, words: "Paused at the run's cap." })]);
       await store.release(claim, { state: "parked" });
     },
+    async settledUsage() {
+      return (await runTimeline(store, id, context, { settled: true })).find(row => row.kind === "usage");
+    },
     async checkTimeline(usd, requests) {
       const deps = { origin: "", serverSecrets: () => [], keyEnv: () => ({}) };
       for (const rows of [await timelineOverStore(store, id, deps), await servedTimelineRows(deps, store, id, context)]) {
@@ -246,9 +250,12 @@ test("a live timeline counts a booking before its answer without changing a budg
   await run.answer(1, 0.25);
   await run.request(2);
   await run.checkTimeline(0.25, 2);
+  const settled = await run.settledUsage();
+  assert.deepEqual(settled.usage, { usd: 0.25, requests: 1 });
   await run.book(2, 0.125);
   await run.check(0.375);
   await run.checkTimeline(0.375, 2);
+  assert.deepEqual(await run.settledUsage(), settled);
   await run.park();
   await run.check(0.25, 0.25, "parked");
   await run.checkTimeline(0.25, 1);
