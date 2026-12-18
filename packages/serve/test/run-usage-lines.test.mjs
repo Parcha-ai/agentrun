@@ -803,6 +803,8 @@ test("only a matching bound entirely on excluded lines can give an exact bill", 
   const absorbed = { usd: 0.03, billable: false, absorbed: "create_race" };
   const lines = [paid, retry, absorbed];
   assert.equal(billAtBound(total, { total, lines }), 0.1);
+  assert.equal(billAtBound(total, { total: { ...total, usd: 0.34 }, lines }), undefined,
+    "matching grouped lines cannot override a different journal total");
   for (const changed of [{ usd: 0.34 }, { so_far_usd: 0.14 }, { unpriced: 2 }, { upper_bound: undefined }]) {
     assert.equal(billAtBound({ ...total, ...changed }, { total, lines }), undefined);
   }
@@ -835,4 +837,39 @@ test("a retry bound with a learning turn reserves only the job when splitting th
   assert.equal(billAtBound(total, job, { ...all, lines: job.lines }), undefined);
   assert.equal(billAtBound(total, job, { ...all, total: job.total }), undefined);
   assert.equal(billAtBound(total, { ...job, lines: all.lines }, all), undefined);
+});
+
+test("known lines reserve an absorbed browser charge once alongside an unpriced paid call", async () => {
+  const { knownLinesOverStore } = await import("../dist/store-view.js");
+  const entries = [
+    ...keys(), ...reported(7, 1, "m", 0.01, usage(100, 10)),
+    ...paid(1, "browser", "browserbase", 0.02, { tool: "browser", tag: "unheld:race" }),
+    e(1, "agentrun.browser_charged", { tool: "browser", charged_by: "browserbase", seconds: 600, tag: "unheld:race" }),
+    ...paid(2, "lookup", "tools", null),
+  ];
+  const { store } = snapshotStore(ended(), { entries, launch: {} });
+  assert.deepEqual(await store.snapshot(s => knownLinesOverStore(s, "run_1")), { usd: 0.03, billable_usd: 0.01 });
+});
+
+test("a priced request proves a resend only in the cut session and logical turn", async () => {
+  const { paidPartsOverStore } = await import("../dist/store-view.js");
+  const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })];
+  const read = async (conversation, turn, attempt) => {
+    const next = reported(conversation, 2, "m", 0.25, usage(2, 1));
+    const entries = [...first, ...next];
+    const rows = [
+      { epoch: 1, turn: 1, attempt: 1, from: "queued", journalFrom: Number(first[0].id) },
+      { epoch: 2, turn: 1, attempt: 2, journalFrom: Number(next[0].id) },
+      ...(turn === 1 ? [] : [{ epoch: 3, turn, attempt, journalFrom: Number(next[0].id) }]),
+    ];
+    const { store } = snapshotStore(ended({ costAtMostUsd: 1.25 }), { entries, launch: {} });
+    const bound = { usd: 1.25, upper_bound: true, so_far_usd: 0.25, unpriced: 1 };
+    const parts = await store.snapshot(s => paidPartsOverStore({ ...s, runAttempts: { forRun: async () => rows } },
+      "run_1", undefined, bound));
+    return parts.exactBill;
+  };
+  assert.deepEqual(await read(7, 1, 2), { usd: 1.25, billable_usd: 0.25 });
+  assert.equal(await read(8, 1, 2), undefined, "a different session cannot answer for the cut");
+  assert.equal(await read(7, 2, 1), undefined, "a follow-up cannot answer for an earlier turn");
 });
