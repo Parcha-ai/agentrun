@@ -3328,12 +3328,15 @@ test("an open-egress pane's layer whose read ends inside a held value with space
   for (const shown of [kept[0], (await told())[0]]) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("row-held"), `no word kept: ${shown.slice(-60)}`);
 });
 
+/** A PEM key of `body` lines, its armor put together here so no line of this file holds one. */
+const pemOf = (body) => ["-----", `BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\n`].join("");
+
 // A held value of many lines (a PEM key, a JSON file that holds one) whose read ends inside one of its body lines.
 for (const shape of ["pem", "json"]) test(`an open-egress pane's layer whose read ends inside a held ${shape} value of many lines keeps none of its body`, { timeout: 120_000 }, async (t) => {
   const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
   const { randomBytes } = await import("node:crypto");
   const body = Array.from({ length: 4 }, () => randomBytes(48).toString("base64"));
-  const pem = `-----BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\n`;
+  const pem = pemOf(body);
   const value = shape === "pem" ? pem : JSON.stringify({ type: "service_account", private_key: pem, client_email: "row@example.test" });
   process.env.AGENTRUN_ROW_HELD_TOKEN = value;
   t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
@@ -3371,7 +3374,7 @@ test("an open-egress pane's layer whose read ends inside a held value written JS
 
 test("an open-egress pane's layer whose read ends inside a held PEM key's armor written JSON-escaped keeps none of it, its header too", { timeout: 120_000 }, async (t) => {
   const body = Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64"));
-  const pem = `-----BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\n`;
+  const pem = pemOf(body);
   const json = JSON.stringify(pem).slice(1, -1);
   const fx = onePasswordFixture(scratch(t, "pane-1password"));
   fx.edit((fixture) => (fixture.vaults[0].items[0].fields[0].value = pem));
@@ -3392,7 +3395,7 @@ test("an open-egress pane's layer whose cut shortens it by more than the read li
 // before the cut is looked for once, never once per run of them.
 test("an open-egress pane's layer that ends in a long run of a held key's armor characters is read", { timeout: 180_000 }, async (t) => {
   const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
-  const pem = `-----BEGIN PRIVATE KEY-----\n${Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64")).join("\n")}\n-----END PRIVATE KEY-----\n`;
+  const pem = pemOf(Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64")));
   for (const shown of await heldLayer(t, pem, `Say MARK-FIRST. ${"-".repeat(110_000)} ${"z".repeat(2 * LAYER_BYTES)}`)) assert.equal(typeof shown, "string", "read, kept and told");
 });
 
@@ -3400,6 +3403,49 @@ test("an open-egress pane's layer that ends in a long run of a held key's armor 
 test("an open-egress pane's layer whose read ends just after a whole held value keeps its cut mark", { timeout: 120_000 }, async (t) => {
   const words = "row-held-alpha-0123456789 row-held-bravo-abcdef0123 row-held-charlie-456789ab";
   for (const shown of await heldLayer(t, words, await fullReadInto(words, words.length + 3))) assert.ok(/\s{2}\[redacted\]$/.test(shown.trimEnd()) && !shown.includes("row-held"), `marked: ${shown.slice(-40)}`);
+});
+
+// A held value that holds another held value, the shorter one held first, whose read ends inside both: the longer one's
+// head is left out, not the shorter one's alone.
+test("an open-egress pane's layer whose read ends inside a held value that holds another held value keeps no word of either", { timeout: 120_000 }, async (t) => {
+  const inner = "bravomeadow charlielake deltawood";
+  const outer = `orchardmeadowhidden ${inner} echovalley`;
+  process.env.AGENTRUN_ROW_INNER_TOKEN = inner;
+  t.after(() => delete process.env.AGENTRUN_ROW_INNER_TOKEN);
+  for (const shown of await heldLayer(t, outer, await fullReadInto(outer, outer.indexOf("deltawood") + 7))) assert.ok(shown.includes("MARK-FIRST") && !/orchard|meadow|charlie/.test(shown), `no word kept: ${shown.slice(-80)}`);
+});
+
+// Two held values, one starting with a word of the other ("w2 w4" and "w1 w2 w3"), whose read ends inside w3: neither's
+// head is kept, w1 among them.
+test("an open-egress pane's layer whose read ends inside a held value one of whose words starts another held value keeps no word of either", { timeout: 120_000 }, async (t) => {
+  const [w1, w2, w3, w4] = ["alphaword-0001", "bravoword-0002", "charlieword-0003", "deltaword-0004"];
+  process.env.AGENTRUN_ROW_INNER_TOKEN = `${w2} ${w4}`;
+  t.after(() => delete process.env.AGENTRUN_ROW_INNER_TOKEN);
+  const outer = `${w1} ${w2} ${w3}`;
+  for (const shown of await heldLayer(t, outer, await fullReadInto(outer, outer.length - 4))) assert.ok(shown.includes("MARK-FIRST") && !/alphaword|bravoword/.test(shown), `no word kept: ${shown.slice(-80)}`);
+});
+
+// A held value of one word written split by one space ("aaaa bbbb"), whose read ends inside its second part: its first
+// part is left out too.
+test("an open-egress pane's layer whose read ends inside a held one-word value written split by a space keeps none of it", { timeout: 120_000 }, async (t) => {
+  const [aaaa, bbbb] = ["splitpartaaaa", "splitpartbbbb"];
+  const split = `${aaaa} ${bbbb}`;
+  for (const shown of await heldLayer(t, `${aaaa}${bbbb}`, await fullReadInto(split, split.length - 4))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("splitpart"), `no part kept: ${shown.slice(-80)}`);
+});
+
+// A key granted to the agent that 1Password answers only after the layer's read is cut before the layer is trimmed all
+// the same: one written JSON-escaped across the read limit keeps no part of it.
+test("an open-egress pane's layer holding a granted key JSON-escaped across the read limit, read before the key, keeps none of it", { timeout: 120_000 }, async (t) => {
+  const { LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const key = 'row-grant-"alpha"-0123456789abcdef-row-grant-bravo-9876543210';
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  fx.edit((fixture) => {
+    fixture.vaults[0].items[0].fields[0].value = key;
+    fixture.stallMs = 3_000;
+  });
+  const head = `Say MARK-FIRST. ${"filler words ".repeat(LAYER_BYTES / 10)}`.slice(0, LAYER_BYTES - 25);
+  const options = { hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path }, grants: KEY_GRANTS };
+  for (const shown of await heldLayer(t, undefined, `${head} ${JSON.stringify(key).slice(1, -1)} ${"more words ".repeat(100)}`, options)) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("row-grant"), `no part kept: ${shown.slice(-80)}`);
 });
 
 // A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of

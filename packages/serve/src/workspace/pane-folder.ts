@@ -93,33 +93,62 @@ export const LAYER_BYTES = 64 * 1024;
 /** A cut that can list the values it cuts (runner/redact.ts Redact `offered`). */
 type LayerCut = ((text: string) => string) & { readonly offered?: () => readonly string[] };
 
-/** `text` without a tail that is the head of one of `values`, as written or JSON-escaped, up to a space inside it. The
- *  cut finds a value of one line only whole, so a read that ends inside one leaves out the words before that space too.
- *  A whole value is left for the cut. */
-function withoutHeldHead(text: string, values: readonly string[]): string {
-  for (const value of values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)])) {
-    for (let n = Math.min(value.length - 1, text.length); n > 0; n--) {
-      if (/\s/.test(value[n]!) && value.charCodeAt(n - 1) === text.charCodeAt(text.length - 1) && text.endsWith(value.slice(0, n))) return text.slice(0, -n);
+const SPACE = /\s/;
+
+/** Where the tail of `text` starts that is the head of one of `values`, as written or JSON-escaped, whitespace in either
+ *  aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
+ *  the tail starts a word of `text` (the value written split, its rest past the space the read was cut at). Of every
+ *  value's, the longest: a value that holds another is left out whole, not from the other's start. A whole value is left
+ *  for the cut. */
+function heldHeadStart(text: string, values: readonly string[]): number {
+  let last = text.length - 1;
+  while (last >= 0 && SPACE.test(text[last]!)) last--;
+  if (last < 0) return text.length;
+  let start = text.length;
+  for (const form of values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)])) {
+    // The form's characters, whitespace aside, and after which of them it goes on past a space.
+    const chars: string[] = [];
+    const spaced: boolean[] = [];
+    for (let i = 0; i < form.length; i++) {
+      if (!SPACE.test(form[i]!)) chars.push(form[i]!);
+      else if (chars.length) spaced[chars.length - 1] = true;
+    }
+    for (let k = chars.length - 1; k > 0; k--) {
+      if (chars[k - 1] !== text[last]) continue;
+      let at = last + 1;
+      let q = k;
+      while (q > 0 && at > 0) {
+        const char = text[--at]!;
+        if (SPACE.test(char)) continue;
+        if (char !== chars[q - 1]) break;
+        q--;
+      }
+      if (q > 0 || !(spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!))) continue;
+      start = Math.min(start, at);
+      break;
     }
   }
-  return text;
+  return start;
 }
 
-/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES; undefined when it has neither. With `cut`, read
- *  past LAYER_BYTES as far again and cut whole before it is trimmed to LAYER_BYTES. */
-async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, cut?: LayerCut): Promise<string | undefined> {
+/** A layer read past LAYER_BYTES (instructionLayersRead `wide`) cut with `cut`, then trimmed to LAYER_BYTES: cut on the
+ *  whole text it came from, so a value the limit falls inside is cut whole. A read that came back full (2 × LAYER_BYTES,
+ *  as UTF-8) may end inside a word, or inside a held value: both are left out before the cut, never kept in part. Cut
+ *  where the run holds every key it was granted, so `cut` knows them all. */
+export function cutLayer(text: string, cut: LayerCut): string {
+  if (Buffer.byteLength(text) < 2 * LAYER_BYTES) return Buffer.from(cut(text)).subarray(0, LAYER_BYTES).toString("utf8");
+  const words = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+  return Buffer.from(cut(words.slice(0, heldHeadStart(words, cut.offered?.() ?? [])))).subarray(0, LAYER_BYTES).toString("utf8");
+}
+
+/** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES, or with `wide` at 2 × LAYER_BYTES (for cutLayer);
+ *  undefined when it has neither. */
+async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string, wide = false): Promise<string | undefined> {
   for (const name of ["AGENTS.md", "CLAUDE.md"]) {
     try {
-      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${(cut ? 2 : 1) * LAYER_BYTES - 1}`);
+      const got = await disk.getRange(`${folder}/${name}`, `bytes=0-${(wide ? 2 : 1) * LAYER_BYTES - 1}`);
       // 416: an empty file (the range starts past its end).
-      if (got.status === 416) return "";
-      const text = Buffer.from(got.body).toString("utf8");
-      if (!cut) return text;
-      // A read that came back full may end inside a word, or inside a held value: both are left out before the cut,
-      // never kept in part.
-      const full = got.body.length >= 2 * LAYER_BYTES;
-      const whole = full ? withoutHeldHead(text.slice(0, Math.max(0, text.search(/\s\S*$/))), cut.offered?.() ?? []) : text;
-      return Buffer.from(cut(whole)).subarray(0, LAYER_BYTES).toString("utf8");
+      return got.status === 416 ? "" : Buffer.from(got.body).toString("utf8");
     } catch (error) {
       if ((error as { status?: unknown })?.status === 404) continue;
       throw error;
@@ -145,14 +174,15 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
 }
 
 /** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
- *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
-export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, cut?: LayerCut): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+ *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. With `wide`, each
+ *  read up to 2 × LAYER_BYTES and not trimmed, for its caller to cut (cutLayer). */
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS, wide = false): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
   const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
       const late = new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), ms); });
-      const got = await Promise.race([layerOf(disk, folder, cut), late]);
+      const got = await Promise.race([layerOf(disk, folder, wide), late]);
       if (got !== LATE) return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
       unread.push(`${folder}/`);
