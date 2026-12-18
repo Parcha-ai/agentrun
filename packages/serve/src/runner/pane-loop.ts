@@ -1,3 +1,4 @@
+import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
@@ -837,8 +838,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
+            const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
@@ -946,14 +948,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, ...(answer?.reservation && { ledgerId: answer.reservation.id, charged_by: answer.chargedBy }), model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
                     noUsages.delete(next);
                     clock.work.end(Date.now());
+                    await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });
@@ -1001,13 +1005,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (booking && booking.usd !== null && usage.usd === null && reported === undefined && !model.plan && ended?.end !== "nothing") {
                     warnNoUsage(claim.runId, driver.cli, { type: "request_end", key: "pane", turn: at, noUsage: { model: modelName, bookedUsd: booking.usd, ...(held === undefined ? {} : { heldUsd: held }), rule: booking.rule } });
                   }
+                  const servedHost = admission.turnBudget ? usage.servedHost : undefined;
+                  const by = servedProviderOfHost(servedHost);
+                  const deployment = servedHost ? { servedHost } : {};
                   // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
                   if (reported !== undefined && booking) {
-                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, ...deployment, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
+                  reservations.delete(at);
                   flying.delete(at);
                   stoppedPrices.delete(at);
                   noUsages.delete(at);

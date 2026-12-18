@@ -1,3 +1,4 @@
+import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
@@ -1432,6 +1433,13 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's own cap, else the agent's default: the caller chose its own.
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
   const protectedTurn = !!hostScope && deps.runFeatures?.turn_budget_v1 === true;
+  const turnRates = turnRatesOf(body.turn_rates);
+  if (protectedTurn && !heldUsage) {
+    if (!turnRates) throw invalid([{ field: "turn_rates", reason: body.turn_rates === undefined ? "missing" : "wrong_type",
+      message: "Send a nonempty map of positive, finite turn rates." }]);
+  } else if (body.turn_rates !== undefined) {
+    throw invalid([{ field: "turn_rates", reason: "not_allowed", message: "Turn rates require a protected turn." }]);
+  }
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
   // A learning object with no cap of its own learns under its turn's guard, or not at all (routes/run-create.ts).
@@ -1569,6 +1577,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
+    ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),

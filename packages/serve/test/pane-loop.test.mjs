@@ -597,7 +597,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -636,7 +636,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
   const origin = `http://127.0.0.1:${gw.address().port}`;
-  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", ...(chargedBy && { chargedBy }), outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
   const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
@@ -682,10 +682,10 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
   const { requests, entries } = await paneRun(t, {
-    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true } },
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true } },
     storeOpen: async options => {
       const store = await openSqliteStore(options);
-      store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      store.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
       return store;
     },
   });
@@ -693,11 +693,21 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
+test("a protected pane reopened without rates reports a failed start before any model request", async t => {
+  const { server, requests } = await paneRun(t, { launched: {
+    host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true },
+  } });
+  await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports the missing rate card");
+  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.match(view.error?.message, /no usable usage cut/);
+  assert.equal(requests.length, 0);
+});
+
 /** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
  *  once its first model request is refused, and how many requests reached the model. */
 async function guardedRefusal(t, spentUsd, launched = {}) {
   const { requests, logged } = await paneRun(t, {
-    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...launched },
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true }, ...launched },
     storeOpen: async options => {
       const store = await openSqliteStore(options);
       store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
@@ -3988,3 +3998,67 @@ for (const method of ["command/exec", "thread/shellCommand"]) {
     assert.equal(dispatched, 1);
   });
 }
+
+test("review: a refused pane request write gives back its reservation before a send", { timeout: 120_000 }, async t => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  let refused = 0;
+  const { requests, store } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true } },
+    storeOpen: async options => {
+      const db = await openSqliteStore(options);
+      db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return db;
+    },
+    journalOf: real => new Proxy(real, { get(target, key) {
+      if (key === "commit") return async (batches, ...rest) => {
+        if (batches.flat().some(w => w.type === "entry" && w.value.kind === "runner.request")) {
+          refused++;
+          throw new Error("request write refused");
+        }
+        return target.commit(batches, ...rest);
+      };
+      return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+    } }),
+  });
+  await until(() => refused > 0, "request rejected");
+  await until(async () => Object.keys((await store.settings.get(runnerLedgerKey(RUN))).open).length === 0, "no open reservation");
+  assert.equal((await store.settings.get(runnerLedgerKey(RUN))).settled, 0);
+  assert.equal(requests.length, 0);
+});
+
+for (const [lost, host, rate] of [
+  [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
+]) nodeTest(`a protected pane books the serving provider's token rate (lost=${lost}, host=${host})`, { timeout: 120_000 }, async t => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const { entries, store } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+      turn_rates: { "*": 1, "azure/tokens": 3, "anthropic/tokens": 2 }, features: { turn_budget_v1: true } },
+    storeOpen: async options => {
+      const db = await openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
+      db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return db;
+    },
+    chargedBy: "openai",
+    answer(res) {
+      if (host) res.setHeader("x-litellm-model-api-base", `https://${host}/v1`);
+      if (lost) return res.writeHead(504).end();
+      return false;
+    },
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  const row = () => store.settings.get(runnerLedgerKey(RUN));
+  await until(async () => (await row())?.settled > 0, "the serving deployment's charge");
+  const turn = (await entries()).find(e => e.kind === "runner.turn").data;
+  if (lost) {
+    assert.equal(turn.rule, "lost:gateway_timeout");
+    assert.equal(turn.usd, null);
+    assert.equal(turn.servedHost, host);
+    assert.equal(turn.bookedUsd, (await entries()).find(e => e.kind === "runner.request").data.heldUsd);
+    assert.equal((await row()).settled, Math.round(turn.bookedUsd * rate * 1e6));
+    return;
+  }
+  assert.equal(turn.usd, 0.00014);
+  assert.equal((await row()).settled, 420);
+  assert.equal(turn.servedHost, "example.openai.azure.com");
+});
