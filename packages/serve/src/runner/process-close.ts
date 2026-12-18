@@ -19,7 +19,10 @@ export class ProcessClose {
   private phase: "open" | "closing" | "draining" | "killed" = "open";
   private recoveryLimit = Infinity;
   private releaseLimit: number | undefined;
-  private stopLimit: number | undefined;
+  private stopAtMono: number | undefined;
+
+  /** `monotonic`: a clock no wall-clock step moves (performance.now), that the end of the stop's window is kept on. */
+  constructor(private readonly monotonic: () => number = () => performance.now()) {}
 
   get closed(): boolean { return this.phase !== "open"; }
   get killed(): boolean { return this.phase === "killed"; }
@@ -27,9 +30,13 @@ export class ProcessClose {
   get delivering(): boolean { return !this.closed || this.draining; }
   get recoverBy(): number { return this.recoveryLimit; }
   get releaseBy(): number | undefined { return this.releaseLimit; }
-  /** The end of the stop's window (beginStop), once it began: the one deadline a cut release's booking and the claim's
-   *  ledger flush after it share. Undefined before. */
-  get stopBy(): number | undefined { return this.stopLimit; }
+  /** What is left of the stop's window (beginStop), in ms, once it began: the one deadline a cut release's booking and the
+   *  claim's ledger flush after it share. Kept on the monotonic clock from the moment the stop began, as the runner's own
+   *  wait for the window's end (Runner.close's timer, armed then) is, so a step of the wall clock after it moves neither.
+   *  Below 0 once the window is over; undefined before it began. */
+  stopLeftMs(): number | undefined {
+    return this.stopAtMono === undefined ? undefined : this.stopAtMono - this.monotonic();
+  }
 
   /** Repeated calls return immediately, including a close after a crash. */
   begin(): boolean {
@@ -54,7 +61,7 @@ export class ProcessClose {
     const stopBy = runnerStopBy(closedAt, stopFrom, leaseMs, stopMarginMs, cleanupMs, releaseMarginMs);
     this.recoveryLimit = stopBy;
     this.releaseLimit = stopBy - runnerReserveMs(stopMarginMs, releaseMarginMs);
-    this.stopLimit = stopBy;
+    this.stopAtMono = this.monotonic() + (stopBy - Date.now());
     return stopBy;
   }
 

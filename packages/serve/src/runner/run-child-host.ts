@@ -992,16 +992,18 @@ interface ClaimReads {
   /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
    *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
   readonly ledgerFlushMs?: number;
-  /** While the runner closes: the end of its close's window (LoopDeps.stopBy), past which the claim's release waits for
-   *  its ledger's writes no longer, within `ledgerFlushMs`. None, or undefined: `ledgerFlushMs` alone. */
-  readonly ledgerFlushBy?: () => number | undefined;
+  /** While the runner closes: what is left of its close's window in ms (LoopDeps.stopLeftMs, monotonic), past which the
+   *  claim's release waits for its ledger's writes no longer, within `ledgerFlushMs`. None, or undefined: `ledgerFlushMs`
+   *  alone. */
+  readonly ledgerFlushLeftMs?: () => number | undefined;
 }
 
-/** How long a claim's release waits for its ledger's writes (ClaimReads.ledgerFlushMs, .ledgerFlushBy), from its loop's
- *  deps: the release's margin, and, once the runner closes, until the end of its close's window (LoopDeps.stopBy). */
-export const claimFlushBounds = (loopDeps: Pick<LoopDeps, "releaseMarginMs" | "stopBy">): Pick<ClaimReads, "ledgerFlushMs" | "ledgerFlushBy"> => ({
+/** How long a claim's release waits for its ledger's writes (ClaimReads.ledgerFlushMs, .ledgerFlushLeftMs), from its
+ *  loop's deps: the release's margin, and, once the runner closes, until the end of its close's window
+ *  (LoopDeps.stopLeftMs). */
+export const claimFlushBounds = (loopDeps: Pick<LoopDeps, "releaseMarginMs" | "stopLeftMs">): Pick<ClaimReads, "ledgerFlushMs" | "ledgerFlushLeftMs"> => ({
   ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS,
-  ...(loopDeps.stopBy ? { ledgerFlushBy: loopDeps.stopBy } : {}),
+  ...(loopDeps.stopLeftMs ? { ledgerFlushLeftMs: loopDeps.stopLeftMs } : {}),
 });
 
 interface EarlyArchilClaim {
@@ -1756,10 +1758,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
         // In a close the flush shares the close's one deadline with a cut release's booking before it: its margin, cut short
         // at the window's end (stopBy), where the claim is no longer renewed, however long the booking took. Never longer
-        // than its margin, so a release early in the close leaves the window to the claim's hand-back after it.
+        // than its margin, so a release early in the close leaves the window to the claim's hand-back after it. What is
+        // left of the window is read on the monotonic clock the runner's own wait for its end runs on: a wall clock
+        // stepped forward never ends the flush while the runner still holds the claim.
         const margin = reads.ledgerFlushMs ?? RELEASE_MARGIN_MS;
-        const flushBy = reads.ledgerFlushBy?.();
-        await ledger.flush(flushBy === undefined ? margin : Math.min(margin, Math.max(0, flushBy - Date.now())));
+        const left = reads.ledgerFlushLeftMs?.();
+        await ledger.flush(left === undefined ? margin : Math.min(margin, Math.max(0, left)));
       }
     })(),
     ...(projectGate ? { projectEnd: async () => {

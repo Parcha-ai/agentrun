@@ -403,10 +403,11 @@ export interface LoopDeps {
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;
-  /** While its runner closes: the end of the close's window (ms since the epoch, Runner.close's stopBy), past which its
-   *  claims are no longer renewed. The claim's ledger flush keeps its margin but ends there, never a whole margin after
-   *  a cut's booking: the booking and the flush share the one deadline. Undefined: not closing, the margin alone. */
-  stopBy?: () => number | undefined;
+  /** While its runner closes: what is left of the close's window in ms (ProcessClose.stopLeftMs, on the monotonic clock
+   *  the runner's own wait for the window's end runs on), past which its claims are no longer renewed. The claim's ledger
+   *  flush keeps its margin but ends there, never a whole margin after a cut's booking: the booking and the flush share
+   *  the one deadline. Undefined: not closing, the margin alone. */
+  stopLeftMs?: () => number | undefined;
 }
 
 /** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake

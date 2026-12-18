@@ -148,13 +148,15 @@ test("a turn still running after the drain books one shutdown cut and releases o
 
 test("a slow release keeps renewing until the original close bound and invalidates silently", options, async (t) => {
   const { close, tick, deps, trace, attempts, end } = await fixture(t);
+  // The close's monotonic clock, kept on the test's own time.
+  t.mock.method(performance, "now", () => Date.now());
   const closing = close();
   await tick(1_000);
   await tick(1_000);
   // The cleanup and its margin run from close, with one more second reserved for booking the cut.
   assert.equal(deps.releaseBy(), start + 7_000);
   // The claim's ledger flush waits until the close's end, the second reserved for the cut's booking included.
-  assert.equal(deps.stopBy(), start + 8_000);
+  assert.equal(deps.stopLeftMs(), 8_000 - 2_000);
   for (let i = 0; i < 5; i++) await tick(1_000);
   await tick(999);
   assert.equal(deps.stillHolds(), true);
