@@ -74,7 +74,7 @@ export function withoutOpenRequests(entries: readonly EntryLike[], cut: boolean)
 }
 
 /** Keep the first booking of each paid turn when projecting the tools meter, as bookedSpend does. */
-export function firstPaidBookings(entries: readonly EntryLike[]): readonly EntryLike[] {
+export function firstPaidBookings(entries: EntryLike[]): EntryLike[] {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return entries;
   const seen = new Set<number>();

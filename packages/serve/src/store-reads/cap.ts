@@ -90,7 +90,9 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
   const state = turn ?? await spendTurn(store, runId);
   const cost = state === "running" ? inFlightBooking(entries, await liveCut(store, runId, context, entries, journal)) : idleBooking(entries, model, state === "idle");
   if (cost) return { usd: cost.atMost ? null : cost.usd, basis: costBasisOf(model) };
-  return { usd: await spentOnce(store, runId, entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
+  // Before the first model booking, the live total still has to count the same paid turns as the meters.
+  const fallback = state === "running" ? firstPaidBookings(entries) : entries;
+  return { usd: await spentOnce(store, runId, fallback), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
 /** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
