@@ -70,6 +70,7 @@ import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { until } from "../until.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import { unclosed } from "./book-cut.js";
@@ -87,10 +88,9 @@ import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
+import { PANE_SESSION } from "./pane-session.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
-/** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
-const PANE_SESSION = "pane";
 const MARK = "agentrun.pane";
 export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
@@ -426,6 +426,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           const reports = drainReportsFor(launch.features) ? new EndReports(deps.signal) : undefined;
           const settlePaid = async () => {
+            // A command may already have started the last release before session.stop. As in makeBox, a person's
+            // stop can end the run first. Otherwise settle the sandbox's time only after the delete answers.
+            if (boxGoing) await until(boxGoing, stopping.signal).catch(() => undefined);
             boxPaid.never();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
             webEnding.abort();

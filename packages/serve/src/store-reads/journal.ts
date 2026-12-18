@@ -20,7 +20,7 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -67,7 +67,7 @@ export async function runReflect(store: Store, runId: string, context: Context):
 type Records = Awaited<ReturnType<typeof journalRecords>>;
 
 /** runReflect over records already read. */
-export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
+export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
   const ranges = reflectRanges(records.submissions ?? [], records.entries);
   const newest = ranges.at(-1);
   if (newest === undefined) return undefined;
@@ -235,6 +235,14 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
   });
 }
 
+/** The same live bookings feed the cost block and the timeline. Fall back to
+ *  answers before the first model booking unless a cut left a request out. */
+export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
+  if (costIsBooked(entries, isCliRecord(entries))) return undefined;
+  const settled = withoutOpenRequests(entries, cut);
+  return bookedSpend(settled, "model").requests || (cut && openRequestsOf(entries)) ? settled : undefined;
+}
+
 /** A run's timeline rows, the renderer (timelineOf) unchanged, over the one store's entries, with a CLI harness's record
  *  rendered as its pi-shaped entries (piShaped) and its paid tool charges read back from the paid-tools session
  *  (withPaidCosts). A run whose record carries no per-request cost (a CLI harness's, a workflow's: metrics.ts
@@ -316,9 +324,11 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
-  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
+  const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && (!reflect || reflect.until !== undefined)
+    ? inFlightEntries(entries, read.turnCut === true) : undefined;
+  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
+  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
 }
@@ -385,10 +395,10 @@ const catalogNamed = (rows: TimelineEvent[], catalog: ReadonlyMap<string, string
 
 /** Whether the run's newest turn is over, cut (turns.ts: no message of the run's open, the newest one's end interrupted),
  *  its end-of-run turn's entries apart, as the run's view reads its status. */
-function turnCutOf(records: Records, reflect: Reflect | undefined): boolean {
+export function turnCutOf(records: Pick<Records, "entries" | "submissions">, reflect = reflectOf(records) as Reflect | undefined): boolean {
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], reflect ? (id: number) => reflects(reflect, id) : undefined);
-  return turns.end()?.status === "interrupted";
+  return turns.cut;
 }
 
 /** `rows` with each tool call's result row carrying the computer protocol calls it made (`computer_calls`, and
@@ -450,14 +460,14 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
-/** A CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
+/** A live, CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
  *  session of the run but its decisions'): its model requests and its paid tool calls, their sum (unknown while one's cost is, with what is known so far,
  *  costsofar/1), in the renderer's words (`Cost` once ended, else `Cost so far`). The renderer's own row is replaced in
  *  place; a run that booked a request and rendered none gets one at the end. One that booked none keeps its rows, with no
  *  usage row, unless it is a CLI run whose model worked with none booked (metrics.ts cliModelWorked: its requests went
  *  past its model proxy): its usage row says its cost is unknown, its model's work one charge with no price, so its view,
  *  live or ended, reads unknown, never $0. */
-function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
+function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries, startedAt?: number): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
   const paid = bookedSpend(entries, "paid");
@@ -476,26 +486,35 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   // hold keeps its bound on a known sum ("at most"), and joins no known part of an unknown one.
   const cost = costWordsOf([model, paid], unbooked ? 1 : 0);
   const usd = cost.usd;
-  // Every model request on a free model, booked so, and nothing else charged: its $0 says why.
-  const free = usd === 0 && model.free === true;
+  // Pending requests count as sent and prevent an all-free label. Their holds never add spend.
+  const sentModel = sent === entries ? model : bookedSpend(sent, "model");
+  const free = usd === 0 && sentModel.free === true;
   const dollars = (value: number) => (value === 0 ? "$0" : `$${value.toFixed(4)}`);
   const spent = free ? FREE_COST : usd !== null ? `${cost.upper_bound ? "at most " : ""}${dollars(usd)}` : `${dollars(cost.so_far_usd ?? 0)} known, ${cost.unpriced ?? 0} not priced,`;
   // Its tool calls with no price as the renderer counted them from the journal (TOOL_UNMETERED), as on a pi run's row.
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests - extraBatchItems(entries), notMetered);
+  const requests = sentModel.requests;
   const summary = nativeAggregate
     // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
     ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
     : unbooked
     ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
-    : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);
+    : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${calls}`);
   // Its so-far figures whenever the words say them: while the cost is unknown, and beside a bound (its exact part and holds).
-  const usage = { usd, requests: nativeAggregate ? null : model.requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
+  const usage = { usd, requests: nativeAggregate ? null : requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
   const last = rows[rows.length - 1];
+  const start = !last && startedAt !== undefined ? new Date(startedAt).toISOString() : undefined;
   const base: TimelineEvent = at >= 0 ? rows[at]! : {
+    ...(start ? { timestamp: start, created_at: start } : {}),
     ...last!, id: `${last?.conversation_id ?? 0}:usage`, agent_label: null, text: null,
     tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
   };
+  // A synthetic usage row shares the preceding row's time, never its message origin.
+  if (at < 0) {
+    delete base.origin;
+    delete base.trigger;
+  }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
   out.splice(at >= 0 ? at : out.length, 0, row);

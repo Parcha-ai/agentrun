@@ -40,6 +40,7 @@ import {
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
+import { replayRecords } from "../replay-records.js";
 import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, type FiringRecord } from "../trigger-firing-state.js";
@@ -1188,6 +1189,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly importAgentLeases: ReturnType<typeof agentImporter>;
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly toolAdmissions: Store["toolAdmissions"];
+  readonly replays: Store["replays"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -3253,6 +3255,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.toolAdmissions = toolAdmissions(db, now);
+    this.replays = replayRecords(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));

@@ -12,7 +12,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
-import { runUsageOverStore } from "../dist/run-usage.js";
+import { runReadRoutes } from "../dist/routes/run-read.js";
+import { receiptProjection, runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
@@ -398,6 +399,17 @@ for (const [what, price] of [["priced by the runner", () => 1.5], ["the runner h
   assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), before, "nothing written");
 });
 
+test("a charge in another conversation cannot withhold an independent paid price on a failed check", () => {
+  const entries = [
+    { conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 2 } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 1, usd: 2.6, awaitingCharge: { key: A, ceilingUsd: 2.6 } } },
+    { conversationId: 2, kind: "runner.turn", data: { turn: 2, usd: 0.9, awaitingCharge: { key: C } } },
+    { conversationId: 3, kind: "runner.charge", data: { turn: 2, key: C, usd: 0.9 } },
+  ];
+  const cost = runCostOf(receiptProjection(entries)(null));
+  assert.deepEqual([cost.usd, cost.known, cost.unpriced], [null, 0.9, 1]);
+});
+
 // An estimated job's source (its receipt names a unit bound) is the exception to the refusal: its report is its stated
 // cost, only lowering its estimate within its limits, so the runner commits it as its own report wherever the child
 // acknowledges it, as before redirects were refused. The child's report on the other receipt is undone in usage. A
@@ -436,6 +448,29 @@ for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(
   }
   await commitWrites(journal, writes, BACKGROUND_CONTEXT);
   await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  if (estimated) {
+    // The child already folded the report on C. Until the redirect is readable,
+    // neither that figure nor the source ceiling is a checked subtotal.
+    const unavailable = source => new Proxy(source, {
+      get(target, key) {
+        if (key === "snapshot") return read => target.snapshot(inner => read(unavailable(inner)));
+        if (key === "settings") return { ...target.settings, async get(name) {
+          if (name === runnerLedgerKey(runId)) throw new Error("report unavailable");
+          return target.settings.get(name);
+        } };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const from = unavailable(store);
+    const { runRead } = runReadRoutes({
+      ctx: BACKGROUND_CONTEXT, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+      learning: "off", learningShown: async () => ({ name: x => x }),
+    });
+    const { cost } = await runRead(runId, "");
+    assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.billable_usd], [null, 0, 2, null]);
+    assert.deepEqual((await runUsageOverStore(from, runId)).total, { usd: null, so_far_usd: 0, unpriced: 2 });
+  }
   const { lines } = await runUsageOverStore(store, runId);
   near(lines.find((line) => line.charged_by === "fal").usd, 0.4, "the usage line: the job at the runner's report");
   assert.equal(lines.find((line) => line.charged_by === "other").usd, null, "the other receipt stays unknown");

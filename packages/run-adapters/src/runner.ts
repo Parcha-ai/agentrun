@@ -134,6 +134,8 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
   /** On a refusal for good that ends the run (a host tool's stop): the class of the run's failure when it is the
    *  platform's, not the run's (`platform`); absent, the run was refused. */
   ends?: "platform";
+  /** A parent has reserved room but has yet to enter this session's booking. */
+  sharedWait?: true;
   waits?: true };
 
 /** A request admitted and not yet answered, as a budget holds it: at what its host held for it (`holdUsd`), when it held

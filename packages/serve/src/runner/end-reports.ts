@@ -1,6 +1,7 @@
 import type { AmendCharge } from "@parcha/agentrun-kernel";
 import type { EndReports } from "@parcha/agentrun-kernel/kernel/cap";
 import type { PaidBooking } from "../paid-calls.js";
+import type { Store } from "../store/store.js";
 import type { RunFeatures } from "../run-launch.js";
 
 /** Keep the wait and the receipt-only retry under one switch. Whether an
@@ -18,4 +19,24 @@ export function queuedReport(reports: EndReports, amend: AmendCharge): NonNullab
       ? amend(key, delivery) : amend(key, delivery.price, delivery.options);
     return undefined;
   });
+}
+
+/** Bound only the read. A late answer has no writer attached to it. A fence
+ *  still reaches the claim's own handler, and a timeout is never an empty list. */
+export async function readReceiptReports(settings: Store["settings"] | undefined, runId: string, waitMs?: number) {
+  const { receiptReports } = await import("./runner-ledger.js");
+  const read = receiptReports(settings, runId);
+  if (waitMs === undefined) return read;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Tool reports unavailable before release")), waitMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function readToolReports(settings: Store["settings"] | undefined, runId: string, waitMs?: number) {
+  return (await readReceiptReports(settings, runId, waitMs)).committed;
 }
