@@ -172,9 +172,10 @@ export class ClaimRefused extends Error {
 }
 
 /** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
- *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
- *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
- *  the step's own; `cause` is what the step threw. */
+ *  build fetched, Claude Code installed, agy found; PaneDriver.start before it returned the session: its jail's probe,
+ *  its spawn, its initialize): the run never reached its model, so it ends failed as the harness not available here
+ *  (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is the step's own;
+ *  `cause` is what the step threw. */
 export class PaneUnprepared extends Error {
   override name = "PaneUnprepared";
   constructor(error: unknown) {
