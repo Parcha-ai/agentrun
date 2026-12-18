@@ -176,6 +176,8 @@ for (const runnerCap of [undefined, 1]) test(`built-in fal on the model gateway,
   assert.equal(refused.answer.ok, false);
   assert.equal(refused.answer.gate, "moderation_blocked", JSON.stringify(refused.answer));
   const turns = (await refused.records()).filter((r) => r.kind === "runner.turn");
+  // Admitted once: with no turn, every() below would hold of nothing.
+  assert.equal(turns.length, 1, `one turn, its hold admitted: ${JSON.stringify(turns.map((r) => r.data))}`);
   assert.ok(turns.every((r) => r.data.givenBack === true && r.data.awaitingCharge === undefined), `given back, no receipt: ${JSON.stringify(turns.map((r) => r.data))}`);
   assert.deepEqual(await refused.charges(), []);
   near(gated.capSpent(), 0, "the run's cap");
