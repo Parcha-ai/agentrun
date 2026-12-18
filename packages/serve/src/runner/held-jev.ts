@@ -19,7 +19,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const reserve = jevAllowance(store, claim, env, log);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
-  async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null) {
+  async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
     const id = randomUUID();
@@ -56,7 +56,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
         try {
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
-          await settle(actual, guard ? undefined : !!paid, ledgerId);
+          await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag);
         }
       } catch (error) {
         if (guard || !sent) throw error;
@@ -79,7 +79,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model: JEV_MODEL });
       const signal = combined(ctx.signal);
       const deadlineMs = ctx.deadlineMs === null ? 30_000 : Math.min(ctx.deadlineMs, 30_000);
-      return send(jevHoldUsd(asked), false, signal, () => raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs }), r => r.cost_usd);
+      const rankTag = "rankTag" in ctx && typeof ctx.rankTag === "string" &&
+        /^operator_jev_rank:[a-f0-9-]{36}$/.test(ctx.rankTag) ? ctx.rankTag : undefined;
+      return send(jevHoldUsd(asked), false, signal, () => raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs }), r => r.cost_usd, rankTag);
     },
   };
   const guard: WebDecider["guard"] | undefined = binding?.guard && (async (url, status, text, ctx) => {

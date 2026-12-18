@@ -577,8 +577,8 @@ test("a browser claim can still check a page with the operator guard enabled", a
   assert.equal(f.gw.requests.length, 1);
 });
 
-for (const completed of [false, true]) {
-  test(`an orphaned ranking cannot absorb a direct decision with unknown cost (other ranking completed=${completed})`, async t => {
+for (const other of ["none", "matched", "unmatched"]) {
+  test(`an orphaned ranking cannot absorb a direct decision with unknown cost (other ranking=${other})`, async t => {
     const f = await fixture(t, { tools: ["web_search"], gateway: { omitUsage: true }, turnRoom: 1_000_000_000 });
     const claim = await f.firstClaim();
     const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
@@ -589,9 +589,14 @@ for (const completed of [false, true]) {
       AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
       [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) }, turn.held.child);
     const search = () => searchFor(env, { query: "widgets delaware", n: 4 });
-    if (completed) assert.match((await bookedIn({ call: "first", paid }, search)).sift, /^jev ordered/);
+    if (other !== "none") {
+      // A different request in the same claim cannot stand in for this decision.
+      const first = other === "matched" ? paid : { ...paid, admit: request => paid.admit(request.chargedBy === "typesafe"
+        ? { ...request, tag: "operator_jev_rank:00000000-0000-4000-8000-000000000001" } : request) };
+      assert.match((await bookedIn({ call: "first", paid: first }, search)).sift, /^jev ordered/);
+    }
     const sent = f.gw.requests.length;
-    assert.ok(completed ? sent > 1 : sent === 1);
+    assert.ok(other === "none" ? sent === 1 : sent > 1);
     let interrupted = false;
     const cut = { ...paid, async admit(request) {
       const answer = await paid.admit(request);
@@ -609,9 +614,10 @@ for (const completed of [false, true]) {
     assert.equal(sample.complete, false, "the direct decision still lacks a price");
     const usage = await runUsageOverStore(f.store, "run");
     const lines = usage.lines.filter(line => line.charged_by === "typesafe");
-    assert.equal(lines.find(line => line.billable)?.unpriced, 1);
+    const unknown = other === "unmatched" ? sent : 1;
+    assert.equal(lines.find(line => line.billable)?.unpriced, unknown);
     assert.equal(lines.find(line => line.absorbed === "cut_unpriced")?.quantity, sent);
-    assert.equal(usage.total.unpriced, sent + 1);
+    assert.equal(usage.total.unpriced, sent + unknown);
   });
 }
 

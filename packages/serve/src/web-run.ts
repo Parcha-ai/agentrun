@@ -114,6 +114,9 @@ export type SearchOn = () => Promise<SearchModels | undefined>;
 /** The models of the search in flight. */
 export const searchingOn = new AsyncLocalStorage<SearchOn | undefined>();
 
+// A ranking can repeat the same input. Correlate each paid request with just the decision it sends.
+const ranking = new AsyncLocalStorage<string>();
+
 const serverLog = (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`);
 
 /** A code as a log line may carry it: a short identifier (HTTP_429, CONNECT), else nothing. */
@@ -212,7 +215,11 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   const binding = hostedJev(env);
   if (binding?.route === "unavailable") return undefined;
   if (binding?.provider) {
-    const rank = deciderFrom(binding.provider, { price: JEV_PUBLISHED_PRICING });
+    const provider = binding.provider;
+    const rank = deciderFrom({ ...provider, decide(request, ctx) {
+      const context = { ...ctx, rankTag: ranking.getStore() };
+      return provider.decide(request, context);
+    } }, { price: JEV_PUBLISHED_PRICING });
     return { decider: { ...rank, guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) }, model: JEV_MODEL };
   }
   const key = binding ? undefined : handedKeyOf(env, JEV_KEY_ENV);
@@ -305,7 +312,11 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
-    pay: (fee, send) => paidRequest(operatorRank && fee.by === "jev" ? { ...fee, by: "typesafe", operatorRank: true } : fee, send),
+    pay: (fee, send) => {
+      if (!operatorRank || fee.by !== "jev") return paidRequest(fee, send);
+      const tag = `operator_jev_rank:${randomUUID()}`;
+      return paidRequest({ ...fee, by: "typesafe", operatorRank: tag }, held => ranking.run(tag, send, held));
+    },
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),

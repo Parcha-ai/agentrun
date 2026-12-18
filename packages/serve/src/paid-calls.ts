@@ -148,14 +148,14 @@ export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>):
  *  it at its hold, never less, and its Charge says so (`held`). It throws PaidRefused, in the cap's words, when the cap
  *  does not hold its price, when its hold could not be kept, or when the call has no run's ledger, and then nothing is
  *  sent. A request that throws throws, settled at its hold. */
-export async function paidRequest(fee: Fee & { operatorRank?: true }, send: (heldUsd: number) => Promise<Sent>): Promise<Charge> {
+export async function paidRequest(fee: Fee & { operatorRank?: string }, send: (heldUsd: number) => Promise<Sent>): Promise<Charge> {
   const ledger = ledgers.getStore();
   if (!ledger?.paid) throw new PaidRefused(unbookedRefusal(fee.name));
   // What the cap held: the fee's price, or less for a fee with a `least` (paidStep's `run` is told it).
   let held = fee.usd;
   const stepped = await paidStep(ledger.paid, ledger.call, {
     name: fee.name, holdUsd: fee.usd, basis: fee.basis, by: fee.by, ...(fee.least ? { least: fee.least } : {}),
-    ...(fee.operatorRank && { tag: "operator_jev_rank" }),
+    ...(fee.operatorRank && { tag: fee.operatorRank }),
   }, (heldUsd) => send((held = heldUsd)), (outcome) => {
     // A null settlement keeps the cap's hold without claiming a known provider price.
     if ("thrown" in outcome) return fee.operatorRank ? null : held;
