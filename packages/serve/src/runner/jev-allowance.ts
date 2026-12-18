@@ -89,7 +89,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId } : undefined);
+      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId } : undefined);
     };
   };
 }

@@ -57,7 +57,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
         try {
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
-          await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag);
+          const record = !guard && sent && (!failure || actual !== 0);
+          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag);
         }
       } catch (error) {
         if (guard || !sent) throw error;

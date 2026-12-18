@@ -1023,7 +1023,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
   }
   for (const { tag, missing, balance, unpriced, tools } of groups.values()) {
     const extra = Math.max(0, Math.round(balance * 1e12) / 1e12);
-    if (!extra && unpriced <= 0) continue;
+    if (!extra && unpriced <= 0 && missing <= 0) continue;
     const part = { known: extra, unpriced: Math.max(0, unpriced), bounded: 0, atMost: 0 };
     booked.total = costWordsOf([usageParts(booked.total), part]);
     if (tools) {
@@ -1031,7 +1031,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
       Object.assign(tools, costWordsOf([usageParts(tools), part]));
     } else {
       booked.lines.push({ ...tag, meter: "tools", model: null, provider: "typesafe", charged_by: "typesafe",
-        quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
+        quantity: Math.max(0, missing), unit: "call", basis: extra || unpriced <= 0 ? "reported" : "unpriced", ...costWordsOf([part]) });
     }
   }
   return charges;
