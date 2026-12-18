@@ -48,7 +48,7 @@ import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
-import { learningEndOfRun, processRoomReads } from "./learning-end.js";
+import { learningEndOfRun, processRoomReads, stretchHolds } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
@@ -1088,7 +1088,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // turn budget, never a later claim's, and what the runner's ledger and the run's process's own (a browser session's
   // reserve, HeldEndOfRunInput.openHolds, filled by the end step) hold open. Before the end step hands it, or where it
   // can't be read: no room.
-  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => ledger.heldUsd());
+  // Its computers' stretches held on the runner's ledger, which the process's holds too (counted once, on the runner's).
+  const runnerStretches = stretchHolds();
+  const { roomReads, hand: handHolds } = processRoomReads(() => deps.store.runs.turnBudget(claim), () => ledger.heldUsd(), () => runnerStretches.byProvider());
   const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
@@ -1587,7 +1589,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const noExec = noExecRegionOf(made);
       const workspace = await runWorkspace();
       const say = typeof ask.say === "function" ? ask.say : undefined;
-      const computeLedgers = heldComputeLedgers(ask.compute, ledger);
+      const computeLedgers = heldComputeLedgers(ask.compute, ledger, runnerStretches);
       const at = stepNow();
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
@@ -2050,13 +2052,14 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
 /** The claim's computers' ledgers for computerForClaim: the runner's own (`own`, runner-ledger.ts), which judges at once
  *  and waits on nothing the process hands, and the process's (heldComputeLedger) beside it when it handed one. The
  *  runner's meter holds and books on its own ledger whatever the process does; the process's meter books its records as
- *  before. A refusal of the runner's own pauses the run through the process's pause, when it handed one. */
-export function heldComputeLedgers(given: unknown, own: RunnerLedger): { readonly ledger: ComputeLedger; readonly runner?: ComputeLedger } {
+ *  before. A refusal of the runner's own pauses the run through the process's pause, when it handed one. `stretches`:
+ *  keeps the stretches the runner's meter holds open (learning-end.ts stretchHolds). */
+export function heldComputeLedgers(given: unknown, own: RunnerLedger, stretches?: ReturnType<typeof stretchHolds>): { readonly ledger: ComputeLedger; readonly runner?: ComputeLedger } {
   const run = heldComputeLedger(given);
   // While the process's cap cannot judge (its spec still built), nothing is held before a computer's create, as the
   // process's own meter holds nothing then: the computer is made as before, its first stretch held owed on the runner's
   // ledger once it is, and the run pauses at its cap. Past that, the runner refuses a computer its ledger has no room for.
-  const runner: ComputeLedger = { paid: own.over(undefined), judges: () => true, ...(run ? { holdsAhead: () => run.judges?.() === true } : {}), ...(run?.pause ? { pause: run.pause } : {}) };
+  const runner: ComputeLedger = { paid: stretches ? stretches.over(own.over(undefined)) : own.over(undefined), judges: () => true, ...(run ? { holdsAhead: () => run.judges?.() === true } : {}), ...(run?.pause ? { pause: run.pause } : {}) };
   return run ? { ledger: run, runner } : { ledger: runner };
 }
 

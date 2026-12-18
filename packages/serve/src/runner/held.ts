@@ -242,15 +242,20 @@ export type HeldEmailSend = { readonly call_id: string; readonly to: readonly st
  *  channel (so answered later), and `openHolds`, what the paid steps of the process's own ledger hold open now
  *  (setProcessHolds), asked over the channel too: a browser session's reserve is held there alone, never on the runner's
  *  ledger, and its learning room under the turn's guard counts it (learning-end.ts guardRoomOf). */
-export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<number | null> };
+export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<ProcessHolds | null> };
+
+/** What a run's process's ledger holds open (setProcessHolds): `heldUsd`, all of it as its cap reads it; `stretchUsd`, of
+ *  that, its computers' stretches still open, by provider (learning-end.ts stretchHolds), which its runner's ledger holds
+ *  too and counts once. */
+export type ProcessHolds = { readonly heldUsd: number; readonly stretchUsd: Readonly<Record<string, number>> };
 
 let current: Held | undefined;
-let processHolds: (() => number | null) | undefined;
+let processHolds: (() => ProcessHolds | null) | undefined;
 
 /** Sets what the paid steps of this process's run ledger hold open (adapter-loop.ts RunLedger, as its cap reads them):
  *  the loop that builds that ledger, in a run's own process. Unset, the process's holds can't be read: its learning
  *  under the turn's guard gets no room (learning-end.ts processRoomReads). */
-export function setProcessHolds(read: () => number | null): void {
+export function setProcessHolds(read: () => ProcessHolds | null): void {
   processHolds = read;
 }
 

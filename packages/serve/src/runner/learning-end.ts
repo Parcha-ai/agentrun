@@ -74,7 +74,9 @@ import { type Committed, createReflectHook, type DraftCommit } from "./reflect-h
 import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
-import { held, heldEndOfRun } from "./held.js";
+import { held, heldEndOfRun, type ProcessHolds } from "./held.js";
+import { COMPUTE_TOOL } from "../cap.js";
+import type { PaidBooking } from "../paid-calls.js";
 import { revisionWithheld, withheldWorkflowsOf } from "./learning-served.js";
 
 /** What the step reads: the run's store (its agent's learning among it), the data directory (the server's tool settings
@@ -314,23 +316,77 @@ export type RoomReads = {
 export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"]): { roomReads: RoomReads } =>
   ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(ledger ? { openHoldsUsd: async () => ledger.paid.capHeldUsd() } : {}) } });
 
+/** The computers' stretches one ledger holds open, by admit id (compute-cost.ts holdOf: each stretch admitted once as a
+ *  hold under its own id, `usd` as `usdOf` reads its hold), each gone at its close: its settle, whatever it answers, or an
+ *  admit that failed. `over` books on `paid` and keeps them. */
+export function stretchHolds(usdOf: (usd: number, provider: string | undefined) => number = (usd) => usd) {
+  const open = new Map<string, { readonly provider: string; readonly usd: number }>();
+  const admitted = (request: Parameters<PaidBooking["admit"]>[0], heldUsd: number = request.holdUsd): void => {
+    if (request.tool === COMPUTE_TOOL && request.hold === true) open.set(request.id, { provider: request.chargedBy ?? "", usd: usdOf(heldUsd, request.chargedBy) });
+    else open.delete(request.id);
+  };
+  const closed = (id: string): void => void open.delete(id);
+  return {
+    admitted,
+    closed,
+    /** What is open, by provider. */
+    byProvider: (): Record<string, number> => {
+      const out: Record<string, number> = {};
+      for (const { provider, usd } of open.values()) out[provider] = (out[provider] ?? 0) + usd;
+      return out;
+    },
+    over: (paid: PaidBooking): PaidBooking => Object.assign(Object.create(paid) as PaidBooking, {
+      admit: async (request: Parameters<PaidBooking["admit"]>[0]) => {
+        try {
+          const admission = await paid.admit(request);
+          admitted(request);
+          return admission;
+        } catch (error) {
+          closed(request.id);
+          throw error;
+        }
+      },
+      settle: (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]) => {
+        closed(id);
+        return paid.settle(id, usd, options);
+      },
+    }),
+  };
+}
+
+/** Whether `holds` is what a run's process hands for its ledger's open holds (held.ts ProcessHolds). */
+const processHoldsOf = (holds: unknown): ProcessHolds | null => {
+  const at = holds as Partial<ProcessHolds> | null | undefined;
+  const fine = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+  if (!at || typeof at !== "object" || !fine(at.heldUsd) || !at.stretchUsd || typeof at.stretchUsd !== "object") return null;
+  return Object.values(at.stretchUsd).every(fine) ? (at as ProcessHolds) : null;
+};
+
 /** The room reads of a claim whose run works in its own process (run-child-host.ts heldFor): `turnBudget`, the claim's
  *  own fenced read; and what is held open both on the runner's ledger (`runnerHeld`, runner-ledger.ts heldUsd) and on the
  *  process's own (a browser session's reserve is held there alone), the latter as the process hands it with its end step
- *  (`hand`, held.ts HeldEndOfRunInput.openHolds). Before it is handed, or where it can't be read: no room. */
-export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
-  let processHeld: (() => Promise<number | null>) | undefined;
+ *  (`hand`, held.ts HeldEndOfRunInput.openHolds). A computer's stretch is metered on both (compute-cost.ts teeMeter):
+ *  counted once, on the runner's, by taking off the process's what both hold open for its provider (`runnerStretches`,
+ *  stretchHolds), never more than either holds, never below nothing. Before it is handed, or where it can't be read: no
+ *  room. */
+export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]>, runnerHeld: () => Promise<number>, runnerStretches: () => Readonly<Record<string, number>> = () => ({})): { readonly roomReads: RoomReads; hand(openHolds: unknown): void } {
+  let processHeld: (() => Promise<unknown>) | undefined;
   return {
     roomReads: {
       turnBudget,
       openHoldsUsd: async () => {
         if (!processHeld) return null;
-        const [own, theirs] = await Promise.all([runnerHeld(), processHeld()]);
-        return theirs === null || !Number.isFinite(theirs) || theirs < 0 ? null : own + theirs;
+        const [own, handed] = await Promise.all([runnerHeld(), processHeld()]);
+        const theirs = processHoldsOf(handed);
+        if (theirs === null) return null;
+        const mine = runnerStretches();
+        let both = 0;
+        for (const [provider, usd] of Object.entries(theirs.stretchUsd)) both += Math.min(usd, Math.max(0, mine[provider] ?? 0));
+        return own + Math.max(0, theirs.heldUsd - both);
       },
     },
     hand: (openHolds) => {
-      processHeld = typeof openHolds === "function" ? (openHolds as () => Promise<number | null>) : undefined;
+      processHeld = typeof openHolds === "function" ? (openHolds as () => Promise<unknown>) : undefined;
     },
   };
 }

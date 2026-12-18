@@ -311,7 +311,7 @@ test("a browser session's reserve held on the run's own process alone is never r
   setHeld(undefined);
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
   let reserve = 300;
-  setProcessHolds(() => reserve);
+  setProcessHolds(() => (reserve === null ? null : { heldUsd: reserve, stretchUsd: {} }));
   setHeld({ endOfRun: async (input) => void hand(input.openHolds) });
   await heldEndOfRun()(ended);
   setHeld(undefined);
@@ -322,13 +322,91 @@ test("a browser session's reserve held on the run's own process alone is never r
   assert.ok(200 + 300 + 2 * each <= 1000);
   // What the runner's ledger holds counts beside it.
   const both = processRoomReads(claimReads(store).turnBudget, async () => 100);
-  both.hand(async () => 300);
+  both.hand(async () => ({ heldUsd: 300, stretchUsd: {} }));
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, both.roomReads), 1000 - 200 - 100 - 300);
   // A process hold that can't be read, or a hand that is no read, leaves no room.
   reserve = null;
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
   hand(undefined);
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
+});
+
+/** A paid ledger that admits every hold at its price and settles anything: the process's, as a stretch tracker sees it. */
+const openLedger = () => ({ admit: async (request) => ({ id: request.id, booked: false, heldUsd: request.holdUsd }), settle: async () => 0 });
+/** A computer's stretch of `usd` for provider `by`, held ahead as compute-cost.ts holdOf admits it. */
+const stretch = (id, usd, by = "e2b") => ({ id, name: `${by}'s computer time`, holdUsd: usd, basis: "a stretch", chargedBy: by, tool: "compute", hold: true });
+/** A browser session's reserve of `usd`, held on the run's process's ledger alone. */
+const reserveOf = (usd) => ({ id: "browser-1", name: "browser session", holdUsd: usd, basis: "a reserve", chargedBy: "browserbase", hold: true });
+
+test("a computer's stretch held on both the runner's ledger and the run's process's is counted once beside a browser reserve: never more than either holds, gone at its close, and the room never past the guard", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { heldComputeLedgers } = await import("../dist/runner/run-child-host.js");
+  const { processRoomReads, stretchHolds } = await import("../dist/runner/learning-end.js");
+  // The runner's ledger of the claim, its computer's $100 stretch held through its compute ledger (heldComputeLedgers).
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined);
+  const runnerStretches = stretchHolds();
+  await heldComputeLedgers(undefined, ledger, runnerStretches).ledger.paid.admit(stretch("compute:e2b#hold-1", 100));
+  assert.equal(await ledger.heldUsd(), 100);
+  // The run's process meters the same stretch on its own ledger, and holds a browser session's $300 reserve there alone.
+  const processStretches = stretchHolds();
+  const paid = processStretches.over(openLedger());
+  await paid.admit(stretch("compute:e2b#hold-1", 100));
+  await paid.admit(reserveOf(300));
+  let heldUsd = 400;
+  const handed = async () => ({ heldUsd, stretchUsd: processStretches.byProvider() });
+  const { store } = storeOf({ turn: { ...BUDGET, spentUsd: 200 } });
+  /** The runner's room reads, the process's holds handed. */
+  const readsOf = (runnerHeld = () => ledger.heldUsd(), mine = () => runnerStretches.byProvider()) => {
+    const reads = processRoomReads(claimReads(store).turnBudget, runnerHeld, mine);
+    reads.hand(handed);
+    return reads.roomReads;
+  };
+  const room = (...given) => guardRoomOf(store, "run-1", undefined, undefined, readsOf(...given));
+  // (1) Counted once: $200 spent + the $100 stretch + the $300 reserve leaves $400, never $300.
+  assert.equal(await room(), 1000 - 200 - 100 - 300);
+  assert.equal(await keyedCapOf({ store, runId: "run-1", launch: guarded, roomReads: readsOf() }, 2), 200);
+  // (2) Held again at $40 on the process's ledger: only $40 of it is the runner's too, never the $100 it held before.
+  await paid.admit(stretch("compute:e2b#hold-1", 40));
+  heldUsd = 340;
+  assert.equal(await room(), 1000 - 200 - 100 - 300);
+  // and where the runner's copy holds less than the process's, only that much is taken off.
+  assert.equal(await room(async () => 30, () => ({ e2b: 30 })), 1000 - 200 - 30 - (340 - 30));
+  // (3) Closed without a settle (its admit again aborted): no longer taken off, so both copies count.
+  const aborting = stretchHolds();
+  const refusing = aborting.over({ admit: async () => Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" })), settle: async () => Promise.reject(new Error("unwritten")) });
+  aborting.admitted(stretch("compute:e2b#hold-2", 100));
+  assert.deepEqual(aborting.byProvider(), { e2b: 100 });
+  await assert.rejects(refusing.admit(stretch("compute:e2b#hold-2", 100)), /aborted/);
+  assert.deepEqual(aborting.byProvider(), {});
+  // and one whose settle fails is closed too: never taken off on a guess.
+  aborting.admitted(stretch("compute:e2b#hold-3", 100));
+  await assert.rejects(refusing.settle("compute:e2b#hold-3", 0, { givenBack: true }), /unwritten/);
+  assert.deepEqual(aborting.byProvider(), {});
+  // A stretch the process let go is gone from its count: what is left of it is the reserve alone.
+  await paid.settle("compute:e2b#hold-1", 0, { givenBack: true });
+  heldUsd = 300;
+  assert.deepEqual(processStretches.byProvider(), {});
+  assert.equal(await room(), 1000 - 200 - 100 - 300);
+  // (4) Never past the guard: whatever the process hands, the room is at most what the guard leaves once the runner's
+  // holds are counted, and none for what can't be read.
+  for (const [given, most] of [
+    [{ heldUsd: 0, stretchUsd: { e2b: 500 } }, 1000 - 200 - 100],
+    [{ heldUsd: 50, stretchUsd: { e2b: 100, other: 100 } }, 1000 - 200 - 100],
+    [{ heldUsd: 300, stretchUsd: {} }, 1000 - 200 - 100 - 300],
+  ]) {
+    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.byProvider());
+    reads.hand(async () => given);
+    const left = await guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads);
+    assert.ok(left <= most && left <= 1000 - 200, `${JSON.stringify(given)}: ${left} <= ${most}`);
+  }
+  for (const given of [300, null, { heldUsd: -1, stretchUsd: {} }, { heldUsd: Number.NaN, stretchUsd: {} }, { heldUsd: 300 }, { heldUsd: 300, stretchUsd: { e2b: -5 } }, { heldUsd: 300, stretchUsd: { e2b: "5" } }]) {
+    const reads = processRoomReads(claimReads(store).turnBudget, () => ledger.heldUsd(), () => runnerStretches.byProvider());
+    reads.hand(async () => given);
+    assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, reads.roomReads), 0, JSON.stringify(given));
+  }
 });
 
 test("a protected run's keyed replays share what the guard leaves, and drop as learning_bound when that is too little", async () => {
