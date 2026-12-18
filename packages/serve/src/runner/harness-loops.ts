@@ -95,9 +95,10 @@ export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" |
   const { store } = deps;
   const current = await store.triggers.get(trigger.id);
   const run = await store.runs.get(runId);
+  const workspace = await store.runs.workspace(runId);
   if (!run || !current || current.agentId !== run.agentId ||
-      await store.runs.workspace(runId) !== await store.agents.workspace(run.agentId) ||
-      !(await currentSubscription(store, deps.computerDeps.embeddedGrant, current, trigger.attrs))) {
+      workspace !== await store.agents.workspace(run.agentId) ||
+      !(await currentSubscription(store, deps.computerDeps.embeddedGrant, current, trigger.attrs, workspace === null ? "operator" : "workspace"))) {
     throw new ClaimRefused("The device subscription or its permissions are no longer active.");
   }
 }

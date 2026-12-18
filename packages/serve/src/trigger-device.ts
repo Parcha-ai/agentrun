@@ -99,11 +99,15 @@ export async function devicePermission(store: DeviceStore, grants: EmbeddedGrant
 }
 
 /** Recheck the same source, activation and action permission at every launch boundary. */
-export async function currentSubscription(store: DeviceStore, grants: EmbeddedGrants | undefined, trigger: TriggerRow, attrs: unknown): Promise<boolean> {
+export async function currentSubscription(store: DeviceStore, grants: EmbeddedGrants | undefined, trigger: TriggerRow, attrs: unknown, scope: "operator" | "workspace"): Promise<boolean> {
   const { source } = trigger;
   if (!trigger.enabled || !subscription(source) || !isObject(attrs) || attrs.computer !== source.computer ||
       attrs.event !== source.event || typeof attrs._activation !== "string" ||
       attrs._activation !== await store.triggers.deviceActivation(trigger.id)) return false;
+  if (scope === "operator") {
+    const board = await store.pairedComputers?.get(source.computer);
+    return source.event === CLAP && attrs._output === undefined && isClapBoard(board) && !reservedPairing(board);
+  }
   const permission = await devicePermission(store, grants, trigger);
   return !!permission && permission.output === attrs._output;
 }

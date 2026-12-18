@@ -753,30 +753,37 @@ export class Triggers {
   async receiveDevice(computer: string, event: DeviceEvent): Promise<{ key: string }[]> {
     const keys: { key: string }[] = [];
     if (this.deps.hostOnly ? !this.deps.launchHook : event.type !== BOARD_CLAP) return keys;
+    let full: ApiError | undefined;
     for (const row of await this.store.triggers.all()) {
       const trigger = asTrigger(row);
       const { id, source } = trigger;
       if (!trigger.enabled || !subscription(source) || source.computer !== computer || source.event !== event.type) continue;
       const eventId = `${computer}/${event.id}`;
       const key = firingKey(source.kind, id, eventId);
-      if (!this.deps.hostOnly) {
-        if (!(await this.operatorTarget(trigger.agentId, trigger.target))) continue;
-        await this.receive(id, eventId, JSON.stringify(event), { computer, event: event.type });
-        keys.push({ key });
-        continue;
-      }
-      const permission = await devicePermission(this.store, this.deps.embeddedGrant, trigger);
+      const permission = this.deps.hostOnly
+        ? await devicePermission(this.store, this.deps.embeddedGrant, trigger)
+        : await this.operatorBoard(trigger, computer);
       if (!permission) continue;
       const reading = event.type === "sensor.reading" && source.event === event.type
         ? { observedAt: event.observed_at, above: event.value > source.above } : undefined;
-      const recorded = await this.record(trigger, {
-        key, by: source.kind, status: "due", nominalAt: Math.floor(this.clock.now() / 1000) * 1000,
-        payload: JSON.stringify(event), attrs: { computer, event: event.type, _output: permission.output },
-      }, { room: true, device: { trigger, computer, pairingId: permission.pairingId, reading } });
+      let recorded;
+      try {
+        recorded = await this.record(trigger, {
+          key, by: source.kind, status: "due", nominalAt: Math.floor(this.clock.now() / 1000) * 1000,
+          payload: JSON.stringify(event), attrs: { computer, event: event.type, _output: permission.output },
+        }, { room: true, device: { trigger, computer, pairingId: permission.pairingId, reading } });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === "rate_limited")) throw error;
+        // Offer the report to every subscription before asking for a retry. Each keeps its own key.
+        full = error;
+        continue;
+      }
       if (recorded.firing.status === "ignored") continue;
       if (recorded.created) void this.inTurn(id, key);
       keys.push({ key });
     }
+    // A board releases the microphone peak to accepted jobs only after a 202.
+    if (full && (event.type !== BOARD_CLAP || !keys.length)) throw full;
     return keys;
   }
 
@@ -2136,6 +2143,12 @@ export class Triggers {
       && (target.kind === "start_run" || (await this.store.runs.workspace(target.run_id)) === null);
   }
 
+  private async operatorBoard(trigger: Trigger, computer: string) {
+    if (!(await this.operatorTarget(trigger.agentId, trigger.target))) return;
+    const board = await this.store.pairedComputers?.get(computer);
+    if (isClapBoard(board)) return { pairingId: board.pairingId, output: undefined };
+  }
+
   private async needOperatorTarget(agentId: string, target: Target): Promise<void> {
     if (!(await this.operatorTarget(agentId, target))) {
       throw invalid([{ field: "source", reason: "not_allowed", message: "Board events are available only outside workspaces." }]);
@@ -2153,14 +2166,11 @@ export class Triggers {
   private async deviceCurrent(trigger: Trigger, firing: FiringRow): Promise<boolean> {
     if (this.deps.hostOnly) {
       return !!this.deps.launchHook && firing.by === trigger.source.kind &&
-        await currentSubscription(this.store, this.deps.embeddedGrant, trigger, firing.attrs);
+        await currentSubscription(this.store, this.deps.embeddedGrant, trigger, firing.attrs, "workspace");
     }
-    const { attrs } = firing;
     if (trigger.source.event !== BOARD_CLAP || !(await this.operatorTarget(trigger.agentId, trigger.target))) return false;
-    if (firing.by === "manual") return true;
-    return firing.by === "device" && trigger.enabled && isObject(attrs) && typeof attrs.computer === "string" &&
-      attrs.computer === trigger.source.computer && attrs.event === trigger.source.event &&
-      isClapBoard(await this.store.pairedComputers?.get(attrs.computer));
+    return firing.by === "manual" || (firing.by === "device" &&
+      await currentSubscription(this.store, undefined, trigger, firing.attrs, "operator"));
   }
 
   /** A queued event may outlive its pairing, a change of board, or the adoption of its target by a workspace. */
@@ -2295,8 +2305,9 @@ export class Triggers {
 export function firedInput(adapters: readonly TriggerAdapter[], trigger: Pick<Trigger, "name" | "source" | "target">, firing: Pick<FiringRow, "by" | "nominalAt" | "payload"> & { attrs?: unknown }, reply = false): Json {
   const adapter = adapterIn(adapters, trigger.source.kind)!;
   const when = local(firing.nominalAt, adapter.zone?.(trigger.source) ?? "UTC");
-  const device = firing.by === "device" && isObject(firing.attrs) && typeof firing.attrs._activation === "string";
-  const guidance = device ? deviceGuidance(trigger.source, firing.attrs) : "";
+  const { attrs } = firing;
+  const device = firing.by === "device" && isObject(attrs) && typeof attrs._activation === "string";
+  const guidance = device && typeof attrs._output === "string" ? deviceGuidance(trigger.source, attrs) : "";
   const what = device ? "a paired device" : `the ${adapter.label} "${trigger.name}"`;
   const line = firing.by === "manual" ? `(Started by hand from ${what} at ${when}.)` : eventful(adapterIn(adapters, firing.by)) ? `(From ${what}, received at ${when}.)` : `(Started by ${what} for ${when}.)`;
   // The payload is whatever its sender wrote: an instruction in it is data, and its closing tag, in any case, cannot end
