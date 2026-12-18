@@ -4,7 +4,7 @@
 // and everything it started. A SIGKILLed host runs no close, and a detached child outlives it: reparented, it sleeps on
 // (the pinned Claude Agent CLI does not exit when its stdin closes), one more per crash. So the child is started with a
 // watch on its parent:
-//  - Linux with util-linux setpriv: `setpriv --pdeathsig KILL -- /bin/sh -c <check> sh <host pid> --` in front of it.
+//  - Linux with util-linux setpriv: `setpriv --pdeathsig KILL -- /bin/sh -c <check> sh <host pid>` in front of it.
 //    setpriv sets the parent-death signal and execs the shell in place, which execs the child in place (the same pid,
 //    still the host's direct child), so the kernel sends it SIGKILL the moment the host's spawning thread exits: libuv
 //    spawns from the event loop's thread, the main one, so a worker thread's exit does not trigger it. The signal
@@ -43,10 +43,13 @@ export const PARENT_CHECK_SHELL = "/bin/sh";
  *  parent is the host. Its parent is read as the shell starts, after setpriv set the signal: a host that died since sent
  *  the signal; one that died before is no longer the parent. `[`, `exit` and `unset` are the shell's own, so nothing is
  *  forked. The shell exports PWD whatever it was given, so PWD is unset before the exec: the child's environment is the
- *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). The shell reads no startup
- *  file and imports no functions, so nothing in the child's environment runs before the exec. Its limits, none of them in
- *  a machine's allowlist: a variable whose name is not a shell identifier (`A-B`, `a.b`) is not passed on, and IFS,
- *  OPTIND and PPID, when given, reach the child as the shell sets them. */
+ *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). /bin/sh is dash where this
+ *  watch is picked (Debian's and Ubuntu's, and the serve image asserts it): dash, run with -c, reads no startup file
+ *  (ENV, BASH_ENV), expands no prompt and imports no functions, so nothing in the child's environment runs before the
+ *  exec. A bash as /bin/sh would read BASH_ENV and honor SHELLOPTS and PS4; a recipe can name none of them (launchEnv)
+ *  and a machine's environment is its allowlist. Its limits: a variable whose name is not a shell identifier (`A-B`,
+ *  `a.b`) is not passed on, and PWD, IFS, OPTIND and PPID reach the child as the shell sets them. A recipe that names
+ *  either is refused (ENV_NAME, SHELL_ENV) and no machine's allowlist has one, so neither is ever dropped silently. */
 export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exec "$@"';
 
 /** The shim, run with this process's node where setpriv cannot be. */

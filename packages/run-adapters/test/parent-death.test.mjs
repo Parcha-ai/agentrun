@@ -158,10 +158,11 @@ test('under the parent-death signal, a hostile environment runs nothing before t
   const ran = join(dir, 'ran');
   const sourced = join(dir, 'sourced');
   const startup = join(dir, 'startup.sh');
+  const pwned = join(dir, 'pwned');
   writeFileSync(startup, `echo sourced >> ${JSON.stringify(sourced)}\n`);
   const report = `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x"); process.stdout.write(JSON.stringify({ argv: process.argv.slice(1), env: process.env }));`;
   const watched = parentWatched({ command: process.execPath, args: ['-e', report, 'a b', '$IFS', '--x'] }, 'pdeathsig');
-  const kept = { PATH: process.env.PATH ?? '/usr/bin:/bin', ENV: startup, BASH_ENV: startup, PS1: '$(touch pwned) ', PS4: 'p4', MAIL: '/m', SHELLOPTS: 'xtrace', given_lower: 'kept' };
+  const kept = { PATH: process.env.PATH ?? '/usr/bin:/bin', ENV: startup, BASH_ENV: startup, PS1: `$(touch ${pwned}) `, PS4: `$(touch ${pwned})+ `, MAIL: '/m', SHELLOPTS: 'xtrace', given_lower: 'kept' };
   const dropped = { 'A-B': 'dash', 'a.b': 'dot', '1X': 'digit', 'BASH_FUNC_exec%%': '() { echo pwned; }' };
   const child = spawn(watched.command, watched.args, { stdio: ['ignore', 'pipe', 'inherit'], env: { ...kept, ...dropped, IFS: ':', OPTIND: '9', PPID: '4242' } });
   let out = '';
@@ -170,6 +171,7 @@ test('under the parent-death signal, a hostile environment runs nothing before t
   const seen = JSON.parse(out);
   assert.equal(readFileSync(ran, 'utf8'), 'x', 'the child ran once');
   assert.equal(existsSync(sourced), false, 'no startup file ran');
+  assert.equal(existsSync(pwned), false, 'no prompt was expanded');
   assert.deepEqual(seen.argv, ['a b', '$IFS', '--x'], 'its arguments as given');
   assert.deepEqual(seen.env, { ...kept, IFS: ' \t\n', OPTIND: '1', PPID: String(process.pid) }, 'identifier-named variables as given; non-identifier names dropped; IFS, OPTIND and PPID set by the shell; nothing added');
 });

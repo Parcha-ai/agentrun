@@ -36,5 +36,13 @@ export const LAUNCH_ENV: readonly string[] = Object.freeze([
 /** Prefixes refused with every name they start: BASH_ holds BASH_ENV and exported functions (BASH_FUNC_*). */
 export const LAUNCH_ENV_PREFIXES: readonly string[] = Object.freeze(["LD_", "DYLD_", "PYTHON", "BASH_", "GIT_"]);
 
+/** Names the parent-death check's /bin/sh drops or sets before it execs the agent (host/parent-death.ts): it unsets
+ *  PWD, sets OPTIND and PPID itself, and resets IFS. A value handed under one never reaches the agent as given, so
+ *  whoever hands an agent a value under a name of its choosing refuses these, never drops them. */
+export const SHELL_ENV: readonly string[] = Object.freeze(["PWD", "OPTIND", "PPID", "IFS"]);
+
+/** Whether the shell that starts the agent drops or rewrites `name` (SHELL_ENV). */
+export const shellEnv = (name: string): boolean => SHELL_ENV.includes(name);
+
 /** Whether `name` changes what a process loads or runs before its own code (LAUNCH_ENV, LAUNCH_ENV_PREFIXES). */
 export const launchEnv = (name: string): boolean => LAUNCH_ENV.includes(name) || LAUNCH_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
