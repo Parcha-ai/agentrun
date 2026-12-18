@@ -57,4 +57,9 @@ test("a stored file artifact with no producer names the missing file at launch",
   const [problem] = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Do not echo this input." });
   assert.match(problem.message, /out\/invoice.pdf/);
   assert.doesNotMatch(problem.message, /Do not echo/);
+
+  workflow.root.steps[0].requires = ["approval"];
+  const issues = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Ready?" });
+  assert.equal(issues.filter(issue => issue.message.includes("out/invoice.pdf")).length, 1);
+  assert.ok(issues.some(issue => issue.message.includes("STATE_PATH_UNPRODUCED")));
 });

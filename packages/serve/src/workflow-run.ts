@@ -133,7 +133,8 @@ export const WORKFLOW_FAILED_REASON = "workflow_failed";
 
 /** A stored file declaration can predate the producer check. Name only the declared file, never run input. */
 export function missingArtifact(workflow: Workflow, issue: WorkflowIssue | undefined): string | undefined {
-  if (issue?.code !== "STATE_PATH_UNPRODUCED") return;
+  // A missing requires key on the same node also has this code.
+  if (issue?.code !== "STATE_PATH_UNPRODUCED" || !issue.message.includes("is not produced by any earlier shell call")) return;
   const node = nodeAt(workflow, issue.path);
   if (node?.node === "artifact" && node.type !== "markdown" && node.type !== "report" && typeof node.path === "string") {
     return `No earlier shell call declares "${node.path}". Add it to the producing call's produces list.`;
