@@ -42,7 +42,7 @@ import { MEDIA_FAILED } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
+import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, CHANNEL_METHODS } from "./computer-channel.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
 import { ANSWER_CUT_REASONS, CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
@@ -1701,7 +1701,7 @@ const AGENT_ARCHIL_VIEW = closed({
 const COMPUTER_MARK = { "x-agentrun-serve": "computer/1" };
 /** A computer protocol call's body and its answer: a run's computer's (POST /runs/{run_id}/computer/call) and a held
  *  computer's (POST /computers/held/{id}/call), one handler. */
-const COMPUTER_CALL_BODY = closedWith({ method: { enum: [...PROTOCOL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." } });
+const COMPUTER_CALL_BODY = closedWith({ method: { enum: [...CHANNEL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." } });
 const COMPUTER_CALL_ANSWER = {
   oneOf: [
     closed({ ok: { const: true }, value: { description: "The method's result." } }),
