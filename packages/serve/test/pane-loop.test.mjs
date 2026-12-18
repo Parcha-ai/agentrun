@@ -688,6 +688,36 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
+/** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
+ *  once its first model request is refused, and how many requests reached the model. */
+async function guardedRefusal(t, spentUsd, launched = {}) {
+  const { requests, logged } = await paneRun(t, {
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...launched },
+    storeOpen: async options => {
+      const store = await openSqliteStore(options);
+      store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      return store;
+    },
+  });
+  const refusal = () => logged.find(line => line.includes("model proxy") && line.includes("refused"));
+  await until(refusal, "the pane's model request refused");
+  return { line: refusal(), sent: requests.length };
+}
+
+test("a guarded pane at its turn's guard sends nothing and refuses in the guard's words, naming no raise", { timeout: 120_000 }, async t => {
+  const { line, sent } = await guardedRefusal(t, 1000);
+  assert.equal(sent, 0, "nothing reached the model");
+  assert.match(line, /spend_cap_reached \(out of budget\): This step exceeds the available budget\./);
+  assert.doesNotMatch(line, /Raise the cap|\$1000 cap/, "the guard is no cap and offers no raise");
+});
+
+test("a protected pane with a cap of its own, out of room, is still refused in its cap's words, with the raise", { timeout: 120_000 }, async t => {
+  const { line, sent } = await guardedRefusal(t, 5, { max_cost_usd: 5 });
+  assert.equal(sent, 0, "nothing reached the model");
+  assert.match(line, /spend_cap_reached \(out of budget\): Not sent: .*\$5 cap.* Raise the cap to at least/);
+  assert.doesNotMatch(line, /This step exceeds the available budget/);
+});
+
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
   const keys = { ids: ["keys"], sections: async (ctx) => [{ id: "keys", title: "Keys", body: `granted for ${ctx.agentId} in ${ctx.cli}: A, B` }] };
   const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100, launched: { operator_system: "Use headings." }, hosted: { instructionSections: [keys] } });

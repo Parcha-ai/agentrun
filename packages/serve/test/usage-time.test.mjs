@@ -1328,7 +1328,10 @@ test("missing disk size on a standalone computer matters only with a configured 
   }
 });
 
-for (const failures of [[3], [4], [3, 5]]) test("an empty run retries failed final time writes " + failures.join(", "), async t => {
+// When only the first opening observation precedes the end, compute must retry on its own.
+for (const [beforeEnd, failures] of [[2, [3]], [2, [4]], [2, [3, 5]], [1, [3]]]) test(
+  beforeEnd === 1 ? "an empty run retries compute alone when the browser observation covers the end"
+    : "an empty run retries failed final time writes " + failures.join(", "), async t => {
   const { until } = await import("./runner-support.mjs");
   const { watchReleasedTime } = await import("../dist/usage-sampler.js");
   const { liveUsageOverStore } = await import("../dist/run-usage.js");
@@ -1340,7 +1343,7 @@ for (const failures of [[3], [4], [3, 5]]) test("an empty run retries failed fin
     const n = ++writes;
     if (failures.includes(n)) throw new Error("time write failed");
     const result = await save(...args);
-    if (n === 2) clock.advance(10); // Both opening observations precede the end.
+    if (n === beforeEnd) clock.advance(10);
     return result;
   };
   const runner = startRunner({ store, createLoop: assert.fail, clock, now: clock.now, ...STEADY_LEASE, name: "finish" });
