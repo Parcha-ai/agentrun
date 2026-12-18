@@ -9,7 +9,9 @@
 //                          a request still at work keeps later, or an import, is never kept under a forgotten name
 // A pending row's `at` is its owner's last renewal (its lease); an answer's is its first request's start, which its window
 // counts from. Every write to a slot holds the slot's lock, and every write that keeps or forgets a name holds the name's,
-// so two servers never interleave them. SQLite's one writer holds both for free.
+// so two servers never interleave them. A transaction takes one slot's lock, then that slot's names' locks in order; a
+// forget takes its name's lock alone and deletes an answer only while its row is still the one it read. So no two
+// transactions wait on each other's locks. SQLite's one writer holds every lock for free.
 import { randomUUID } from "node:crypto";
 import { storeNow } from "./fence.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
@@ -18,8 +20,6 @@ import type { StoreConnection, Tx } from "./sqlite/connection.js";
 export const REPLAY_SCOPE = "replay";
 const FORGOTTEN_SCOPE = "replay.forgotten";
 const NAMED_PREFIX = "replay.named.";
-/** How many file entries an import writes in one transaction. */
-const IMPORT_BATCH = 50;
 
 /** An answer as a replay sends it again. */
 export interface ReplayAnswer {
@@ -175,9 +175,22 @@ export function replayRecords(db: StoreConnection, now: () => number) {
         // A slot's answer past its window can be followed by another under the same key: only an answer that names it goes.
         const rows = await tx.all<Row & { key: string }>("SELECT r.key AS key, r.response AS response, r.at AS at FROM idempotency n JOIN idempotency r ON r.scope = ? AND r.key = n.key WHERE n.scope = ?", REPLAY_SCOPE, `${NAMED_PREFIX}${name}`);
         let gone = 0;
-        for (const row of rows) {
-          const record = parse(row);
-          if (record?.state === "answered" && record.names.includes(name)) gone += await tx.runCounted("DELETE FROM idempotency WHERE scope = ? AND key = ?", REPLAY_SCOPE, row.key);
+        for (const found of rows) {
+          let row: (Row & { key: string }) | undefined = found;
+          // Only while the row is still the answer read: a request that took the slot since (its answer past its window) or
+          // a masking rewrite changed it, and the row is read again. A rewrite in flight holds the row; the delete waits
+          // for it, then finds it changed.
+          while (row) {
+            const record = parse(row);
+            if (record?.state !== "answered" || !record.names.includes(name)) break;
+            const deleted = await tx.runCounted("DELETE FROM idempotency WHERE scope = ? AND key = ? AND response = ?", REPLAY_SCOPE, row.key, row.response);
+            if (deleted) {
+              gone += deleted;
+              break;
+            }
+            const current = await rowOf(tx, row.key);
+            row = current && { ...current, key: row.key };
+          }
         }
         await tx.run("DELETE FROM idempotency WHERE scope = ?", `${NAMED_PREFIX}${name}`);
         return gone;
@@ -219,46 +232,46 @@ export function replayRecords(db: StoreConnection, now: () => number) {
       return scopes.map(({ scope }) => scope.slice(`${NAMED_PREFIX}${kind}:`.length));
     },
 
-    /** Writes `answer` in place of the answer `slot` keeps (a trigger's sealed fields masked), its window unchanged; false
-     *  when the slot keeps no answer now. */
-    async rewrite(slot: string, answer: ReplayAnswer): Promise<boolean> {
+    /** Rewrites the answer `slot` keeps as `change` makes it from the answer as it is now, read under the slot's lock (a
+     *  trigger's sealed fields masked), its window unchanged: true when it changed one. `change` answers undefined to
+     *  leave it. */
+    async rewrite(slot: string, change: (answer: ReplayAnswer) => ReplayAnswer | undefined): Promise<boolean> {
       return db.transaction(async (tx) => {
         await lockSlot(tx, slot);
         const row = await rowOf(tx, slot);
         const record = row && parse(row);
         if (record?.state !== "answered") return false;
+        const answer = change(record.answer);
+        if (answer === undefined) return false;
         await tx.run("UPDATE idempotency SET response = ? WHERE scope = ? AND key = ?", JSON.stringify({ ...record, at: undefined, answer }), REPLAY_SCOPE, slot);
         return true;
       });
     },
 
-    /** Writes the file's kept answers that are still within the window, each only where its slot holds nothing (a newer
-     *  answer or a request at work wins) and none of its names was forgotten. Each batch is its own transaction, so an
-     *  import cut short keeps what it wrote and a second one writes the rest; one that runs again writes nothing twice. */
+    /** Writes the file's kept answers that are still within the window, each where its slot holds nothing live (a live
+     *  answer or a request at work wins; an answer past its window, or a pending row whose owner's lease ran out, gives way
+     *  to the file's answer, the receipt of work that was done) and none of its names was forgotten. Each entry is its own
+     *  transaction, so an import cut short keeps what it wrote and a second one writes the rest; one that runs again
+     *  writes nothing twice. */
     async import(entries: readonly ReplayImport[], window: ReplayWindow): Promise<{ imported: number; skipped: number }> {
       let imported = 0;
-      let skipped = 0;
-      for (let from = 0; from < entries.length; from += IMPORT_BATCH) {
-        const batch = entries.slice(from, from + IMPORT_BATCH);
-        const counts = await db.transaction(async (tx) => {
-          let wrote = 0;
-          for (const entry of batch) {
-            await lockSlot(tx, entry.slot);
-            await lockNames(tx, entry.names);
-            const at = await clockIn(tx);
-            if (at - entry.at > window.ttlMs || (await forgottenIn(tx, entry.names, at, window))) continue;
-            const response = JSON.stringify({ state: "answered", path: entry.path, fingerprint: entry.fingerprint, answer: entry.answer, names: entry.names });
-            const added = await tx.runCounted(`${d.insertOrIgnore} INTO idempotency (scope, key, response, at) VALUES (?, ?, ?, ?)${d.onConflictIgnore}`, REPLAY_SCOPE, entry.slot, response, entry.at);
-            if (!added) continue;
-            await putNames(tx, entry.slot, entry.names, entry.at);
-            wrote++;
-          }
-          return wrote;
+      for (const entry of entries) {
+        const wrote = await db.transaction(async (tx) => {
+          await lockSlot(tx, entry.slot);
+          await lockNames(tx, entry.names);
+          const at = await clockIn(tx);
+          if (at - entry.at > window.ttlMs || (await forgottenIn(tx, entry.names, at, window))) return false;
+          const row = await rowOf(tx, entry.slot);
+          if (row && live(parse(row), Number(row.at), at, window)) return false;
+          const response = JSON.stringify({ state: "answered", path: entry.path, fingerprint: entry.fingerprint, answer: entry.answer, names: entry.names });
+          if (row) await tx.run("UPDATE idempotency SET response = ?, at = ? WHERE scope = ? AND key = ?", response, entry.at, REPLAY_SCOPE, entry.slot);
+          else await tx.run("INSERT INTO idempotency (scope, key, response, at) VALUES (?, ?, ?, ?)", REPLAY_SCOPE, entry.slot, response, entry.at);
+          await putNames(tx, entry.slot, entry.names, entry.at);
+          return true;
         });
-        imported += counts;
-        skipped += batch.length - counts;
+        if (wrote) imported++;
       }
-      return { imported, skipped };
+      return { imported, skipped: entries.length - imported };
     },
 
     /** Removes the rows past the window: answers, pending rows whose owner went down long ago, names and forgotten names. */

@@ -435,9 +435,14 @@ export function createIdempotency({
   async function maskStored(id: string, mask: Mask): Promise<number> {
     if (!replays) return 0;
     let rewritten = 0;
-    for (const { slot, record } of await replays.records.named(`trigger:${id}`, window)) {
-      const body = maskedBody(id, record.answer.body, mask);
-      if (body !== undefined && (await replays.records.rewrite(slot, { ...record.answer, body }))) rewritten++;
+    // Each answer masked as it is when its rewrite holds its slot, never as the list read it: two maskings at once (a
+    // delete's and a seal's) each start from the other's.
+    for (const { slot } of await replays.records.named(`trigger:${id}`, window)) {
+      const changed = await replays.records.rewrite(slot, (answer) => {
+        const body = maskedBody(id, answer.body, mask);
+        return body === undefined ? undefined : { ...answer, body };
+      });
+      if (changed) rewritten++;
     }
     return rewritten;
   }

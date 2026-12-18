@@ -609,7 +609,7 @@ test("a server on Postgres imports its data root's kept answers at its start: on
   assert.deepEqual(await replayRows(schema), before);
 });
 
-test("the store's replay rows: an import cut short keeps the batches it committed and a second writes the rest once, never over a newer row; an answer replays through its window's last instant and a pending row through its lease's", { ...postgresOnly("a deployment's Postgres store"), timeout: 60_000 }, async (t) => {
+test("the store's replay rows: an import cut short keeps the entries it committed and a second writes the rest once, never over a live row but over one whose lease ran out, and two at once in opposite orders both finish; an answer replays through its window's last instant and a pending row through its lease's", { ...postgresOnly("a deployment's Postgres store"), timeout: 60_000 }, async (t) => {
   const schema = await freshSchema();
   t.after(() => dropSchema(schema));
   const T = Date.UTC(2026, 11, 1);
@@ -619,20 +619,31 @@ test("the store's replay rows: an import cut short keeps the batches it committe
   const window = { ttlMs: 86_400_000, leaseMs: 30_000 };
   const entry = (i, body = { agent_id: `a${i}` }) => ({ slot: sha256(`/agents\nk${i}`), path: "/agents", fingerprint: `f${i}`, at: T - 1_000, answer: { status: 201, body, headers: {} }, names: [`agent:a${i}`] });
   const entries = Array.from({ length: 120 }, (_, i) => entry(i));
-  // The second batch (entries 50 to 99) fails in its transaction: the first stays, nothing of the second lands.
+  // Entry 75 fails in its transaction: the 75 before it stay, nothing of it or after it lands.
   const broken = [...entries];
   broken[75] = entry(75, { agent_id: "a75", count: 1n });
   await assert.rejects(store.replays.import(broken, window), TypeError);
-  assert.equal((await replayRows(schema)).filter((row) => row.scope === "replay").length, 50);
+  assert.equal((await replayRows(schema)).filter((row) => row.scope === "replay").length, 75);
   // Meanwhile a request takes entry 110's slot: the import leaves it to that request.
   const taken = await store.replays.take(entries[110].slot, { path: "/agents", fingerprint: "other" }, window);
   assert.equal(taken.taken, true);
-  assert.deepEqual(await store.replays.import(entries, window), { imported: 69, skipped: 51 });
+  assert.deepEqual(await store.replays.import(entries, window), { imported: 44, skipped: 76 });
   assert.deepEqual(await store.replays.import(entries, window), { imported: 0, skipped: 120 });
   const rows = (await replayRows(schema)).filter((row) => row.scope === "replay");
   assert.equal(rows.length, 120);
   assert.equal(rows.find((row) => row.key === entries[110].slot).record.state, "pending");
   assert.deepEqual((await store.replays.read(entries[3].slot, window)).answer.body, { agent_id: "a3" });
+  // That request's server stops before its answer reaches the store, but the file kept it: once the lease runs out, the
+  // file's answer, the receipt of work done, takes the slot, and a retry replays it instead of doing the work again.
+  clock = T + window.leaseMs + 1;
+  assert.deepEqual(await store.replays.import(entries, window), { imported: 1, skipped: 119 });
+  assert.deepEqual((await store.replays.read(entries[110].slot, window)).answer.body, { agent_id: "a110" });
+  assert.equal((await store.replays.take(entries[110].slot, { path: "/agents", fingerprint: "f110" }, window)).taken, false);
+  clock = T;
+  // Two servers importing at once, in opposite orders and over shared names, both finish, and each entry lands once.
+  const raced = Array.from({ length: 20 }, (_, i) => ({ ...entry(200 + i), names: [`agent:a${200 + i}`, "run:shared"] }));
+  const both = await Promise.all([store.replays.import(raced, window), store.replays.import([...raced].reverse(), window)]);
+  assert.equal(both[0].imported + both[1].imported, 20);
 
   // Expiry, as the file's: an answer replays while now - at <= its window, and is gone a millisecond later.
   const slot = sha256("/agents\nexpiry");
@@ -663,11 +674,11 @@ test("the store's replay rows: an import cut short keeps the batches it committe
   });
   const triggerSlot = sha256("/triggers\ncomposio");
   const madeTrigger = await store.replays.take(triggerSlot, { path: "/triggers", fingerprint: "t" }, window);
-  const config = { api_key: "synthetic-value", channel: "general" };
+  const config = { workspace: "synthetic", channel: "general" };
   await store.replays.answer(triggerSlot, madeTrigger.owner, { answer: { status: 201, body: { id: "trg", source: { kind: "composio", config } }, headers: {} }, names: ["trigger:trg"] }, window);
   assert.deepEqual(await keyed.storedTriggers(), ["trg"]);
   assert.equal(await keyed.cachedMaskedGone("trg"), 1);
-  assert.deepEqual((await store.replays.read(triggerSlot, window)).answer.body.source, { kind: "composio", config: { api_key: "[sealed]", channel: "[sealed]" }, sealed_config: ["api_key", "channel"] });
+  assert.deepEqual((await store.replays.read(triggerSlot, window)).answer.body.source, { kind: "composio", config: { workspace: "[sealed]", channel: "[sealed]" }, sealed_config: ["workspace", "channel"] });
   assert.equal(await keyed.cachedMaskedGone("trg"), 0, "nothing left to mask");
   // The sweep removes rows past the window, names and forgotten names with them.
   clock += window.ttlMs + 1;
