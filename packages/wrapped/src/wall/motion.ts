@@ -338,10 +338,7 @@ export function createWrappedCardPlayer(
 
   const enter = async (): Promise<void> => {
     await ready;
-    if (destroyed || reducedMotion || phase === "hold") {
-      if (reducedMotion) drawStill();
-      return;
-    }
+    if (destroyed || reducedMotion || phase === "hold") return;
     if (phase === "exit") return;
     if (phase === "entry") return enterDeferred?.promise ?? Promise.resolve();
     phase = "entry";
