@@ -7,7 +7,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
 import { type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
-import { jevAllowance } from "./jev-allowance.js";
+import { jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
 import type { RunnerLedger } from "./runner-ledger.js";
 
@@ -16,9 +16,10 @@ const unbilled = new Set(["configuration", "auth", "payment_required", "rate_lim
 
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
-  ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
+  ledger: RunnerLedger | "journal", log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
   const reserve = jevAllowance(store, claim, binding ? env : {}, log);
-  const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
+  // In the runner process the journal owns customer charges. The operator reservation still covers every send.
+  const paid = ledger === "journal" || absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
   async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
@@ -26,7 +27,10 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     const id = randomUUID();
     const booking = guard ? undefined : paid;
     const settle = await reserve(holdUsd).catch(error => {
-      if (guard && error.code === "operator_jev_ceiling") throw error;
+      if (guard && error.code === "operator_jev_ceiling") {
+        if (ledger === "journal" && jevOperatorLimit(env) > 0) throw jevCeilingError(true);
+        throw error;
+      }
       throw refusal(error.code === "operator_jev_ceiling" ? error.message : "Operator Jev spend is unavailable.");
     });
     let actual: number | null = 0;
@@ -57,7 +61,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
         try {
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
-          const record = !guard && sent && (!failure || actual !== 0);
+          const record = ledger !== "journal" && !guard && sent && (!failure || actual !== 0);
           await settle(actual, record ? !!paid : undefined, ledgerId, rankTag);
         }
       } catch (error) {

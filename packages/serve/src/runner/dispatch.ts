@@ -27,7 +27,7 @@ export interface DispatchDeps {
    *  read the run's revision — a workflow revision runs on the workflow loop whatever its harness name), or undefined when
    *  this runner does not run it (the run fails in words). pi is the adapter loop with adapterRunSpecFromLaunch; the CLI
    *  harnesses name their own. May be async (the revision read). */
-  resolve(harness: string, launch: RunLaunch, runId: string): LoopFactory | undefined | Promise<LoopFactory | undefined>;
+  resolve(harness: string, launch: RunLaunch, runId: string, claim: Claim): LoopFactory | undefined | Promise<LoopFactory | undefined>;
 }
 
 /** A launch naming a harness this runner does not run. */
@@ -97,7 +97,7 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     const launch = read && launchOnItsDisk(read);
     if (!launch) throw new LaunchUnreadable(claim.runId);
     const harness = harnessOfBody(row.body as { harness?: string });
-    const factory = await deps.resolve(harness, launch, claim.runId);
+    const factory = await deps.resolve(harness, launch, claim.runId, claim);
     if (!factory) throw new UnknownHarness(harness);
     if (claimGone()) return { state: "interrupted" };
     // Set the inner loop and start it before anything awaits: a command() or stop() that interleaves here sees it, so no

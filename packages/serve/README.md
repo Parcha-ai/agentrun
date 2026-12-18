@@ -2537,7 +2537,7 @@ with too little left they are dropped and spend nothing. GET `/v2/runs/{run_id}`
 For LiteLLM with a TypeSafe pass-through, set `AGENT_MODEL_BASE_URL` to the gateway at startup on the server
 and every runner. Use HTTPS or a trusted loopback forwarder. Serve drops a trailing `/v1` and sends Jev requests
 to `/typesafe/v1/systemone`. Supply a separate virtual key restricted to this route as
-`AGENTRUN_JEV_OPERATOR_KEY`. The runner keeps the key and admits each isolated run's request before sending it.
+`AGENTRUN_JEV_OPERATOR_KEY`. The runner keeps the key and admits each run's request before sending it.
 For page checks the run sends only bounded text. The runner supplies the questions and returns the verdict.
 
 | AGENTRUN_JEV_ROUTE | Workflow decisions and web ranking | Page, browser and MCP result checks |
@@ -2552,7 +2552,7 @@ Both selections keep decision and ranking receipts and spend limits. On the oper
 ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.
 Guard checks never draw on the run's budget.
 
-`AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per isolated run. It defaults to
+`AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
 USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
 `0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
 An empty or malformed value prevents the server and runner from starting. Both routes count operator
@@ -2561,6 +2561,8 @@ The runner reserves the input bound before sending, rounds spend up to a microdo
 for an unknown outcome across restarts. Raising the run budget cannot raise the operator ceiling.
 When a check cannot fit, gate withholds the content. Shadow and warn record the check as unjudged with
 reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
+Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
+positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
 
 A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
 Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report

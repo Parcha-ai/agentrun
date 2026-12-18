@@ -2033,11 +2033,11 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       stepMarks(runId, (line) => options.log(line, runId))("runner.reseed", at);
       return row;
     },
-    resolve: async (harness, launch, runId) => {
+    resolve: async (harness, launch, runId, claim) => {
       const at = stepNow();
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
-      if (place.stays) return here(harness, launch, runId);
+      if (place.stays) return here(harness, launch, runId, claim);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
