@@ -3884,6 +3884,7 @@ for (const mode of ["between", "after", "equal only after fold", "unreported"]) 
 for (const scope of ["one conversation", "different conversations"]) {
   test(`fal turn replay keeps two real obligations in ${scope}`, async t => {
     const run = await protectedRun(t, 3);
+    t.mock.timers.enable({ apis: ["Date"], now: run.clock.now });
     const book = async (paid, id) => {
       await paid.admit({ ...another(id, 1), call: "same", chargedBy: "fal" });
       await paid.settle(id, 1);
@@ -3901,13 +3902,17 @@ for (const scope of ["one conversation", "different conversations"]) {
       assert.deepEqual(turns.map(e => e.data.turn), writers.length === 1 ? [1, 2] : [1]);
       await w.append(turns);
     }
+    const view = await receiptView(run);
+    const turns = view.entries.filter(e => e.kind === "runner.turn");
+    assert.equal(turns.length, 2);
+    assert.deepEqual(turns[1].data, { ...turns[0].data, turn: writers.length === 1 ? 2 : 1 });
     const { row } = await run.snapshot(false);
     assert.equal(total, 2);
     assert.equal(row.settled, 2000000);
     assert.equal(Object.keys(row.charges).length, 2);
     await assert.doesNotReject(spend(run.paid, 1));
     assert.equal((await run.snapshot(false)).row.settled, 3000000);
-    await assert.rejects(spend(run.paid, 0.01));
+    await assert.rejects(spend(run.paid, 0.01), /cap|limit|budget/i);
   });
 }
 
@@ -3934,6 +3939,9 @@ for (const mode of ["second start", "another conversation", "late start", "no id
       reader = await run.open(owner);
       if (mode === "later writer") await appendTail(reader, "runner.turn", rawTurn().data);
     }
+    const view = await receiptView(run);
+    const original = view.rawEntries.find(e => e.kind === "runner.request");
+    assert.equal(view.group(original.conversationId, 1).state, mode === "later reader" ? "retry" : "conflict");
     const take = spend(reader.ledger.over(), 1);
     if (mode === "later reader") await assert.doesNotReject(take);
     else await assert.rejects(take, /still unknown/);
@@ -4088,4 +4096,31 @@ test("fal turn replay assigns equal boundaries to the last writer and reads atte
   assert.equal(group.state, "retry");
   for (const e of group.raw) assert.equal((await view.attemptFor(e)).epoch, last.epoch);
   assert.equal(lookup.mock.callCount(), 1);
+});
+
+test("fal turn replay cannot use a turn preceding its start", async t => {
+  const run = await protectedRun(t);
+  await run.writer.append([rawTurn(), falStart, rawTurn()]);
+  const view = await receiptView(run);
+  const [start] = view.startsByLedger("original");
+  assert.equal(view.group(start.conversationId, 1).state, "conflict");
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+});
+
+test("fal turn replay keeps a same-label answer distinct from a second outstanding request", async t => {
+  const run = await protectedRun(t);
+  const start = { ...falStart, data: { ...falStart.data, call: "same" } };
+  const zero = rawTurn({ usd: 0, givenBack: true });
+  await run.writer.append([start, zero, zero]);
+  const other = await run.sessions.open("other");
+  await other.append([{ kind: "agentrun.call.end", data: { callId: "same", status: "done" } }]);
+  await assert.doesNotReject(spend(run.ledger.over(), 1));
+  await other.append([{ ...start, data: { ...start.data, ledgerId: "second" } }]);
+  const view = await receiptView(run);
+  const [first] = view.startsByLedger("original");
+  const [second] = view.startsByLedger("second");
+  assert.equal(view.group(first.conversationId, 1).state, "retry");
+  assert.equal(view.group(second.conversationId, 1).state, "missing");
+  await assert.rejects(spend(run.ledger.over(), 1), /still unknown/);
+  assert.equal((await run.snapshot(false)).row.settled, 1000000);
 });
