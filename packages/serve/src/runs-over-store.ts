@@ -640,6 +640,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  them in the old order, with the old words. */
 export interface StartDeps {
   readonly runFeatures?: RunLaunch["features"];
+  /** On a server whose turn switch is on, the features a host-scoped start pins, read at the start (run-feature-ready.ts
+   *  scopedRunFeatures): a turn budget with live usage, or 503 and nothing started. Absent with the switch off. */
+  scopedRunFeatures?(): Promise<NonNullable<RunLaunch["features"]>>;
   /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
   readonly subagentsDefault?: SubagentsSetting;
   /** A new run id; defaults to a UUIDv7. */
@@ -1062,6 +1065,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         if (launch.hostScope && (!heldLaunch?.hostScope || canonical(launch.hostScope) !== canonical(heldLaunch.hostScope))) {
           throw new ApiError("agent_not_runnable", "The live pane has a different host scope.");
         }
+        // A start held to its turn's budget joins only a pane held to one: the live pane runs as it was started, so one
+        // started without it would spend past the guard this start asked for.
+        if (launch.features?.turn_budget_v1 === true && heldLaunch?.features?.turn_budget_v1 !== true) {
+          throw new ApiError("agent_not_runnable", "The live pane is not held to a turn budget. End it before starting a pane that is.");
+        }
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
@@ -1353,9 +1361,22 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (undeclared.length) throw invalid(undeclared);
   // The run's own cap, else the agent's default: the caller chose its own.
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
-  const protectedTurn = !!hostScope && deps.runFeatures?.turn_budget_v1 === true;
+  // A host-scoped start on a server whose turn switch is on is held to a turn budget or not started: its host always
+  // sends the run's own key, so a start without one is the host's fault and starts nothing either.
+  const scopedStart = !!hostScope && !heldUsage && deps.scopedRunFeatures !== undefined;
+  // A workflow's priced calls can't wait for its turn's usage yet, so one held to a turn budget would fail at its first:
+  // refused here, before readiness is read or anything is held.
+  if (scopedStart && revision.kind === "workflow") throw invalid([{ field: "host_scope", reason: "not_allowed", message: "This workflow can't run with a turn budget yet." }]);
+  const keyMissing = invalid([{ field: "model_key", reason: "missing", message: "A host-scoped start on this server is held to a turn budget: send the run's own model_key." }]);
+  // A start that holds its computer may have its model refused (its claim takes a stand-in): asked once that is read.
+  if (scopedStart && !ownModelKey && body.hold !== true) throw keyMissing;
+  const runFeatures = scopedStart ? await deps.scopedRunFeatures!() : deps.runFeatures;
+  const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
+  // Bound by its cap or, with none, by its turn's guard: checked as a capped start is (run-launch.ts spendBound), so a
+  // model or tool a capped start can't price is refused here, not at its first step.
+  const bound = cap !== undefined || protectedTurn;
   if (mediaProgram) {
     if (!ownModelKey || (cap === undefined && !protectedTurn)) {
       throw invalid([{ field: "media_program", reason: "not_allowed", message: "A media program requires a run key and a spending cap." }]);
@@ -1417,7 +1438,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinWorkspace = deps.archilRegions && pane !== undefined && !agentless;
   const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
+  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: bound, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that
@@ -1435,16 +1456,19 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // grant would run, else left out with why, never refused. A native run's tools are its source's, a pane's its CLI's, and
   // a computer held with no agent runs none: none of them gets any.
   const planeEnv = withCarried(deps.planeEnv(), carried);
-  const defaults = native || pane !== undefined || internal ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined, ...(runSettings ? { runSettings } : {}) });
+  const defaults = native || pane !== undefined || internal ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: bound, ...(runSettings ? { runSettings } : {}) });
   const own = await toolingOf(asRun(revision));
   // A tool it names that its check above left out (runnable.ts Blocker.leftOut, a pane's too) is left out as a default
   // is: an agent's run is never granted it. A workflow's model nodes keep it on their plane, and each call of it answers
   // why it does not run here (default-tools.ts runRevision).
   const modelRefused = checked?.refused;
+  // A held run whose model is refused sends no model request, so it needs no key of its own; its computer's time is
+  // still held to the turn's guard (spendBound).
+  if (scopedStart && !ownModelKey && !modelRefused) throw keyMissing;
   const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
   const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
-  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
+  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: bound, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
@@ -1488,7 +1512,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
-      : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
+      : hostScope && runFeatures && Object.keys(runFeatures).length ? { features: runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),

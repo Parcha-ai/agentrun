@@ -185,3 +185,28 @@ test("the host can scope two media runs independently of their shared definition
   await answered(inFirst("POST", path, { ...one, host_scope: two.host_scope }, key), 409);
   assert.equal((await answered(inFirst("POST", path, {}, replay), 202)).body.run_id, one.run_id);
 });
+
+test("a media start names its cap, except a host-scoped one while the turn budget is on", async () => {
+  const { startMedia } = await import("../dist/routes/media-start.js");
+  const { inWorkspace } = await import("../dist/workspace-scope.js");
+  const started = [];
+  const call = async (sent) => {
+    started.push(sent.body);
+    return { status: 202, headers: {}, bytes: Buffer.from("{}") };
+  };
+  const start = (body, turnBudget) => inWorkspace("team:alpha", () => startMedia({ headers: { "idempotency-key": "render" } }, call, async () => body, turnBudget));
+  const { max_cost_usd: _cap, ...uncapped } = make();
+  const host_scope = { kind: "org", id: "org-1" };
+  const missingCap = (error) => error.code === "input_invalid" && error.extra.fields.some((field) => field.field === "max_cost_usd" && field.reason === "missing");
+  // With the switch off, or without a host scope, no cap is refused as before.
+  await assert.rejects(start(uncapped, false), missingCap);
+  await assert.rejects(start({ ...uncapped, host_scope }, false), missingCap);
+  await assert.rejects(start(uncapped, true), missingCap);
+  assert.equal(started.length, 0);
+  // A host-scoped start under the turn budget goes on to the start with no cap; a capped one as before.
+  await start({ ...uncapped, host_scope }, true);
+  await start(make(), false);
+  assert.equal(started.length, 2);
+  assert.equal(started[0].max_cost_usd, undefined);
+  assert.equal(started[1].max_cost_usd, 2);
+});

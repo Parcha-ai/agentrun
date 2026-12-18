@@ -705,6 +705,15 @@ test("agy's pane refuses, in words, a model it has no price for under the run's 
   assert.equal(uncapped.model.price, undefined, "no price: its requests are booked at an unknown cost, with no cap to keep");
   // A priced one under a cap starts.
   assert.equal((await ask({ model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 })).name, "gemini-4-neon");
+  // Held to its turn's budget with no cap of its own: refused the same, never started to book its requests at $0.
+  const guarded = { model, hostScope: { kind: "org", id: "org-1" }, initialTurnId: "turn-1", features: { live_usage_v1: true, turn_budget_v1: true } };
+  await assert.rejects(ask(guarded), /agy can't run openrouter\/google\/gemini-0-unlisted under this turn's budget: the model has no price on this server, so the budget can't be kept/);
+  // A priced one under its turn's budget starts, with the route its requests are held by.
+  const priced = await ask({ ...guarded, model: { provider: "openrouter", modelId: "google/gemini-4-neon" } });
+  assert.equal(priced.name, "gemini-4-neon");
+  assert.ok(priced.route);
+  // Live usage alone, no turn budget: no bound, so it starts as an uncapped one does.
+  assert.equal((await ask({ model, features: { live_usage_v1: true } })).name, "gemini-0-unlisted");
 });
 
 test("what agy is told: its working directory is the workspace, its tools the sandbox's; any system it was told of is the runner's, not the sandbox's, which uname in its shell reads", async () => {

@@ -1064,7 +1064,33 @@ When all are off, a start that supplies `host_scope` returns 422. A delegated ca
 | `AGENTRUN_TURN_BUDGET_V1` | `turn_budget_v1` |
 
 Clients should send a reference only when each feature they need is `true`. An absent feature is off.
-This version stores the reference and leaves all three features absent even with the settings enabled.
+`tool_admission_v1` stays absent even with its setting enabled. `live_usage_v1` and `turn_budget_v1` are reported
+together, and only while the server can hold a turn budget. That takes all of these:
+
+- `AGENTRUN_TURN_BUDGET_V1` and `AGENTRUN_LIVE_USAGE_V1` are both on;
+- the operator's usage adapters are running;
+- at least one runner that claims runs is there;
+- every live runner is a release that holds a turn budget, 0.1.0-beta.1040 or later, or the runner in the server's own
+  process. Runners on different builds are fine as long as each meets this.
+
+The server checks this at each capabilities read and each start; it isn't fixed at startup. With
+`AGENTRUN_TURN_BUDGET_V1` on, a start with `host_scope` starts under a turn budget or doesn't start at all:
+
+- A workflow's start returns 422 at `host_scope` ("This workflow can't run with a turn budget yet."), before
+  readiness is read, and nothing is made.
+- Without its own `model_key`, the start returns 422 at `model_key`.
+- While the server isn't ready, the start returns 503 `unavailable` (`details.reason`: `turn_budget_not_ready`), and
+  nothing is made. Retry with the same key once it's ready.
+- A ready start pins `live_usage_v1` and `turn_budget_v1` on the run. The run keeps both even if readiness drops later.
+- A pinned run with no `max_cost_usd` is checked and held like a capped run, with the turn's guard as its bound and no
+  cap stored. A model or tool that a capped start can't price is refused at the start, and a metered job with no
+  price of its own is held against the guard. A monid call whose charge comes back unknown stops the run, as it stops a
+  capped run, in a process of its own too.
+- A pane start joins a live pane of its host scope only if that pane is held to a turn budget too. Otherwise it returns
+  409 `agent_not_runnable`: end the live pane, then start again.
+
+A media start with `host_scope` follows the same rule. It may then leave out `max_cost_usd`, and runs under the $1,000
+turn guard, which isn't stored as its cap. With the setting off, starts are unchanged.
 
 ### Reading an ended run with an unmeasured fal call
 

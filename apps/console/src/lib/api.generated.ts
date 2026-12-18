@@ -1618,7 +1618,7 @@ export interface components {
       code: string;
     };
     model_key: string;
-    max_cost_usd: number;
+    max_cost_usd?: number;
     host_scope?: {
       source: string;
       kind: string;

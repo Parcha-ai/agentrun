@@ -75466,8 +75466,7 @@
           "run_id",
           "input",
           "media_program",
-          "model_key",
-          "max_cost_usd"
+          "model_key"
         ],
         "properties": {
           "run_id": {
@@ -75519,7 +75518,7 @@
           "max_cost_usd": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`."
+            "description": "The media run's spend cap. Required (422 `input_invalid`, `missing`, without it), except on a start with `host_scope` while the server's turn budget is on (`turn_budget_v1`): that run has no cap of its own and is held to its turn's budget."
           },
           "host_scope": {
             "type": "object",

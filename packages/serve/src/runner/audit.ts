@@ -53,7 +53,7 @@ import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
 import { excerptShown } from "../redact/secrets.js";
 import type { Shown } from "../learning.js";
-import { auditRoomOf } from "./learning-end.js";
+import { auditRoomOf, guardBound } from "./learning-end.js";
 import { rateOfLimits } from "../run-limits.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
@@ -181,6 +181,9 @@ export function withAudit(step: EndOfRunTurn | undefined, deps: AuditDeps & { re
 /** Only a run the workflow answered is drawn: its path `workflow` by the one classifier its record keeps
  *  (store-reads/learning.ts runPathOverStore, with the run's `redact`), never one it handed back. */
 async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readonly redact: (text: string) => string }, runId: string): Promise<void> {
+  // Held to its turn's guard with no cap: no room is read for its shadow yet, so none starts, never one with no cap on the
+  // run's own key.
+  if (guardBound(deps.launch)) return;
   try {
     const entries = await runEntries(deps.store, runId, BACKGROUND_CONTEXT);
     const served = servedOf(entries);

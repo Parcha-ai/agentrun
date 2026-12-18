@@ -50,7 +50,7 @@ import { META_TOOLS } from "../meta-tool-names.js";
 import { type CompileSkip, holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";
 import type { RunPath } from "../learning-cost.js";
 import { type CorrectionApplies, said, seedStopped } from "../learning-words.js";
-import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
+import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed, spendBound } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
@@ -243,12 +243,19 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
 }
 
 /** What every cap gate of run `runId` reads as spent beside it on its behalf (adapter-loop.ts RunCapConfig.beside): the
- *  learning work it started (childrenBesideOf), for a capped run with a learning start, the only run whose claims may
- *  start any; none for any other, whose gates read only its own sessions. */
+ *  learning work it started (childrenBesideOf), for a run with a learning start bound by its cap or, with none, its
+ *  turn's budget (run-launch.ts spendBound); none for any other, whose gates read only its own sessions. */
 export function spentBesideOf(launch: RunLaunch, store: Pick<Store, "runs" | "settings">, runId: string): (() => Promise<number | null>) | undefined {
-  if (launch.maxCostUsd === undefined || !learningStartOf(launch)) return undefined;
+  if (!spendBound(launch) || !learningStartOf(launch)) return undefined;
   return () => childrenBesideOf(store, runId);
 }
+
+/** Whether run `launch` learns under its turn's guard (turn-budget.ts TURN_GUARD_MICROS): it has no cap of its own and
+ *  its start pinned the turn budget. Its learning work outside its claim (a keyed check's replays, an audit's shadow)
+ *  has no room to read here until the guard's learning room does: it starts none (promotion.ts keyedCapOf, audit.ts
+ *  auditAtEnd), never one with no bound on the run's own key. */
+export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): boolean =>
+  launch.maxCostUsd === undefined && launch.features?.turn_budget_v1 === true;
 
 /** What run `runId`'s learning work took beside it under its cap: its audit's shadow run (shadowBesideOf) and the replay
  *  runs of a check on its own key (learning-work.ts keyedBesideOf; in a run's own process, its runner's read of them,

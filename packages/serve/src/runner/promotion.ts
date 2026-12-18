@@ -66,7 +66,7 @@ import { uuidv7 } from "../ids.js";
 import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstraint } from "../store/store.js";
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
-import { correctedSince, roomAtEndOf } from "./learning-end.js";
+import { correctedSince, guardBound, roomAtEndOf } from "./learning-end.js";
 import { workflowCallsIn } from "../learning-cost.js";
 import { WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { rateOfLimits } from "../run-limits.js";
@@ -1240,8 +1240,12 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
  *  leaves then (learning-end.ts roomAtEndOf: its cap and learning's runaway bound past it, less its turns, its compile
  *  turn, and the learning work it started already; a run that spent its whole cap still leaves that bound), shared among
  *  them to a millionth. Undefined for a run with no cap (its replays have none either). Null where that share is under a
- *  run's smallest cap: the check drops (`learning_bound`). */
-async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
+ *  run's smallest cap, or for a run held to its turn's guard with no cap (learning-end.ts guardBound), whose room isn't
+ *  read here: the check drops (`learning_bound`). */
+export async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
+  // Held to its turn's guard with no cap: no room is read for its replays yet, so none starts (learning_bound), never one
+  // with no cap on the run's own key.
+  if (guardBound(deps.launch)) return null;
   const capUsd = deps.launch.maxCostUsd;
   if (capUsd === undefined || !deps.runId) return undefined;
   // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf).

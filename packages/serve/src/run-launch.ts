@@ -331,6 +331,13 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 
 /** The JSON body the server stores for a run's launch. `harness` is a top-level field, so the loop factory reads it from the
  *  stored body without parsing the rest. */
+/** Whether run `launch`'s spend is bounded: by its own cap, or, with none, by its turn's guard (its start pinned
+ *  turn_budget_v1). Every check that holds a capped run apart (its tools' plane, its metered jobs' holds, a tool call of
+ *  no known cost) holds one under its turn's guard the same way: the guard is a bound like a cap, never no bound. */
+export function spendBound(launch: Pick<RunLaunch, "maxCostUsd" | "features">): boolean {
+  return launch.maxCostUsd !== undefined || launch.features?.turn_budget_v1 === true;
+}
+
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,

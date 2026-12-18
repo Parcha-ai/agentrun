@@ -6814,7 +6814,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
   schemas.RunCreateMedia = {
     type: "object", additionalProperties: false, required: [...MEDIA_REQUIRED],
-    properties: Object.fromEntries(BODY_FIELDS.createMediaRun.map((field) => [field, runFields[field]])),
+    properties: Object.fromEntries(BODY_FIELDS.createMediaRun.map((field) => [field, field === "max_cost_usd"
+      ? { ...runFields[field], description: "The media run's spend cap. Required (422 `input_invalid`, `missing`, without it), except on a start with `host_scope` while the server's turn budget is on (`turn_budget_v1`): that run has no cap of its own and is held to its turn's budget." }
+      : runFields[field]])),
     "x-agentrun-serve": "inlinemedia/1",
   };
   schemas.RunCreateInline = {

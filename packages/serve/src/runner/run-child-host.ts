@@ -89,7 +89,7 @@ import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
-import { learningStartOf, seedFailed } from "../run-launch.js";
+import { learningStartOf, seedFailed, spendBound } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { withAudit } from "./audit.js";
@@ -1478,7 +1478,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => spendBound(launch), deps.evalFakes?.(run.agentId)?.monid))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an
