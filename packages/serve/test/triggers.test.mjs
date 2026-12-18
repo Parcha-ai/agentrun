@@ -17,6 +17,18 @@ async function documented(t, baseUrl) {
   return (path, method, code, value) => assert.deepEqual(schemaProblems(doc, doc.paths[path][method].responses[code].content["application/json"].schema, value), [], `${method} ${path} ${code}: ${JSON.stringify(value)}`);
 }
 
+test("structured device input keeps its fixed fields and receives the untrusted measurement", async () => {
+  const { firedInput } = await import("../dist/triggers.js");
+  const { TRIGGER_ADAPTERS } = await import("../dist/trigger-adapters.js");
+  const source = { kind: "device", event: "sensor.reading", computer: "cmp-abcdefghijkmnpqr", metric: "temperature", unit: "F", above: 85 };
+  const trigger = { source, name: "Warm", target: { input: { room: "hall" } } };
+  const payload = JSON.stringify({ type: source.event, value: 87 });
+  const input = firedInput(TRIGGER_ADAPTERS, trigger, { by: "device", nominalAt: 0, payload });
+  assert.equal(input.room, "hall");
+  assert.match(input.content, /<trigger-payload source="device" untrusted>/);
+  assert.ok(input.content.includes(payload));
+});
+
 test("a cron line in America/Los_Angeles fires at its UTC instants across the fall-back: 1:30 once, at its first pass, then at 1:30 PST; each firing starts one capped run that names its trigger and firing", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
   const clock = fakeClock("2026-10-31T12:00:00Z");
   const { api, baseUrl, data } = await serve(t, { triggerClock: clock });
@@ -198,7 +210,7 @@ test("a trigger that would fire on a source this server has no kind for is refus
   }
   const kept = (await api("GET", "/triggers")).body.triggers.map((trigger) => JSON.stringify([trigger.target.agent_id, trigger.target.max_cost_usd ?? null]));
   assert.deepEqual(kept.sort(), [["capped", null], ["flow", 0.5], ["flow", null]].map((row) => JSON.stringify(row)).sort());
-  assert.deepEqual((await api("GET", "/capabilities")).body.features.triggers, { routes: true, sources: ["schedule", "webhook", "github", "composio", "email", "feed"], targets: ["start_run", "message_run"], min_every_s: 60, history_kept: 200, catchup_window_s: 3600, failures_to_pause: 5, public_url: false, webhook: { signing: "standard-webhooks/v1", signatures: ["standard", "github", "stream"], tolerance_s: 300, max_body_bytes: 262144, payload_kept_bytes: 16384, at_rest: "sealed" } });
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.triggers, { routes: true, sources: ["schedule", "webhook", "github", "composio", "email", "feed", "device"], targets: ["start_run", "message_run"], min_every_s: 60, history_kept: 200, catchup_window_s: 3600, failures_to_pause: 5, public_url: false, webhook: { signing: "standard-webhooks/v1", signatures: ["standard", "github", "stream"], tolerance_s: 300, max_body_bytes: 262144, payload_kept_bytes: 16384, at_rest: "sealed" } });
   // A server started with no seal key handed over has one all the same (bootSealKey, in its data directory): what it keeps is always sealed.
   assert.equal((await api("GET", "/capabilities")).body.features.webhooks.at_rest, "sealed");
 });

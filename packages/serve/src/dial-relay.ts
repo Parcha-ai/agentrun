@@ -43,6 +43,7 @@ import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
 import type { Store } from "./store/index.js";
 import { PAIRED_ID_PREFIX, type PairedRelay } from "./workspace/attached-computers.js";
+import { embeddedGrantsFrom } from "./workspace/embedded-grant.js";
 import { dropRoute, lateWords, PAIRED_BRING_MS, PAIRED_BRING_POLL_MS, readRoute, takeRoute } from "./workspace/paired-route.js";
 
 /** A runner's relay: its HostedDial for its providers, the paired computers' bring and let-go, where its listener
@@ -71,7 +72,7 @@ export interface RunnerRelayOptions {
    *  relay answers. */
   readonly presence: Pick<Presence, "incarnation" | "relay">;
   /** AGENTRUN_PUBLIC_URL (or RENDER_EXTERNAL_URL), AGENTRUN_RUNNER_LIVE_HOST, AGENTRUN_RUNNER_LIVE_BIND and
-   *  AGENTRUN_RELAY_PUBLIC_KEY. */
+   *  AGENTRUN_RELAY_PUBLIC_KEY and AGENTRUN_EMBEDDED_GRANT. */
   readonly env: NodeJS.ProcessEnv;
   /** Told each line worth saying (a machine attached, refused); never a token. */
   readonly log?: (line: string) => void;
@@ -198,7 +199,7 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
   const relayed = pairedRelayOn({ store, hub, runner, incarnation, log, now });
   const { paired } = relayed;
   const routes = createAttachRoutes({
-    store, hub, owner: mine, now,
+    store, hub, owner: mine, now, embeddedGrant: embeddedGrantsFrom(options.env),
     log: (event, fields) => log(logLine(event, fields)),
     onSocket: (computer, ws) => {
       if (computer.startsWith(PAIRED_ID_PREFIX)) ws.once("close", () => void relayed.left(computer).catch(() => undefined));

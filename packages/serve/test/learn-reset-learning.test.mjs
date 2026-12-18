@@ -30,7 +30,7 @@ import { adapterRunSpecFromLaunch } from "../dist/runner/adapter-run-spec.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { learningEndOfRun } from "../dist/runner/learning-end.js";
 import { startRunner } from "../dist/runner/runner.js";
-import { openSqliteStore } from "../dist/store/index.js";
+import { openSqliteStore, RunFinal } from "../dist/store/index.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
@@ -512,7 +512,16 @@ async function storeWorld(t, body = { instructions: "Answer.", tools: ["read"], 
   const host = {
     store: server,
     deleteLearning: (store, agentId, kept) => deleteLearning(store, agentId, kept),
-    cancel: async (runId) => (await sendCommand(server, runId, { kind: "cancel", body: {} }), true),
+    // As the server's own cancel (runs-over-store.ts cancel): a run that ended between the reset's look and this
+    // cancel takes no command (RunFinal), and the reset's wait finds it final.
+    cancel: async (runId) => {
+      try {
+        await sendCommand(server, runId, { kind: "cancel", body: {} });
+      } catch (error) {
+        if (!(error instanceof RunFinal)) throw error;
+      }
+      return true;
+    },
     inQueue: (agentId, work) => inLearningQueue(dir, agentId, work),
     waitMs: 30_000,
     pollMs: 50,

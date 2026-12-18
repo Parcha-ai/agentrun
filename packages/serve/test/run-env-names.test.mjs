@@ -185,6 +185,8 @@ for (const [file, names] of COMPUTED_READS) {
 const NOT_FOR_RUN = {
   AGENTRUN_JEV_OPERATOR_RUN_USD: "the host alone sets and enforces the operator Jev ceiling before sending a request",
   GIT_CONFIG_COUNT: "a shell command's own git config count, read from the environment the command is about to be handed (runner/operator-github.ts githubCommandEnv appends after it), never from the run's process's",
+  AGENTRUN_EMBEDDED_GRANT: "the installation's device reservation, read at API and runner startup and withheld by RUNNER_ONLY",
+  AGENTRUN_EMBEDDED_GRANTS: "the installation's list of device reservations, withheld by RUNNER_ONLY like the single grant",
   AGENTRUN_SECRETS_FD: "where a run's keys come from: childEnv sets it for the run, never from the runner's",
   AGENTRUN_SECRETS_LEN: "how long a run's keys are: childEnv sets it for the run, never from the runner's",
   AGENTRUN_CODE_MODE_HOST_JAIL: "the jail Codex's code-mode host wrapper runs its host under: the Codex adapter sets it for Codex's app-server alone (host-jail.ts), from AGENTRUN_SCRIPT_JAIL, never from the runner's",
