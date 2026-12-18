@@ -5,6 +5,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { purgeRun } from "../dist/agent-delete.js";
+import { spendOverStore } from "../dist/store-reads/cap.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { readAheadOf } from "../dist/read-ahead.js";
@@ -37,6 +39,21 @@ async function working(t) {
   const list = () => listRuns(store, {}, context);
   const usage = usageRoute({ store, ctx: context, agents: { request: read => read(), store: { listRuns: list } } });
   return {
+    async checkReplayCache(listFirst) {
+      // Both the raw and deduplicated journal now end on the same entry.
+      await append([entry(1, "note", {})]);
+      const kept = async () => ({ meters: null, spend: await spendOverStore(store, id, context), learning: null });
+      // Read the purge input before deletion, while the run is still listable.
+      if (!listFirst) assert.equal((await kept()).spend.usd, 0.4);
+      assert.equal((await list())[0].costUsd, 0.2);
+      // Closing the row alone does not advance the journal.
+      await store.runs.update(claim, { state: "ended", endedAt: clock.now, costUsd: 0.2 });
+      await purgeRun({
+        store, kept, madeFrom: async () => [], forgetCopies: async () => {}, forgetRun: async () => {},
+        turnOver: async () => false, waitMs: 0, pollMs: 1,
+      }, id);
+      assert.equal((await store.runs.get(id)).metrics.purged.spend.usd, 0.4);
+    },
     async checkReadAhead() {
       const ahead = readAheadOf(store);
       try {
@@ -250,5 +267,15 @@ for (const [tool, meter] of [["compute", "compute_time"], ["lookup", "tools"]]) 
     await run.request(1);
     await run.book(1, 0.1);
     assert.deepEqual(await run.check(0.3), { tokens: 0.1, [meter]: 0.2 });
+  });
+}
+
+for (const listFirst of [true, false]) {
+  test("a replay with the same last journal entry keeps live and purge totals separate, " + (listFirst ? "list first" : "purge read first"), async t => {
+    const run = await working(t);
+    const book = await run.tool("compute");
+    await book(1, 0.2);
+    await book(1, 0.2, true);
+    await run.checkReplayCache(listFirst);
   });
 }
