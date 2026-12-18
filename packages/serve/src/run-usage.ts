@@ -953,7 +953,7 @@ export function retriesPriced(entries: readonly EntryLike[], attempts: readonly 
   const claimAt = lastAtOrBelow([...attempts].sort((a, b) => a.epoch - b.epoch), row => row.journalFrom);
   const sent = new Map<string, RunAttemptRow>();
   const booked = new Set<string>();
-  const priced = new Map<string, number>();
+  const priced = new Map<string, number[]>();
   const cuts: { session: string; attempt: number }[] = [];
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request && entry.kind !== RUNNER_RECORDS.turn) continue;
@@ -973,10 +973,16 @@ export function retriesPriced(entries: readonly EntryLike[], attempts: readonly 
     if (cost.atMost && data.cut) cuts.push({ session, attempt: claim.attempt });
     else if (!data.cut && !cost.atMost && cost.usd !== null && (typeof data.usd === "number" ||
       (data.rule === STOPPED_RULE && data.streamed === true && typeof data.bookedUsd === "number"))) {
-      priced.set(session, Math.max(priced.get(session) ?? 0, claim.attempt));
+      const prices = priced.get(session) ?? [];
+      prices.push(claim.attempt);
+      priced.set(session, prices);
     }
   }
-  return cuts.length === holds && cuts.every(cut => (priced.get(cut.session) ?? 0) > cut.attempt);
+  if (cuts.length !== holds) return false;
+  // Later cuts have fewer eligible resends. Give each the latest unused booking in its session.
+  cuts.sort((a, b) => b.attempt - a.attempt);
+  for (const prices of priced.values()) prices.sort((a, b) => a - b);
+  return cuts.every(cut => (priced.get(cut.session)?.pop() ?? 0) > cut.attempt);
 }
 
 /** A gross bound can still give an exact bill. Require both the journal and the grouped
