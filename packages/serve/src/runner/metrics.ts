@@ -404,12 +404,13 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf, b
     if (read.spentUsd === null) return null;
     spent += read.spentUsd;
     if (byMicros) {
-      // Tools and decisions have fixed payers. An open model hold counts in spent,
-      // but its deployment can still change which provider pays.
+      // Tools and decisions have fixed payers. For models, only a recognized
+      // deployment can release an allowance. The request names a fallback.
       const fixed = conversation === sessions?.get(TOOL_SESSION) || conversation === sessions?.get(DECISION_SESSION);
-      const chargers = chargersOf(records, servedProviderOfHost);
+      const evidence = fixed ? records : records.filter(r =>
+        r.kind === RUNNER_RECORDS.turn && !(r.data as { cut?: boolean } | null)?.cut);
+      const chargers = chargersOf(evidence, servedProviderOfHost);
       for (const { turn, usd } of read.figures) {
-        if (!fixed && !read.answered.has(turn)) continue;
         const provider = chargers.get(turn);
         if (provider && usd !== null) byMicros.set(provider, (byMicros.get(provider) ?? 0) + usd * 1e6);
       }
