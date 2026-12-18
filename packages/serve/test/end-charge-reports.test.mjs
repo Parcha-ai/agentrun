@@ -13,7 +13,9 @@ import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
-import { healedOverStore, paidPartsOverStore, viewOverStore } from "../dist/store-view.js";
+import { LISTING_RETRY_MS, healedOverStore, paidPartsOverStore, viewOverStore } from "../dist/store-view.js";
+import { createLister } from "../dist/run-listing.js";
+import { runListRoutes } from "../dist/routes/run-list.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
@@ -274,6 +276,24 @@ test("a keyed booking uses its decision guard before and after the turn is cut",
   }
 });
 
+function listedCost(t, store, clock) {
+  const deps = { origin: "http://localhost", serverSecrets: () => [], now: () => clock.now };
+  const lister = createLister(store, () => deps, { now: deps.now, idleMs: Infinity });
+  t.after(() => lister.stop());
+  const { listAllRuns } = runListRoutes({
+    store, ctx, lister, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets,
+    scopeOf: () => ({}), linkOrigin: () => deps.origin,
+  });
+  return async () => {
+    let cost;
+    await listAllRuns({}, {
+      writeHead(status) { assert.equal(status, 200); },
+      end(json) { cost = JSON.parse(json).runs.find(run => run.run_id === runId).cost; },
+    }, new URL("/runs", deps.origin));
+    return [cost.usd, cost.so_far_usd, cost.unpriced];
+  };
+}
+
 // Watch the one runner ledger read, including reads inside a store snapshot.
 async function checkReceiptRead(store, expected, unavailable = false) {
   let reads = 0;
@@ -504,8 +524,21 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
             return [cost.usd, cost.so_far_usd, cost.unpriced, (await store.runs.get(runId)).costUsd];
           };
           const first = await partial();
+          const list = listedCost(t, store, clock);
+          const behind = async () => (await store.runs.listings([runId]))[0].behind;
+          assert.deepEqual(await list(), [null, 0, 2]);
           unread = false;
           assert.deepEqual([first, await partial()], [[null, 0, 2, null], [null, 1.5, 1, null]]);
+          clock.now += LISTING_RETRY_MS - 1;
+          assert.equal(await behind(), false);
+          clock.now++;
+          assert.equal(await behind(), true, "the unread report expires without a run write");
+          assert.deepEqual(await list(), [null, 1.5, 1]);
+          const cached = checks;
+          clock.now += LISTING_RETRY_MS;
+          assert.equal(await behind(), false, "a genuine partial stays cached");
+          assert.deepEqual(await list(), [null, 1.5, 1]);
+          assert.equal(checks, cached, "no report read on a repeat list");
           const journal = await records(store);
           assert.deepEqual(journal.filter(e => e.kind === "runner.turn"), turns);
           assert.equal(journal.some(e => e.kind === "runner.charge"), false);
