@@ -1028,7 +1028,19 @@ interface ClaimReads {
   /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
    *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
   readonly ledgerFlushMs?: number;
+  /** While the runner closes: what is left of its close's window in ms (LoopDeps.stopLeftMs, monotonic), past which the
+   *  claim's release waits for its ledger's writes no longer, within `ledgerFlushMs`. None, or undefined: `ledgerFlushMs`
+   *  alone. */
+  readonly ledgerFlushLeftMs?: () => number | undefined;
 }
+
+/** How long a claim's release waits for its ledger's writes (ClaimReads.ledgerFlushMs, .ledgerFlushLeftMs), from its
+ *  loop's deps: the release's margin, and, once the runner closes, until the end of its close's window
+ *  (LoopDeps.stopLeftMs). */
+export const claimFlushBounds = (loopDeps: Pick<LoopDeps, "releaseMarginMs" | "stopLeftMs">): Pick<ClaimReads, "ledgerFlushMs" | "ledgerFlushLeftMs"> => ({
+  ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS,
+  ...(loopDeps.stopLeftMs ? { ledgerFlushLeftMs: loopDeps.stopLeftMs } : {}),
+});
 
 interface EarlyArchilClaim {
   readonly claim: Promise<ArchilClaim | undefined>;
@@ -1813,7 +1825,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
         // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
         // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
-        await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
+        // In a close the flush shares the close's one deadline with a cut release's booking before it: its margin, cut short
+        // at the window's end (stopBy), where the claim is no longer renewed, however long the booking took. Never longer
+        // than its margin, so a release early in the close leaves the window to the claim's hand-back after it. What is
+        // left of the window is read on the monotonic clock the runner's own wait for its end runs on: a wall clock
+        // stepped forward never ends the flush while the runner still holds the claim.
+        const margin = reads.ledgerFlushMs ?? RELEASE_MARGIN_MS;
+        const left = reads.ledgerFlushLeftMs?.();
+        await ledger.flush(left === undefined ? margin : Math.min(margin, Math.max(0, left)));
       }
     })(),
     ...(projectGate ? { projectEnd: async () => {
@@ -2029,6 +2048,15 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
+/** The close's cut, said to a run's process once it is up (closing): read as it is said, not as the close began, since
+ *  the process keeps it on its own monotonic clock from when it is said (run-child.ts monotonicAt). A wall clock stepped
+ *  while the process starts moves neither side's cut. */
+export const sayClosing = (up: Promise<unknown>, releaseBy: () => number | undefined, say: (by: number) => unknown): Promise<unknown> =>
+  up.then(() => {
+    const by = releaseBy();
+    return by === undefined ? undefined : say(by);
+  });
+
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
   const program = options.argv ?? childArgv();
@@ -2523,7 +2551,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -2941,7 +2969,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       if (releaseBy === undefined || !started) return;
       // Its stop's grace (commandGraceMs, longer than any close) ends with the close's window: its kill comes inside it.
       cutGrace?.(releaseBy + (loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS));
-      void up.then(() => (channel && !channel.closed ? channel.call("loop", "closing", [releaseBy]) : undefined)).catch(() => undefined);
+      void sayClosing(up, () => loopDeps.releaseBy?.(), (by) => (channel && !channel.closed ? channel.call("loop", "closing", [by]) : undefined)).catch(() => undefined);
     },
     // The end of the runner's close's window, this loop not ended: every process of the run killed at once, before the
     // runner exits (its stop's own kill may still be walking the tree). Under uid isolation the helper's reap of the slot,

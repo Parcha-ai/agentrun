@@ -19,7 +19,7 @@ import { join } from "node:path";
 import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
-import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+import { boxExec, boxProbe, boxRead, boxWrite, ProcessStartTimeout } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
@@ -43,10 +43,17 @@ export type BridgeKeep = (from: string, signal?: AbortSignal) => Promise<string>
 /** `work` on the sandbox's client (the session's, got when first needed), work on the session's clock while it runs. */
 export async function boxWork<T>(box: SharedBox<CodexBox>, clock: ActivityClock, work: (client: CodexBox["client"]) => Promise<T>): Promise<T> {
   clock.work.start();
+  let held: CodexBox | undefined;
+  let timedOut = false;
   try {
-    return await work((await box.get(() => undefined)).client);
+    held = await box.get(() => undefined);
+    return await work(held.client);
+  } catch (error) {
+    timedOut = error instanceof ProcessStartTimeout;
+    throw error;
   } finally {
     clock.work.end(Date.now());
+    if (timedOut && held) void box.drop("process start timed out", held, "idle");
   }
 }
 
@@ -118,7 +125,13 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const command = (asked?.prelude ?? "") + (opts.command ? opts.command(body.command) : body.command);
       // The run's operator GitHub token, when it has one, in this command's environment alone (operator-github.ts).
       const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+      try {
+        return await inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+      } catch (error) {
+        if (!(error instanceof ProcessStartTimeout)) throw error;
+        output(Buffer.from(`${error.message}\n`));
+        return { exitCode: 124 };
+      }
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

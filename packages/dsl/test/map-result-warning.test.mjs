@@ -35,3 +35,19 @@ test('a map nested in a map item is warned about too, and a refused document sti
 test('the author skill says it in one line', () => {
   assert.match(authorContract(), /each item's result is its whole state, the mapped list included: set `resultPath` \(or an `as` in the body\) for a large map; the validator warns\./);
 });
+
+test('a map still being edited describes its list even before the path and label are filled in', () => {
+  for (const fields of [{ label: 'each', itemsPath: '' }, { label: 'each' }, {}, { label: ' ', itemsPath: ' ' }]) {
+    const checked = validateWorkflow(doc({ node: 'map', as: 'found', body, ...fields }));
+    const name = fields.label === 'each' ? 'map "each"' : 'map';
+    assert.equal(checked.warnings[0], name + ": each item's result is its whole state, including the mapped list; set resultPath (or an as in the body) for a large map");
+    if (!fields.itemsPath) assert.ok(checked.issues.some(i => i.message === `root.steps[0] (${fields.label || 'map'}): itemsPath required`));
+  }
+});
+
+test('a blank step name does not leave empty parentheses in a report conflict', () => {
+  const workflow = doc({ node: 'extract', label: '', as: 'answer', instructions: 'Read.', out: 'Draft' });
+  workflow.schemas = { ...SCHEMAS, Draft: { type: 'object', properties: { report_markdown: { type: 'string' } } } };
+  workflow.root.steps[1] = { node: 'report', label: 'summary', instructions: 'Write.' };
+  assert.match(validateWorkflow(workflow).errors.join('\n'), /root: an extract node must not emit report_markdown/);
+});

@@ -1118,7 +1118,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       });
       return "refused" in result ? said(result.refused, true) : result;
     }
-    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
+    // A single submit has its own receipt. The batch marker groups members
+    // sharing a call id, which would merge independent single submissions.
+    const single = quote.openOf && (tool === "submit_job" ||
+      (tool === "submit_jobs" && Array.isArray(leaving.requests) && leaving.requests.length === 1));
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by,
+      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
       if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };

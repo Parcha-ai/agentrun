@@ -98,10 +98,12 @@ describe("NodeForm, generated from the schema", () => {
         kinds.add(String(node.node));
         if (node.node === "route" && node.valuePath !== undefined) byValue = true;
         const host = mount(doc, path);
-        expect(shownFields(host).sort(), `${path} (${String(node.node)})`).toEqual([...editableFields(node)].sort());
+        // The document accepts a legacy Markdown path, but only a file artifact can edit it.
+        const visible = editableFields(node).filter(name => !(node.node === "artifact" && node.type === "markdown" && name === "path"));
+        expect(shownFields(host).sort(), `${path} (${String(node.node)})`).toEqual(visible.slice().sort());
         for (const slot of CHILD_SLOTS) expect(host.querySelector(`[data-field="${slot}"]`), `${path} ${slot}`).toBeNull();
         const required = requiredFields(node);
-        for (const name of editableFields(node)) {
+        for (const name of visible) {
           const field = fieldOf(host, name);
           expect(field.hasAttribute("data-required"), `${path} ${name} marked required`).toBe(required.includes(name));
           if (required.includes(name)) expect(field.querySelector('[id$="-label"]')?.textContent, `${path} ${name}`).toContain("*");
@@ -113,6 +115,21 @@ describe("NodeForm, generated from the schema", () => {
     }
     expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
     expect(byValue, "a route by value as well as a judged route").toBe(true);
+  });
+  it("keeps a prose download name through a type change and requires Path for a file", async () => {
+    const path = "/root/steps/1";
+    const doc = setField(artifact, path, "path", "notes.md").doc;
+    const host = mount(doc, path);
+    const kind = textControl(host, "type");
+    expect(shownFields(host)).not.toContain("path");
+    await type(kind, "pdf");
+    await leave(kind);
+    expect(fieldOf(host, "path").hasAttribute("data-required")).toBe(true);
+    expect(textControl(host, "path").value).toBe("notes.md");
+    await type(kind, "report");
+    await leave(kind);
+    expect(shownFields(host)).not.toContain("path");
+    drop(host);
   });
   it("labels each field in words, the raw name being what the document says, not what a person reads", () => {
     const labelOf = (host: Element, name: string) => fieldOf(host, name).querySelector("label, [id$='-label']")?.firstChild?.textContent ?? null;

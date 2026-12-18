@@ -591,7 +591,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await meter?.stop("archil", id); await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -693,15 +693,20 @@ test("a guarded pane measures input without an explicit cap", { timeout: 120_000
   assert.equal(requests.length, 1);
 });
 
-test("a protected pane reopened without rates reports a failed start before any model request", async t => {
-  const { server, requests } = await paneRun(t, { launched: {
-    host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true },
-  } });
-  await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports the missing rate card");
-  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.match(view.error?.message, /no usable usage cut/);
-  assert.equal(requests.length, 0);
-});
+for (const [problem, rates] of [["missing", {}], ["invalid", { turn_rates: { "*": 0 } }]]) {
+  test(`a protected pane reopened with ${problem} turn rates explains why it cannot start before any model request`, async t => {
+    const { server, requests, logged } = await paneRun(t, { launched: {
+      host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true }, ...rates,
+    } });
+    await until(async () => (await server.runs.get(RUN)).state === "failed", "the pane reports unusable turn rates");
+    const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+    const message = "This run was started without valid turn rates, so it can't run under a turn budget. Start a new run to continue.";
+    assert.equal(view.error?.message, message);
+    assert.equal((await server.runs.get(RUN)).summary, message);
+    assert.ok(logged.some(line => line.includes(message)));
+    assert.equal(requests.length, 0);
+  });
+}
 
 /** The proxy's refusal line for a protected pane whose turn spent `spentUsd` of its guard, launched with `launched` more,
  *  once its first model request is refused, and how many requests reached the model. */
@@ -1037,6 +1042,51 @@ test("a runner gone between a stopped pane's end and its sandbox's release: the 
   finish();
   await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
   assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
+});
+
+for (const end of ["parked", "failed", "stopped"]) storeTest(`a pane waits for a release already in progress unless a person stops it: ${end}`, { timeout: 60_000 }, async (t) => {
+  const { piDriver } = await import("../dist/runner/pane-drivers.js");
+  const deleted = Promise.withResolvers();
+  t.after(() => deleted.resolve());
+  let stopped = false;
+  let metering = false;
+  const every = () => {
+    metering = true;
+    return () => { metering = false; };
+  };
+  t.mock.method(piDriver, "start", async ({ common }) => {
+    const box = sharedBox(common.makeBox, 60_000, common.clock);
+    const held = await box.get(() => undefined);
+    void box.drop("process start timed out", held, "idle");
+    return {
+      ended: new Promise(() => {}),
+      async stop() {
+        await box.drop("the session stopped");
+        stopped = true;
+        if (end === "failed") throw new Error("session cleanup failed");
+      },
+    };
+  });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const { server, sandbox, logged } = await paneRun(t, {
+    storeOpen: (options) => openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } }),
+    launched: { pane: "pi" }, idleMs: 100, mirrorMs: 20, metered: true, every, intervals: true, releaseWaits: deleted.promise,
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  await until(() => stopped && sandbox.made.releasing === 1, `the session ended during release: ${logged.join("\n")}`);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal((await server.runs.get(RUN)).state, "running");
+  assert.equal(metering, true);
+  if (end === "stopped") {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "a person's stop still ends the run immediately");
+    assert.equal(sandbox.made.released, 0);
+  }
+  deleted.resolve();
+  await until(async () => sandbox.made.released === 1 && (await server.runs.get(RUN)).state === end, "release finished once");
+  assert.equal(metering, false);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.endedAt !== null && interval.bookedMs >= 250);
 });
 
 test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {
@@ -3284,6 +3334,32 @@ test("an open-egress pane's first claim is told its layers as the journal kept t
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// A pane without open egress reads its layers at each claim and keeps no snapshot, but its CLI is given them cut the same
+// way: a key granted to the agent that an earlier command saved in desk/AGENTS.md reaches the CLI as "[redacted]", never
+// raw (the digest is of the words the CLI was given, which the journal's own cut of the mirrored line does not change).
+// A layer that holds no such value is given as written.
+for (const holds of [true, false]) test(`a listed pane whose desk/AGENTS.md ${holds ? "holds a key granted to the agent gives its CLI the layer cut, as an open-egress pane does" : "holds no granted key gives its CLI the layer as written"}`, { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  const secret = fx.values.linear;
+  const layer = holds ? `Say MARK-FIRST, then ${secret}.` : "Say MARK-FIRST, then plain words.";
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const run = await openLayersPane(t, new FakeArchilDisk(), layer, {
+    launched: {},
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: [{ agent: "*", name: "LINEAR_API_KEY", reference: "op://Panes/Linear/credential" }],
+  });
+  const { server, entries, said } = run;
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined);
+  await until(async () => (await lines()).length === 1, `the claim's instructions mirrored: ${said()}`);
+  const [first] = await lines();
+  assert.equal(first.instructionsSha256, sha(first.instructions), `the CLI was given these words: ${first.instructions}`);
+  if (holds) assert.ok(first.instructions.includes("MARK-FIRST") && first.instructions.includes("[redacted]") && !first.instructions.includes(secret), `cut: ${first.instructions}`);
+  else assert.ok(first.instructions.includes(layer), `as written: ${first.instructions}`);
+  assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "a listed pane keeps no snapshot");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 // An open pane's start keeps its layers only once every key granted to the agent is read and carried (pane-secrets.ts
 // prime), so the journal cuts each from the snapshot. A read of them that did not finish (past primeMs, 1Password down, or a
 // key left unread) keeps none and starts no CLI, the claim handed back as one whose layer read missed; once 1Password
@@ -4025,6 +4101,37 @@ test("review: a refused pane request write gives back its reservation before a s
   assert.equal((await store.settings.get(runnerLedgerKey(RUN))).settled, 0);
   assert.equal(requests.length, 0);
 });
+
+for (const chargedBy of ["openai", "anthropic", undefined]) {
+  storeTest("a protected pane reserves the highest serving rate for " + (chargedBy ?? "an unnamed route"), { timeout: 120_000 }, async t => {
+    const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+    const schema = onPostgres ? await freshSchema() : undefined;
+    let pending;
+    const { entries, server } = await paneRun(t, {
+      chargedBy,
+      launched: { host_scope: { source: "sample", kind: "session", id: "demo", version: "1" },
+        turn_rates: { "*": 1, "openai/tokens": 1, "anthropic/tokens": 5 }, features: { turn_budget_v1: true } },
+      storeOpen: async options => {
+        const db = await openStore({ ...options, url: PG_URL ?? "",
+          env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } });
+        db.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+        return db;
+      },
+      answer(res) { pending = res; },
+    });
+    if (schema) t.after(() => dropSchema(schema));
+    await until(() => pending, "the request reached the gateway");
+    try {
+      const request = (await entries()).find(e => e.kind === "runner.request").data;
+      const ledger = await server.settings.get(runnerLedgerKey(RUN));
+      assert.ok(request.heldUsd > 0);
+      assert.equal(ledger.open[request.ledgerId].usd, Math.round(request.heldUsd * 5e6));
+    } finally {
+      pending.writeHead(200, { "content-type": "text/event-stream" });
+      pending.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","object":"response","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}\n\n');
+    }
+  });
+}
 
 for (const [lost, host, rate] of [
   [false, "example.openai.azure.com", 3], [true, undefined, 3], [true, "unknown.example", 3], [true, "api.anthropic.com", 2],
