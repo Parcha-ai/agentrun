@@ -163,7 +163,11 @@ async function relayed(t, secrets, github) {
   };
   // What the relay sent exec-server: each frame of Codex's as it went on.
   const forwarded = () => client.written.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  return { run, read, folder, sent: () => ws.sent.join("\n"), forwarded };
+  const readFile = async (path) => {
+    send({ id: ++id, method: "fs/readFile", params: { path: pathToFileURL(path).href } });
+    return until((m) => m.id === id && (m.result || m.error), "file answer");
+  };
+  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded };
 }
 
 test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -230,6 +234,12 @@ test("a value granted to a Codex pane's agent is cut from what any of its comman
   await secrets.prime();
   const codex = await relayed(t, secrets);
   writeFileSync(join(codex.folder, "held.txt"), `token=${fx.values.github}\n`);
+  const held = await codex.readFile(join(codex.folder, "held.txt"));
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = join(codex.folder, "plain.txt");
+  writeFileSync(plain, "unchanged");
+  assert.equal(Buffer.from((await codex.readFile(plain)).result.dataBase64, "base64").toString(), "unchanged");
   const shown = await codex.run("cat held.txt");
   assert.equal(shown.output, `token=${stars(fx.values.github)}\n`);
   const split = await codex.run("head -c 18 held.txt; sleep 0.4; tail -c +19 held.txt");
