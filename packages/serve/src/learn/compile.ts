@@ -72,7 +72,7 @@ export const COMPILE_RETRIES = 3;
 /** The longest the compile turn may take, every attempt in it, before the run ends with what it has. */
 export const COMPILE_TIMEOUT_MS = 10 * 60_000;
 /** The most of a run's trace the compile turn holds, in characters. */
-export const TRACE_MAX = 4_000;
+export const TRACE_MAX = 12_000;
 /** The most errors one attempt keeps, each cut to ERROR_MAX characters. */
 const ERRORS_MAX = 10;
 const ERROR_MAX = 400;
@@ -383,10 +383,11 @@ export function learnedHost(options: { readonly tools: readonly string[]; readon
       "Give each legwork model node `\"tier\": \"fast\"`. The step that writes the answer (`output.path`) names no tier: it runs on the agent's model.",
       "Keep `workflow.json` compact (target 15-30 KB, well under the 48 KB file cap, with concise node instructions and no repeated boilerplate across steps; on revise, edit and tighten in place instead of expanding). On intermediate `extract` and `decide` schemas, avoid tight `maxLength` or `maxItems` bounds that cause fast-tier models to fail submission retries: use plain `string` and `array` types and state brevity in `instructions`, reserving strict bounds for the job's own output schema.",
       COMPACT_STATE_RULE,
-      "When the runs read multiple sources or follow links when initial reads are thin, incomplete, or missing key sections, compile that adaptive follow-up into the workflow instead of stopping after one blind pass, and keep facts from every source read (the initial read included) in what the answering step sees.",
+      "When a workflow fetches multiple pages or documents, extract compact structured notes per source instead of dumping many raw fetched pages into one giant fast-tier prompt: keep each batch of raw fetched items in its own state key (for quote checking), then run a separate `map` (with `onItemFailure: \"collect\"` and `maxConcurrency: 2`, running extraction maps sequentially rather than nesting multiple model-calling maps inside `parallel`) whose body is a fast-tier `extract` over each item inspecting both its content and its links/navigation to record key facts, every applicable checklist/rubric signal, discovered links, continuation offsets, and verbatim quotes. Before the answering step, run one fast-tier `extract` synthesis step that merges and deduplicates the per-source notes into a compact evidence summary (dropping navigation link lists and duplicate boilerplate while keeping every confirmed fact, checklist signal, policy status, and verbatim quote with its source URL) so the strong-tier answering step reads a clean, compact state.",
+      "Start with cheap plain reads and invoke heavier or paid fallback tools (such as browser rendering, targeted search over planner-chosen queries, or document reading) conditionally — e.g. via empty lists `[]` when unneeded — rather than running unconditional paid searches or browser renders on every input before inspecting initial reads. Match the agent runs' investigation depth across every field of the output schema (primary label, secondary ratings/tiers, checklists, flags, and policy/terms verification) using adaptive follow-up passes, including a conditional verification pass that emits empty lists when every field is already settled. Follow continuation cursors (such as `next_offset`) on truncated policy, terms, or FAQ pages read in earlier passes; inspect representative primary offering/pricing pages as well as policy pages and any discovered link naming a secondary checklist or rubric category; and when initial reads are thin, blocked, missing expected sections, or show an unavailable target, run targeted post-read searches and fetch their top results. Never set an absence/missing flag until those discovery paths are exhausted, check whether secondary clauses appear inside broader pages rather than only on standalone URLs, apply the job's own rules faithfully without inventing stricter ad-hoc exclusions, and derive summary ratings/tiers strictly and consistently from all confirmed flags/criteria.",
       "`input.schemaId` names a schema whose required fields are the run's own input fields, as a run is given them: then the workflow runs first on later runs, before the agent.",
       "`output.path` is required: the workflow's answer is the value there, the job's answer in the format the runs answered with.",
-      "An escalate step hands back a case the job's own rules do not cover, or a genuinely uncertain/ambiguous case where the gathered evidence is thin, conflicting, or leaves competing answers that interactive follow-up by the full agent could resolve (on a value a step wrote: `field_equals`, `field_true`, `in`, `lt`), or a quote check's second miss. Keep uncertainty hand-backs calibrated to genuinely close or thin cases (never routine clear cases, and never settled unavailable-target cases whose handling the job's rules already define), staying well within the check's alone bar.",
+      "An escalate step hands back a case the job's own rules do not cover, or a genuinely uncertain/ambiguous case where the gathered evidence is thin, conflicting, or leaves competing answers on any key output field (primary label, secondary rating/tier, or material flags) that interactive follow-up by the full agent could resolve (on a value a step wrote: `field_equals`, `field_true`, `in`, `lt`), or a quote check's second miss. Keep uncertainty hand-backs calibrated to genuinely close or thin cases (never routine clear cases, and never settled unavailable-target cases whose handling the job's rules already define), staying well within the check's alone bar.",
       QUOTE_CHECK_RULE,
     ],
   };
@@ -520,13 +521,41 @@ const auditDisagreementText =(one: AuditDisagreement, i: number): string => clea
   ...(one.expected !== undefined ? [`The known answer (from a grade): ${one.expected}`] : []),
 ].join("\n"), TRACE_MAX);
 
-/** A trace as the prompt fences it. */
-const traceText = (trace: CompileTrace, n: number): string => clean([
-  `Run ${n}. Asked: ${trace.input}`,
-  ...trace.calls.map((call) => `- called ${call.tool} ${call.input}${call.failed ? " (failed)" : ""}`),
-  `Answered: ${trace.answer}`,
-  ...trace.feedback.map((said) => `Then the person said: ${said}`),
-].join("\n"), TRACE_MAX);
+/** A trace as the prompt fences it: preserves the question, answer, and owner feedback intact before trimming middle
+ *  tool calls if a verbose trace exceeds TRACE_MAX. */
+const traceText = (trace: CompileTrace, n: number): string => {
+  const head = `Run ${n}. Asked: ${trace.input}`;
+  const tail = [`Answered: ${trace.answer}`, ...trace.feedback.map((said) => `Then the person said: ${said}`)];
+  const calls = trace.calls.map((call) => `- called ${call.tool} ${call.input}${call.failed ? " (failed)" : ""}`);
+  const full = [head, ...calls, ...tail].join("\n");
+  if (full.length <= TRACE_MAX || calls.length <= 2) return clean(full, TRACE_MAX);
+  const fixedLen = head.length + tail.reduce((sum, line) => sum + line.length + 1, 0) + 48;
+  const budget = Math.max(0, TRACE_MAX - fixedLen);
+  const keptHead: string[] = [];
+  const keptTail: string[] = [];
+  let used = 0;
+  let lo = 0;
+  let hi = calls.length - 1;
+  while (lo <= hi) {
+    const front = calls[lo]!;
+    if (used + front.length + 1 <= budget) {
+      keptHead.push(front);
+      used += front.length + 1;
+      lo++;
+    } else break;
+    if (lo <= hi) {
+      const back = calls[hi]!;
+      if (used + back.length + 1 <= budget) {
+        keptTail.unshift(back);
+        used += back.length + 1;
+        hi--;
+      } else break;
+    }
+  }
+  const omitted = hi - lo + 1;
+  const middle = omitted > 0 ? [`- ... (${omitted} tool call(s) omitted for length)`] : [];
+  return clean([head, ...keptHead, ...middle, ...keptTail, ...tail].join("\n"), TRACE_MAX);
+};
 
 /** The run's input fields and their JSON types, one line, never their values (a customer's data stays in the run). */
 const fieldsOf = (input: Readonly<Record<string, unknown>> | undefined): string =>
@@ -583,7 +612,7 @@ export function compilePrompt(ask: CompileAsk): string {
           : ask.held.check
           ? [
               ...disagreementsShown(ask.held.check.disagreements),
-              `Give \`${ask.workflow}\` again whole under its name, fixed at the general structural level so it says the known answer (on a field shown with one, that answer where a grade corrected yours; elsewhere what you said) without overfitting to these few inputs. Diagnose the general cause — such as missing follow-up reads, facts dropped during extraction, a fast-tier filter dropping valid reference options, a missing general rule from the job's instructions, or failing to hand back genuinely ambiguous or thin cases where interactive follow-up would settle it — and never add narrow example-specific override rules or hard-coded exceptions tuned to these examples, which hurt unseen runs. Keep the revised workflow compact and well under the 48 KB cap by tightening rather than expanding. Hand back at an \`escalate\` step cases the job's rules do not cover and genuinely uncertain/ambiguous cases where interactive follow-up would help, keeping hand-backs well within the check's alone bar. This revision is checked the same way once; if it falls short again, nothing compiles again.`,
+              `Give \`${ask.workflow}\` again whole under its name, fixed at the general structural level so it says the known answer (on a field shown with one, that answer where a grade corrected yours; elsewhere what you said) without overfitting to these few inputs. Diagnose the general cause — such as missing follow-up reads, unread continuation offsets, facts dropped during extraction, a fast-tier filter dropping valid reference options, a missing general rule from the job's instructions, or failing to hand back genuinely ambiguous or thin cases where interactive follow-up would settle it — and never add narrow example-specific override rules, hard-coded exceptions, or stricter ad-hoc exclusions not in the job's instructions, which hurt unseen runs. Keep the revised workflow compact and well under the 48 KB cap by tightening rather than expanding. Hand back at an \`escalate\` step cases the job's rules do not cover and genuinely uncertain/ambiguous cases where interactive follow-up would help, keeping hand-backs well within the check's alone bar. This revision is checked the same way once; if it falls short again, nothing compiles again.`,
             ]
           : ask.held.audit
           ? [
