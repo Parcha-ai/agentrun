@@ -297,6 +297,21 @@ test("a point reads 0 whatever ms its moment falls on: a step under a ms is neve
   assert.deepEqual(stepSpan(start), { ms: Math.round(origin + start + 5.3) - Math.round(origin + start), at: Math.round(origin + start + 5.3) });
 });
 
+test("a model request's leaving is a point on one clock read: it reads 0 at the request's moment, however far the clock moves after it", async (t) => {
+  const { observeTrace } = await import("../dist/runner/loop/observe.js");
+  const lines = [];
+  const observation = observeTrace(Promise.resolve(undefined), { log: (line) => lines.push(line), redact: (text) => text, mcp: () => false, run: async () => ({}) });
+  observation.bindSteps(RUN);
+  // The request is read at 100; any later read of the clock is a whole ms on, at 101.
+  const reads = [100];
+  t.mock.method(performance, "now", () => reads.shift() ?? 101);
+  assert.equal(observation.ownRequest(1), true);
+  const [mark] = stepMarksOf(lines.join("\n"));
+  assert.equal(mark.step, "loop.model.request");
+  assert.equal(mark.ms, 0, "a request's leaving is a point");
+  assert.equal(mark.end, Math.round(performance.timeOrigin + 100), "at the moment the request was read");
+});
+
 test("run-steps.mjs: each run's steps from a log, in the order they began, offsets from the create's start, as a table and as JSON", () => {
   const json = JSON.parse(execFileSync(process.execPath, [SCRIPT, "--json"], { input: FIXTURE, encoding: "utf8" }));
   assert.deepEqual(json.runs.map((run) => run.run), ["run-a", "run-b"]);
