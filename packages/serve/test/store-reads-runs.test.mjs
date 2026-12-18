@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { viewOverStore } from "../dist/store-view.js";
 import { usageRoute } from "../dist/routes/usage.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
@@ -122,28 +123,32 @@ async function stoppedBooking(t, { stored, last = 0.125, state = "stopped" }) {
   const report = await usage(new URL("http://localhost/usage?from=2026-11-08&to=2026-11-09"));
   const [listed] = await list();
   const read = await readRun(store, "follow", context);
-  return { listed, read, total: report.total_usd, unpriced: report.unpriced_runs };
+  const view = await viewOverStore(store, "follow", { origin: "", serverSecrets: () => [] });
+  if (state === "stopped") assert.equal((await store.runs.get("follow")).costUsd, stored);
+  return { listed, read, cost: view.cost, total: report.total_usd, unpriced: report.unpriced_runs };
 }
 
-for (const stored of [0.25, 0.375]) {
+for (const stored of [0.25, 0.375, null]) {
   test("a person's stop keeps the booked follow-up in usage with stored cost " + stored, async t => {
-    const { listed, read, total, unpriced } = await stoppedBooking(t, { stored });
+    const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored });
     for (const row of [listed, read]) {
       assert.equal(row.state, "running");
       assert.equal(row.endedAt, undefined);
     }
     assert.deepEqual([listed.costUsd, read.costUsd, total, unpriced], [0.375, 0.375, 0.375, 0]);
+    assert.equal(cost.usd, 0.375);
   });
 }
 
 test("an unpriced booking at a person's stop keeps the known subtotal in usage", async t => {
-  const { listed, read, total, unpriced } = await stoppedBooking(t, { stored: 0.25, last: null });
+  const { listed, read, cost, total, unpriced } = await stoppedBooking(t, { stored: 0.25, last: null });
   assert.deepEqual([listed.costUsd ?? null, read.costUsd ?? null, total, unpriced], [null, null, 0.25, 1]);
+  assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 0.25, 1]);
 });
 
 test("a working run still reads answer spend and a failed run keeps its end cost", async t => {
   const live = await stoppedBooking(t, { state: "running" });
-  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.total], [0, 0, 0]);
+  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.cost.usd, live.total], [0, 0, 0, 0]);
   const failed = await stoppedBooking(t, { state: "failed", stored: 0.5 });
   assert.deepEqual([failed.listed.costUsd, failed.read.costUsd, failed.total], [0.5, 0.5, 0.5]);
 });
