@@ -915,8 +915,9 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           // runner beside this server stays, its note alone gone.
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
-          // Let a virtual board wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
-          if (said.value.kind === "embedded" && said.value.features?.["wasm.simulated"] === true && hub.hello(computer.id) === said.value) {
+          // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
+          if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&
+              (said.value.features?.["wasm.simulated"] === true || said.value.features?.["events.temperature_f"] === true)) {
             const connection = hub.connection(computer.id);
             if (connection) await connection.client.call("ping", {}, { signal: AbortSignal.timeout(5000) }).finally(() => connection.close());
           }
