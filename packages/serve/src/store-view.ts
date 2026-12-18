@@ -145,9 +145,8 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
-/** How long a run's listing waits before it is built again when its build could not read what it needed (ms): a listing
- *  that withheld the run for a sign-in it could not read back (listingOverStore), and the lister's build that failed
- *  (run-listing.ts). */
+/** How long to wait before rebuilding a listing after an unreadable sign-in or tool report
+ *  (listingOverStore), or a failed build (run-listing.ts). */
 export const LISTING_RETRY_MS = 30_000;
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -1440,8 +1439,8 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
  *  fills in when it reads it (console_url: the origin the request reached; archived_at: the run's or its agent's archive
  *  now) kept empty; the digest of the server's secrets it was cut of (`cut`, so a list cuts it again of any saved since);
  *  its status; whether a runner held the run (its status reads otherwise once that claim runs out); when it goes stale by
- *  the clock alone (the ask it waits on expires, or LISTING_RETRY_MS after a build that withheld the run because the
- *  sign-in it was handed could not be read: that read may fail only for now, and the run reads whole once it recovers);
+ *  the clock alone (the ask it waits on expires, or LISTING_RETRY_MS after a build that could not read a sign-in
+ *  or a tool report);
  *  and what outside the run it read (LISTING_HELD, LISTING_KEYED). Undefined for an unknown run. */
 export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunListing | undefined> {
   const cut = secretsDigest(deps.serverSecrets());
@@ -1457,7 +1456,8 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   const status = String(summary.status);
   const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));
-  const expiries = read.withheld ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
+  // A report can recover the known subtotal while the total stays unknown, leaving the row's mark unchanged.
+  const expiries = read.withheld || run.checked?.reports === null ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
   return {
     item: { ...summary, console_url: null, archived_at: null },
