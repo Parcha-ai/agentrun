@@ -337,6 +337,7 @@
         "RunCreate.media_program",
         "RunCreate.revision",
         "RunCreate.limits",
+        "RunCreate.subagents",
         "RunCreate.github",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
@@ -468,6 +469,7 @@
         "DefinitionInput.approvals",
         "DefinitionInput.learning",
         "DefinitionInput.checkout",
+        "DefinitionInput.subagents",
         "DefinitionInput.max_requests",
         "AgentCreate.note",
         "Agent.source_sync",
@@ -535,6 +537,7 @@
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
+        "Features.subagents",
         "Features.caller_run_id",
         "Features.run_learning",
         "Features.browser_live",
@@ -63728,6 +63731,64 @@
             "description": "Whether the backend can start a media program without a saved agent in a workspace.",
             "x-agentrun-serve": "inlinemedia/1"
           },
+          "subagents": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "default",
+              "max_depth",
+              "max_threads",
+              "panes",
+              "harnesses"
+            ],
+            "properties": {
+              "default": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "enabled",
+                  "max_depth",
+                  "max_threads"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "max_depth": {
+                    "type": "integer"
+                  },
+                  "max_threads": {
+                    "type": "integer"
+                  }
+                },
+                "description": "The server's default, which a revision's and a run's `subagents` override field by field."
+              },
+              "max_depth": {
+                "type": "integer",
+                "description": "The one depth a setting takes."
+              },
+              "max_threads": {
+                "type": "integer",
+                "description": "The most `max_threads` a setting takes."
+              },
+              "panes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The pane CLIs (RunCreate `pane`) whose sub-agents follow the setting."
+              },
+              "harnesses": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The headless harnesses whose sub-agents follow it. Any harness or pane not listed starts no sub-agent of its own whatever the setting says (pi's own `subagent` tool is a grant, apart from this)."
+              }
+            },
+            "description": "Whether definitions and run starts take `subagents` (subagents/1), and which harnesses honour it. Absent on an earlier server, which refuses the field (422).",
+            "x-agentrun-serve": "subagents/1"
+          },
           "caller_run_id": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).",
@@ -65682,6 +65743,30 @@
             "description": "What the server checks out in each run's folder before its first turn, an agentic definition's alone. `repository` (suggestions/1): the repository the run names (its start's `repo`, else the first https://github.com/<owner>/<repo> its first message names), at the head of its default branch, one commit deep, detached, in `repo/` (ref `repo/head`), its files listed one a line in `repo/.git/agentrun-files` for an agent with no shell; fetched as below. `pull_request`: the pull request the run's GitHub event names (a GitHub trigger's firing: its repository, number, head and base), at its head, detached, in `repo/`, with its base and their merge base fetched beside it (refs `pr/head`, `pr/base`, `pr/merge-base`). The fetch is the server's own, one command on the run's folder, with an installation token of the server's GitHub App narrowed to that repository and `contents: read`, which the agent never holds: it is never in the folder, the checkout's git config, its remote's URL, the agent's environment or the log. With no App, or one not installed there, the fetch is anonymous, which a public repository answers. The run's system prompt says what was checked out, or why nothing was (no pull request named, the fetch failed), so it can read the change another way, such as the GitHub MCP. The checkout is removed when the run's claim ends. An edit that leaves it out keeps the agent's; `none` clears it. A template sets it from its manifest's `checkout`.",
             "x-agentrun-serve": "checkout/1"
           },
+          "subagents": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the harness may start sub-agents (Codex's spawn_agent, Claude Code's Agent). `false`: it is offered none, as before this setting."
+              },
+              "max_depth": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1,
+                "description": "How deep sub-agents nest: 1, a sub-agent starts none of its own. Any other value, 422 `not_an_option`."
+              },
+              "max_threads": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "The most sub-agents running at once, the parent not counted: 1 to 16. Outside it, 422 `not_an_option`."
+              }
+            },
+            "description": "An agentic revision's sub-agents (a workflow's is 422 `not_allowed`). An edit that leaves it out keeps it; `{}` clears it, so its runs take the server's default. Each field it gives wins over the next place's: the run's start, then the agent's revision, then the server's default (`capabilities.features.subagents.default`: enabled, depth 1, 4 at once, unless its operator set AGENTRUN_SUBAGENTS_DEFAULT=off). Honoured by the pane CLIs and harnesses `capabilities.features.subagents` lists; any other starts no sub-agent whatever it says. Every sub-agent's model requests go through the run's one model proxy, booked on its ledger and held under its cap, so N at once can reach the cap N times as fast. A field that is not one of these, or a value of the wrong type, 422 `not_allowed` or `wrong_type` at that field.",
+            "x-agentrun-serve": "subagents/1"
+          },
           "max_requests": {
             "type": "integer",
             "minimum": 0,
@@ -66959,6 +67044,30 @@
             },
             "description": "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
             "x-agentrun-serve": "budgets/1"
+          },
+          "subagents": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the harness may start sub-agents (Codex's spawn_agent, Claude Code's Agent). `false`: it is offered none, as before this setting."
+              },
+              "max_depth": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1,
+                "description": "How deep sub-agents nest: 1, a sub-agent starts none of its own. Any other value, 422 `not_an_option`."
+              },
+              "max_threads": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "The most sub-agents running at once, the parent not counted: 1 to 16. Outside it, 422 `not_an_option`."
+              }
+            },
+            "description": "This run's sub-agents, read at each of its claims. Each field it gives wins over the next place's: the run's start, then the agent's revision, then the server's default (`capabilities.features.subagents.default`: enabled, depth 1, 4 at once, unless its operator set AGENTRUN_SUBAGENTS_DEFAULT=off). Honoured by the pane CLIs and harnesses `capabilities.features.subagents` lists; any other starts no sub-agent whatever it says. Every sub-agent's model requests go through the run's one model proxy, booked on its ledger and held under its cap, so N at once can reach the cap N times as fast. A field that is not one of these, or a value of the wrong type, 422 `not_allowed` or `wrong_type` at that field.",
+            "x-agentrun-serve": "subagents/1"
           },
           "github": {
             "type": "string",
@@ -74434,6 +74543,30 @@
             },
             "description": "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
             "x-agentrun-serve": "budgets/1"
+          },
+          "subagents": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the harness may start sub-agents (Codex's spawn_agent, Claude Code's Agent). `false`: it is offered none, as before this setting."
+              },
+              "max_depth": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1,
+                "description": "How deep sub-agents nest: 1, a sub-agent starts none of its own. Any other value, 422 `not_an_option`."
+              },
+              "max_threads": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "The most sub-agents running at once, the parent not counted: 1 to 16. Outside it, 422 `not_an_option`."
+              }
+            },
+            "description": "This run's sub-agents, read at each of its claims. Each field it gives wins over the next place's: the run's start, then the agent's revision, then the server's default (`capabilities.features.subagents.default`: enabled, depth 1, 4 at once, unless its operator set AGENTRUN_SUBAGENTS_DEFAULT=off). Honoured by the pane CLIs and harnesses `capabilities.features.subagents` lists; any other starts no sub-agent whatever it says. Every sub-agent's model requests go through the run's one model proxy, booked on its ledger and held under its cap, so N at once can reach the cap N times as fast. A field that is not one of these, or a value of the wrong type, 422 `not_allowed` or `wrong_type` at that field.",
+            "x-agentrun-serve": "subagents/1"
           },
           "github": {
             "type": "string",

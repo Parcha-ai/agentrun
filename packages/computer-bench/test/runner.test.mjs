@@ -339,17 +339,106 @@ test("the arm's surface is real: tools gives the agent one method per tool call,
 	assert.match(seen.code.bare, /^denied: .*code mode.*script/);
 });
 
-test("exec deny: the agent's grant has no exec or processes, the record and result say so; exec allow keeps the shell", async () => {
+const wasm = { method: "wasm.run", params: { module: "AGFzbQEAAAABBQFgAAF/AwIBAAcHAQNydW4AAAoGAQQAQSoL" } };
+
+const completed = {
+	outcome: "completed", moduleSha256: "32e9891ae7d3cedff10d21cea1ae3a989d4fb5424b89b9c2f93328535cf30af7",
+	moduleBytes: 36, tool: "wasm.run", sequence: 1, elapsedMs: 2, result: 42, effects: [], effectsApplied: false,
+};
+
+function boardBackend(agents, reply) {
+	class Board extends FakeWorld {
+		hello() {
+			return { ...super.hello(), features: { "wasm.named": true } };
+		}
+		async call(method, params) {
+			if (method !== "wasm.run") return super.call(method, params);
+			const value = reply();
+			return value?.ok === false ? value : { ok: true, value };
+		}
+	}
+	return fakeBackend({ agents, world: () => new Board({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+}
+
+test("setup and oracle require a receipt for the uploaded Wasm bytes before continuing or scoring", async () => {
+	const [task] = fakeTasks("fake.settings.dark-theme");
+	for (const phase of ["setup", "oracle"]) {
+		for (const reply of [completed, null, { ...completed, sequence: undefined }, { outcome: "completed" }, { ...completed, moduleSha256: "0".repeat(64) },
+			{ ...completed, moduleBytes: 1 }, { ...completed, tool: "other" }, { ...completed, result: 2 ** 31 },
+			{ ...completed, elapsedMs: -1 }, { ...completed, effects: null }, { ...completed, effects: [{}] }, { ...completed, effectsApplied: 1 }]) {
+			let uploads = 0;
+			const backend = boardBackend(FAKE_AGENTS, () => {
+				uploads++;
+				return reply;
+			});
+			const spec = withSpec(task, { [phase]: [wasm, ...task.spec[phase]] });
+			const [result] = await runBench({ tasks: [spec], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never", mode: "oracle" });
+			assert.equal(uploads, 1, "never retry an uncertain upload");
+			assert.equal(result.exec_calls, 0, "bench calls do not count as agent programs");
+			if (reply === completed) assert.equal(result.outcome, "pass", result.why);
+			else {
+				assert.equal(result.scored, false, phase);
+				assert.match(result.why, /wasm.run.*uncertain/);
+			}
+		}
+	}
+});
+
+const rejected = { ...completed, outcome: "rejected", result: undefined, reason: "guest trapped" };
+for (const phase of ["setup", "oracle"]) {
+	for (const [reason, reply] of [
+		["a lost reply", () => ({ ok: false, error: { code: "gone", message: "lost connection" } })],
+		["a thrown error", () => { throw new Error("connection closed"); }],
+		["a rejection", () => rejected],
+		["an unbound rejection", () => ({ ...rejected, moduleSha256: "0".repeat(64) })],
+		["a contradictory rejection", () => ({ ...rejected, effectsApplied: true })],
+	]) {
+		test(`Wasm ${phase} stops without retry or scoring after ${reason}`, async () => {
+			const [task] = fakeTasks("fake.settings.dark-theme");
+			let uploads = 0;
+			const backend = boardBackend(FAKE_AGENTS, () => {
+				uploads++;
+				return reply();
+			});
+			const spec = withSpec(task, { [phase]: [wasm, ...task.spec[phase]] });
+			const [result] = await runBench({ tasks: [spec], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never", mode: "oracle", retries: 2 });
+			assert.equal(uploads, 1);
+			assert.equal(result.phase, phase === "setup" ? "setup" : "agent");
+			assert.equal(result.outcome, "refused");
+			assert.equal(result.scored, false);
+			assert.match(result.why, reason.includes("rejection") ? /wasm.run.*rejected/ : /wasm.run.*uncertain/);
+		});
+	}
+}
+
+test("Wasm modules reach the wire but only their size and hash appear in the record", async () => {
+	const s = store();
+	const probe = async (wire) => {
+		await wire.call(wasm.method, wasm.params);
+		return { outcome: "done" };
+	};
+	const backend = boardBackend({ probe }, () => completed);
+	const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("probe")], seeds: [1], backend, store: s, grade: "never" });
+	const rows = recordOf(s, result.run);
+	assert.equal(result.exec_calls, 1);
+	const step = rows.find(({ data }) => data.method === wasm.method).data;
+	assert.equal(step.params.module.bytes, Buffer.from(wasm.params.module, "base64").length);
+	assert.match(step.params.module.sha256, /^[a-f0-9]{64}$/);
+	assert.ok(!JSON.stringify(rows).includes(wasm.params.module));
+});
+
+test("exec deny: the agent's grant has no exec, processes or wasm, the record and result say so; exec allow keeps the shell", async () => {
 	const [task] = fakeTasks("fake.settings.dark-theme");
 	const deny = withSpec(task, { exec: "deny" });
 	const shell = async (wire) => {
 		const ran = await wire.call("exec.run", { argv: ["set", "dark", "yes"] });
 		const started = await wire.call("process.start", { argv: ["true"] });
+		await wire.call(wasm.method, wasm.params);
 		return { outcome: "done", message: `${ran.ok ? "ran" : ran.error.code} ${started.ok ? "started" : started.error.code}` };
 	};
 	const worlds = [];
 	const s = store();
-	const groups = ["exec", "processes", "files", "screen", "input.pointer", "input.keys", "apps", "ui"];
+	const groups = ["exec", "processes", "wasm", "files", "screen", "input.pointer", "input.keys", "apps", "ui"];
 	const [denied] = await runBench({ tasks: [deny], arms: [arm("shell")], seeds: [1], backend: fakeBackend({ agents: { shell }, worlds, world: () => new FakeWorld({ groups }) }), store: s, grade: "never" });
 	assert.equal(denied.exec, "deny");
 	assert.equal(denied.outcome, "fail");
@@ -358,7 +447,7 @@ test("exec deny: the agent's grant has no exec or processes, the record and resu
 	const header = recordOf(s, denied.run)[0].data;
 	assert.deepEqual(header.agent, { surface: "tools", exec: "deny", groups: ["files", "screen", "input.pointer", "input.keys", "apps", "ui"] });
 	const refused = recordOf(s, denied.run).filter((entry) => entry.kind === ENTRY.step && entry.data.phase === "agent").map((entry) => [entry.data.method, entry.data.error?.code]);
-	assert.deepEqual(refused, [["exec.run", "denied"], ["process.start", "denied"]]);
+	assert.deepEqual(refused, [["exec.run", "denied"], ["process.start", "denied"], ["wasm.run", "denied"]]);
 	const [allowed] = await runBench({ tasks: [task], arms: [arm("shell")], seeds: [1], backend: fakeBackend({ agents: { shell } }), store: store(), grade: "never" });
 	assert.equal(allowed.exec, "allow");
 	assert.equal(allowed.outcome, "pass", "exec allow: the agent may use the shell");

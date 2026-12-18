@@ -20,8 +20,8 @@ id (`providerFor(id, options)`, which imports that one provider's file), or from
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
-vendor's SDK is the host's: Modal's `modal` package is imported only when the Modal provider is built, and the package
-depends on nothing. A provider's mount kinds are its descriptor's `mounts`, read with `descriptorOf(id).mounts`,
+vendor's SDK is the host's: Modal's `modal` package is imported only when the Modal provider is built, and the surface
+loads WABT only when compiling WebAssembly text. A provider's mount kinds are its descriptor's `mounts`, read with `descriptorOf(id).mounts`,
 which loads no provider file at all.
 
 Every install carries all of `dist/`, whatever the host's architecture and whichever provider it uses: both daemons
@@ -41,8 +41,8 @@ full VM, a machine. The protocol has two layers:
   E2B (desktops) and boxd (microVMs, contributed by Michiel Voortman), each one line of the provider registry (see
   [Adding a computer](#adding-a-computer)).
 
-The protocol is published as a spec, [`spec/computer/`](../../spec/computer/README.md), at protocol version 0.2
-(`PROTOCOL_VERSION`, which `hello` carries as `protocol`). Its JSON Schema and constants are generated from
+The protocol is published as a spec, [`spec/computer/`](../../spec/computer/README.md), at base protocol version 0.2
+(`PROTOCOL_VERSION`). Embedded devices use the 0.3 Wasm extension (`EMBEDDED_PROTOCOL_VERSION`). Its JSON Schema and constants are generated from
 `src/protocol.ts` by `node scripts/generate-computer-spec.mjs`, and a test fails when they drift.
 
 ## What it does today
@@ -486,10 +486,8 @@ params and results of `files.*` and `tar.*` sit beside their code in `daemon/int
 
 ## Kinds: the computer an agent is given
 
-Two axes. The machine kind is the protocol's, `capabilities().kind` (`linux`, `desktop`, `android`, `ios`, `browser`;
-below). The setting kind is what an agent is given in Settings, `computer: { kind, provider? }`: one of five, each a
-set of machine kinds and capability groups (`src/kinds.ts`, `SETTING_KINDS`). The model's tools are not here: they live
-in the kernel's tool registry, keyed by these groups.
+A provider declares its machine kind in `capabilities().kind`. An agent selects a setting kind with
+`computer: { kind, provider? }`. The kernel uses the capability groups in `SETTING_KINDS` to offer tools.
 
 | setting kind | machine kinds | required groups | optional groups |
 | --- | --- | --- | --- |
@@ -498,6 +496,7 @@ in the kernel's tool registry, keyed by these groups.
 | `desktop` | `desktop` | `screen`, `input.pointer`, `input.keys` | `exec`, `files`, `processes`, `apps`, `ui`, `stream` |
 | `phone` | `android`, `ios` | `screen`, `input.touch`, `apps` | `input.keys`, `apps.install`, `ui`, `stream` |
 | `browser` | `browser` | `cdp` | `stream`, `downloads` |
+| `embedded` | `embedded` | `wasm` | |
 
 - `serves(capabilities, kind)` is true when `capabilities().kind` is one of the kind's machine kinds and every required
   group is declared, so a provider that drops a group stops serving the kind; `servingRefusals` says why not in words,
@@ -549,6 +548,67 @@ in the kernel's tool registry, keyed by these groups.
   result, a report or an error.
 - A provider passes a setting kind's conformance with `--kind` (see [Conformance](#conformance)).
 
+### Paired embedded devices
+
+Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device. Its hello declares
+`esp-idf` and only the `wasm` group. The agent calls `computer_wasm_run`, which maps to `surface.call("wasm.run", args)`.
+Pass exactly one of `wat` (UTF-8 WebAssembly text) or `module` (standard base64). The source and the decoded
+module each have a 16 KiB limit. The host compiles text with WABT and sends the binary to the device.
+A default install includes WABT. If you omit optional dependencies, install `wabt@1.0.39` to use `wat`.
+Compiled modules work without WABT.
+
+A device advertising `wasm.named` accepts a `tool` label of 1–40 ASCII letters, digits, dots, dashes or underscores
+starting with a letter or digit. With `wasm.mic_event`, `event` binds the call to a 32-digit lowercase hex event ID.
+The receipt reports the module SHA-256, timing, an integer result or rejection reason, and up to eight effects.
+Check `effectsApplied` for hardware confirmation. When `hello.features["wasm.simulated"] === true`,
+the surface adds `simulated: true` to every Wasm receipt and requires `effectsApplied: false`, even if
+a virtual speaker ran. Otherwise the surface omits `simulated`. A receipt cannot set its own mode.
+Folded WAT expressions and flat control instructions share a limit of 64 nested levels. The client waits up to 30 seconds for a Wasm reply. A lost reply or a mismatched receipt leaves the outcome uncertain. The surface never resends the call.
+
+### Play one voice clip with a Wasm call
+
+On a device advertising `wasm.voice_ulaw8: true`, the host can supply a run-scoped reader to
+`createSurface(client, hello, { readVoice })`. Its signature is
+`(file: string, signal?: AbortSignal) => Promise<Uint8Array>`. Authorize the file for the current run,
+enforce the run directory boundary and limit the read to 66,000 bytes. Reject oversized files instead of
+returning a prefix. The surface has no default file reader.
+
+Pass `voice_file` with `wat`. Use a basename matching `[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.wav`.
+An empty string omits the option. For example, a named call on a device that also advertises `wasm.named` can play a cue.
+
+```js
+const { value } = await surface.call("wasm.run", {
+  tool: "greeting",
+  voice_file: "greeting.wav",
+  wat: `(module
+    (import "board" "emit" (func $emit (param i32 i32)))
+    (func (export "run") (result i32)
+      i32.const 3 i32.const 3 call $emit
+      i32.const 1))`,
+});
+```
+
+Use a complete RIFF/WAVE file with mono signed 16-bit PCM at 8000 or 16000 Hz, up to two seconds.
+For an already authorized local MP3 export from fal or ElevenLabs, this FFmpeg command converts the
+whole file offline. Choose a short source. The surface rejects overlong clips without trimming them.
+
+```sh
+ffmpeg -v error -nostdin -n -protocol_whitelist pipe -f mp3 -i pipe:0 \
+  -map 0:a:0 -ac 1 -ar 8000 -c:a pcm_s16le -map_metadata -1 greeting.wav < authorized.mp3
+```
+
+Make the converted file available to the run through the host's normal file controls. The surface filters
+16 kHz PCM before downsampling and encodes G.711 mu-law at 8 kHz. It appends one final
+`board.voice.ulaw8` custom section. The complete module must still fit in 16 KiB. The file name stays
+with the host. The module contains audio, so treat it as private. The surface reserves that section for
+the reader and refuses `voice_file` with raw `module` input.
+
+Only one clip can be staged. Clips 0–2 keep their built-in meanings. A device refusal returns
+`outcome: "rejected"` with the reason. A completed voice request must confirm clip 3 and the exact
+byte count and SHA-256 of the complete upload. Physical playback requires `effectsApplied: true`.
+A simulator confirms the staged clip with `simulated: true` and `effectsApplied: false`. Missing or
+inconsistent confirmation raises a surface error. Check the outcome before considering another call.
+
 ## The protocol extension: kind, daemon modes, screen, input, apps, lifetime
 
 The types and the conformance cases for computers past a Linux shell: desktops, Android and iOS phones. This package
@@ -556,7 +616,7 @@ has the types, the cases, the daemon's screen and input on X11 ([The X11 shim](#
 a Docker desktop; a phone provider comes in a later change. Docker declares `linux` with computerd as PID 1 unless it is
 made a desktop, so on a plain Docker computer every new case skips in words.
 
-**Kind.** `capabilities().kind` is `"linux" | "desktop" | "android" | "ios" | "browser"`, and hello repeats it. `os` stays: it names
+**Kind.** `capabilities().kind` is `"linux" | "desktop" | "android" | "ios" | "browser" | "embedded"`, and hello repeats it. `os` stays: it names
 the platform the key table and exec need; kind names the shape the tools need. Only these pairs are valid
 (`kindRefusals(capabilities)` names any other in words, and the case `health.kind-consistent` fails it):
 
@@ -567,6 +627,7 @@ the platform the key table and exec need; kind names the shape the tools need. O
 | `android` | android | `none` | `screen`, `input.touch`; exec and files only when declared |
 | `ios` | ios | `none` | `screen`, `input.touch` |
 | `browser` | linux | `none` | `cdp`: its connection's CDP target (see [Browsers](#browsers-browserbase-and-kernel)) |
+| `embedded` | esp-idf | `none` | `wasm` |
 
 The groups `cdp`, `stream` and `downloads` are the provider's (`PROVIDER_GROUPS`): a browser's CDP target, a live view of
 the screen (`provider.stream()`), the files a browser saved. A computerd hello never lists them.

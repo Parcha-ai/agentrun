@@ -263,6 +263,7 @@ __all__ = [
     "DefinitionInputPlace2",
     "DefinitionInputSdk",
     "DefinitionInputSdk2",
+    "DefinitionInputSubagents",
     "DefinitionInputToolSettings",
     "DefinitionInputToolSettingsAskPerson",
     "DefinitionInputToolSettingsBash",
@@ -299,6 +300,7 @@ __all__ = [
     "DefinitionPlace2",
     "DefinitionSdk",
     "DefinitionSdk2",
+    "DefinitionSubagents",
     "DefinitionToolSettings",
     "DefinitionToolSettingsAskPerson",
     "DefinitionToolSettingsBash",
@@ -391,6 +393,8 @@ __all__ = [
     "FeaturesRuns",
     "FeaturesSdkRuns",
     "FeaturesSlack",
+    "FeaturesSubagents",
+    "FeaturesSubagentsDefault",
     "FeaturesTimeline",
     "FeaturesToolKeys",
     "FeaturesTriggers",
@@ -1272,6 +1276,7 @@ __all__ = [
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
     "RunCreateInlineMediaProgram",
+    "RunCreateInlineSubagents",
     "RunCreateInlineToolQuotasItem",
     "RunCreateInlineToolSettingsValue",
     "RunCreateLearning",
@@ -1281,6 +1286,7 @@ __all__ = [
     "RunCreateMcpAuthValue",
     "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
+    "RunCreateSubagents",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
     "RunCreateTriggerFiring",
@@ -1884,6 +1890,7 @@ class Definition(_DefinitionRequired, total=False):
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionLearning
     checkout: Literal["pull_request", "repository", "none"]
+    subagents: DefinitionSubagents
     max_requests: int
 
 
@@ -2148,6 +2155,12 @@ class DefinitionLearning(TypedDict, total=False):
     repick: bool
     repick_max_chars: int
     answer_step_down: bool
+
+
+class DefinitionSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class Source(TypedDict):
@@ -2424,6 +2437,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionInputLearning
     checkout: Literal["pull_request", "repository", "none"]
+    subagents: DefinitionInputSubagents
     max_requests: int
 
 
@@ -2685,6 +2699,12 @@ class DefinitionInputLearning(TypedDict, total=False):
     repick: bool
     repick_max_chars: int
     answer_step_down: bool
+
+
+class DefinitionInputSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -10125,6 +10145,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
+    subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10179,6 +10200,12 @@ class RunCreateInlineLimits(_RunCreateInlineLimitsRequired, total=False):
 class RunCreateInlineLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class RunCreateInlineSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -10800,6 +10827,7 @@ class RunCreate(_RunCreateRequired, total=False):
     media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
+    subagents: RunCreateSubagents
     github: Literal["operator"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10849,6 +10877,12 @@ class RunCreateLimits(_RunCreateLimitsRequired, total=False):
 class RunCreateLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class RunCreateSubagents(TypedDict, total=False):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -11535,6 +11569,7 @@ class Features(_FeaturesRequired, total=False):
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
+    subagents: FeaturesSubagents
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -11625,6 +11660,20 @@ class FeaturesArchive(TypedDict):
     runs: bool
     list_param: str
     routes: list[str]
+
+
+class FeaturesSubagents(TypedDict):
+    default: FeaturesSubagentsDefault
+    max_depth: int
+    max_threads: int
+    panes: list[str]
+    harnesses: list[str]
+
+
+class FeaturesSubagentsDefault(TypedDict):
+    enabled: bool
+    max_depth: int
+    max_threads: int
 
 
 class FeaturesBrowserLive(TypedDict):

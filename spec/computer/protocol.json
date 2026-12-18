@@ -1,6 +1,9 @@
 {
   "$comment": "Generated from packages/computer/src/protocol.ts by node scripts/generate-computer-spec.mjs.",
   "protocolVersion": "0.2",
+  "extensions": {
+    "wasm": "0.3"
+  },
   "methods": [
     "apps.install",
     "apps.launch",
@@ -36,7 +39,8 @@
     "tar.push.end",
     "tar.push.write",
     "ui.act",
-    "ui.observe"
+    "ui.observe",
+    "wasm.run"
   ],
   "jsonrpc": {
     "version": "2.0",
@@ -52,6 +56,7 @@
   },
   "limits": {
     "maxLineBytes": 1048576,
+    "maxWasmModuleBytes": 16384,
     "maxOutputBytes": 368640,
     "maxChunkBytes": 524288,
     "maxListDepth": 16,
@@ -102,7 +107,9 @@
     "ui",
     "cdp",
     "stream",
-    "downloads"
+    "downloads",
+    "wasm",
+    "events"
   ],
   "providerGroups": [
     "cdp",
@@ -119,6 +126,13 @@
     "ui.foreground": "steps run as the computer's own input, which moves the pointer and the focus (only when a call allows it)",
     "ui.page": "steps in a web page run through the page itself, by the browser's DevTools or its scripting",
     "ui.nav": "the nav step: back, home and app_switch"
+  },
+  "embeddedFeatures": {
+    "events.temperature_f": "the device can report Fahrenheit readings without executing commands",
+    "wasm.named": "wasm.run accepts a guest tool name and the device confirms the name, call sequence and module size in its receipt",
+    "wasm.mic_event": "wasm.run can bind microphone input to one device event id",
+    "wasm.simulated": "wasm.run simulates device effects and always reports effectsApplied as false",
+    "wasm.voice_ulaw8": "wasm.run can play clip 3 from a final board.voice.ulaw8 section in the hashed module"
   },
   "keys": [
     "enter",
