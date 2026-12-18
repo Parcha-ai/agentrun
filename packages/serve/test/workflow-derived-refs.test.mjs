@@ -21,6 +21,33 @@ const renamed = () => ({
 });
 const WARNING = 'STATE_PATH_UNPRODUCED at /root/steps/1: root.steps[1] (reply): interpolates {answer.text} but no upstream node produces "answer"';
 
+test("a stored file artifact with no producer names the missing file at launch", async () => {
+  const { inputIssuesOf } = await import("../dist/routes/run-input.js");
+  const workflow = renamed();
+  workflow.root.steps = [{ node: "artifact", label: "invoice", type: "pdf", path: "out/invoice.pdf" }];
+  workflow.output = { schemaId: "Llm", path: "artifact" };
+  const [problem] = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Do not echo this input." });
+  assert.match(problem.message, /out\/invoice.pdf/);
+  assert.doesNotMatch(problem.message, /Do not echo/);
+
+  workflow.root.steps[0].requires = ["approval"];
+  const issues = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Ready?" });
+  assert.equal(issues.filter(issue => issue.message.includes("out/invoice.pdf")).length, 1);
+  assert.ok(issues.some(issue => issue.message.includes("STATE_PATH_UNPRODUCED")));
+});
+
+test("a stored file artifact whose path holds a placeholder names that path at launch", async () => {
+  const { inputIssuesOf } = await import("../dist/routes/run-input.js");
+  const workflow = renamed();
+  workflow.root.steps = [
+    { node: "call", label: "render", via: "shell", command: "render", as: "render", produces: ["out/{name}.pdf"], deadline_s: 5 },
+    { node: "artifact", label: "invoice", type: "pdf", path: "out/{name}.pdf" },
+  ];
+  workflow.output = { schemaId: "Llm", path: "artifact" };
+  const issues = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Do not echo this input.", name: "acme" });
+  assert.deepEqual(issues.map(issue => issue.message), ['The artifact\'s path "out/{name}.pdf" holds a placeholder, which is never filled in. Name the fixed file an earlier shell call produces.']);
+});
+
 test("validate warns on a read of a key no earlier step writes, the save takes the workflow, and the start with the real input refuses it", async (t) => {
   const { api } = await serve(t);
   const checked = await api("POST", "/workflows/validate", { workflow: renamed(), tools: ["llm"] });

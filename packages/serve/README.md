@@ -7351,7 +7351,9 @@ a release that reads only the file replays the same answers. If that release pur
 of a newer server forgets the store's answers that name it.
 
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`. When an agent reaches the model's output limit, the runner can ask
+`{output: <the workflow's output>, final_answer: <terminal report or null>}`. A report or prose artifact writes
+`report_markdown` in the completed task. The run read serves that text even when `output.path` selects a different
+value. A prose artifact's `path` creates no workspace file. When an agent reaches the model's output limit, the runner can ask
 it to continue up to twice per run, in the same session and within the remaining budget. Each new request is billed
 normally. The runner joins the fragments before checking the output schema and serving `final_answer`.
 
@@ -7369,7 +7371,8 @@ deliverable a console shows first. What names it travels with the agent, never a
   report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
   that names no string property (`422`, field `definition.output_schema.x-artifact`).
 - An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
-- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report or prose artifact
+  (`field` `final_answer`).
 
 `main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
 `image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at

@@ -103,7 +103,7 @@ Their fields:
 
 A workflow has at most one terminal node, a ${code("report")} or an ${code("artifact")}, and it is the last step of the root chain. No terminal node sits inside a map, loop, parallel branch, route branch or child workflow.
 - An ${code("artifact")} of type ${PROSE_ARTIFACT_TYPES.map((type) => code(type)).join(" or ")} is the report writer: give it the report's fields.
-- Any other ${code("artifact")} type names a file: ${code("path")} is the workspace-relative file an earlier shell call declared in ${code("produces")}, and the node has no model fields (${list(["instructions", "state", "sopSection", "tools", "effort", "thinking"])}).
+- Any other ${code("artifact")} type names a file: ${code("path")} is the workspace-relative file an earlier shell call declared in ${code("produces")}, spelled as a fixed file (a path is never interpolated, so a placeholder in it is refused), and the node has no model fields (${list(["instructions", "state", "sopSection", "tools", "effort", "thinking"])}).
 
 ### Judgment nodes: ${JUDGMENT_NODE_KINDS.join(", ")}
 

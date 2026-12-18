@@ -32,7 +32,6 @@ const breaks = [
   ['quote_missing pages', flow([agent('a'), escalate({ predicate: 'quote_missing', path: 'a.evidence', field: 'quote', pages: ['nowhere'] })]), 'STATE_PATH_UNPRODUCED', '/root/steps/1'],
   ['a path a closed input property excludes', flow([agent('a', { requires: ['doc.b'] })]), 'STATE_PATH_EXCLUDED', '/root/steps/0'],
   ['a predicate path outside a typed producer\'s shape', flow([fetch, escalate({ predicate: 'field_true', path: 'res.missing' })]), 'STATE_PATH_EXCLUDED', '/root/steps/1'],
-  ['an artifact path no shell call produces', flow([agent('a'), { node: 'artifact', label: 'deck', type: 'pdf', path: 'out/deck.pdf' }]), 'STATE_PATH_UNPRODUCED', '/root/steps/1'],
   ['output.path', flow([agent('a')], { output: { schemaId: 'A', path: 'nowhere' } }), 'STATE_PATH_UNPRODUCED', ''],
   ['an output path whose producer never emits a required field', flow([fetch], { output: { schemaId: 'O', path: 'res' } }), 'STATE_PATH_EXCLUDED', ''],
 ];
@@ -162,5 +161,15 @@ test('every code, pointer and message round-trips, a pointer holding ": ", "%", 
   for (const code of ['STATE_PATH_UNPRODUCED', 'STATE_PATH_EXCLUDED', 'X', 'A1_B']) for (const pointer of pointers) for (const message of messages) {
     const text = formatPointerWarning(code, pointer, message);
     assert.deepEqual(parsePointerWarning(text), { code, pointer, message }, JSON.stringify(text));
+  }
+});
+
+test('an input can never supply a file artifact, even when its schema allows extra keys', () => {
+  const document = flow([agent('a'), { node: 'artifact', label: 'deck', type: 'pdf', path: 'out/deck.pdf' }]);
+  for (const options of [undefined, { inputKeys: KEYS }, { input: { artifact: { path: 'out/deck.pdf' } } }]) {
+    const checked = validateWorkflow(document, options);
+    assert.equal(checked.ok, false);
+    assert.equal(checked.issues[0].path, '/root/steps/1');
+    assert.match(checked.errors[0], /out\/deck.pdf.*produces/);
   }
 });
