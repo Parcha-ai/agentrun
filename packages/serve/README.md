@@ -6172,8 +6172,12 @@ key for it and hands the operator no compute provider key.
      `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
 
    This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
-   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
-   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a
+   person's own `!command` in a Codex pane), Archil's serverless exec and a computer's `process.start` and `exec.run`
+   (computerd puts a call's environment over the image's). In a Codex pane the variables are added to each
+   `process/start` on its way from Codex to the exec server, after any keys the command asked for with
+   `agentrun-secret`, so Codex, its rollout and the TUI never see them, and what each command prints reaches them cut of
+   the token. A computer with no shell gets nothing. A kept or
    persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
    command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
    remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
@@ -6196,14 +6200,15 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
   past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
   give it a fresh token.
-- A background process and a computer's shell op are given their entries counted from the call's own environment, not
-  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A background process, a computer's shell op and a Codex pane's command are given their entries counted from the
+  call's own environment, not the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries
+  replaced for those calls.
 - A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
-  which is handed no token.
+- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
+  variable instead, as a pi or Claude Code pane's does.
 
 ## Uploads
 

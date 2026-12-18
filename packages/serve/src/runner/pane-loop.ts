@@ -80,7 +80,7 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
-import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
@@ -973,8 +973,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // (shared with its MCP servers'), each value carried into the run's redactor before the command starts, each
             // grant or refusal on the run's root by name.
             const sealKey = host.sealKey;
-            const policy = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings);
-            if (launch.tokenInBox && (!sealKey || policy !== undefined)) throw new Error("A pane with 1Password access requires a runner with a seal key and no shell policy.");
+            const toolSettings = (revision.body as { toolSettings?: unknown }).toolSettings;
+            if (launch.tokenInBox && (!sealKey || bashPolicyOf(toolSettings) !== undefined)) throw new Error("A pane with 1Password access requires a runner with a seal key and no shell policy.");
             // Keep the claim's lease itself. A late callback must not acquire another lease after this one is dropped.
             const lease = sealKey && leaseFor(claim, { store: host.store, sealKey, env: host.env });
             const secrets = lease
@@ -1000,10 +1000,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
-            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
-            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = launch.github === GITHUB_OPERATOR && policy === undefined
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
+            // bridge's for pi and Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
+            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
+            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
+            const operatorGithub = paneGetsOperatorToken(launch.github, toolSettings)
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });

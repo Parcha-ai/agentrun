@@ -7,9 +7,18 @@
 // run, and every value granted to the agent cut from what the command prints (screen-mask.ts byteMask), as `*`s of its
 // length, before Codex, its model, its rollout or a person's TUI gets it.
 //
+// A run launched with `github: "operator"` (runner/operator-github.ts) gets its operator's GitHub token the same way the
+// pane's tool bridge hands it to the other CLIs' commands: each command Codex starts and each command a person runs is
+// handed the token's variables (GH_TOKEN, no prompts, git's credential helper as GIT_CONFIG_* entries) in that one
+// process's environment, after any keys it asked for, and every token handed is cut from what any command prints, as the
+// keys are. Nothing of it reaches Codex: the token is added to the frame on its way to exec-server, never to the frame
+// Codex sent or to its own environment, and never to a file, an argv, $HOME or a git config. A refused command gets none.
+// The pane gets no `github` under a bash policy (pane-loop.ts), so such a pane's commands get none either.
+//
 // Codex's own file operations through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) are not cut: a
 // patch writes back what it read, and a cut there would write `*`s over the key.
 import type { FrontCommand, FrontRun } from "../runner/codex-front.js";
+import type { PaneGithub } from "../runner/pane-bridge.js";
 import { until } from "../until.js";
 import type { PaneGrant, PaneSecrets } from "./pane-secrets.js";
 import { byteMask, commandMask, lineMask, streamMask } from "./screen-mask.js";
@@ -75,18 +84,31 @@ export type QueuedFrame = {
 export type CodexRelay = {
   /** A frame from Codex, as it goes on to exec-server: a `process/start` whose command uses `agentrun-secret` is granted
    *  (the keys in its `env`, the shell function before its script) or refused (the process prints the refusal and ends
-   *  2; nothing it asked runs). The caller sends frames on in the order they came, each after the one before. */
+   *  2; nothing it asked runs); with the run's operator GitHub token, every `process/start` not refused gets the token's
+   *  variables in its `env` too. The caller sends frames on in the order they came, each after the one before. */
   inbound(frame: string): Promise<string>;
   /** Resolve the keys now. For a queued frame, make the delivery decision only at the guarded sandbox write. */
   prepare(frame: string): Promise<QueuedFrame>;
   /** A frame from exec-server, as it goes on to Codex: each chunk of a process's output, in a `process/output` or a
-   *  `process/read` answer, cut of every value granted to the agent. */
+   *  `process/read` answer, cut of every value granted to the agent and every operator token handed. */
   outbound(frame: string): string;
 };
 
-export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS): CodexRelay {
-  const values = () => secrets?.shown() ?? [];
+/** Every value a command's output is cut of: the keys granted to the agent, and the operator tokens handed. */
+const shownOf = (secrets: PaneSecrets | undefined, github: PaneGithub | undefined) => (): string[] => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])];
+
+/** `github`: the run's operator GitHub tokens (runner/operator-github.ts), for a run launched with `github: "operator"`;
+ *  none, no command gets a token. */
+export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS, github?: PaneGithub): CodexRelay {
+  const values = shownOf(secrets, github);
   const maskError = lineMask(values);
+  const cutting = secrets !== undefined || github !== undefined;
+  // The environment a command starts with: what Codex sent for it (exec-server's `env`, the variables it adds) and the keys
+  // it was granted, then the operator token's variables after them, as the tool bridge orders them (pane-bridge.ts).
+  const envOf = async (sent: unknown, granted?: Record<string, string>) => {
+    const env = { ...(objectOf(sent) as Record<string, string> | undefined), ...granted };
+    return github ? github.commandEnv(env) : env;
+  };
   // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
   // Match each stream and their interleaving once per process. Replay a notification's cut bytes on a read
@@ -128,11 +150,11 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       return prepared.deliver(current?.() ?? true);
     },
     async prepare(frame) {
-      const asSent = { deliver: () => frame };
-      if (!secrets?.tokenInBox && !frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return asSent;
+      const unchanged = { deliver: () => frame };
+      if (!secrets?.tokenInBox && !frame.includes(SECRET_PROGRAM) && !(cutting && frame.includes('"process/read"')) && !(github && frame.includes('"process/start"'))) return unchanged;
       const message = parse(frame);
       const params = objectOf(message?.params);
-      if (!message || !params) return asSent;
+      if (!message || !params) return unchanged;
       if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") {
         const processId = params.processId;
         return { deliver(_current, reply) {
@@ -147,7 +169,16 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
         } };
       }
       const argv = params.argv;
-      if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return asSent;
+      if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return unchanged;
+      // A command that does not use `agentrun-secret` goes on as Codex sent it, the run's operator token in its env alone
+      // (commandEnv answers the same object when the run holds no token: the frame then goes on as it came).
+      const asSent = async (): Promise<QueuedFrame> => {
+        if (!github) return unchanged;
+        const sent = (objectOf(params.env) ?? {}) as Record<string, string>;
+        const env = await github.commandEnv(sent);
+        return env === sent ? unchanged : { deliver: () => JSON.stringify({ ...message, params: { ...params, env } }) };
+      };
+      if (!secrets?.tokenInBox && !secretAsk(argv.join(" "))) return asSent();
       // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
       // grant still unanswered is this command's refusal (an answer after that is not used).
       // The grant is told when its command is refused, so an answer after that gives no value and is audited as refused.
@@ -158,9 +189,19 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       const late = new Promise<typeof expired>((resolve) => {
         timer = setTimeout(() => (refusedAt.abort(), resolve(expired)), grantMs);
       });
-      const asked = secretArgv(argv, secrets, refusedAt.signal, deadline).catch(() => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read` }));
+      // Prepare the final environment within the same deadline. A refusal never asks for an operator token.
+      const asked = secretArgv(argv, secrets, refusedAt.signal, deadline).then(async (got) => {
+        if (!got || "refused" in got) return got;
+        if (refusedAt.signal.aborted || performance.now() >= deadline) {
+          got.audit?.(undefined);
+          return expired;
+        }
+        const env = await envOf(params.env, got.env);
+        if (refusedAt.signal.aborted) got.audit?.(undefined);
+        return { ...got, env };
+      }).catch(() => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read` }));
       const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
-      if (!got) return asSent;
+      if (!got) return asSent();
       const refuse = (words: string) => {
         const argv = ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(streamMask(values)(words))}; exit 2`];
         return JSON.stringify({ ...message, params: { ...params, argv } });
@@ -169,7 +210,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
         const reason = performance.now() >= deadline ? expired.refused : got.refused;
         return { deliver: () => refuse(reason) };
       }
-      const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: { ...objectOf(params.env), ...got.env } } });
+      const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: got.env } });
       return {
         async check(readKey) {
           const remaining = Math.ceil(deadline - performance.now());
@@ -199,7 +240,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       };
     },
     outbound(frame) {
-      if (!secrets) return frame;
+      if (!cutting) return frame;
       const message = parse(frame);
       if (!message) return maskError(frame);
       const params = objectOf(message.params);
@@ -235,8 +276,8 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
 
 /** Only the lookup races the command's clock. Once dispatched the box owns the remaining timeout and
  *  an interrupted call can have an unknown outcome. Undefined means time ran out before dispatch. */
-async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined): Promise<(FrontCommand & { audit?: PaneGrant["audit"] }) | { refused: string } | undefined> {
-  if (!secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return command;
+async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined, github?: PaneGithub): Promise<(FrontCommand & { audit?: PaneGrant["audit"] }) | { refused: string } | undefined> {
+  if (!github && !secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return command;
   const { signal, timeoutMs = GRANT_MS } = command;
   if (timeoutMs <= 0) return undefined;
   const deadline = performance.now() + timeoutMs;
@@ -250,18 +291,21 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
     // A shared lease read may finish later. Stop waiting now and tell the grant to refuse a late answer.
     active.throwIfAborted();
     const got = await until(secretArgv(command.argv, secrets, active, deadline), active);
+    if (got && "refused" in got) return performance.now() < deadline ? got : undefined;
+    // As in the relay, the operator's variables come last. Only audit keys still present at dispatch.
+    const env = got?.env ? { ...command.env, ...got.env } : command.env ?? {};
+    const handed = github && !active.aborted && performance.now() < deadline ? await until(github.commandEnv(env), active) : env;
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) {
-      if (got && !("refused" in got)) got.audit?.(undefined);
+      got?.audit?.(undefined);
       return undefined;
     }
-    if (!got) return command;
-    if ("refused" in got) return got;
+    if (!got && !github) return command;
     return {
-      ...command, argv: got.argv,
-      ...(got.audit ? { audit: got.audit } : {}),
+      ...command, argv: got?.argv ?? command.argv,
+      ...(got?.audit ? { audit: got.audit } : {}),
       ...(remaining < command.timeoutMs ? { timeoutMs: remaining } : {}),
-      ...(got.env ? { env: { ...command.env, ...got.env } } : {}),
+      ...(got?.env || handed !== env ? { env: handed } : {}),
     };
   } catch (error) {
     if (timeout.signal.aborted || performance.now() >= deadline) return undefined;
@@ -273,13 +317,14 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
 }
 
 /** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
- *  relay does it, and every value granted to the agent cut from both of its streams. A refused command is not run. */
-export function secretRun(run: (command: FrontCommand, dispatched: () => void) => ReturnType<FrontRun>, secrets: PaneSecrets | undefined): FrontRun {
-  const values = () => secrets?.shown() ?? [];
+ *  relay does it, the run's operator GitHub token (`github`) in the environment of each command not refused, and every
+ *  value granted to the agent and every token handed cut from both of its streams. A refused command is not run. */
+export function secretRun(run: (command: FrontCommand, dispatched: () => void) => ReturnType<FrontRun>, secrets: PaneSecrets | undefined, github?: PaneGithub): FrontRun {
+  const values = shownOf(secrets, github);
   const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");
   return async (command) => {
     try {
-      const got = await frontCommand(command, secrets);
+      const got = await frontCommand(command, secrets, github);
       command.signal?.throwIfAborted();
       if (!got) return { exitCode: null, stdout: "", stderr: "", timedOut: true };
       if ("refused" in got) return { exitCode: 2, stdout: shown(`${got.refused}\n`), stderr: "", timedOut: false };

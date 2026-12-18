@@ -34,13 +34,14 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
-import { codexRelay, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
+import { codexRelay, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { BridgeOperation } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
+import type { PaneGithub } from "./pane-bridge.js";
 import { heldRedactor, keepText } from "./redact.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -94,6 +95,10 @@ export type CodexAttachOptions = {
    *  for them with `agentrun-secret` gets them, and every value is cut from what commands print (codex-secrets.ts). None:
    *  every such command is refused, saying why. */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens (operator-github.ts), for a run launched with `github: "operator"`: each command
+   *  Codex or a person runs gets the token's variables in its own process's environment, and every token handed is cut
+   *  from what commands print (codex-secrets.ts). None (no opt-in, or a bash policy): no command gets a token. */
+  readonly github?: PaneGithub;
   /** How long a sandbox stays with nothing worked on the clock. Default BOX_IDLE_MS. */
   readonly boxIdleMs?: number;
   /** The PATH Codex runs with. */
@@ -323,11 +328,12 @@ function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown 
  *  for its answer. The process is killed when the connection ends, and the connection closed when the sandbox goes.
  *  A connection that opens by resuming an exec-server session (Codex's reconnect right after the sandbox went) is closed
  *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command.
- *  A command that uses `agentrun-secret` is granted or refused on its way, and what each command prints is cut of the
- *  pane's keys on its way back (codex-secrets.ts codexRelay). */
-export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly underClaim: PaneCommon["claim"]["underClaim"]; readonly log?: (line: string) => void; readonly clock: ActivityClock; readonly secrets?: PaneSecrets }): void {
+ *  A command that uses `agentrun-secret` is granted or refused on its way, each command not refused gets the run's
+ *  operator GitHub token in its environment where the run has one (`github`), and what each command prints is cut of the
+ *  pane's keys and every token handed on its way back (codex-secrets.ts codexRelay). */
+export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly underClaim: PaneCommon["claim"]["underClaim"]; readonly log?: (line: string) => void; readonly clock: ActivityClock; readonly secrets?: PaneSecrets; readonly github?: PaneGithub }): void {
   const { log } = opts;
-  const relay = codexRelay(opts.secrets);
+  const relay = codexRelay(opts.secrets, GRANT_MS, opts.github);
   // Codex's frames go on in the order they came, each after the one before: a command's keys are read on its way.
   let inbound = Promise.resolve();
   let client: ComputerClient | undefined;
@@ -699,7 +705,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     });
     endingBridge.throwIfAborted();
     const bridgePort = (bridge.address() as AddressInfo).port;
-    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { underClaim, ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}) }));
+    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { underClaim, ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) }));
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
@@ -847,7 +853,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
-      // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
+      // A command that uses `agentrun-secret` is granted or refused, a command not refused gets the run's operator GitHub
+      // token in its environment, and both streams are cut of the pane's keys and every token handed.
       run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }, onDispatch) => {
         const { client } = await box.get(() => undefined);
         let dispatched = false;
@@ -870,7 +877,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
           if (dispatched) throw new CommandOutcomeUnknown();
           throw error;
         }
-      }, opts.secrets),
+      }, opts.secrets, opts.github),
       clock,
       ...(log ? { log } : {}),
     });
