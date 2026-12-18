@@ -37,7 +37,7 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
     await store.release(claim, { state: "parked" });
     await sendCommand(server, "child", { kind: "stop" });
   }
-  let failedEpoch;
+  let failedEpoch, cancelled;
   const events = [];
   const open = store.journal.bind(store);
   store.journal = (claim) => {
@@ -45,6 +45,12 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
     if (failedEpoch === undefined || (stop === "retry" && claim.epoch !== failedEpoch)) return journal;
     return new Proxy(journal, {
       get(target, key) {
+        if (stop === "during" && key === "scanEntries" && !cancelled) {
+          return async (...args) => {
+            cancelled = await sendCommand(server, "child", { kind: "cancel" });
+            return target.scanEntries(...args);
+          };
+        }
         if ((unread && key === "scanEntries") || (fallback && key === "commit")) {
           return async () => { throw new Error("journal unavailable"); };
         }
@@ -61,7 +67,7 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
         if (stop !== "parked") {
           await store.take(claim, steer.id);
           await book(journal(claim), 2, 0.125);
-          if (stop) await sendCommand(server, "child", { kind: "stop" });
+          if (stop && stop !== "during") await sendCommand(server, "child", { kind: "stop" });
         }
         failedEpoch = claim.epoch;
         throw new DOMException("request record refused", "AbortError");
@@ -71,7 +77,9 @@ async function followUp(t, { unread = false, fallback = false, stop = false } = 
     }),
   });
   t.after(() => runner.close());
-  await until(async () => (await server.runs.get("child")).state === (stop ? "stopped" : "failed"), "the failed follow-up ends");
+  await until(async () => ["stopped", "failed"].includes((await server.runs.get("child")).state), "the failed follow-up ends");
+  if (stop === "during") assert.ok(cancelled, "cancel arrived during the booking read");
+  assert.equal((await server.runs.get("child")).state, stop ? "stopped" : "failed");
   assert.notEqual(failedEpoch, undefined, "the follow-up booked its request before the failure");
   if (stop && unread) assert.ok(events.some((event) => event.type === "handed-back" && event.cause === "end_retry"));
   return server;
@@ -145,4 +153,37 @@ for (const stop of ["retry", "unread"]) {
 test("a parked follow-up whose resume throws with a stop waiting closes at the whole booking", async (t) => {
   const server = await followUp(t, { stop: "parked" });
   assert.equal((await server.runs.get("child")).costUsd, 0.375);
+});
+
+test("a cancel accepted during the failed loop's booking read owns the end", async (t) => {
+  const server = await followUp(t, { stop: "during" });
+  const cancel = (await server.commands("child", 0)).find(row => row.kind === "cancel");
+  assert.ok(cancel.takenAt != null && !cancel.refused);
+  assert.equal((await server.runs.get("child")).costUsd, 0.375);
+});
+
+test("a queued cancel still costs zero after a transient booking read failure", async (t) => {
+  const { server, runners: [store] } = await stores();
+  await queue(server, "child");
+  await sendCommand(server, "child", { kind: "cancel" });
+  const open = store.journal.bind(store);
+  let failed = false;
+  store.journal = (claim) => {
+    const journal = open(claim);
+    const scan = journal.scanConversations.bind(journal);
+    journal.scanConversations = async (filter, limit, ...rest) => {
+      if (limit > 1 && !failed) {
+        failed = true;
+        throw new Error("transient booking read failure");
+      }
+      return scan(filter, limit, ...rest);
+    };
+    return journal;
+  };
+  const runner = startRunner({ store, name: "cancel", pollMs: 20, createLoop: () => assert.fail("no loop for queued cancel") });
+  t.after(() => runner.close());
+  await until(async () => (await server.runs.get("child")).state === "stopped", "queued cancel ends");
+  assert.equal(failed, true);
+  assert.equal((await server.runs.get("child")).costUsd, 0);
+  assert.equal((await usage(server)).unpriced_runs, 0);
 });
