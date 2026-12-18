@@ -752,6 +752,7 @@ export interface components {
     tool_quota_check?: boolean;
     github_operator?: boolean;
     operator_system?: boolean;
+    egress_open?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1191,6 +1192,7 @@ export interface components {
       permission: "deny";
     }>;
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
@@ -1483,6 +1485,7 @@ export interface components {
       max_threads?: number;
     };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1579,6 +1582,7 @@ export interface components {
       max_threads?: number;
     };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";

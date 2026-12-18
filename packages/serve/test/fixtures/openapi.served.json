@@ -348,6 +348,7 @@
         "RunCreate.limits",
         "RunCreate.subagents",
         "RunCreate.github",
+        "RunCreate.egress",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
         "RunCreate.raises",
@@ -395,6 +396,7 @@
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.github",
+        "Run.egress",
         "Run.cap_pricing",
         "Run.raises",
         "Run.paid_calls_refused",
@@ -543,6 +545,7 @@
         "Features.tool_quota_check",
         "Features.github_operator",
         "Features.operator_system",
+        "Features.egress_open",
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
@@ -64975,6 +64978,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last 30 seconds runs release 0.1.0-beta.735 or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "operatorsystem/1"
           },
+          "egress_open": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "runegress/1"
+          },
           "run_mcp_grants": {
             "type": "boolean",
             "description": "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.",
@@ -68363,6 +68371,14 @@
             "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
             "x-agentrun-serve": "githuboperator/1"
           },
+          "egress": {
+            "type": "string",
+            "enum": [
+              "open"
+            ],
+            "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
+            "x-agentrun-serve": "runegress/1"
+          },
           "cap_pricing": {
             "enum": [
               "expected"
@@ -70393,6 +70409,14 @@
             ],
             "description": "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.",
             "x-agentrun-serve": "githuboperator/1"
+          },
+          "egress": {
+            "type": "string",
+            "enum": [
+              "open"
+            ],
+            "description": "On the run read alone, never a list's: `open` when its start opened its computer's egress (RunCreate `egress`); absent when it did not.",
+            "x-agentrun-serve": "runegress/1"
           },
           "cap_pricing": {
             "enum": [
@@ -75884,6 +75908,14 @@
             ],
             "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
             "x-agentrun-serve": "githuboperator/1"
+          },
+          "egress": {
+            "type": "string",
+            "enum": [
+              "open"
+            ],
+            "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
+            "x-agentrun-serve": "runegress/1"
           },
           "cap_pricing": {
             "enum": [
