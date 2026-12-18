@@ -3,7 +3,7 @@
 // named panes on, one that holds an agent to one live pane, and one that has no panes routes at all.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -97,6 +97,18 @@ test("--pane NAME on a server with named panes off, in a checkout with no agent 
     const next = await paneOf(choose, TOKEN, off.base, [], env, git);
     assert.equal(next.code, 0, next.said);
     assert.match(next.said, new RegExp(`${say}: made agent widget for acme/widget\n`));
+  }
+
+  // An agent there to read from, whose panes read is refused (a 500, a token refused): the server's words, exit 1 or 4,
+  // and no agent made for the checkout.
+  for (const [status, code, message, exit] of [[500, "internal", "the store is down", 1], [401, "unauthorized", "token refused", 4]]) {
+    const refusing = await projectServer(t, TOKEN, { agents: [{ agent_id: "pi", definition: { id: "pi" } }], panesRefuse: { status, code, message } });
+    const out = await paneOf(piPane, TOKEN, refusing.base, ["--pane", "feat-x"], env, git);
+    assert.equal(out.code, exit, out.said);
+    assert.match(out.said, new RegExp(`agentrun pi: --pane feat-x: the server's panes were not read: ${code}: ${message}\\n`));
+    assert.deepEqual(refusing.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/pi/panes"], "no agent made");
+    assert.deepEqual(refusing.seen.agents, []);
+    assert.deepEqual(refusing.seen.runs, []);
   }
 
   // Any agent listed serves when the default is not there.
@@ -282,6 +294,16 @@ test("agentrun panes rm NAME: removed; the server's refusals said plainly (live,
   assert.equal(aimed.code, 1);
   assert.ok(aimed.err.endsWith(` To end it: agentrun runs stop run-9 --base-url ${base} --data '${data.replace("'", "'\\''")}'\n`), aimed.err);
   assert.ok(!aimed.err.includes(TOKEN), "no token in the advice");
+  // The token kept in the config for this server, with none in the environment: the advice names the server, never it.
+  const { AGENTRUN_API_KEY: _key, ...keyless } = env;
+  const configHome = join(dir, "config-home");
+  mkdirSync(join(configHome, "agentrun"), { recursive: true });
+  writeFileSync(join(configHome, "agentrun", "config.json"), JSON.stringify({ base_url: base, api_key: TOKEN }), { mode: 0o600 });
+  const kept = await cli({ ...keyless, XDG_CONFIG_HOME: configHome }, ["panes", "rm", "live", "--agent", "widget", "--base-url", base, "--data", data]);
+  assert.equal(kept.code, 1, kept.err);
+  assert.ok(kept.err.endsWith(` To end it: agentrun runs stop run-9 --base-url ${base} --data '${data.replace("'", "'\\''")}'\n`), kept.err);
+  assert.ok(!kept.err.includes(TOKEN) && !kept.out.includes(TOKEN), "no token from the config in the advice");
+  assert.doesNotMatch(kept.err, /--(token|api-key|key)\b|AGENTRUN_API_KEY/);
   // A relative --data, named in the advice as the absolute path it resolved to: the advice runs from any folder.
   const near = await cli(env, ["panes", "rm", "live", "--agent", "widget", "--base-url", base, "--data", "./it's data"], { cwd: dir });
   assert.equal(near.code, 1);

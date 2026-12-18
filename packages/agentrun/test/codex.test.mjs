@@ -951,6 +951,31 @@ test("agentrun codex --pane NAME in a checkout (no --agent): the exit line names
   assert.deepEqual(first.seen.runs.map((run) => [run.agent, run.body.pane_name]), [["widget", "feat-x"], ["widget", "feat-x"]]);
 });
 
+test("agentrun codex: the exit line never carries the token, whether it comes from the environment or from the config kept for the server; only --base-url and --data", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-again-token");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const agents = [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }];
+  const { codex, env: withKey } = codexIn(dir, base0);
+  const server = await projectServer(t, { agents, panes: { panes: [], max_panes: 4 } });
+  const data = join(dir, "data");
+  mkdirSync(data);
+  // The config's token for this server (`agentrun login` keeps it so), with no AGENTRUN_API_KEY.
+  const { AGENTRUN_API_KEY: _key, ...withConfig } = withKey;
+  mkdirSync(join(withConfig.XDG_CONFIG_HOME, "agentrun"), { recursive: true });
+  writeFileSync(join(withConfig.XDG_CONFIG_HOME, "agentrun", "config.json"), JSON.stringify({ base_url: server.base, api_key: TOKEN }), { mode: 0o600 });
+  for (const [env, from] of [[withKey, "environment"], [withConfig, "config"]]) {
+    for (const argv of [["--pane", "feat-x"], []]) {
+      const out = await cli(env, ["codex", ...argv, "--base-url", server.base, "--data", data, "--codex", codex], { cwd });
+      assert.equal(out.code, 0, `${from}: ${out.err}`);
+      const line = /To attach again: (agentrun codex [^\n]*)\n/.exec(out.err)?.[1];
+      assert.ok(line, out.err);
+      assert.ok(line.endsWith(` --base-url ${server.base} --data ${data}`), `${from}: ${line}`);
+      assert.ok(!out.err.includes(TOKEN) && !out.out.includes(TOKEN), `${from}: the token is never printed`);
+      assert.doesNotMatch(line, /--(token|api-key|key)\b|AGENTRUN_API_KEY/, `${from}: no auth flag`);
+    }
+  }
+});
+
 test("agentrun codex: a relative --data is named in the exit line as the absolute path it resolved to, so run from another folder the line reaches the same data's server", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again-data");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
