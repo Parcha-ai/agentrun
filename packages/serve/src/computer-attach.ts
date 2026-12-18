@@ -35,7 +35,7 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
+import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, embeddedHelloProblem, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
 import { WebSocket, WebSocketServer } from "ws";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { dialHost, type LiveReach, RELAY_CONNECT_MS, RELAY_TOKEN_HEADER, relayProofHeaders } from "./live-reach.js";
@@ -148,8 +148,8 @@ const limited = (what: string, retryAfterMs: number): ApiError => {
   return new ApiError("rate_limited", `${what}; try again in ${seconds} s`, { retry_after_ms: retryAfterMs }, { "retry-after": String(seconds) });
 };
 
-const KINDS: ReadonlySet<string> = new Set(["linux", "desktop", "android", "ios", "browser"]);
-const OSES: ReadonlySet<string> = new Set(["linux", "windows", "macos", "android", "ios"]);
+const KINDS: ReadonlySet<string> = new Set(["linux", "desktop", "android", "ios", "browser", "embedded"]);
+const OSES: ReadonlySet<string> = new Set(["linux", "windows", "macos", "android", "ios", "esp-idf"]);
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** POST /v2/computers/pair's body checked: its code in its one form, the name, and the driver's hello; or input_invalid
@@ -185,7 +185,7 @@ export function pairBodyOf(body: unknown): { code: string; name: string; hello: 
  *  update, and the code stays good, for the driver once it is updated. */
 export function pairRefusal(name: string, hello: HelloResult): string | undefined {
   const problem = helloProblem(hello.protocol, "server");
-  if (!problem) return undefined;
+  if (!problem) return embeddedHelloProblem(hello);
   const update = laterProtocol(hello.protocol) ? "the server is older, so once whoever runs it updates it, pair" : `update the driver on ${name}, then pair`;
   return `${name}'s driver ${hello.version} ${problem}: ${update} with the same code`;
 }
