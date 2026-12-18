@@ -99,6 +99,27 @@ function typeRect(options: WrappedCardRenderOptions): Rect {
   return { x: 0, y: 1240, width: 1080, height: 380 };
 }
 
+function orangeRect(options: WrappedCardRenderOptions): Rect | undefined {
+  if (options.cardId === "01") return { x: 950, y: 1115, width: 100, height: 100 };
+  if (options.cardId === "02") return { x: 985, y: 1235, width: 90, height: 90 };
+  if (options.cardId === "05") {
+    const data = options.data as { peakHour: number };
+    const angle = (data.peakHour + 0.5) * 15 * Math.PI / 180;
+    return { x: 540 + 200 * Math.sin(angle) - 30, y: 1024 - 200 * Math.cos(angle) - 30, width: 60, height: 60 };
+  }
+  if (options.cardId === "07") return { x: 700, y: 930, width: 220, height: 180 };
+  if (options.cardId === "09") {
+    const data = options.data as { year: number; activeDays: readonly string[] };
+    const latest = [...data.activeDays].filter((value) => value.startsWith(`${data.year}-`)).sort().at(-1);
+    if (!latest) return undefined;
+    const month = Number(latest.slice(5, 7)) - 1, day = Number(latest.slice(8, 10));
+    const column = 2 + (month % 3) * 8 + (day - 1) % 7, row = 8 + Math.floor(month / 3) * 6 + Math.floor((day - 1) / 7);
+    return { x: 20 + column * 40 - 30, y: 20 + row * 40 - 30, width: 60, height: 60 };
+  }
+  if (options.cardId === "share") return options.format === "square" ? { x: 760, y: 700, width: 180, height: 160 } : { x: 760, y: 1040, width: 180, height: 160 };
+  return undefined;
+}
+
 function drawRectCover(context: CanvasRenderingContext2D, layer: HTMLCanvasElement, rect: Rect): void {
   context.drawImage(layer, rect.x, rect.y, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
 }
@@ -254,6 +275,21 @@ export function createWrappedCardPlayer(
       context.drawImage(still, 0, rect.y, entryRevealPx, rect.height, 0, rect.y, entryRevealPx, rect.height);
       context.restore();
       entryTypeAlpha = typeProgress;
+    }
+    const orange = orangeRect(options);
+    if (orange) {
+      if (clamped < 0.82) {
+        context.save();
+        context.globalAlpha = 1;
+        context.drawImage(unlit, orange.x, orange.y, orange.width, orange.height, orange.x, orange.y, orange.width, orange.height);
+        context.restore();
+      } else {
+        const pulse = clamped < 0.92 ? [0.28, 1, 0.55, 1][Math.floor((clamped - 0.82) / 0.025) % 4] ?? 1 : 1;
+        context.save();
+        context.globalAlpha = pulse;
+        context.drawImage(still, orange.x, orange.y, orange.width, orange.height, orange.x, orange.y, orange.width, orange.height);
+        context.restore();
+      }
     }
   };
 
