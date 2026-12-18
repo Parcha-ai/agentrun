@@ -1168,6 +1168,33 @@ for (const admittedBefore of [true, false]) test(`a live learning settlement ret
   assert.equal(await f.customer(), 0);
 });
 
+for (const recovery of [false, true]) test(`claim allowance read on an unbound runner: ${recovery ? "unread disables only Jev" : "first claim skips settings"}`, async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const { store } = f;
+  let claim = await f.firstClaim();
+  if (recovery) {
+    await store.release(claim);
+    claim = await store.claim("run", "recovery");
+  }
+  const read = t.mock.method(store.settings, "get", async () => { throw new Error("settings unread"); });
+  const env = await claimSecrets({ store, env: { AGENT_MODEL_BASE_URL: f.gw.url } },
+    { kind: "agentic", body: { tools: ["web_search"] } }, {}, "run", claim.epoch);
+  read.mock.restore();
+  assert.deepEqual(read.mock.calls.map(c => c.arguments), recovery ? [["runner-jev.run"]] : []);
+  if (!recovery) return;
+  assert.equal(hostedJev(env)?.route, "unavailable");
+  assert.equal(hostedJev(env)?.operatorEnded, undefined);
+  const registry = await decisionProvidersIn(withJevRunKey({ ...env, PARALLEL_API_KEY: CANARY }, () => "run-test"));
+  assert.ok(registry.providers.parallel);
+  await assert.rejects(judgeFromProviders(registry)({ ...ask, provider: "jev", decisionId: "blocked", signal: t.signal }),
+    { code: "configuration" });
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.customer(), 0);
+  await commitWrites(store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  assert.deepEqual((await runUsageOverStore(store, "run")).lines, []);
+});
+
 for (const resume of ["operator", "run key", "never bound", "completed"]) test(`learning across bindings keeps the original payer boundary (${resume})`, async t => {
   const server = await storeOn(t);
   const f = await fixture(t, { server, gateway: { cost: 0.01 } });
@@ -1200,7 +1227,7 @@ for (const resume of ["operator", "run key", "never bound", "completed"]) test(`
     assert.equal((await f.operator()).learning, undefined);
   } else {
     const env = await claimSecrets({ store, env: { AGENT_MODEL_BASE_URL: f.gw.url } },
-      { kind: "agentic", body: { tools: ["web_search"] } }, {}, "run");
+      { kind: "agentic", body: { tools: ["web_search"] } }, {}, "run", next.epoch);
     const { held } = decisionTurn({ store, env }, next);
     assert.equal(held.child?.provider, undefined);
     const registry = await decisionProvidersIn(withJevRunKey(env, () => "run-test"));
