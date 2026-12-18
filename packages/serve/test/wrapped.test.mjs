@@ -261,7 +261,7 @@ registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/a
 `);
   const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
   const [answer] = await once(worker, "message");
-  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 10_000, coverage: [{ unreadFiles: 3 }] }, unread: 3 });
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 120_000, coverage: [{ unreadFiles: 3 }] }, unread: 3 });
 });
 
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
