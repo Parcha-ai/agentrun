@@ -404,8 +404,8 @@ export interface LoopDeps {
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;
   /** While its runner closes: the end of the close's window (ms since the epoch, Runner.close's stopBy), past which its
-   *  claims are no longer renewed. The claim's ledger flush waits until then, not a fixed margin after the cut's booking:
-   *  the booking and the flush share the one deadline. Undefined: not closing, and the flush has its margin alone. */
+   *  claims are no longer renewed. The claim's ledger flush keeps its margin but ends there, never a whole margin after
+   *  a cut's booking: the booking and the flush share the one deadline. Undefined: not closing, the margin alone. */
   stopBy?: () => number | undefined;
 }
 

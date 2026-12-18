@@ -987,8 +987,8 @@ interface ClaimReads {
   /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
    *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
   readonly ledgerFlushMs?: number;
-  /** While the runner closes: the end of its close's window (LoopDeps.stopBy), when the claim's release waits for its
-   *  ledger's writes until then instead of `ledgerFlushMs`. None, or undefined: `ledgerFlushMs`. */
+  /** While the runner closes: the end of its close's window (LoopDeps.stopBy), past which the claim's release waits for
+   *  its ledger's writes no longer, within `ledgerFlushMs`. None, or undefined: `ledgerFlushMs` alone. */
   readonly ledgerFlushBy?: () => number | undefined;
 }
 
@@ -1703,10 +1703,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
         // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
         // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
-        // In a close the flush shares the close's one deadline with a cut release's booking before it: it waits until the
-        // window's end (stopBy), never past it, where the claim is no longer renewed, however long the booking took.
+        // In a close the flush shares the close's one deadline with a cut release's booking before it: its margin, cut short
+        // at the window's end (stopBy), where the claim is no longer renewed, however long the booking took. Never longer
+        // than its margin, so a release early in the close leaves the window to the claim's hand-back after it.
+        const margin = reads.ledgerFlushMs ?? RELEASE_MARGIN_MS;
         const flushBy = reads.ledgerFlushBy?.();
-        await ledger.flush(flushBy === undefined ? reads.ledgerFlushMs ?? RELEASE_MARGIN_MS : Math.max(0, flushBy - Date.now()));
+        await ledger.flush(flushBy === undefined ? margin : Math.min(margin, Math.max(0, flushBy - Date.now())));
       }
     })(),
     ...(projectGate ? { projectEnd: async () => {

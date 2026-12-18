@@ -1,9 +1,10 @@
 // The claim's ledger flush in a runner's close (run-child-host.ts heldFor, LoopDeps.stopBy). A cut release books what it
 // could not let go within the release's margin, and the claim's release then waits for its ledger's writes. In a close
 // both share one deadline, the end of the close's window (stopBy), past which the claim is no longer renewed: the flush
-// waits until then, never past it, however much of the margin the cut's booking took. A write that cannot land by then
-// is said on the claim's log, and the next claim counts its step at its hold. With nothing pending the flush adds no
-// wait, and outside a close it keeps its margin. Real ledgers, real store (SQLite, and Postgres with
+// keeps its margin but ends there, never past it, however much of the margin the cut's booking took. A write that cannot
+// land by then is said on the claim's log, and the next claim counts its step at its hold. Never longer than its margin:
+// a release early in the close leaves the rest of the window to the claim's hand-back. With nothing pending the flush
+// adds no wait, and outside a close it keeps its margin. Real ledgers, real store (SQLite, and Postgres with
 // AGENTRUN_TEST_PG_URL).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -128,31 +129,23 @@ test("in a close, a write that cannot land by the window's end holds the release
   assert.equal(await runnerLedger(store, next, 40).spentUsd(), HOLD, "the unsettled step is counted at its hold, never at $0");
 });
 
-test("in a close, a write slower than the release's margin that lands inside the window is waited for: the next claim reads it", { timeout: 60_000 }, async (t) => {
+// A release that comes early in the close (no cut, the window's end far off) leaves the rest of the window to the claim's
+// hand-back after its flush (runner.ts close gives up the claims at stopBy): its flush keeps the release's margin, never
+// waiting toward the window's end.
+test("in a close, a release with the window's end still far off waits no longer than the release's margin for a write that never answers", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
   await queued(store, RUN);
   const { gated, gate } = gatedStore(store);
   t.after(() => gate.open());
   const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
   const lines = [];
-  const MARGIN_MS = 20;
-  const stopBy = Date.now() + 10 * HANG_MS;
-  const side = claimSide(t, gated, first, lines, { ledgerFlushMs: MARGIN_MS, ledgerFlushBy: () => stopBy });
+  const MARGIN_MS = 50;
+  const side = claimSide(t, gated, first, lines, { ledgerFlushMs: MARGIN_MS, ledgerFlushBy: () => Date.now() + 100 * HANG_MS });
   await settleUnknown(side.ledger);
   await gate.reached;
-  const released = side.release();
-  let done = false;
-  void released.then(() => (done = true));
-  // Past the margin, the release still waits for the write.
-  await new Promise((resolve) => setTimeout(resolve, 10 * MARGIN_MS));
-  assert.equal(done, false, "the release waits for the write past the margin, inside the window");
-  gate.open();
-  await guarded(released, "the release");
-  assert.deepEqual(unflushed(lines), [], lines.join("\n"));
-  await store.release(first, { state: "queued" });
-  const next = await store.claim(RUN, "runner-2", { leaseMs: LEASE_MS });
-  assert.ok((await store.settings.get(runnerLedgerKey(RUN))).awaiting?.[A], "A awaits its report on the row the next claim reads");
-  assert.equal(await runnerLedger(store, next, 40).spentUsd(), HOLD, "the step's settle landed before the run was given back");
+  await guarded(side.release(), "the release");
+  assert.equal(unflushed(lines).length, 1, lines.join("\n"));
+  assert.equal(boundOf(unflushed(lines)[0]), MARGIN_MS, "the margin, not the window's rest");
 });
 
 test("in a close, a release with nothing pending is not held toward the window's end", { timeout: 60_000 }, async (t) => {
