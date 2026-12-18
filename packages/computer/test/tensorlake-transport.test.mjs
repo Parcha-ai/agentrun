@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -100,6 +101,35 @@ test("the native client checks the supplied host key before creating the master"
 	} }), /host key verification failed/);
 	assert.deepEqual(checked, ["test host"]);
 	assert.throws(() => client.connect(config), /host key verification failed/);
+});
+
+test("the client's directory is gone after its end even when its entries vanish while the end removes them", async (t) => {
+	// The master unlinks its control socket as it exits, while end() removes the directory. Here another process unlinks
+	// 400 entries during each end, as often as that race could ever come: a recursive rmSync that finds one gone
+	// partway through its walk returns without an error and leaves the directory (Node 24), and 30 ends make that sure.
+	const parent = mkdtempSync(join(tmpdir(), "tl-ends-"));
+	const tmp = process.env.TMPDIR;
+	t.after(() => {
+		if (tmp === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = tmp;
+		rmSync(parent, { recursive: true, force: true });
+	});
+	for (let round = 0; round < 30; round++) {
+		process.env.TMPDIR = mkdtempSync(join(parent, "round-"));
+		const client = new certificateSsh.Client();
+		const sock = new PassThrough();
+		client.connect({ certificate, privateKey: "not-a-secret", sock, hostVerifier: () => true });
+		const [name] = readdirSync(process.env.TMPDIR);
+		const directory = join(process.env.TMPDIR, name);
+		for (let i = 0; i < 400; i++) writeFileSync(join(directory, `entry${i}`), "");
+		const unlinking = spawn("sh", ["-c", 'rm -f entry*'], { cwd: directory });
+		const unlinked = new Promise((done) => unlinking.on("close", done));
+		await new Promise((resume) => setTimeout(resume, Math.random() * 2));
+		client.end();
+		await unlinked;
+		sock.destroy();
+		assert.ok(!existsSync(directory), `round ${round}: the directory is left after end()`);
+	}
 });
 
 test("a certificate login always requires a valid host pin before a tunnel opens", async () => {
