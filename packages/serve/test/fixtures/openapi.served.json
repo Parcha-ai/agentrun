@@ -292,6 +292,7 @@
         "Features.mcp_client.server_grant",
         "Features.mcp_client.server_grant_leaves_out_retyped",
         "Features.workspaces.echoed",
+        "Features.workspaces.accounts",
         "Features.webhooks.env",
         "Features.files.content",
         "RunList.scope",
@@ -63947,6 +63948,7 @@
               "enforced",
               "required_for_tokens",
               "echoed",
+              "accounts",
               "routes"
             ],
             "properties": {
@@ -63966,6 +63968,11 @@
                 "type": "boolean",
                 "description": "Whether every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the request's workspace exactly: JSON, an event stream, a file's bytes, `HEAD`, an idempotent replay and an error alike. True wherever `enforced` is; false on a server that refuses the header. No answer to a request without the header carries it, nor one refused before it is served in its workspace (a malformed name, no server token, an operation outside `routes`). A proxy that forwards one tenant's requests may require the header on each answer below 400 once the instance said `echoed`: an answer without it, or naming another workspace, came from a server that did not keep the request in its workspace. A server of an earlier build leaves this field out.",
                 "x-agentrun-serve": "workspaces/2"
+              },
+              "accounts": {
+                "type": "boolean",
+                "description": "Whether a request in a workspace may name the workspace's account in the `AgentRun-Account` header: an opaque name of the same form, the same for every workspace one owner holds, sent beside `AgentRun-Workspace` with a server token. True wherever `enforced` is. It scopes nothing (no read, list or write changes by it) and no answer carries it back; the work every workspace shares, the MCP listing check's worker, is taken in turns by account first and by workspace within each, so the workspaces of one account share one turn. The header is refused (400) on a server that is not API-only, without `AgentRun-Workspace`, malformed, or on a request no server token opened. A server of an earlier build leaves this field out, and takes a request that sends the header as if it did not.",
+                "x-agentrun-serve": "workspaces/3"
               },
               "routes": {
                 "type": "array",

@@ -95,7 +95,7 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
   };
   if (injection === "unjudged") {
     const ceiling = guardError(result) === "operator_jev_ceiling";
-    log?.("page_guard", { mode, chars, ...(ceiling && { verdict: "unjudged", reason: "operator_jev_ceiling" }), action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    log?.("page_guard", { mode, chars, ...(ceiling && { verdict: "unjudged", reason: "operator_jev_ceiling" }), action: mode === "gate" ? "withhold" : "allow", guard_error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
     if (ceiling && mode === "gate" && retryable) return { ...result, withheld: true, refusal: { withheld: withheldLine(url, true), retryable } };
     if (ceiling && mode === "gate") return { ...result, withheld: true, refusal: { withheld: "Page withheld because the operator Jev ceiling was reached for this run." } };
   } else if (injection.verdict === "injection") {
