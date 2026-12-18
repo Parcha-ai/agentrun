@@ -17,7 +17,7 @@ async function fixture(t, holdFirstPair) {
   const code = "K7PD-W3QX";
   const token = "art_" + randomBytes(32).toString("base64url");
   const requests = [], replies = [];
-  let response = 202, accept = true, previous;
+  let response = 202, accept = true, previous, onReport, rejectHello = false;
   const server = createServer(async (req, res) => {
     if (req.method !== "POST") return res.writeHead(405, { Allow: "POST" }).end();
     const chunks = [];
@@ -27,6 +27,7 @@ async function fixture(t, holdFirstPair) {
     catch { return res.writeHead(400).end(); }
     requests.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
     if (holdFirstPair && requests.length === 1 && req.url.endsWith("/pair")) return holdFirstPair();
+    if (onReport && req.url.endsWith("/events")) return onReport(res, [...ws.clients][0]);
     res.setHeader("content-type", "application/json");
     if (req.url.endsWith("/pair")) res.writeHead(201).end(JSON.stringify({ computer, token }));
     else {
@@ -43,6 +44,11 @@ async function fixture(t, holdFirstPair) {
     client.on("message", (bytes) => replies.push(JSON.parse(bytes.toString())));
     assert.equal(request.headers.authorization, "Bearer " + token);
     assert.equal(client.protocol, "agentrun.computer.0.3");
+    if (rejectHello) {
+      client.send(JSON.stringify({ id: 0, method: "hello", jsonrpc: "2.0" }));
+      client.once("message", () => setTimeout(() => client.close(4400), 200));
+      return;
+    }
     for (const [id, method] of ["hello", "ping", "wasm.run"].entries()) client.send(JSON.stringify({ id, method, jsonrpc: "2.0" }));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -70,7 +76,10 @@ async function fixture(t, holdFirstPair) {
   const pair = (url = endpoint, input = code + "\n") => run(["pair", url, computer], input);
   const stream = (text, flags) => run(["stream", computer], text, flags);
   const file = join(home, ".agentrun", "thermometers", computer + ".json");
-  return { endpoint, requests, replies, file, pair, stream, refuse: () => { accept = false; }, setResponse: (status) => response = status };
+  return { endpoint, requests, replies, file, pair, stream,
+    rejectHello: () => { rejectHello = true; },
+    onReport: (handler) => { onReport = handler; },
+    refuse: () => { accept = false; }, setResponse: (status) => response = status };
 }
 
 test("HTTP probes and missing JSON do not count as thermometer requests", async (t) => {
@@ -214,4 +223,32 @@ test("a disconnected sensor sends no data on its closed pairing", async (t) => {
   assert.equal(failed.exit, 1);
   assert.match(failed.errors, /disconnected/);
   assert.equal(requests.length, 1);
+});
+
+test("the bridge waits for admission after hello before forwarding its first reading", async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.pair()).exit, 0);
+  f.rejectHello();
+  const result = await f.stream("86\n");
+  assert.equal(f.requests.length, 1, "only the pairing was posted");
+  assert.equal(result.exit, 1);
+  assert.equal(result.output, "");
+  assert.doesNotMatch(result.errors, /Bridge online/);
+});
+
+test("a disconnected bridge aborts the pending POST and prints no delivery", async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.pair()).exit, 0);
+  let aborted = false;
+  f.onReport((res, socket) => {
+    const timer = setTimeout(() => res.end('{"firings":[]}'), 1500);
+    res.on("close", () => { clearTimeout(timer); aborted = !res.writableEnded; });
+    socket.close(4401);
+  });
+  const result = await f.stream("86\n88\n");
+  assert.equal(result.exit, 1);
+  assert.equal(result.output, "");
+  assert.equal(f.requests.length, 2, "one pairing and one in-flight reading only");
+  assert.ok(aborted);
+  assert.match(result.errors, /Device disconnected/);
 });

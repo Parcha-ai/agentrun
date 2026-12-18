@@ -81,11 +81,12 @@ async function stream({ address, token }) {
   const ready = Promise.withResolvers();
   const timeout = setTimeout(() => socket.terminate(), 12000);
   let lines, last = Date.now();
-  let disconnected = false;
-  const lost = new Notice("Device disconnected. Check the pairing and stream fresh readings.");
+  let helloSent = false;
+  const presence = new AbortController();
+  const lost = new Notice("Device disconnected. Check job history before streaming fresh readings.");
   socket.on("error", () => socket.terminate());
   socket.once("close", () => {
-    disconnected = true;
+    presence.abort(lost);
     ready.resolve();
     lines?.close();
   });
@@ -96,7 +97,9 @@ async function stream({ address, token }) {
       if (jsonrpc !== "2.0" || id === undefined) return;
       const result = method === "hello" ? hello : method === "ping" ? {} : undefined;
       socket.send(JSON.stringify({ jsonrpc, id, ...(result ? { result } : { error: { code: -32601, message: "Unknown method" } }) }));
-      if (method === "hello") { clearTimeout(timeout); ready.resolve(); }
+      if (method === "hello") helloSent = true;
+      // The server can still refuse the hello. Its RPC ping follows admission, even through a relay.
+      if (method === "ping" && helloSent) { clearTimeout(timeout); ready.resolve(); }
     } catch { socket.terminate(); }
   });
   socket.on("pong", () => { last = Date.now(); });
@@ -106,7 +109,7 @@ async function stream({ address, token }) {
   }, 20000);
   try {
     await ready.promise;
-    if (disconnected) throw lost;
+    presence.signal.throwIfAborted();
     console.error("Bridge online. Reading temperatures from standard input.");
     lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
     // Readline can buffer complete lines while the previous POST is in flight.
@@ -118,7 +121,7 @@ async function stream({ address, token }) {
       // Keep tied samples in order using the next tick, never the end of a slow POST.
       const observed_at = Math.max(arrival, previous + 1);
       let now = Date.now();
-      while (!disconnected && now === previous && now >= arrival) {
+      while (!presence.signal.aborted && now === previous && now >= arrival) {
         await wait(1);
         now = Date.now();
       }
@@ -128,13 +131,15 @@ async function stream({ address, token }) {
       previous = observed_at;
       const value = Number(line);
       if (!/^-?\d{1,3}(?:\.\d{1,8})?$/.test(line) || value < -100 || value > 250) throw new Notice("Expected one temperature from -100 to 250 F.");
-      if (disconnected) throw lost;
+      presence.signal.throwIfAborted();
       const event = { id: randomBytes(16).toString("hex"), type: "sensor.reading", metric: "temperature", unit: "F", value, observed_at };
-      const { firings } = await post(address + "/events", event, token);
+      const signal = AbortSignal.any([presence.signal, AbortSignal.timeout(12000)]);
+      const { firings } = await post(address + "/events", event, token, signal);
+      presence.signal.throwIfAborted();
       if (!Array.isArray(firings)) throw new Notice("Delivery uncertain. Check job history.");
       console.log(JSON.stringify({ value, unit: "F", firings: firings.length }));
     }
-    if (disconnected) throw lost;
+    presence.signal.throwIfAborted();
   } finally {
     clearInterval(beat);
     clearTimeout(timeout);

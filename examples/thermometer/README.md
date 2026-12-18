@@ -57,6 +57,9 @@ to standard error. Discard cached readings. The bridge timestamps each complete
 line as it arrives, even during a slow upload. It stops if a buffered reading
 is over two minutes old or the clock moves backwards.
 
+The bridge waits for a ping from the service after admission before reading input.
+On disconnect it aborts a pending upload. An event may already have been accepted.
+
 The bridge reports only `events.temperature_f`. It can read a serial line, a
 Bluetooth notification or a local measurement through a separate producer.
 Keep credentials in the bridge. A sensor needs no cloud token or model key.
