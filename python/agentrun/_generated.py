@@ -13084,7 +13084,7 @@ class ListToolKeysResponseKeysItem(TypedDict):
 class _ListToolKeysResponseKeysItemFieldsItemRequired(TypedDict):
     name: str
     set: bool
-    source: Literal["server", "stored"] | None
+    source: Literal["server", "stored", "host"] | None
 
 
 class ListToolKeysResponseKeysItemFieldsItem(_ListToolKeysResponseKeysItemFieldsItemRequired, total=False):

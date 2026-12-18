@@ -8164,7 +8164,7 @@ export type ListToolKeysResponse = {
     fields: Array<{
       name: string;
       set: boolean;
-      source: "server" | "stored" | null;
+      source: "server" | "stored" | "host" | null;
       stored_unreadable?: true;
     }>;
     secrets: Array<SecretMeta>;

@@ -26,6 +26,8 @@ import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
 import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
+import { hostKeysRefusal } from "./secret-hook.js";
+import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "./onepassword/vault.js";
 import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
 import { installEnvProxy } from "./env-proxy.js";
@@ -764,6 +766,13 @@ if (process.argv[2] === "eval-template") {
     emailHook = emailHookFrom({ url: process.env[EMAIL_HOOK_URL_ENV], secret: secret(EMAIL_HOOK_SECRET_ENV) });
   } catch (error) {
     console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
+  // The secret hook (host-keys mode): half set or malformed, or set beside a 1Password token of this server's own, stops
+  // here, naming the variables and never a value.
+  const hostKeys = hostKeysRefusal((name) => secret(name), ONEPASSWORD_TOKEN_ENV);
+  if (hostKeys) {
+    console.error(`agentrun-serve: ${hostKeys}`);
     process.exit(2);
   }
   // The outbound webhook the operator sets here, as the launch hook is: half set or malformed stops here, in words that

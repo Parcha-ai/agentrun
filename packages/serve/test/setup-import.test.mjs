@@ -514,11 +514,11 @@ test("under its launcher, setup's import cuts each of the server's own secrets o
   // A value of its own for every name the launcher protects (its SECRETS line), each handed over its pipe: no environment
   // of the server's has one. The seal key is one a server takes: 32 bytes in base64. All but the store's URL, which the
   // server opens its store from (a value that is no store is refused at start): its password's custody is
-  // secret-custody.test.mjs's. The token list's is one id:secret entry, the only form the server takes. Each value is told
+  // secret-custody.test.mjs's; and the secret hook's, whose custody is there too. The token list's is one id:secret entry, the only form the server takes. Each value is told
   // apart by its random part, not its name, and is as long as a provider's real key (109 characters, about an Anthropic
   // key's): with every name set, several times the page a pipe holds unread. The launch hook's secret is a whsec_ one, as
   // the server takes it, with the hook's URL beside it (a secret alone is refused at start). The relay signing key's is an Ed25519 PEM led by its random part, the only key the server signs with.
-  const names = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(readFileSync(LAUNCHER, "utf8"))[1].split(" ").filter((name) => name && name !== "AGENTRUN_STORE_URL");
+  const names = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(readFileSync(LAUNCHER, "utf8"))[1].split(" ").filter((name) => name && name !== "AGENTRUN_STORE_URL" && name !== "AGENTRUN_SECRET_HOOK_SECRET");
   const keys = Object.fromEntries(names.map((name) => [name, name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_TOKENS" ? `import:not-a-secret-${randomBytes(48).toString("hex")}` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? `whsec_${randomBytes(48).toString("base64")}` : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`not-a-secret-${randomBytes(48).toString("hex")}`) : `not-a-secret-${randomBytes(48).toString("hex")}`]));
   const KEY = Object.values(keys).join(" ");
   const root = await scratch(t);

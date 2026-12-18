@@ -39,6 +39,8 @@ import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, secret, withSecrets } from "../secrets.js";
+import { hostKeysRefusal } from "../secret-hook.js";
+import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "../onepassword/vault.js";
 import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { warnSchemaUnread } from "../store-schema-warning.js";
@@ -781,6 +783,13 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   const env: NodeJS.ProcessEnv = { ...withoutFaux(given), ...modules, ...(args.faux ? { [FAUX_ENV]: resolve(args.faux) } : {}), ...(args.fauxBrowser ? { [FAUX_BROWSER_ENV]: resolve(args.fauxBrowser) } : {}) };
   const name = args.name ?? env.AGENTRUN_RUNNER_NAME ?? undefined;
   if (args.check) return runnerCheck(args, env, name);
+  // The secret hook (host-keys mode), as the server reads it (cli.ts): half set or malformed, or set beside a 1Password
+  // token of this runner's own, stops here (--check says it as a bad row), naming the variables and never a value.
+  const hostKeys = hostKeysRefusal((name) => given[name] ?? handedSecret(name), ONEPASSWORD_TOKEN_ENV);
+  if (hostKeys) {
+    console.error(`agentrun-serve runner: ${hostKeys}`);
+    return 2;
+  }
   let holds: ReturnType<typeof runnerHolds>;
   try {
     holds = runnerHolds(args, env);

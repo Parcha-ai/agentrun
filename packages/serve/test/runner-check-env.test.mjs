@@ -118,6 +118,20 @@ test("runner --check --env with no store: a seal key that is not one is bad, by 
   assert.ok(!(shaped.out + shaped.err).includes(SEAL), "the value is never printed");
 });
 
+// Host-keys mode: the secret hook is the runner's own, and never beside a 1Password token of its own. Said by name, the
+// token's value never printed.
+test("runner --check --env with the secret hook and OP_SERVICE_ACCOUNT_TOKEN both set: bad, by name, never the value", async (t) => {
+  const root = await scratch(t);
+  const token = `ops_${"t".repeat(40)}`;
+  const hook = { AGENTRUN_SECRET_HOOK_URL: "https://host.example/secret-hook", AGENTRUN_SECRET_HOOK_SECRET: `whsec_${Buffer.alloc(32, 7).toString("base64")}` };
+  const bad = await run(["runner", "--check", "--env"], { ...baseEnv(root), ...hook, OP_SERVICE_ACCOUNT_TOKEN: token });
+  assert.equal(bad.code, 1, bad.out + bad.err);
+  assert.match(bad.out, /^bad\s+AGENTRUN_SECRET_HOOK_URL\s+OP_SERVICE_ACCOUNT_TOKEN is set/m);
+  assert.ok(!(bad.out + bad.err).includes(token), "the value is never printed");
+  const alone = await run(["runner", "--check", "--env"], { ...baseEnv(root), ...hook });
+  assert.equal(stateOf(alone.out, "AGENTRUN_SECRET_HOOK_URL"), "ok", alone.out);
+});
+
 test("runner --check --env with a pool size the runner's start refuses: bad, by name, and it exits 1", async (t) => {
   const root = await scratch(t);
   const { code, out, err } = await run(["runner", "--check", "--env", "--data", root], { ...baseEnv(root), AGENTRUN_STORE_POOL_SIZE: "0" });

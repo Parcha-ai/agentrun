@@ -4142,6 +4142,45 @@ A pane is told the names it may ask for: its instructions end with a generated "
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
 value. An agent granted nothing gets no such section.
 
+#### Values from the host, per run (secret hook)
+
+For an install whose host keeps each workspace's own 1Password connection, set `AGENTRUN_SECRET_HOOK_URL` to the host's
+address and `AGENTRUN_SECRET_HOOK_SECRET` to a Standard Webhooks secret (`whsec_` and 32 random bytes in base64) on the
+server and on every runner: the runner that holds a run's claim asks the host itself, and values never pass through the
+store. Set both, or neither: one alone, an http URL off this machine, or a URL with a user or password stops the start.
+This is host-keys mode:
+
+- No 1Password token is read here: not `OP_SERVICE_ACCOUNT_TOKEN` from the environment, not one saved in Settings, and
+  the 1Password SDK is never loaded. A server or runner started with the hook and `OP_SERVICE_ACCOUNT_TOKEN` both set
+  stops at its start, naming the variable (`agentrun-serve runner --check` says so too).
+- A run's references (an MCP server's headers) are resolved by the host, for that run, its agent and its claim's epoch,
+  and held for the claim as any value is: at most 5 minutes, dropped when the claim ends, cut from what the run writes.
+  An Environment reference (`op-env://`) is refused by name; use an `op://` item reference. A lease outside a run (a
+  listing on save) refuses every reference.
+- Settings lists the 1Password row's field with `source: "host"`, and `PUT /v2/settings/tool-keys/onepassword`,
+  `PUT /v2/settings/secret-grants` and `agentrun-serve secrets connect 1password` are refused (409 `host_managed`): the
+  host keeps the connection and the grants. `DELETE /v2/settings/tool-keys/onepassword` and `agentrun-serve secrets
+  disconnect 1password` still remove a token saved before the install moved to the host.
+
+Each ask is a POST signed as [webhooks](#webhooks) are, under the hook's own secret, its `webhook-id` the ask's
+`event_id` (`<run_id>:<claim_epoch>:<uuid>`, the same if it is tried again), and at most 16 KiB:
+
+```json
+{ "kind": "secret_values", "event_id": "...", "run_id": "...", "agent_id": "...", "claim_epoch": 3,
+  "purpose": "command", "names": [], "refs": ["op://Agents/Linear/credential"] }
+```
+
+`kind` is `secret_names` (the names granted to the run's agent: `{"names": [...]}`) or `secret_values`, whose
+`purpose` is `command`, `mask` or `mask_workspace`. The host answers `{"values": {NAME: value}, "refs": {ref: value},
+"mask": [value], "refused": {NAME or ref: code}}`, each name or ref asked in exactly one of them. A code is one of
+`not_enabled`, `not_connected`, `not_granted`, `connection_failed`, `rate_limited`, `unreachable`, `value_refused`,
+`unsupported` or `unresolved`, said in words where the run sees it. A value is kept only for what was asked, and only when it is 8
+characters or more, at most 64 KiB, holds no 1Password service account token (`ops_…`) and, unless it is only masked,
+is not shaped like a model provider's key; any other is refused `value_refused`. Each try has 10 s; a 5xx, no answer, an answer cut off
+part way or no connection is tried once more 1 s later under the same `webhook-id`, a 4xx or a redirect is final (a
+409 `replayed`, the host's answer to a retry of an ask it already answered, among them), the whole ask has 23 s, and an answer over
+256 KiB is refused. A failed ask refuses each reference by name and drops what the claim held.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of

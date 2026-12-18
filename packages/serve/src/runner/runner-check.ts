@@ -16,6 +16,9 @@
 // - forwarder targets: each upstream the runner holds that names this machine's loopback (a forwarder beside the runner,
 //   such as a model gateway's) answers a TCP connect.
 //
+// - the secret hook: AGENTRUN_SECRET_HOOK_URL and AGENTRUN_SECRET_HOOK_SECRET are the runner's own (the runner that holds a
+//   claim asks the host for its values), set both or neither, and never beside OP_SERVICE_ACCOUNT_TOKEN.
+//
 // A runner that holds the server's own secrets (its API tokens and key) is warned: a runner never needs them.
 import { connect } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,6 +34,8 @@ import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER
 import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, relayKeyWords, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
+import { hostKeysRefusal, SECRET_HOOK_URL_ENV } from "../secret-hook.js";
+import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "../onepassword/vault.js";
 import { durationMs } from "../print.js";
 import { SchemaVersionUnknown, type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
 import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
@@ -293,6 +298,10 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
     rows.push((await answers(target.host, target.port, FORWARDER_MS)) ? { state: "ok", name, why: "on this machine's loopback, and a forwarder answers there" } : { state: "bad", name, why: `on this machine's loopback, and nothing answers there within ${FORWARDER_MS / 1000} s: start its forwarder` });
   }
   for (const name of SERVER_ONLY) if (read(name)?.trim()) rows.push({ state: "warn", name, why: "the server's own secret: a runner never needs it, so leave it off the runner" });
+  // The secret hook is the runner's own: the runner that holds a claim asks the host for its values.
+  const hostKeys = hostKeysRefusal((name) => read(name), ONEPASSWORD_TOKEN_ENV);
+  if (hostKeys) rows.push({ state: "bad", name: SECRET_HOOK_URL_ENV, why: hostKeys });
+  else if (read(SECRET_HOOK_URL_ENV)?.trim()) rows.push({ state: "ok", name: SECRET_HOOK_URL_ENV, why: "set with its secret: this runner's runs take their 1Password values from the host" });
   const liveRow = liveHostRow(env, options.interfaces);
   if (liveRow) rows.push(liveRow);
   const relayRow = relayPublicKeyRow(env);

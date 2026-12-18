@@ -7,6 +7,10 @@
 //     Concurrent asks share one read.
 //   - Connection: the token is the server's (OP_SERVICE_ACCOUNT_TOKEN where it starts, else the one saved in Settings),
 //     read again at every ask. A token removed or replaced since the lease read with it purges what it read.
+//   - Host-keys mode (secret-hook.ts): with a secret hook, no token is read, from the environment or from Settings. The
+//     claim's references are resolved by the host behind the hook, for this run, its agent and its claim's epoch, and the
+//     answer holds values alone. An Environment (`op-env://`) is refused there. A lease made outside a run's claim (a
+//     server's listing) refuses every reference in this mode.
 //   - Failure, closed: any failure of the connection (a token 1Password refuses, revoked or expired, 1Password out of
 //     reach) purges every value the lease holds, and each ask is refused by name until a read succeeds again. A rate
 //     limit refuses what is not held and keeps what is.
@@ -16,7 +20,8 @@ import { MIN_SECRET } from "../redact/secrets.js";
 import { getSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
-import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
+import { askHost, hostKeysOn, processSecretHook, type SecretClaim, type SecretHook, SECRET_ASK_MAX_ITEMS, valuesOf } from "../secret-hook.js";
+import { type ClientMaker, failureOf, makerFor, type Resolved, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
 
 /** How long a value read is served before the next ask reads it again: the longest a revoked token's value is served. */
 export const LEASE_TTL_MS = 5 * 60_000;
@@ -34,10 +39,50 @@ export interface LeaseDeps {
   readonly now?: () => number;
   /** A test's client maker, in place of makerFor(env)'s. */
   readonly maker?: ClientMaker;
+  /** Host-keys mode: the hook the claim's references are resolved through (secret-hook.ts). Absent, this process's own
+   *  hook (processSecretHook) when its environment sets one; the mode still holds when neither is set but `env` sets the
+   *  hook's URL, and no token is read then either. */
+  readonly host?: SecretHook;
+  /** The run's agent, which the host checks a reference's grant against. */
+  readonly agentId?: string | (() => Promise<string | undefined>);
+}
+
+/** Why a reference is refused in host-keys mode outside a run's claim. */
+export const HOST_ONLY = "1Password values come from this server's host, per run: a reference resolves only in a run";
+/** Why an Environment reference is refused in host-keys mode. */
+export const HOST_NO_ENVIRONMENT = "an Environment reference (op-env://) is not resolved through the host: use an op:// item reference";
+
+/** A reader over the host's secret hook for one claim: references resolved for this run alone, values only. A failed
+ *  ask is a failure of the connection (the lease fails closed); a reference the host refuses is refused by name. */
+export function hostReader(hook: SecretHook, claim: { readonly runId: string; readonly epoch: number }, agentId: () => Promise<string | undefined>): VaultReader {
+  return {
+    async resolve(refs) {
+      const out = new Map<string, Resolved>();
+      const items = [...new Set(refs.filter((ref) => ref.kind === "item").map((ref) => ref.ref))];
+      const agent = items.length ? await agentId() : undefined;
+      if (items.length && !agent) throw new VaultFailure("unreachable", "the run's agent could not be read");
+      const asker: SecretClaim = { runId: claim.runId, epoch: claim.epoch, agentId: agent ?? "" };
+      for (let at = 0; at < items.length; at += SECRET_ASK_MAX_ITEMS / 2) {
+        const part = items.slice(at, at + SECRET_ASK_MAX_ITEMS / 2);
+        const got = await askHost(hook, asker, { kind: "secret_values", purpose: "command", names: [], refs: part });
+        if ("failed" in got) throw new VaultFailure("unreachable", got.failed);
+        const read = valuesOf(got.answer, { names: [], refs: part });
+        for (const ref of part) out.set(ref, ref in read.refs ? { value: read.refs[ref]! } : { refused: read.refused[ref] ?? "the host did not answer for it" });
+      }
+      return out;
+    },
+    async environment() {
+      throw new VaultFailure("unreachable", HOST_NO_ENVIRONMENT);
+    },
+    async check() {},
+  };
 }
 
 /** The connection a lease read with: its token and which version of it (the saved row's time, or the environment's). */
 type Connection = { token: string; version: string; reader: VaultReader };
+
+/** The version of the host's connection: one per claim, never a token's. */
+const HOST_VERSION = "host";
 
 /** Why no value is granted while no token is set. */
 export const NOT_CONNECTED = "this server has no 1Password connected (Settings → API Keys → 1Password)";
@@ -53,7 +98,8 @@ export class VaultLease {
   private connecting: Promise<Connection | undefined> | undefined;
   private dropped = false;
 
-  constructor(private readonly deps: LeaseDeps) {
+  /** `claim`: the run's claim this lease is for (leaseFor's); none for a lease of a server's own. */
+  constructor(private readonly deps: LeaseDeps, private readonly claim?: { readonly runId: string; readonly epoch: number }) {
     this.ttl = deps.ttlMs ?? LEASE_TTL_MS;
     this.now = deps.now ?? Date.now;
   }
@@ -80,9 +126,11 @@ export class VaultLease {
       for (const ref of refs) out.set(ref, { refused: "the run's claim has ended" });
       return out;
     }
+    const host = this.hostMode();
     for (const text of refs) {
       const ref = parseRef(text);
       if ("error" in ref) out.set(text, { refused: `not a 1Password reference: ${ref.error}` });
+      else if (host && ref.kind === "environment") out.set(text, { refused: HOST_NO_ENVIRONMENT });
       else this.asked.set(text, ref);
     }
     const known = refs.filter((ref) => !out.has(ref));
@@ -195,7 +243,29 @@ export class VaultLease {
     return this.connecting;
   }
 
+  /** Whether this lease is in host-keys mode: given a hook, or in a process whose environment sets one. */
+  private hostMode(): boolean {
+    return this.deps.host !== undefined || hostKeysOn(this.deps.env) || hostKeysOn(process.env);
+  }
+
+  /** Host-keys mode's connection: the host's reader for this claim, never a token. None outside a run's claim. */
+  private hostConnection(): Connection | undefined {
+    const hook = this.deps.host ?? processSecretHook();
+    const { agentId } = this.deps;
+    if (!hook || !this.claim || agentId === undefined) {
+      this.purge(undefined, HOST_ONLY);
+      return undefined;
+    }
+    if (this.connection?.version === HOST_VERSION) return this.connection;
+    this.held.clear();
+    this.refusals.clear();
+    this.connection = { token: "", version: HOST_VERSION, reader: hostReader(hook, this.claim, typeof agentId === "string" ? async () => agentId : agentId) };
+    return this.connection;
+  }
+
   private async connectOnce(): Promise<Connection | undefined> {
+    // Host-keys mode reads no token: not the environment's, not the one saved in Settings.
+    if (this.hostMode()) return this.hostConnection();
     const own = this.deps.env[TOKEN_ENV];
     let token: string | undefined;
     let version: string;
@@ -226,7 +296,7 @@ export class VaultLease {
     this.held.clear();
     this.refusals.clear();
     this.connection = undefined;
-    this.failed = words ?? (failure ? `1Password refused the connection (${failure.message})` : NOT_CONNECTED);
+    this.failed = words ?? (failure ? (this.hostMode() ? `the host did not resolve it (${failure.message})` : `1Password refused the connection (${failure.message})`) : NOT_CONNECTED);
   }
 
   /** The claim's end: every value forgotten, and every later ask refused. */
@@ -248,7 +318,7 @@ const leases = new Map<string, { epoch: number; lease: VaultLease }>();
 export function leaseFor(claim: { readonly runId: string; readonly epoch: number }, deps: LeaseDeps): VaultLease {
   const had = leases.get(claim.runId);
   if (had?.epoch === claim.epoch) return had.lease;
-  const lease = new VaultLease(deps);
+  const lease = new VaultLease(deps, claim);
   if (had && had.epoch > claim.epoch) {
     lease.drop();
     return lease;

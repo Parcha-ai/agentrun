@@ -115,3 +115,23 @@ describe("KeysPage, a saved key's check", () => {
     expect(page.text()).not.toMatch(/accepted this key/);
   });
 });
+
+describe("KeysPage, a 1Password row its server's host keeps", () => {
+  const hostRow: ToolKey = { id: "onepassword", kind: "vault", label: "1Password", unlocks: [], harnesses: [], fields: [{ name: "OP_SERVICE_ACCOUNT_TOKEN", set: false, source: "host" }], secrets: [{ name: "vault:OP_SERVICE_ACCOUNT_TOKEN", set: false, source: null, changed_at: null }], check: null, run_refusal: null };
+
+  it("says the host keeps it, offers no Paste, and Remove clears a token saved before", async () => {
+    let removed = 0;
+    const page = await open(server(hostRow, () => (removed++, new Response(null, { status: 204 }))));
+    expect(page.text()).toContain("kept by the host");
+    expect(page.text()).toMatch(/host keeps the 1Password connection/);
+    const buttons = () => [...page.host.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons()).not.toContain("Paste");
+    const remove = [...page.host.querySelectorAll("button")].find((b) => b.textContent === "Remove")!;
+    act(() => remove.click());
+    expect(page.text()).toContain("Remove any 1Password token saved here before the host kept the connection?");
+    const confirm = [...page.host.querySelectorAll("button")].filter((b) => b.textContent === "Remove").at(-1)!;
+    await act(async () => { confirm.click(); });
+    await page.settle();
+    expect(removed).toBe(1);
+  });
+});

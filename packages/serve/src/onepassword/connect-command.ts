@@ -13,6 +13,7 @@ import { withSecrets } from "../secrets.js";
 import { openStore } from "../store/open.js";
 import type { Store } from "../store/store.js";
 import { toolKeysOverStore } from "../tool-keys-store.js";
+import { HOST_MANAGED, hostKeysOn } from "../secret-hook.js";
 import { TOKEN_ENV } from "./vault.js";
 
 const USAGE = `agentrun-serve secrets connect 1password [--data DIR]      the service account token on stdin
@@ -44,6 +45,12 @@ export async function secretsMain(args: readonly string[], dataOf: () => string,
     io.err(USAGE);
     return 2;
   }
+  // Host-keys mode: the host keeps each workspace's connection, and this server saves none. A disconnect still removes
+  // a token saved before the install moved to the host.
+  if (verb === "connect" && hostKeysOn(io.env)) {
+    io.err(`agentrun-serve secrets: ${HOST_MANAGED}`);
+    return 1;
+  }
   // The launcher hands its secrets apart from the environment (secrets.ts): read as the server reads them.
   const handed = withSecrets(io.env);
   if (handed[TOKEN_ENV]) {
@@ -72,7 +79,8 @@ export async function secretsMain(args: readonly string[], dataOf: () => string,
     await keys.load();
     if (verb === "disconnect") {
       await keys.remove(ROW);
-      io.out("1Password is disconnected: no run reads from it from its next read on.");
+      // In host-keys mode the host keeps the connection that runs read: removing a token saved here changes none of it.
+      io.out(hostKeysOn(io.env) ? `The 1Password token saved here is removed. Runs still read 1Password through this server's host, which keeps the connection: change it there.` : "1Password is disconnected: no run reads from it from its next read on.");
       return 0;
     }
     const body = { values: { [TOKEN_ENV]: token! } };

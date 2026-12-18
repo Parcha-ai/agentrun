@@ -90,7 +90,7 @@ export type StartCheck = KeyCheck | { state: "refused"; reason: string; at: stri
  *  "<kind>:<FIELD>" (tool:MONID_API_KEY, model:OPENROUTER_API_KEY); source env when the server is started with it, console
  *  when the owner saved it; `changedAt` the time that field's own value was saved (its own row in the store, its own entry
  *  in the file), null when not known. */
-export function rowSecrets(row: { kind: "tool" | "model" | "vault" }, fields: readonly { name: string; set: boolean; source: "server" | "stored" | null }[], changedAt: (name: string) => string | null): SecretMeta[] {
+export function rowSecrets(row: { kind: "tool" | "model" | "vault" }, fields: readonly { name: string; set: boolean; source: "server" | "stored" | "host" | null }[], changedAt: (name: string) => string | null): SecretMeta[] {
   return fields.map((field) => secretMeta(secretName(row.kind, field.name), {
     set: field.set,
     ...(field.source === "server" ? { source: "env" as const } : field.source === "stored" ? { source: "console" as const, changedAt: changedAt(field.name) } : {}),

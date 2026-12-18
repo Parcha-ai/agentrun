@@ -1046,7 +1046,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? paneSecrets({
                   agentId: run.agentId,
                   settings: host.store.settings,
-                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
+                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env, agentId: run.agentId }),
                   carry: (values) => deps.redact.carry(claim.runId, values),
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
                   // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command
