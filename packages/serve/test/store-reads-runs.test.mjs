@@ -178,9 +178,9 @@ test("a person's stopped turn keeps its priced tool booking when end recovery ca
   assert.deepEqual([listed.costUsd, read.costUsd, cost.usd, total], [0.875, 0.875, 0.875, 0.875]);
 });
 
-test("a working run still reads answer spend and a failed run keeps its end cost", async t => {
+test("a working run reads booked spend and a failed run keeps its end cost", async t => {
   const live = await stoppedBooking(t, { state: "running" });
-  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.cost.usd, live.total], [0, 0, 0, 0]);
+  assert.deepEqual([live.listed.costUsd, live.read.costUsd, live.cost.usd, live.total], [0.375, 0.375, 0.375, 0.375]);
   const failed = await stoppedBooking(t, { state: "failed", stored: 0.5 });
   assert.deepEqual([failed.listed.costUsd, failed.read.costUsd, failed.total], [0.5, 0.5, 0.5]);
 });

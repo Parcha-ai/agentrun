@@ -33,6 +33,8 @@ export interface RunCapOptions {
   capUsd(): number | undefined;
   /** The admission ceiling during host-funded learning, otherwise the run cap. */
   learningCeilingUsd?(capUsd: number): number;
+  /** Host scope, checked again by the reservation owner under its lock. */
+  compiling?(): boolean;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
   amendReservation?: ModelPortOptions["amendReservation"];
@@ -192,6 +194,7 @@ export function runCap(options: RunCapOptions): RunCap {
   const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}), ...(options.rateOf ? { rateOf: options.rateOf } : {}) };
   const makeRule = (turn?: TurnBudget) => beforeRequestOf({
     turn,
+    ...(options.servedBy && turn?.routedRate && { routedRate: turn.routedRate }),
     capUsd: options.capUsd,
     ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
@@ -252,14 +255,15 @@ export function runCap(options: RunCapOptions): RunCap {
       // A step the host absorbs reserves too, against the turn's guard only (never the cap): a second process then sees
       // it, so two absorbed steps cannot each pass the guard.
       const absorbed = absorbedOn(options.absorbs, turn)(provider);
+      const model = !request.paid && !request.model.startsWith(DECISION_KEY);
       const reservation = await turn.reserve({
         ...(absorbed && { absorbed: true as const }),
         holdUsd: answer?.holdUsd ?? (request.paid ? request.feeUsd ?? 0 : null),
         meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider),
-        ...(!request.paid && options.servedBy && !request.model.startsWith(DECISION_KEY) && { routed: true as const }),
+        ...(model && options.servedBy && { routed: true as const }),
         ...(provider !== undefined && { provider }),
         ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
-      });
+      }, model && options.compiling?.() ? options.compiling : undefined);
       if (reservation && "refuse" in reservation) return { ...reservation, limit: "usd" };
       if (reservation) return { ...charged, reservation };
     }
@@ -299,7 +303,7 @@ export function runCap(options: RunCapOptions): RunCap {
     }
     const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
-    const { capUsd } = admissionLimit(options, turn);
+    const { capUsd } = admissionLimit(options, turn, !request.paid && !request.model.startsWith(DECISION_KEY));
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
     // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it

@@ -26,6 +26,7 @@ import { turnRate, type Meter, type Rate } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { evidenceOf, limitsOf, type AmendCharge, type ReceiptLimits } from "@parcha/agentrun-kernel";
+import { learningCeilingOf } from "../learning-work.js";
 import { SERVED_PROVIDERS } from "../model-charger.js";
 import { computeStretchOf } from "../compute-cost.js";
 import type { PaidBooking } from "../paid-calls.js";
@@ -219,6 +220,11 @@ export async function receiptReports(settings: Store["settings"] | undefined, ru
 
 export type ReceiptReports = Awaited<ReturnType<typeof receiptReports>>;
 
+/** Size and then reserve at the same maximum. Settlement still uses the actual deployment. */
+export function routedTokenRate(rate: Rate, primary?: string) {
+  return Math.max(rate(primary, "tokens"), ...SERVED_PROVIDERS.map(by => rate(by, "tokens")));
+}
+
 export interface TurnAsk {
   /** A step of a provider the host absorbs: reserved against the turn's guard only, never the run's cap. */
   absorbed?: true;
@@ -230,7 +236,7 @@ export interface TurnAsk {
 }
 
 export interface TurnReservations {
-  reserveTurn(ask: TurnAsk): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
+  reserveTurn(ask: TurnAsk, compiling?: () => boolean): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
   settleTurn(id: string, usd: number | null, servedBy?: string, recovered?: boolean, amendable?: boolean): Promise<void>;
   amendSettled(id: string, usd: number, unpriced?: boolean): Promise<void>;
 }
@@ -272,7 +278,7 @@ function measuredCharge(step: Open, providerMicros: number) {
 class CapRefusal extends Error {
   readonly code = SPEND_CAP_REACHED;
   readonly forGood = false;
-  constructor(message: string, readonly figures?: ReturnType<typeof paidRefusal>["figures"]) {
+  constructor(message: string, readonly figures?: ReturnType<typeof paidRefusal>["figures"], readonly sharedWait = false) {
     super(message);
     this.name = "CapRefusal";
   }
@@ -311,6 +317,9 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
 
 export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
+  // Only live handoffs on this claim can make a refusal transient. No credit
+  // is given for them: a retry always reads the cut and prices the hold anew.
+  const handingOff = new Set<string>();
   // Round each protected hold up. Decimal multiplication reserves exactly 110 micros for 100 at 1.1x.
   function reservationMicros(usd: number, rate = 1): number {
     if (!turnBudget) return micro(usd * rate);
@@ -479,7 +488,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, meter?: Meter, unpriced = false, routed = false, absorbed = false): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, options?: { ask?: TurnAsk; compiling?: () => boolean; toChild?: boolean }): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -496,11 +505,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     let held = askedUsd;
     // On a run with rates, the host's dollars one of its provider's dollars counts at against the cap.
     if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
+    const meter = options?.ask?.meter;
+    const unpriced = options?.ask?.holdUsd === null;
+    const absorbed = options?.ask?.absorbed === true;
     const channel = meter ?? (request.tool === "compute" || request.tool === "browser" ? request.tool : "tools");
     const rate = rateOf?.(request.chargedBy, channel);
     // Reserve the maximum until the gateway replies. A price without a deployment header uses the primary rate.
-    const holdRate = routed && channel === "tokens" && rateOf && rate !== undefined
-      ? Math.max(rate, ...SERVED_PROVIDERS.map(by => rateOf(by, channel))) : rate;
+    const holdRate = options?.ask?.routed && channel === "tokens" && rateOf
+      ? routedTokenRate(rateOf, request.chargedBy) : rate;
     const counted = (usd: number): number => (holdRate === undefined ? usd : usd * holdRate);
     // A trusted admission supplies its exact incremental rating separately from the
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
@@ -532,11 +544,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
       // What admits the step: the run's own limit, or with none the turn's guard. Under a turn budget an absorbed step is
       // the guard's alone, and a capped run's other steps are judged by its cap (billable: less what the server and this
-      // ledger absorb) and then by the guard (gross), so neither process of a run passes either.
+      // ledger absorb) and then by the guard (gross), so neither process of a run passes either. While it compiles, a
+      // model step's cap is the learning ceiling, never past the guard.
+      const capped = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
+        ? Math.min(learningCeilingOf(explicit), turn.guardUsd) : explicit;
       const checks: { limit: number; guard: boolean; billable: boolean }[] = !turn
         ? explicit === undefined ? [] : [{ limit: explicit, guard: false, billable: false }]
-        : absorbed || explicit === undefined ? [{ limit: turn.guardUsd, guard: true, billable: false }]
-        : [{ limit: explicit, guard: false, billable: true }, { limit: turn.guardUsd, guard: true, billable: false }];
+        : absorbed || capped === undefined ? [{ limit: turn.guardUsd, guard: true, billable: false }]
+        : [{ limit: capped, guard: false, billable: true }, { limit: turn.guardUsd, guard: true, billable: false }];
       for (const [index, check] of checks.entries()) {
         const cap = check.limit;
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
@@ -591,7 +606,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           else {
             const { text, figures } = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
             if (turn?.raiseUnavailable) throw Object.assign(turn.raiseUnavailable(), { figures });
-            throw new CapRefusal(text, figures);
+            let transient = 0;
+            if (meter === "tokens") {
+              for (const id of handingOff) transient += at.open[id]?.usd ?? 0;
+            }
+            throw new CapRefusal(text, figures, bookedMicros <= room + Math.min(transient, open));
           }
         }
       }
@@ -613,6 +632,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
       }
     }
+    if (options?.toChild && !request.hold && !request.pending && !request.pendingEstimate) handingOff.add(request.id);
     if (request.ref !== undefined) refs.add(request.ref);
     return held;
   });
@@ -666,7 +686,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   // Accept one echo within this child admission. Other sessions and earlier claims cannot grant room.
   const owner = {};
   return {
-    async reserveTurn(ask) {
+    async reserveTurn(ask, compiling) {
       if (!turnBudget || !rateOf || (ask.holdUsd === null ? ask.meter !== "tokens" : !Number.isFinite(ask.holdUsd) || ask.holdUsd < 0) ||
           !["tokens", "tools", "compute", "browser"].includes(ask.meter)) throw new Error("Invalid turn reservation.");
       if (ask.ledgerId !== undefined) {
@@ -680,10 +700,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const id = randomUUID();
       try {
         await take({ id, ledgerId: id, name: ask.meter, holdUsd: ask.holdUsd ?? 0, basis: "estimate",
-          ...(ask.provider && { chargedBy: ask.provider }) }, ask.holdUsd ?? 0, undefined, undefined, ask.meter, ask.holdUsd === null, ask.routed, ask.absorbed === true);
+          ...(ask.provider && { chargedBy: ask.provider }) }, ask.holdUsd ?? 0, undefined, undefined, { ask, compiling });
       } catch (error) {
         if (!(error instanceof CapRefusal)) throw error;
-        return { refuse: error.message, code: error.code, forGood: false, ...(error.figures && { figures: error.figures }) };
+        return { refuse: error.message, code: error.code, forGood: false, ...(error.sharedWait && { waits: true, sharedWait: true }), ...(error.figures && { figures: error.figures }) };
       }
       kernel.set(id, ask.meter);
       return { id };
@@ -897,7 +917,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           // Its advance reservation stays a hold until it is given back.
           const end = turnBudget && !child && request.owed && !request.hold
             ? request.ref ? computeStretchOf(request.ref, request.tag ?? "")?.to : 0 : undefined;
-          const held = await take(booking, request.holdUsd, rated?.get(request.id), end);
+          const held = await take(booking, request.holdUsd, rated?.get(request.id), end, { toChild: !!turnBudget && !!child && !request.owed });
           if (!child && request.tag === "operator_jev" && booking.ledgerId) return { ledgerId: booking.ledgerId };
           const binding: { owner: object; request?: TurnAsk } | undefined = turnBudget && child && !request.owed && booking.ledgerId ? { owner, request: {
             ledgerId: booking.ledgerId, meter: request.tool === "compute" || request.tool === "browser" ? request.tool : "tools",
@@ -911,6 +931,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             await close(request.id, 0, { givenBack: true });
             throw error;
           } finally {
+            handingOff.delete(request.id);
             if (binding) binding.request = undefined;
           }
           const given = (answer ?? {}) as { booked?: unknown; fitUsd?: unknown } & Record<string, unknown>;
