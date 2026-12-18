@@ -135,6 +135,20 @@ test("a silent receiver cannot delay a screenshot or change its result, and queu
   assert.notEqual(got[0].headers["webhook-id"], got[1].headers["webhook-id"]);
 });
 
+for (const tool of ["read", "computer_screenshot"]) {
+  test("a malformed image cannot change " + tool + "'s answer in shadow", async t => {
+    const { logs, got, observer } = await beside(t);
+    const seen = observer();
+    for (const block of [null, { data: image().data }]) {
+      const off = await call(undefined, tool, [block]);
+      const on = await call(seen, tool, [block]);
+      assert.deepEqual(on, off);
+      assert.deepEqual(logs.splice(0), ["run_image_observation runner=local source=" + tool + " outcome=malformed count=1"]);
+    }
+    assert.equal(got.length, 0);
+  });
+}
+
 test("only shadow opts in, only read and screenshot send, and telemetry carries no content", async t => {
   const { deps, logs, got, observer } = await beside(t);
   const { runImagesFor } = await import("../dist/run-images.js");
