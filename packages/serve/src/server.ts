@@ -34,7 +34,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -94,7 +94,9 @@ import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
 import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
 import { shedRead } from "./http-read-admission.js";
-import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
+import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
+import { diskCheck, freeBytesAt } from "./disk-health.js";
+import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
@@ -366,6 +368,9 @@ const workerArgs = (args: readonly string[]): string[] =>
 export { DEFAULT_PORT };
 const VERSION: string = JSON.parse(await readFile(serveFile("package.json"), "utf8")).version;
 const IDEMPOTENCY_FILE = ".idempotency.json";
+/** On Postgres, how long a keyed request's pending replay row outlives its server's last renewal (renewed every third of
+ *  it): a server that went down mid-request holds its key's retries at 409 idempotency_in_progress no longer than this. */
+const REPLAY_LEASE_MS = 30_000;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
@@ -456,6 +461,10 @@ export type ServeOptions = {
   /** A server already listening (listen-first.ts, the CLI's early bind), answering that it is warming: the start takes it
    *  over where it would have listened, and `port`, `nextFreePort` and `host` are then only what it was bound with. */
   listener?: Server;
+  /** Hand the store over to the server that replaces this one, on Postgres (handoff.ts; AGENTRUN_HANDOFF): this start
+   *  stands by while another server holds the store, and this server's stop drains (Serve.handOver) before it closes.
+   *  Refused on SQLite. */
+  handoff?: HandoffSettings;
   /** A read-only directory of documents a workflow's `pdf_pages` calls read by file name (`--documents`); default
    *  AGENTRUN_SERVE_DOCUMENTS. */
   documents?: string;
@@ -685,6 +694,13 @@ export type ServeOptions = {
   /** A test's seam: awaited with a request's path and answer once its work under an Idempotency-Key is done, before the
    *  answer is kept, so a test can hold a request there while a DELETE /agents/{id} runs. */
   beforeKeep?: (path: string, answer: unknown) => void | Promise<void>;
+  /** A test's seam: on Postgres, awaited with a request's path once its answer under an Idempotency-Key is kept in the
+   *  store's replay rows, before it is written to the file and sent, so a test can stop the server there. */
+  replayKept?: (path: string) => void | Promise<void>;
+  /** On Postgres, how long a keyed request's pending replay row outlives its server's last renewal before another request
+   *  under the key may take it over (default REPLAY_LEASE_MS): a test's seam, so a test of a server killed mid-request
+   *  need not wait the default. */
+  replayLeaseMs?: number;
   /** A test's seam: awaited at each step of a keyed run create's at-work mark (keyAtWork) with the mark's settings key:
    *  "mark" before its write and "unmark" before its removal, where a throw is the store refusing that write; "work" once
    *  the mark is written (or failed), before the create reads its body, so a test can hold a create there. */
@@ -751,6 +767,9 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
 export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+  /** With ServeOptions.handoff, the drain before close (handoff.ts HttpDrain.drain): asked once a stop begins, it answers
+   *  when the requests this server accepted are answered or at the drain's bound. */
+  handOver?(): Promise<void>;
   /** The live sockets of the computers paired with this server (computer-attach.ts): a runner beside the server in this
    *  process takes it (runner/beside.ts), so its runs can use them. */
   attachHub: AttachHub;
@@ -1437,10 +1456,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const target = storeTarget(data);
   const onSqlite = target.kind === "sqlite";
   const schemaName = onSqlite ? "main" : target.schema;
+  // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
+  if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
     ...(options.onStoreLost ? { onOwnerLost: options.onStoreLost } : {}),
+    // A standby from the moment its open waits for another server's lock: its health says so and its requests are held.
+    ...(options.handoff ? { handoff: {
+      onStandby: () => { if (options.listener) standBy(options.listener); },
+      takeoverAfterMs: options.handoff.takeoverAfterMs,
+      onTakeover: (message: string) => void process.stderr.write(`agentrun-serve: ${message}\n`),
+    } } : {}),
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
@@ -2844,8 +2871,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked } = createIdempotency({
+  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
+    // On Postgres the store keeps every server's answers (store/replay-records.ts); the file is still written, for a
+    // rollback to a build that reads only the file. SQLite keeps the file alone.
+    ...(onSqlite ? {} : { replays: { records: store.replays, leaseMs: options.replayLeaseMs ?? REPLAY_LEASE_MS, ...(options.replayKept ? { kept: options.replayKept } : {}) } }),
     beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
     keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
     linkOrigin: (req) => linkOrigin(req),
@@ -3087,8 +3117,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       scrubbed.add(slot);
     }
     if (scrubbed.size || keptDropped > 0) await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
-    if (scrubbed.size) {
-      const line = logLine("idempotency", { condition: "idempotency_records_scrubbed", count: scrubbed.size });
+    // On Postgres: the file's answers, rewritten above, written to the store where their slots hold nothing (an answer an
+    // earlier start or another server wrote wins), then each trigger create answer the store keeps checked against its
+    // trigger as the file's are. A store that refuses stops the start: its answers are the ones every retry reads.
+    let storeRewritten = 0;
+    if (!onSqlite) {
+      const { imported } = await importKept();
+      if (imported) {
+        const line = logLine("idempotency", { condition: "idempotency_records_imported", count: imported });
+        if (log) log(line);
+        else process.stderr.write(`agentrun-serve: ${line}\n`);
+      }
+      for (const id of await storedTriggers()) {
+        const row = await sealing.triggers.get(id).catch(() => undefined);
+        storeRewritten += row && isObject(row.source) ? await cachedMasked(id, row.source as Record<string, unknown>) : row ? 0 : await cachedMaskedGone(id);
+      }
+    }
+    if (scrubbed.size || storeRewritten) {
+      const line = logLine("idempotency", { condition: "idempotency_records_scrubbed", count: scrubbed.size + storeRewritten });
       if (log) log(line);
       else process.stderr.write(`agentrun-serve: ${line}\n`);
     }
@@ -4105,7 +4151,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined),
       setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field),
     },
-    maskCachedGone: (id) => maskCachedGone(id).length, keep, idempotencySaid,
+    cachedMaskedGone, idempotencySaid,
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
@@ -5266,10 +5312,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   const diagnostics = startDiagnostics({ log, quiet, shed, options, stops });
-  if (options.listener) takeOver(server, onRequest, onUpgrade);
+  // With a handoff, every request is counted by the drain that a stop begins with (handoff.ts HttpDrain).
+  const drain = options.handoff ? new HttpDrain(() => freeBytesAt(data, statfs).then((free) => diskCheck(free, minFreeBytes))) : undefined;
+  const handleRequest = drain ? drain.request(onRequest) : onRequest;
+  const handleUpgrade = drain ? drain.upgrade(onUpgrade) : onUpgrade;
+  if (options.listener) takeOver(server, handleRequest, handleUpgrade);
   else {
-    server.on("request", onRequest);
-    server.on("upgrade", onUpgrade);
+    server.on("request", handleRequest);
+    server.on("upgrade", handleUpgrade);
     await listenOn(server, host, options.port ?? DEFAULT_PORT, options.nextFreePort === true);
   }
   // The address it is bound to now (serves-others.ts): a host its start resolved to loopback that it is not bound to on
@@ -5454,8 +5504,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once: a second call, at any time, is the first one's promise, so a close repeated after the next server started
     // never writes this data root's record again (the next server's, by then).
     close: () => (stopped ??= stop()),
+    ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
+    // A handoff's drain (handOver) is not in it: whoever runs handOver before close adds drainBoundMs (cli.ts).
     stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),
     listingSettled: () => lister.settled(),
     saveable: (revision, previous, options) => saveable(revision, previous, options),

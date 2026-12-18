@@ -21,18 +21,23 @@ export function unclosed<T extends object>(journal: T): T {
   });
 }
 
-/** Retry a stopped end without starting the agent or cutting any unrelated request. */
-export async function bookToolReceipts(journal: Journal, context: Context, flush: () => Promise<void>, reports: readonly { key: string; usd: number }[]): Promise<void> {
+/** Deliver committed prices without starting the agent or cutting any unrelated request. */
+export async function bookToolReceipts(journal: Journal, context: Context, flush: () => Promise<void>, reports: readonly { key: string; usd: number }[], { pending }: { pending: boolean }): Promise<void> {
   const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
   try {
     const sessions = journalSessions(harness, context, { flush });
     if (!(await sessions.keys()).includes(TOOL_SESSION)) return;
     const writer = await sessions.open(TOOL_SESSION);
-    await bookPendingReceipts(writer);
+    if (pending) await bookPendingReceipts(writer);
     if (!reports.length) return;
     // Amend only the matching receipt. A price already delivered wins.
     const booking = await modelPortFor(writer, { key: TOOL_SESSION });
-    for (const { key, usd } of reports) await booking.amend(key, () => usd);
+    for (const { key, usd } of reports) {
+      // Outside the live stop retry, only lower an existing price. A report
+      // cannot supply a first price after the journal refused that charge.
+      await booking.amend(key, (_unit, _receipt, ceiling) =>
+        pending || (ceiling !== undefined && usd < ceiling) ? usd : undefined);
+    }
   } finally {
     await harness.close(context).catch(() => undefined);
   }

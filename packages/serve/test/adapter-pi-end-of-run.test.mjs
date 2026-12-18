@@ -216,13 +216,15 @@ test("pi through the adapter: a fenced end writes neither the end nor its patch"
   const { start, until, endsOf } = await setup(t);
   const endPatch = async () => ({ outcome: "escalated", costUsd: 1.25, metrics: { requests: 3 } });
   const refused = { ends: 0 };
-  await start(loopWith(piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet }), { endPatch }, {}, (deps) => (claim) => refusingTheEnd(deps.journal(claim), refused)), "runner-a");
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet }, { price: () => 0.125 });
+  await start(loopWith(spec, { endPatch }, {}, (deps) => (claim) => refusingTheEnd(deps.journal(claim), refused)), "runner-a");
   const row = await until((r) => r.state === "failed" && r.runner === null, "the runner did not end the run failed");
   assert.ok(refused.ends >= 1, `the loop's end was tried and refused: ${refused.ends}`);
   const ends = endsOf();
   assert.deepEqual(ends.map((end) => end.state), ["failed"], `one end: the runner's failed one, never the loop's ended one: ${JSON.stringify(ends)}`);
   assert.match(ends[0].summary ?? "", /refused the end's commit/, "saying why");
-  assert.deepEqual([row.outcome, row.costUsd, row.metrics], [null, null, null], "and none of the loop's patch");
+  assert.deepEqual([row.outcome, row.metrics], [null, null], "none of the loop's patch");
+  assert.equal(row.costUsd, 0.125, "the runner's failed end takes the booking from the journal");
 });
 
 test("pi through the adapter: an end patch whose reader stalls cannot hold a person's stop: the run still ends stopped, its cost and metrics unknown", async (t) => {

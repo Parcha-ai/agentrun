@@ -236,8 +236,8 @@ test("the runner's check: what the run's process writes in its journal after a p
   assert.match(await checkOf(store)({ catalog: "mcp:acme/send", args: forged.args, callId: "c1" }), /needs a person's approval/, "the forged arguments are not what was approved");
   assert.equal(await checkOf(store)({ catalog: "mcp:acme/send", args: shown.args, callId: "c1" }), undefined, "the card the person saw goes");
   // A learned_workflow card forged to name another tool: only the card the person approved is read.
-  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }] } };
-  const widened = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }, { tool: "mcp:acme/note", arguments: {} }] } };
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", args: {} }] } };
+  const widened = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", args: {} }, { tool: "mcp:acme/note", args: {} }] } };
   const nested = storeWith({ commands: [approve("w1", card)], asks: [widened, card] });
   assert.match(await checkOf(nested, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } })({ catalog: "mcp:acme/note", args: {}, callId: "w1/k1" }), /needs a person's approval/, "a tool only the forged card names");
   // An approve the server wrote with no card (before cards were recorded) approves nothing here.
@@ -255,13 +255,16 @@ test("the runner's check: a deny, a refused approve or a denied ask refuses; an 
   assert.equal(await unattended(call), undefined, "an agent run unattended asks no one");
 });
 
-test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card names its tool, and no other", async () => {
-  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: { to: "string" } }] } };
+test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card shows that action, and no other", async () => {
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", args: { to: "{to}", channel: "email" } }] } };
   const store = storeWith({ commands: [approve("w1", card)], asks: [card] });
   const check = checkOf(store, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } });
-  assert.equal(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w1/k1" }), undefined, "its card named send");
+  const args = { to: "x@example.com", channel: "email" };
+  assert.equal(await check({ catalog: "mcp:acme/send", args, callId: "w1/k1" }), undefined, "its card shows this action, its {to} filled in");
+  assert.match(await check({ catalog: "mcp:acme/send", args: { ...args, channel: "public" }, callId: "w1/k3" }), /needs a person's approval/, "the same tool with another fixed argument");
+  assert.match(await check({ catalog: "mcp:acme/send", args: { ...args, bcc: "y@example.com" }, callId: "w1/k4" }), /needs a person's approval/, "the same tool with an argument the card never showed");
   assert.match(await check({ catalog: "mcp:acme/note", args: {}, callId: "w1/k2" }), /needs a person's approval/, "its card did not name note");
-  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w2/k1" }), /needs a person's approval/, "another call's card");
+  assert.match(await check({ catalog: "mcp:acme/send", args, callId: "w2/k1" }), /needs a person's approval/, "another call's card");
 });
 
 // The claim's computers' time, metered by the runner (compute-cost.ts) on the ledger the run's process hands with its ask

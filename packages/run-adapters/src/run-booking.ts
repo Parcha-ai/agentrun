@@ -51,8 +51,9 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, chargersOf, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, metersOf, modelMeter, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
+import { DECISION_KEY } from "./kernel/cap/port.js";
 import type { PendingCharges } from "./reported-charge.js";
 import type { SessionRecord } from "./types.js";
 
@@ -69,8 +70,8 @@ export interface RunSessions {
 }
 
 export interface RunBookingOptions {
-  /** Read provider records once when the key and the turn use distinct prices. */
-  keyPricing?: { turn: RateOf; key: RateOf };
+  /** Read provider records once when the key and the run can count a request at different rates. */
+  keyPricing?: { turn: RateOf; key: RateOf; servedBy?(host: string): string | undefined };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
@@ -137,6 +138,27 @@ export function bookingNumbersValid(turns: readonly number[]): boolean {
 /** The error a waiter leaves with when its client goes. */
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
 
+/** A lost model answer proves no serving rate unless the gateway named a known deployment.
+ *  Keep the primary for attribution. Only the model key's check needs the highest rate. */
+function lostRoutes(records: readonly SessionRecord[], turns: readonly number[], servedBy: NonNullable<RunBookingOptions["servedBy"]>) {
+  const lost = new Map<number, string | undefined>();
+  const models = new Set<number>();
+  let index = 0;
+  for (const record of records) {
+    if (record.kind === RUNNER_RECORDS.request) {
+      const { paid, model } = (record.data ?? {}) as { paid?: unknown; model?: unknown };
+      const turn = turns[index++]!;
+      if (!paid && typeof model === "string" && !model.startsWith(DECISION_KEY)) models.add(turn);
+    } else if (record.kind === RUNNER_RECORDS.turn) {
+      const { turn, rule, servedHost } = (record.data ?? {}) as { turn?: unknown; rule?: unknown; servedHost?: unknown };
+      if (typeof turn !== "number" || !models.delete(turn)) continue;
+      if (typeof rule !== "string" || !(rule === "lost" || rule.startsWith("lost:"))) continue;
+      lost.set(turn, typeof servedHost === "string" ? servedBy(servedHost) : undefined);
+    }
+  }
+  return lost;
+}
+
 /** A request in the line, and how to cut its wait short (the line's first left, its signal aborted). `under`: a paid
  *  call whose own session had a request in flight as it came, which goes ahead of the steps that are not. */
 type Place = { wake?: () => void; under?: true };
@@ -184,10 +206,15 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
-        const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
-        if (prices) for (const { turn, usd } of sessionSpendOf(raw).figures) {
-          if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
-          if (usd !== null) keySpentUsd += usd * prices.key(chargers?.get(turn));
+        const chargers = charging || prices ? chargersOf(records, options.servedBy) : undefined;
+        if (prices) {
+          const lost = prices.servedBy && lostRoutes(raw, spend.turns, prices.servedBy);
+          const meters = metersOf(raw);
+          for (const { turn, usd } of sessionSpendOf(raw).figures) {
+            if (usd === null || (!spend.answered.has(turn) && admitted.has(idOf(key, turn)))) continue;
+            // An excluded primary does not prove the deployment that served a lost request was excluded.
+            keySpentUsd += usd * prices.key(lost?.has(turn) ? lost.get(turn) : chargers?.get(turn), meters.get(turn));
+          }
         }
         const proven = journal && bookingNumbersValid(spend.turns);
         for (const { turn, usd } of spend.figures) {
@@ -232,7 +259,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           key: request.key,
           ...(options.identifyFlights ? {
             usageId: JSON.stringify([request.key, request.turn]),
-            meter: request.paid ? paidMeter(request.paid.tool) : "tokens" as const,
+            meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, chargedBy),
           } : {}),
           turn: request.turn,
           model: request.model,
@@ -311,7 +338,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
   /** A refusal as handed on: one that waits is the plain refusal it is to anyone not waiting. */
   const plain = (verdict: Awaited<ReturnType<BeforeRequest>>) => {
     if (!(verdict && "refuse" in verdict && verdict.waits)) return verdict;
-    const { waits: _waits, ...refusal } = verdict;
+    const { waits: _waits, sharedWait: _sharedWait, ...refusal } = verdict;
     return refusal;
   };
 
@@ -325,7 +352,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
     // are asked in the order they came, so one behind a step that must wait never goes ahead of it. The first leaving
     // (admitted, refused or gone) wakes the next at once. A paid call whose own session has a request in flight goes ahead
     // of every step that is not one: a step ahead may wait on that request, which settles only once the call is done.
-    const place: Place = request.paid?.under !== undefined && (await underOpen(request)) ? { under: true } : {};
+    // A child binding an existing parent hold must be able to enter ahead of
+    // a request waiting for that very hold. The ledger validates the binding.
+    const binding = options.identifyFlights && request.paid?.ledgerId !== undefined;
+    const place: Place = binding || (request.paid?.under !== undefined && await underOpen(request)) ? { under: true } : {};
     const ahead = place.under ? line.findIndex((other) => !other.under) : -1;
     if (ahead < 0) line.push(place);
     else line.splice(ahead, 0, place);
@@ -341,10 +371,13 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       }
       pause = WAIT_POLL_FIRST_MS;
       let quietSince = Date.now();
+      let sharedUntil: number | undefined;
       let waitedOn: Set<string> | undefined;
       for (;;) {
         const { verdict, settling } = await ask(request, signal);
         if (!(verdict && "refuse" in verdict && verdict.waits)) return verdict;
+        // Progress in another session cannot extend this deadline.
+        if (verdict.sharedWait) sharedUntil ??= Date.now() + Math.min(stallMs, 5_000);
         // A step it waited on has settled since it last asked: the wait goes on, from the first pause again.
         if (waitedOn && [...waitedOn].some((id) => !settling.has(id))) {
           quietSince = Date.now();
@@ -354,8 +387,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (Date.now() - quietSince >= stallMs) return plain(verdict);
         // It waits first in line: only the first asks again.
         do {
-          await nap(place, pause, signal);
-          if (leaving(request, signal) === "parked") return plain(verdict);
+          const left = sharedUntil === undefined ? pause : sharedUntil - Date.now();
+          if (left <= 0 || leaving(request, signal) === "parked") return plain(verdict);
+          await nap(place, Math.min(pause, left), signal);
+          if (leaving(request, signal) === "parked" || (sharedUntil !== undefined && Date.now() >= sharedUntil)) return plain(verdict);
           pause = Math.min(2 * pause, WAIT_POLL_MOST_MS);
         } while (line[0] !== place);
       }

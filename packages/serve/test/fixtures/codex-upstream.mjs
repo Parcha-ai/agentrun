@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { isMain } from "../../../../scripts/is-main.mjs";
+import { startUpstream } from "../../dist/runner/codex-upstream.js";
+
+export async function openCodex(t, command, args, wellFormed) {
+  const { spawn } = await import("node:child_process");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
+  let app;
+  t.after(() => {
+    for (const pipe of app?.stdio ?? []) pipe.destroy();
+    rmSync(home, { recursive: true, force: true });
+  });
+  // No turn runs, so the provider is never called: nothing listens on its port.
+  writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
+  // A watcher inside the detached group owns the read end of fd 3. EOF on CLI exit,
+  // teardown or worker death stops the group while the watcher still belongs to it.
+  const watched = '(read -r _; kill -KILL -$$) <&3 >/dev/null 2>&1 & exec 3<&-; exec "$@"';
+  app = spawn("/bin/sh", ["-c", watched, "codex-watch", command, ...args], {
+    detached: true, stdio: ["pipe", "pipe", "pipe", "pipe"],
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" },
+  });
+  app.once("exit", () => app.stdio[3].destroy());
+  const stderr = [];
+  app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
+  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });
+  t.after(() => upstream.close());
+  await upstream.ready;
+  const got = new Map();
+  const client = upstream.attach({ message: (message) => message.id !== undefined && !message.method && got.set(message.id, message), ended: () => undefined });
+  const answer = async (id, ms = 8_000) => {
+    for (const until = Date.now() + ms; !t.signal.aborted && Date.now() < until; ) {
+      if (got.has(id)) return got.get(id);
+      if (app.stdout.readableEnded || app.stdout.destroyed) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return undefined;
+  };
+  client.send({ id: 1, method: "thread/start", params: { cwd: home } });
+  const threadId = (await answer(1, 20_000))?.result?.thread?.id;
+  assert.ok(threadId, `app-server started a thread: ${stderr.join("").slice(-400)}`);
+  return { client, threadId, answer, stderr };
+}
+
+if (isMain(import.meta)) {
+  // The shell and its child both keep the pipes. Answer only enough to reach the chosen wait.
+  const stub = `
+    sleep 12 &
+    echo "$$ $!" > "$1"
+    while read -r request; do
+      echo "$request" >> "$1"
+      case "$request" in
+        *'"initialize"'*)
+          if [ "$2" != initialize ] || [ "$3" = cancel ]; then
+            echo '{"id":"agentrun-upstream-initialize","result":{}}'
+          fi ;;
+      esac
+      case "$request" in
+        *"$2"*) if [ "$3" = exit ]; then exit; fi; wait; break ;;
+      esac
+    done`;
+  const [log, phase, action] = process.argv.slice(2);
+  test("stalled app-server", { timeout: 1500 }, t => openCodex(t, "/bin/sh", ["-c", stub, "codex", log, phase, action], message => {
+    // The reply proves the shell and its child are running. Kill this worker before t.after can run.
+    if (action === "cancel" && message.method === "initialized") process.kill(process.pid, "SIGKILL");
+    return message;
+  }));
+}
