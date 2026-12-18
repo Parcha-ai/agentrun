@@ -16,7 +16,7 @@ async function protectedRun(t, capUsd) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   await evidence(store, id, 19);
@@ -60,7 +60,7 @@ test("a late correction to an earlier turn's line counts once against the cap an
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: { content: "Start." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
-    host_scope: scope, turn_id: "one", features: { turn_budget_v1: true },
+    host_scope: scope, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true },
   } });
   const claim = await store.claim(id, "runner", { leaseMs: 30_000 });
   await store.runs.update(claim, { state: "ended", summary: "First answer." });
