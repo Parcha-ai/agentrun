@@ -861,7 +861,7 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
 }
 
 // Only turns with a receipt can have been amended. Keep the ledger read out of all other runs.
-function usageReports(store: Store, runId: string, entries: readonly Pick<EntryLike, "kind" | "data">[]) {
+export function usageReports(store: Pick<Store, "settings">, runId: string, entries: readonly Pick<EntryLike, "kind" | "data">[]) {
   return entries.some((e) => e.kind === RUNNER_RECORDS.turn && (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge)
     ? chargeMismatches(store, runId) : [];
 }
@@ -879,6 +879,14 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
   if (store.computerIntervals) await store.computerIntervals.forRun(runId);
   if (store.runAttempts) await store.runAttempts.forRun(runId);
+}
+
+/** `entries` as /usage bills them: a paid call the runner recorded a charge mismatch for at the runner's amount, a source
+ *  whose redirect was refused included (reportedTools over the runner ledger row's mismatches). The run read's figures
+ *  that leave out a call with no figure (store-view.ts knownLinesOverStore, paidPartsOverStore) read these, so a call
+ *  /usage bills is never left out of them as one with none. */
+export async function billedEntries(store: Pick<Store, "settings">, runId: string, entries: EntryLike[]): Promise<EntryLike[]> {
+  return reportedTools(entries, await usageReports(store, runId, entries));
 }
 
 /** Correct the usage copy only. The journal reader has already folded the first

@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, holdsAbsorbed, unpricedPaidCalls, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -936,8 +936,11 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
+  // A call the run ended with no figure is left out (withoutAbsorbed), but never one /usage bills: a source whose redirect
+  // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
+  const paid = unpricedPaidCalls(entries).size > 0 ? await billedEntries(store, runId, entries) : entries;
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  const billable = withoutAbsorbed(entries, true, pending);
+  const billable = withoutAbsorbed(paid, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
   const words = costWordsOf([bookedSpend(withoutModelKeyed(billable), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
@@ -974,16 +977,20 @@ export async function knownLinesOverStore(store: Store, runId: string): Promise<
   if (runRow.importedFrom || launch?.native || launch?.sdk) return undefined;
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  // Only absorbed cuts can be left out. A live report beside one still belongs on the bill.
+  if (unpricedPaidCalls(entries).size === 0) return undefined;
+  // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
+  // never left out as a call with no figure, so these lines are never below what /usage bills.
+  const billed = await billedEntries(store, runId, entries);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
-  if (unpricedPaidCalls(entries, pending).size === 0 || pending?.size) return undefined;
+  const billable = withoutAbsorbed(billed, true, pending);
+  if (pending?.size) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
-  const known = runCostOf(withoutAbsorbed(entries, true), { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
+  const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  const absorbed = absorbedUsdOf(entries, attempts, true, "cut_unpriced", launch);
+  const absorbed = absorbedUsdOf(billed, attempts, true, "cut_unpriced", launch);
   if (absorbed === null) return undefined;
   return { usd: Math.round((known.usd + absorbed) * 1e12) / 1e12, billable_usd: known.usd };
 }
@@ -1018,8 +1025,10 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null };
-    // A cost unknown (`unpriced`) with an absorbed line of no figure: its known lines, when those calls are all it lacks.
-    const known_lines = unpriced && parts.absorbed_usd === null ? await knownLinesOverStore(snapshot, runId) : undefined;
+    // The journal can lack a figure even when the runner priced the source of a refused redirect.
+    // Live usage treats that raw gap as pending, so it need not have an absorbed line.
+    const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
+      ? await knownLinesOverStore(snapshot, runId) : undefined;
     return { mine, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
@@ -1037,9 +1046,11 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (runRow.importedFrom || launch?.native || launch?.sdk) return;
   const ended = FINAL_STATES.includes(runRow.state);
   if (!ended && atWork !== undefined) return;
-  await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
+  const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
+  // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
+  if (ended) await usageReports(store, runId, jobEntriesOf(records));
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
