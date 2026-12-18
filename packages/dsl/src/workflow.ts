@@ -1046,7 +1046,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       case "map":
         if (node.resultPath !== undefined && (typeof node.resultPath !== "string" || !node.resultPath.trim())) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): resultPath must be a non-empty path in the completed item state`);
         if (node.maxConcurrency !== undefined && (!Number.isSafeInteger(node.maxConcurrency) || node.maxConcurrency < 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): maxConcurrency must be a positive safe integer`);
-        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): itemsPath required`);
+        if (!node.itemsPath) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label?.trim() || "map"}): itemsPath required`);
         checkItemsPath(node, path);
         if (!node.as) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): as required`);
         if (node.onItemFailure !== undefined && node.onItemFailure !== "stop" && node.onItemFailure !== "collect") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): onItemFailure must be "stop" or "collect"`);

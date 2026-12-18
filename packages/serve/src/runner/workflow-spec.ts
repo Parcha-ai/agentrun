@@ -35,6 +35,7 @@ import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, runFolder, runTempFolder } from "../workspace/paths.js";
+import { runZone } from "../environment.js";
 import { held as runnerSeam } from "./held.js";
 import { mountRefused, openRunWorkspace } from "../workspace/run-workspace.js";
 import { readOwnFolderMark, writeOwnFolderMark } from "./own-folder-mark.js";
@@ -175,7 +176,7 @@ export interface WorkflowSpecDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
-  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal">;
+  readonly store: Pick<Store, "runs" | "agents" | "triggers" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
    *  the default decision providers and image loader read the run's own stored keys; a test that injects decisionProvidersOf
@@ -504,6 +505,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const operatorSystem = read.launch?.operatorSystem;
     const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
+    // In a run's own process only its parent runner can read the trigger.
+    const seam = deps.sealKey ? undefined : runnerSeam();
+    const zone = seam ? await seam.runZone() : await runZone(deps.store, read.launch?.inputOrigin);
     let booking: Awaited<ReturnType<typeof modelPortFor>> | undefined;
 
     const spec: WorkflowRunSpec = {
@@ -525,6 +529,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         hooks.setPark(loopHooks);
         const hostDeps: WorkflowHostDeps = {
           operatorSystem,
+          zone,
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
           // for and the model id that tier's route sends it to, so the run's graph says what each execution ran on, and a
