@@ -635,6 +635,16 @@ test("op with gpgv that cannot make a check (no base64 to decode the key) keeps 
   assert.deepEqual(fx.requests(), [url("amd64")], "one download");
 });
 
+test("op's first use without gpgv needs no base64: it installs on the pinned sums, runs op, and stamps sha256", { skip: NEEDS.gpgv }, (t) => {
+  const fx = opFixture(t);
+  const ran = fx.run({ path: noGpgv(fx, { name: "no-base64-no-gpgv", without: ["base64"] }) });
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.match(ran.stderr, /gpgv is not installed, so 1Password's signature is not checked/);
+  assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"));
+  assert.deepEqual(cacheEntries(fx), ["op", "op.sig", "op.verified"]);
+  assert.deepEqual(fx.requests(), [url("amd64")]);
+});
+
 test("op that refuses a cached op.sig sets aside only what it checked: a set another call installed meanwhile stays, and that call runs", { skip: NEEDS.gpgv }, async (t) => {
   // A sha256-stamped cache whose op.sig is a good signature of other bytes (gpgv says BADSIG). A's mv pauses right after
   // it sets the stamp aside, until B, seeing no stamp, has downloaded and installed a fresh verified set.
@@ -677,11 +687,28 @@ test("op without stat still refuses a bad cached signature and sets the cache as
   verifiedCache(fx);
 });
 
+/** Whether this user can still write in DIR after chmod 0555, as root can, or a filesystem that ignores modes. */
+const writesThrough = (dir) => {
+  const probe = join(dir, ".write-probe");
+  try {
+    writeFileSync(probe, "");
+  } catch {
+    return false;
+  }
+  rmSync(probe, { force: true });
+  return true;
+};
+
 test("op with no scratch folder (TMPDIR missing or read-only) runs a sha256-stamped cache unchecked, and on first use says TMPDIR cannot be written", { skip: NEEDS.gpgv }, (t) => {
   const fx = sha256Cache(t);
   const readOnly = join(fx.root, "read-only-tmp");
   mkdirSync(readOnly);
   chmodSync(readOnly, 0o555);
+  if (writesThrough(readOnly)) {
+    chmodSync(readOnly, 0o755);
+    t.skip("this user can write through 0555");
+    return;
+  }
   try {
     for (const tmp of [join(fx.root, "missing"), readOnly]) {
       const ran = fx.run({ env: { TMPDIR: tmp } });
@@ -702,6 +729,11 @@ test("op with no scratch folder (TMPDIR missing or read-only) runs a sha256-stam
 test("op runs a verified sha256-stamped cache whose folder is read-only, saying the stamp could not be upgraded", { skip: NEEDS.gpgv }, (t) => {
   const fx = sha256Cache(t);
   chmodSync(fx.cache, 0o555);
+  if (writesThrough(fx.cache)) {
+    chmodSync(fx.cache, 0o755);
+    t.skip("this user can write through 0555");
+    return;
+  }
   let ran;
   try {
     ran = fx.run();

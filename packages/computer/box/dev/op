@@ -227,7 +227,8 @@ sha256)
 	;;
 esac
 
-for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
+# base64 only decodes the key for gpgv: without it, signed() says no check could be made, as without gpgv.
+for x in curl unzip sha256sum; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
 part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX" 2>/dev/null) || {
 	say "no download folder could be made in ${TMPDIR:-/tmp}: set TMPDIR to a folder this user can write"
 	exit 1
