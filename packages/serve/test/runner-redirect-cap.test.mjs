@@ -12,6 +12,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { runReadRoutes } from "../dist/routes/run-read.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
@@ -436,6 +437,29 @@ for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(
   }
   await commitWrites(journal, writes, BACKGROUND_CONTEXT);
   await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  if (estimated) {
+    // The child already folded the report on C. Until the redirect is readable,
+    // neither that figure nor the source ceiling is a checked subtotal.
+    const unavailable = source => new Proxy(source, {
+      get(target, key) {
+        if (key === "snapshot") return read => target.snapshot(inner => read(unavailable(inner)));
+        if (key === "settings") return { ...target.settings, async get(name) {
+          if (name === runnerLedgerKey(runId)) throw new Error("report unavailable");
+          return target.settings.get(name);
+        } };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const from = unavailable(store);
+    const { runRead } = runReadRoutes({
+      ctx: BACKGROUND_CONTEXT, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+      learning: "off", learningShown: async () => ({ name: x => x }),
+    });
+    const { cost } = await runRead(runId, "");
+    assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.billable_usd], [null, 0, 2, null]);
+    assert.deepEqual((await runUsageOverStore(from, runId)).total, { usd: null, so_far_usd: 0, unpriced: 2 });
+  }
   const { lines } = await runUsageOverStore(store, runId);
   near(lines.find((line) => line.charged_by === "fal").usd, 0.4, "the usage line: the job at the runner's report");
   assert.equal(lines.find((line) => line.charged_by === "other").usd, null, "the other receipt stays unknown");
