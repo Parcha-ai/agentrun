@@ -24,7 +24,7 @@ import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
-import { drainReportsFor } from "./end-reports.js";
+import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
@@ -1518,8 +1518,7 @@ export function startRunner(options: RunnerOptions): Runner {
       return undefined;
     }) : undefined;
     const pending = drainReportsFor(readLaunchBody(launch?.body)?.features);
-    const { committedReports } = await import("./runner-ledger.js");
-    const reports = await committedReports(store.settings, claim.runId);
+    const reports = await readToolReports(store.settings, claim.runId, path === "retry" && !pending ? releaseMarginMs : undefined);
     if (pending || reports.length) await bookToolReceipts(journal, context, () => store.flush(), reports, { pending });
   };
 

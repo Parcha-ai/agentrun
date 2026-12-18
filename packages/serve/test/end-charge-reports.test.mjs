@@ -445,6 +445,7 @@ async function retryEnd(t, live, mode, end = "stop", heal) {
           assert.deepEqual([first, (await store.runs.get(runId)).costUsd], [heal === "sweep" ? false : null, null]);
           unavailable.mock.restore();
           assert.equal(await read(), heal === "sweep" ? true : 1.5);
+          assert.equal((await viewOverStore(store, runId, { origin: "", serverSecrets: () => [] })).cost.usd, 1.5);
           assert.equal((await store.runs.get(runId)).costUsd, 1.5);
         }
         assert.deepEqual(turns.map(turn => turn.data.usd), [2.6]);

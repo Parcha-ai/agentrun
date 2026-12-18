@@ -16,7 +16,7 @@ import { said } from "./learning-words.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { errorOfRow } from "./run-failure.js";
 import { mediaRunError } from "./runner/media-failure.js";
-import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT, RELEASE_MARGIN_MS } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -60,9 +60,11 @@ import {
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
-import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { type AwaitingCharge, reportedTurns, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { readToolReports } from "./runner/end-reports.js";
+import { overCapMessage, SPEND_CAP_REACHED, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, sessionConversations, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -382,10 +384,8 @@ interface StoreRun {
   /** How many of its model requests its end booked cut (metrics.ts endCutsOf): still out when the end could wait no
    *  longer, each counted at its hold, or unknown with none. Absent for none. */
   readonly endCuts?: number;
-  /** The cost its store's unknown one heals to (Runs.healCost), at the end it was read at: set while its stored cost is
-   *  null with no bound and its booking gives a figure, written by the end's own rule (endCostOf: a bound when a cut
-   *  request's hold is counted in it). */
-  readonly heal?: { readonly epoch: number; readonly endedAt: number; readonly costUsd: number; readonly costUpperBound: boolean };
+  /** Recheck a priced receipt after the snapshot, before showing or storing its booking. */
+  readonly checkCost?: (store: Store) => Promise<RunCost>;
   /** Its runner's repair of what its end wrote unknown for want of an answer (runner/end-repair.ts endRepairStateOf):
    *  `pending` while it reads them again, `gave_up` once it stopped with one still unknown; undefined otherwise. */
   readonly repair?: "pending" | "gave_up";
@@ -454,13 +454,15 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   // builds again under a cut that grew meanwhile).
   const initial = await store.runs.get(runId);
   if (!initial) return undefined;
-  const run = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
+  const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
     outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest, withRefused), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest, withRefused), readAheadSaid("view", runId),
       FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep }));
+  const run = snapshotRun?.checkCost ? { ...snapshotRun, endCost: await snapshotRun.checkCost(store) } : snapshotRun;
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
-  const healed = run?.heal ? await healStoredCost(store, runId, run.heal) : false;
+  const heal = run && !run.lookingBack && run.row.state !== "running" ? healOf(run.endCost, run.runRow) : undefined;
+  const healed = heal ? await healStoredCost(store, runId, heal) : false;
   // Its runner's repair of an end written with its cost or metrics unknown (runner/end-repair.ts), read outside the
   // snapshot (a setting, not the run's moment), and only for an ended run whose stored cost or metrics is unknown.
   const repair = run && (await repairOf(store, run.runRow, healed, deps.now ?? Date.now));
@@ -484,7 +486,7 @@ async function repairOf(store: Store, runRow: RunRow, healed: boolean, now: () =
 /** Heals run `runId`'s stored unknown cost to the figure its booking gives (Runs.healCost), at the end it was read at.
  *  True when written; false when another write got there first, or when the write failed (said, never thrown: a read
  *  never fails on its heal, and the next read or start sweep writes it again). */
-export async function healStoredCost(store: Store, runId: string, heal: NonNullable<StoreRun["heal"]>): Promise<boolean> {
+export async function healStoredCost(store: Store, runId: string, heal: CostHeal): Promise<boolean> {
   try {
     return await store.runs.healCost(runId, heal, heal);
   } catch (error) {
@@ -803,7 +805,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const endUnread = !lookingBack && bookedCost !== undefined && !endCost && endSaid === null;
   // The requests its end booked cut, read where its cost is its booking's (endCost).
   const endCuts = endCost ? endCutsOf(records.entries as never) : 0;
-  const heal = lookingBack ? undefined : healOf(endCost, runRow);
+  const checkCost = lookingBack || row.state === "running" ? undefined : reportCheck(endCost, runRow, records.entries as never);
   const factory: StoreRun["factory"] = deps.factory ? {
     lifecycle_version: await store.runs.changesHead(),
     ...factorySource(launch, harness),
@@ -813,7 +815,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1089,10 +1091,52 @@ function bookedCostOf(row: { readonly state: string; readonly kind: string; read
   return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never) });
 }
 
+/** A runner can commit a lower price and lose delivery before its end. Only a
+ *  priced receipt still carrying its ceiling can take that reduction. The
+ *  journal reader already folded delivered charges and removed their ceilings.
+ *  Recheck on a later view too: the row can have healed while the journal has
+ *  stayed at the original price. */
+function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly EntryLike[]): StoreRun["checkCost"] {
+  if (!cost || cost.usd === null || row.endedAt === null || row.costAtMostUsd !== null || row.costUsd === cost.usd) return;
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return;
+  const receipts = new Map<number, { turn: number; key: string }>();
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind !== RUNNER_RECORDS.turn || entry.conversationId !== paid) continue;
+    const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
+    if (typeof data?.turn === "number" && typeof data.usd === "number" && data.awaitingCharge?.ceilingUsd === data.usd) {
+      receipts.set(index, { turn: data.turn, key: data.awaitingCharge.key });
+    }
+  }
+  if (!receipts.size) return;
+  return async store => {
+    const reports = await readToolReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => undefined);
+    if (reports?.length === 0) return cost;
+    const prices = new Map(reports?.map(report => [report.key, report.usd]));
+    const projected = entries.slice();
+    for (const [index, receipt] of receipts) {
+      const entry = entries[index]!;
+      if (!reports) {
+        // Only the receipts awaiting a price check are unknown. Preserve
+        // the other bookings in the known subtotal.
+        projected[index] = { ...entry, data: { turn: receipt.turn, usd: null } };
+        continue;
+      }
+      const usd = prices.get(receipt.key);
+      if (usd === undefined) continue;
+      const charge = { kind: "runner.charge", data: { ...receipt, usd } };
+      projected[index] = reportedTurns([entry, charge])[0]!;
+    }
+    return runCostOf(projected);
+  };
+}
+
+type CostHeal = { readonly epoch: number; readonly endedAt: number; readonly costUsd: number; readonly costUpperBound: boolean };
+
 /** What an ended run's stored cost heals to (Runs.healCost), at the end it was read at: what its end would have stored
  *  had it read its booking (endCostOf, the one rule every end writes by: its figure, a bound when a cut request's hold is
  *  counted in it), when that booking has a request and a figure while the stored cost is null with no bound. */
-function healOf(endCost: RunCost | undefined, runRow: RunRow): StoreRun["heal"] {
+function healOf(endCost: RunCost | undefined, runRow: RunRow): CostHeal | undefined {
   if (!endCost || endCost.usd === null) return undefined;
   if (runRow.costUsd !== null || runRow.costAtMostUsd !== null || runRow.endedAt === null) return undefined;
   const { costUpperBound } = endCostOf(endCost);
@@ -1105,7 +1149,7 @@ function healOf(endCost: RunCost | undefined, runRow: RunRow): StoreRun["heal"] 
 export async function healedOverStore(store: Store, runId: string): Promise<boolean> {
   // Read in one snapshot, its booking summed after it commits (read-ahead.ts outsideSnapshot), so the start sweep over
   // many runs never holds a transaction open while it sums one.
-  const heal = await outsideSnapshot(store, async (snapshot) => {
+  const candidate = await outsideSnapshot(store, async (snapshot) => {
     const runRow = await snapshot.runs.get(runId);
     // readRun's reads alone (readRunReads): a running run's spend is summed by the build, after the snapshot commits.
     const row = runRow && (await readRunReads(snapshot, runId, BACKGROUND_CONTEXT));
@@ -1120,8 +1164,11 @@ export async function healedOverStore(store: Store, runId: string): Promise<bool
     const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
     buildsOutside.seen?.("heal");
     const booked = bookedCostOf(row, Boolean(launch?.native), records.entries);
-    return healOf(booked?.requests ? booked : undefined, runRow);
+    if (!booked?.requests) return;
+    return { booked, runRow, check: reportCheck(booked, runRow, records.entries as never) };
   }, readAheadSaid("heal", runId));
+  if (!candidate) return false;
+  const heal = healOf(candidate.check ? await candidate.check(store) : candidate.booked, candidate.runRow);
   return heal !== undefined && (await store.runs.healCost(runId, heal, heal));
 }
 
