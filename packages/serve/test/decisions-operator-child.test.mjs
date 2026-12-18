@@ -902,3 +902,30 @@ test("a child cannot reserve a decision on jev-1.15.0 even when the transport ca
   assert.deepEqual(f.gw.requests, []);
   assert.equal(await f.operator(), undefined);
 });
+
+for (const [other, unknown] of [["direct", 2], ["same", 1], ["different", 2], ["copy", 2]]) {
+  test(`live pending ranking counts only its own host decision once (${other})`, async t => {
+    const { paidRequest } = await import("../dist/paid-calls.js");
+    const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+    const f = await fixture(t, { turnRoom: 1_000_000_000, live: true });
+    const claim = await f.firstClaim();
+    const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+    t.after(close);
+    const tag = "operator_jev_rank:00000000-0000-4000-8000-000000000001";
+    const fee = { name: "rank", by: "typesafe", usd: 0.0002, basis: "input", operatorRank: tag };
+    await assert.rejects(bookedIn({ call: "rank", paid }, () => paidRequest(fee, async () => { throw new Error("lost"); })), /lost/);
+    const reserve = jevAllowance(f.store, claim, f.env, () => {});
+    const hostTag = other === "direct" ? undefined : other === "different" ? tag.slice(0, -1) + "2" : tag;
+    await (await reserve(fee.usd))(null, true, undefined, hostTag);
+    if (other === "copy") await (await reserve(fee.usd))(null, true, undefined, hostTag);
+    await f.store.runs.update(claim, { state: "ended" });
+    const usage = await runUsageOverStore(f.store, "run");
+    assert.deepEqual(usage.total, { usd: null, so_far_usd: 0, unpriced: unknown });
+    assert.equal(usage.lines.reduce((sum, l) => sum + l.quantity, 0), unknown);
+    assert.equal(paid.capSpentUsd(), fee.usd);
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.complete, false);
+    assert.ok(sample.lines.every(l => l.providerMicros === null));
+    assert.equal(sample.lines.reduce((sum, l) => sum + Number(l.quantity), 0), unknown);
+  });
+}
