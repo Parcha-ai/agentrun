@@ -96,15 +96,15 @@ type LayerCut = ((text: string) => string) & { readonly offered?: () => readonly
 
 const SPACE = /\s/;
 
-/** Where the tail of `text` starts that is the head of one of `values`, as written or JSON-escaped, whitespace in either
- *  aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
+/** Where the tail of `text` starts that is the head of one of `values`, as written, JSON-escaped or base64 encoded,
+ *  whitespace in either aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
  *  the tail starts a word of `text` (the value written split, its rest past the space the read was cut at). Of every
  *  value's, the longest: a value that holds another is left out whole, not from the other's start. A value the text ends
  *  with whole is left for the cut, none of it left out. Found with a prefix table (Knuth-Morris-Pratt), in time that grows with the values and the text's tail,
  *  never their product: it runs on the runner's loop. */
 function heldHeadStart(text: string, values: readonly string[]): number {
   // Each form's characters, whitespace aside, and after which of them it goes on past a space.
-  const forms = values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1)]).map((form) => {
+  const forms = values.flatMap((one) => [one, JSON.stringify(one).slice(1, -1), Buffer.from(one).toString("base64")]).map((form) => {
     const chars: string[] = [];
     const spaced: boolean[] = [];
     for (let i = 0; i < form.length; i++) {
@@ -114,7 +114,7 @@ function heldHeadStart(text: string, values: readonly string[]): number {
     return { chars, spaced };
   });
   // Where each of the text's last characters stands, whitespace aside, as many as the longest form has, in order.
-  const longest = Math.max(0, ...forms.map(({ chars }) => chars.length));
+  const longest = forms.reduce((most, { chars }) => Math.max(most, chars.length), 0);
   const tail: number[] = [];
   for (let at = text.length - 1; at >= 0 && tail.length < longest; at--) if (!SPACE.test(text[at]!)) tail.push(at);
   tail.reverse();
@@ -149,12 +149,21 @@ function heldHeadStart(text: string, values: readonly string[]): number {
 
 /** A layer read past LAYER_BYTES (instructionLayersRead `wide`) cut with `cut`, then trimmed to LAYER_BYTES: cut on the
  *  whole text it came from, so a value the limit falls inside is cut whole. A read that came back full (2 × LAYER_BYTES,
- *  as UTF-8) may end inside a word, or inside a held value: both are left out before the cut, never kept in part. Cut
- *  where the run holds every key it was granted, so `cut` knows them all. */
+ *  as UTF-8) may end inside a word, a held value or a private key block: each is left out before the cut, never kept in
+ *  part. Cut where the run holds every key it was granted, so `cut` knows them all. */
 export function cutLayer(text: string, cut: LayerCut): string {
   if (Buffer.byteLength(text) < 2 * LAYER_BYTES) return layerBytes(cut(text));
   const words = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
-  return layerBytes(cut(words.slice(0, heldHeadStart(words, heldStrings(cut.offered?.() ?? [])))));
+  return layerBytes(cut(words.slice(0, Math.min(heldHeadStart(words, heldStrings(cut.offered?.() ?? [])), openKeyStart(words)))));
+}
+
+/** Where the last private key block of `text` starts when the text ends inside it (its BEGIN line read, no END line after
+ *  it); text.length else. The cut's shape finds such a block's BEGIN line alone, so a full read that ends inside one
+ *  leaves all of it out, held or not. */
+function openKeyStart(text: string): number {
+  let last: number | undefined;
+  for (const begin of text.matchAll(/-----BEGIN(?: [A-Z0-9]+){0,8} PRIVATE KEY-----/g)) last = begin.index;
+  return last === undefined || /-----END(?: [A-Z0-9]+){0,8} PRIVATE KEY-----/.test(text.slice(last)) ? text.length : last;
 }
 
 /** `text` cut to LAYER_BYTES of UTF-8 at a character's start, never inside one. */

@@ -159,3 +159,12 @@ test("cutLayer: a layer whose read limit falls inside a character keeps none of 
   const kept = cutLayer(`${"a".repeat(LAYER_BYTES - 2)}\u{1F600} tail`, Object.assign((text) => text));
   assert.ok(!kept.includes("\uFFFD") && kept === "a".repeat(LAYER_BYTES - 2), `kept ${Buffer.byteLength(kept)} bytes ending ${JSON.stringify(kept.slice(-3))}`);
 });
+
+// A runner that holds many values (each with its JSON and base64 forms) still cuts a full read: the forms are never
+// spread into one call's arguments.
+test("cutLayer: a full read cut by a redactor offering 80,000 values is cut", () => {
+  const values = Array.from({ length: 80_000 }, (_, at) => `unheld-value-${at}-abcdefgh`);
+  const cut = Object.assign((text) => text, { offered: () => values });
+  const kept = cutLayer(`Say MARK-FIRST. ${"filler words ".repeat(5_000)} ${"z".repeat(2 * LAYER_BYTES)}`, cut);
+  assert.ok(kept.startsWith("Say MARK-FIRST."), "cut and trimmed");
+});

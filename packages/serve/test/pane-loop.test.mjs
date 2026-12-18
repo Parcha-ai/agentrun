@@ -3449,6 +3449,23 @@ test("an open-egress pane's layer whose read ends inside a held JSON value's pas
   for (const shown of await heldLayer(t, held, await fullReadInto(field, field.length - 4))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("derivedpass"), `no word kept: ${shown.slice(-80)}`);
 });
 
+// A held value written base64 encoded and wrapped at 40 characters, whose read ends inside its second line: its first line
+// is left out too.
+test("an open-egress pane's layer whose read ends inside a held value written base64 encoded across lines keeps none of it", { timeout: 120_000 }, async (t) => {
+  const held = "row-b64-value-0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ";
+  const encoded = Buffer.from(held).toString("base64");
+  const wrapped = `${encoded.slice(0, 40)}\n${encoded.slice(40)}`;
+  for (const shown of await heldLayer(t, held, await fullReadInto(wrapped, 41 + 20))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes(encoded.slice(0, 16)), `no line kept: ${shown.slice(-80)}`);
+});
+
+// A private key block no one holds, its lines commented out with "# ", whose read ends inside its body: none of its body
+// is kept, though the cut's shape finds its BEGIN line alone.
+test("an open-egress pane's layer whose read ends inside a commented private key block keeps none of its body", { timeout: 120_000 }, async (t) => {
+  const body = Array.from({ length: 4 }, () => (globalThis.crypto.getRandomValues(Buffer.alloc(48))).toString("base64"));
+  const block = pemOf(body).trimEnd().split("\n").map((line) => `# ${line}`).join("\n");
+  for (const shown of await heldLayer(t, undefined, await fullReadInto(block, block.indexOf(body[2]) + 20))) assert.ok(shown.includes("MARK-FIRST") && body.every((line) => !shown.includes(line.slice(0, 10))), `no body kept: ${shown.slice(-80)}`);
+});
+
 // A key granted to the agent that 1Password answers only after the layer's read is cut before the layer is trimmed all
 // the same: one written JSON-escaped across the read limit keeps no part of it.
 test("an open-egress pane's layer holding a granted key JSON-escaped across the read limit, read before the key, keeps none of it", { timeout: 120_000 }, async (t) => {
