@@ -1122,25 +1122,26 @@ test("a redirected estimate cannot prove a retry bill without the destination's 
 
 test("each concurrent cut needs its own priced retry on a later attempt", async () => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
-  const read = async (prices, { duplicate = false, mixed = false } = {}) => {
+  const read = async (prices, { duplicate = false, cutAttempts = [1, 1] } = {}) => {
     const entries = [...keys()];
     const rows = [];
-    const attempts = Math.max(...prices);
+    const attempts = Math.max(...prices, ...cutAttempts);
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      const cuts = [1, 2].filter(turn => (mixed ? turn : 1) === attempt);
-      const batch = cuts.map(turn => e(7, "runner.request", { turn, model: "m", heldUsd: 1 }));
-      for (const turn of cuts) batch.push(e(7, "runner.turn", { turn, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" }));
+      const batch = [];
       prices.forEach((at, i) => {
         if (at !== attempt) return;
-        const pair = reported(7, 3 + i, "m", 0.25, usage(2, 1));
+        const pair = reported(7, cutAttempts.length + 1 + i, "m", 0.25, usage(2, 1));
         batch.push(...pair);
         if (duplicate) batch.push(e(7, "runner.turn", pair[1].data));
       });
+      const cuts = cutAttempts.flatMap((at, i) => at === attempt ? [i + 1] : []);
+      for (const turn of cuts) batch.push(e(7, "runner.request", { turn, model: "m", heldUsd: 1 }));
+      for (const turn of cuts) batch.push(e(7, "runner.turn", { turn, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" }));
       rows.push({ epoch: attempt, turn: 1, attempt, journalFrom: Number(batch[0].id) });
       entries.push(...batch);
     }
     const soFar = prices.length * 0.25;
-    const bound = { usd: 2 + soFar, upper_bound: true, so_far_usd: soFar, unpriced: 2 };
+    const bound = { usd: cutAttempts.length + soFar, upper_bound: true, so_far_usd: soFar, unpriced: cutAttempts.length };
     const { store } = snapshotStore(ended({ costAtMostUsd: bound.usd }), { entries, launch: {} });
     const parts = await store.snapshot(s => paidPartsOverStore({ ...s, runAttempts: { forRun: async () => rows } },
       "run_1", undefined, bound));
@@ -1148,10 +1149,12 @@ test("each concurrent cut needs its own priced retry on a later attempt", async 
   };
   assert.equal(await read([2]), undefined, "one resend cannot prove two cuts");
   assert.equal(await read([2], { duplicate: true }), undefined, "a duplicate booking is still one resend");
+  assert.equal(await read([2, 2, 3], { cutAttempts: [1, 2, 2] }), undefined, "only one price follows the last two cuts");
+  assert.equal(await read([3], { cutAttempts: [1, 2] }), undefined, "serial cuts still need distinct prices");
   assert.equal(await read([1, 2]), undefined, "a price on the cut attempt cannot prove a resend");
   const exact = { usd: 2.5, billable_usd: 0.5 };
   assert.deepEqual(await read([2, 2]), exact);
-  assert.deepEqual(await read([2, 3], { mixed: true }), exact, "the later cut needs the last price");
+  assert.deepEqual(await read([2, 3], { cutAttempts: [1, 2] }), exact, "the later cut needs the last price");
 });
 
 test("a priced request proves a resend only in the cut session and logical turn", async () => {
