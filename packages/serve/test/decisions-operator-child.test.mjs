@@ -841,13 +841,13 @@ for (const write of ["end", "repair", "heal"]) test(`operator spend keeps each p
   await checkCost(server, 0.03, 0.02);
 });
 
-for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a late operator charge ${when} belongs to turn one exactly once`, async t => {
+for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a frozen decision ${when} stays on turn one as operator evidence`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000 });
   const { store } = f;
   const claim = await f.firstClaim();
   const reserve = jevAllowance(store, claim, {}, () => {});
   const settle = await reserve(0.02);
-  await reserve(0.01); // A lost answer keeps its hold, never a reason to wait on the end.
+  await reserve(0.01); // An unanswered hold never delays a turn end.
   const finish = async c => {
     const take = (await store.commands("run", 0)).filter(cmd => cmd.takenAt === null).map(cmd => cmd.id);
     await store.runs.update(c, { state: "ended", costUsd: 0, metrics: { path: "agent" } }, { take });
@@ -855,51 +855,88 @@ for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`
   };
   await finish(claim);
   const first = await store.runs.get("run");
-  assert.equal(first.state, "ended");
-  assert.equal(first.costUsd, 0);
   const sample = await usageJournalSample(store, "run", Date.parse("2100-01-01T00:00:00.000Z"));
   assert.equal(sample.complete, true);
   assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
   const receipt = { scope: "turn.run", key: "next", lifetimeMs: null, fingerprint: "test",
     answer: { status: 202, body: { message_id: "m", mode: "follow_up" } } };
-  const pay = async () => {
-    await settle(0.01, true);
-    assert.equal((await store.runs.get("run")).costUsd, 0.01);
-    assert.equal((await f.operator()).spent, 30_000, "a stale runner cannot give back reserved spend");
-  };
-  const expectSavedCharge = async () => {
-    const { cut } = await store.usageSnapshots.latest("run", Date.now());
-    assert.deepEqual(cut.lines.filter(l => l.charged_by === "typesafe").map(l => [l.turnId, l.providerMicros]), [["one", 10_000]]);
-  };
   if (when === "before reclaim") {
-    await pay();
-    await expectSavedCharge();
+    await settle(0.01, true);
+    assert.equal((await store.runs.get("run")).costUsd, 0);
+    assert.equal((await f.operator()).spent, 30_000, "a stale runner cannot give back reserved spend");
+    assert.equal((await store.usageSnapshots.head("run")).sequence, sample.revision);
   }
   await store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } }, {
     epoch: first.epoch, endedAt: first.endedAt, receipt,
     turn: { expectedTurnId: "one", acknowledge: next => ({ status: 202, body: turnBudget(next, 1) }) },
   });
   const next = await store.claim("run", "another");
-  await jevAllowance(store, next, {}, () => {})(0.01);
+  const current = await jevAllowance(store, next, {}, () => {})(0.01);
   if (when === "after reclaim") {
     await settle(0.01, true);
-    const live = await usageJournalSample(store, "run");
-    assert.deepEqual(live.lines.map(l => [l.turnId, l.providerMicros]), [["one", 10_000]]);
+    assert.deepEqual((await usageJournalSample(store, "run")).lines, []);
   }
+  await current(0.01, true);
   await finish(next);
-  if (when === "after next end") {
-    const final = await usageJournalSample(store, "run", Date.parse(sample.observedThrough));
-    assert.equal(await store.usageSnapshots.recordSource(final), "stored");
-    await settle(0.01, true);
-    await expectSavedCharge();
-  }
+  if (when === "after next end") await settle(0.01, true);
   await settle(0.01, true);
   const updated = await usageJournalSample(store, "run");
-  assert.deepEqual(updated.lines.map(l => [l.turnId, l.providerMicros]), [["one", 10_000]]);
+  assert.deepEqual(updated.lines.map(l => [l.turnId, l.providerMicros]), [[updated.turnId, 10_000]]);
+  assert.notEqual(updated.turnId, "one");
   assert.equal((await store.runs.get("run")).costUsd, 0.01);
   assert.deepEqual((await store.learning.ledger("agent")).rows.map(r => r.jobUsd), [0.01]);
-  assert.equal((await f.operator()).epoch, next.epoch);
+  const row = await f.operator();
+  assert.equal(row.epoch, next.epoch);
+  assert.deepEqual(Object.values(row.late), [{ epoch: claim.epoch, turnId: "one", usd: 0.01, billable: false }]);
   await assert.rejects(reserve(0.01));
+});
+
+for (const billable of [true, false]) for (const price of [0.01, null]) {
+  test(`a frozen answer cannot change a known end (billable=${billable}, usd=${price})`, async t => {
+    const server = await serve(t, { runner: false });
+    const f = await fixture(t, { server, absorbed: !billable });
+    const claim = await f.firstClaim();
+    const logs = [];
+    const reserve = jevAllowance(f.store, claim, {}, line => logs.push(line));
+    await (await reserve(0.02))(0.02, billable);
+    const late = await reserve(0.01);
+    await f.store.runs.update(claim, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
+    const before = await f.store.learning.ledger("agent");
+    await late(price, billable);
+    assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
+    assert.deepEqual(await f.store.learning.ledger("agent"), before);
+    await checkCost(server, 0.02, billable ? 0.02 : 0);
+    const row = await f.operator();
+    assert.deepEqual(Object.values(row.late), [{ epoch: claim.epoch, usd: price, billable: false }]);
+    assert.equal(row.spent, 30_000);
+    assert.equal(logs.filter(line => line.includes("event=operator_jev_late")).length, 1);
+  });
+}
+
+test("a reclaim before the first end keeps late decisions in the priced turn", async t => {
+  const f = await fixture(t);
+  const first = await f.firstClaim();
+  const old = await jevAllowance(f.store, first, {}, () => {})(0.02);
+  await f.store.release(first);
+  const next = await f.firstClaim();
+  const current = await jevAllowance(f.store, next, {}, () => {})(0.01);
+  await old(0.02, true);
+  await current(0.01, false);
+  await f.store.runs.update(next, { state: "ended", costUsd: 0 });
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.03);
+  assert.equal((await f.operator()).late, undefined);
+});
+
+for (const state of ["failed", "stopped"]) test(`a frozen ${state} turn keeps late spend out of repair`, async t => {
+  const f = await fixture(t);
+  const first = await f.firstClaim();
+  const late = await jevAllowance(f.store, first, {}, () => {})(0.01);
+  await f.store.runs.update(first, { state, costUsd: null });
+  const { epoch } = await f.store.runs.get("run");
+  await late(0.01, true);
+  await f.store.runs.repairEnd("run", epoch, { cost: { costUsd: 0.02, costUpperBound: false } });
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
+  assert.equal(Object.values((await f.operator()).late)[0].usd, 0.01);
 });
 
 const judgments = {
@@ -1034,5 +1071,6 @@ test("a late settlement can consume only the recorded admission, and counts the 
   await settle(0.02, true);
   await assert.rejects(attempt(id, first.epoch));
   assert.equal((await f.operator()).spent, 20000);
-  assert.equal((await f.store.runs.get("run")).costUsd, 0.02);
+  assert.equal((await f.store.runs.get("run")).costUsd, 0);
+  assert.equal((await f.operator()).late[id].usd, 0.02);
 });
