@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
+async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -141,6 +141,7 @@ async function setup(t, { server = "fal", booking, omitCallId, resultGuard, reda
   const gateway = mcpGateway({
     resultGuard,
     run: runId,
+    ...gatewayOptions,
     redact,
     pin: { [server]: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { [server]: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
@@ -178,7 +179,7 @@ async function setup(t, { server = "fal", booking, omitCallId, resultGuard, reda
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { gateway, work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -2745,7 +2746,8 @@ async function protectedRun(t, maxCostUsd = 5) {
     const sessions = journalSessions(harness, ctx, db);
     const writer = await sessions.open(cap.TOOL_SESSION);
     const policy = turnAdmission(launch, db, owner);
-    const local = cap.runCap({ ...policy, sessions, capUsd: () => maxCostUsd, servedBy: () => undefined,
+    const tickets = new Map();
+    const local = cap.runCap({ ...policy, pendingTickets: tickets, sessions, capUsd: () => maxCostUsd, servedBy: () => undefined,
       modelOf: () => ({ id: "example", api: "anthropic-messages", chargedBy: "a", outputCeiling: 1000, price: { input: 1500, output: 1500, cacheRead: 0, cacheWrite: 0 } }) });
     const child = await local.tools(writer);
     const ledger = protectedLedger(db, owner, launch);
@@ -2760,7 +2762,7 @@ async function protectedRun(t, maxCostUsd = 5) {
       const row = await db.settings.get(runnerLedgerKey(runId));
       return { row, child: sessionSpendOf(await writer.read()).spentUsd };
     };
-    return { sessions, writer, ledger, child, paid, snapshot, policy, local };
+    return { sessions, writer, ledger, child, paid, snapshot, policy, local, tickets };
   };
   return { store, dir, file, clock, claim, open, ...await open(claim) };
 }
@@ -3801,4 +3803,171 @@ for (const server of ["fal", "images"]) for (const tool of singleTools) for (con
   const rows = timelineOf(projected).filter(row => row.kind === "phase" && row.usage);
   assert.deepEqual(rows.map(row => [row.tool_name, row.tool_use_id, row.usage.usd, row.summary]),
     names.map(name => [name, "c1", 0.03, `Tool cost: ${server} charged $0.0300 for ${name}`]));
+});
+
+import { randomBytes } from "node:crypto";
+import { adapterRunGate } from "../dist/runner/adapter-run-spec.js";
+
+const evidenceKey = "fal-submissions." + runId;
+const companion = "mcp:images/get_submission";
+const allowed = { permission: "allow" };
+const finished = { ...completedEntry(jobId, 0), endpoint_id: whisper, result: { usage: { cost: 4 } } };
+
+// Use the session's own turn reservation. A parent wrapper would hide the kernel id.
+async function receiptFixture(t, options = {}) {
+  const run = await protectedRun(t, options.cap ?? 5);
+  const { store, claim, tickets, child, writer } = run;
+  const sealKey = randomBytes(32);
+  const method = options.method ?? "get_submission";
+  const name = "mcp:images/" + method;
+  const revision = { kind: "agentic", body: { tools: options.grants ?? [name], approvals: "never",
+    ...(options.agent && { toolSettings: { [name]: options.agent } }) } };
+  const permission = settings => store.settings.put("tool-settings", settings);
+  await permission(options.settings ?? { [name]: allowed });
+  const gate = await adapterRunGate(store, claim, revision, ".", undefined, {
+    facts: undefined, effectOf: () => "read", ...(options.quotas && { quotas: options.quotas }),
+  });
+  let stamp = 1;
+  const evidence = { store, claim, tickets, sealKey, turnRates: { "*": 1 },
+    generation: () => stamp, allow: (tool, args) => gate.allowsFalRead(tool, args) };
+  const polls = [];
+  let wait;
+  let answer = method === "get_submission" ? asText(finished) : waitedReply(finished);
+  const mcp = await setup(t, { booking: options.off ? undefined : child, server: "images", capUsd: options.cap ?? 5, runId,
+    entry: { meter: "fal", ...(options.prices && { prices: options.prices }) },
+    gatewayOptions: { ...(options.off ? {} : { falEvidence: evidence }),
+      admit: async () => { await wait?.(); return { waitedMs: 1 }; } },
+    run: options.submit ?? (() => submittedReply(jobId, whisper)),
+    ends: (args, tool) => { polls.push({ args, tool }); return answer; },
+  });
+  const submit = async (jobs) => {
+    const result = jobs ? await mcp.call("submit_jobs", { requests: jobs }) : await mcp.call("submit_job", unknownJob);
+    assert.ok(!result.isError, textOf(result));
+  };
+  const manifest = () => store.settings.get(evidenceKey);
+  const pending = async () => (await writer.read()).filter(r => r.kind === "runner.pending").map(r => r.data.awaitingCharge.key);
+  async function read(index = 0, signal = new AbortController().signal) {
+    return mcp.gateway.readFal((await pending())[index], method, signal);
+  }
+  return { ...run, mcp, evidence, manifest, pending, read, submit, polls, permission,
+    replace: () => stamp++, wait: work => { wait = work; }, answer: value => { answer = value; } };
+}
+
+for (const method of ["wait_for_jobs", "get_submission"]) {
+  test("a protected fal receipt binds the real ticket without provider limits and only reads on request via " + method, async t => {
+    const f = await receiptFixture(t, { method });
+    await f.submit();
+    const { row } = await f.snapshot(false);
+    const [[id, step]] = Object.entries(row.open);
+    assert.equal(step.by, undefined);
+    assert.equal(step.admittedUsd, undefined);
+    assert.equal(step.usd, 3000000);
+    const [key] = await f.pending();
+    const stored = await f.manifest();
+    assert.ok(stored, "a synced receipt has a sealed binding");
+    for (const value of [jobId, TOKEN, whisper, id, key]) assert.ok(!JSON.stringify(stored).includes(value));
+    assert.deepEqual(f.polls, []);
+    const result = await f.read();
+    assert.deepEqual(result, finished);
+    assert.deepEqual(f.polls, [{ tool: method, args: method === "get_submission" ? { request_id: jobId } : { request_ids: [jobId] } }]);
+    assert.deepEqual(await f.manifest(), stored);
+    assert.deepEqual((await f.snapshot(false)).row, row);
+    assert.deepEqual(await readdir(f.mcp.work), []);
+    assert.equal((await f.writer.read()).filter(r => r.kind === "runner.turn" || r.kind === "runner.charge").length, 0);
+    // The existing reader understands the session without consulting the binding.
+    await f.mcp.settleOpen();
+    assert.equal((await f.snapshot(false)).child, 3);
+    assert.equal((await f.snapshot(false)).row.settled, 3000000);
+    assert.equal(f.polls.length, 1);
+  });
+}
+
+for (const [why, options] of [
+  ["wildcard revision", { grants: ["mcp:images/*"] }],
+  ["wildcard operator", { settings: { "mcp:images/*": allowed } }],
+  ["read promotion", { settings: { "mcp:images/*": { permission: "ask", allow_reads: true } } }],
+  ["unattended promotion", { agent: { permission: "ask" } }],
+  ["agent denial", { agent: { permission: "deny" } }],
+  ["no operator setting", { settings: {} }],
+  ["saved zero", { prices: { get_submission: 0 } }],
+  ["saved fee", { prices: { get_submission: 0.01 } }],
+  ["quota", { quotas: [{ tools: [companion], most: 1 }] }],
+]) test("a sealed fal receipt grants no companion access through " + why, async t => {
+  const f = await receiptFixture(t, options);
+  await f.submit();
+  assert.ok(await f.manifest());
+  assert.equal(await f.read(), undefined);
+  assert.deepEqual(f.polls, []);
+  assert.deepEqual(await readdir(f.mcp.work), []);
+  assert.equal(f.child.heldUsd(), 3);
+});
+
+for (const change of ["wildcard", "read lift", "credential", "cancel", "claim", "unreadable"]) {
+  test("a fal companion rechecks after waiting for the host on " + change, async t => {
+    const f = await receiptFixture(t);
+    await f.submit();
+    const stop = new AbortController();
+    let waited = false;
+    f.wait(async () => {
+      waited = true;
+      switch (change) {
+        case "wildcard": return f.permission({ "mcp:images/*": allowed });
+        case "read lift": return f.permission({ [companion]: { permission: "ask" }, "mcp:images/*": { allow_reads: true } });
+        case "credential": return f.replace();
+        case "cancel": return stop.abort();
+        case "claim": f.clock.now += 251; return f.store.claim(runId, "other", { leaseMs: 60000 });
+        case "unreadable": return f.permission("unreadable");
+      }
+    });
+    assert.ok(await f.manifest());
+    assert.equal(await f.read(0, stop.signal), undefined);
+    assert.ok(waited);
+    assert.deepEqual(f.polls, []);
+    assert.deepEqual(await readdir(f.mcp.work), []);
+    assert.equal(f.child.heldUsd(), 3);
+  });
+}
+
+test("a fal companion refuses conflicting results before filing or applying a charge", async t => {
+  const f = await receiptFixture(t, { method: "wait_for_jobs" });
+  await f.submit();
+  assert.ok(await f.manifest());
+  const other = { ...finished, request_id: jobId + "1" };
+  for (const bad of [waitedReply(other), waitedReply(finished, other), waitedReply(finished, finished),
+    waitedReply({ ...finished, endpoint_id: "other" }), waitedReply({ ...finished, submission_replayed: true }),
+    { ...waitedReply(other), structuredContent: { jobs: [finished] } },
+    asText({ jobs: [finished], results: [other] })]) {
+    f.answer(bad);
+    assert.equal(await f.read(), undefined);
+  }
+  assert.equal(f.polls.length, 7);
+  assert.deepEqual(await readdir(f.mcp.work), []);
+  assert.equal(f.child.heldUsd(), 3);
+});
+
+test("a failed fal binding write preserves the submit and leaves the child at its hold", async t => {
+  const f = await receiptFixture(t);
+  let attempts = 0;
+  const put = f.store.settings.putIfAbsent.bind(f.store.settings);
+  f.store.settings.putIfAbsent = (key, ...args) => {
+    if (key !== evidenceKey) return put(key, ...args);
+    attempts++;
+    throw Error("unavailable");
+  };
+  await f.submit();
+  assert.equal(attempts, 1);
+  assert.equal(await f.manifest(), undefined);
+  assert.equal((await f.pending()).length, 1);
+  assert.equal(await f.read(), undefined);
+  assert.equal(f.child.heldUsd(), 3);
+  assert.deepEqual(f.polls, []);
+  assert.equal(f.mcp.received("submit_job"), 1);
+});
+
+test("ordinary fal submissions without turn protection do not write a binding", async t => {
+  const f = await receiptFixture(t, { off: true });
+  await f.submit();
+  assert.equal(await f.manifest(), undefined);
+  assert.deepEqual(f.polls, []);
+  assert.equal(f.mcp.received("submit_job"), 1);
 });
