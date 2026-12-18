@@ -1936,7 +1936,8 @@ export function startRunner(options: RunnerOptions): Runner {
       redact,
       releaseBoundMs: releaseBoundMs(cleanupMs, releaseMarginMs),
       releaseMarginMs,
-      releaseBy: () => shutdown.releaseBy,
+      // The release's cut on the close's monotonic window, read onto the wall clock as it reads now (releaseByNow).
+      releaseBy: () => shutdown.releaseByNow(),
       stopLeftMs: () => shutdown.stopLeftMs(),
       // Only in a close, and once (every reader that asks meanwhile waits on the one answer): a stop or cancel a person
       // sent that no delivery has handed on yet is the run's end, read as the close reads it (closingEnds), since a loop

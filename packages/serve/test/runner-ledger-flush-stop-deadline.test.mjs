@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
-import { ProcessClose } from "../dist/runner/process-close.js";
+import { monotonicAt, ProcessClose } from "../dist/runner/process-close.js";
 import { runnerReserveMs } from "../dist/runner/runner.js";
 import { RELEASE_MARGIN_MS } from "../dist/runner/loop-contract.js";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
@@ -106,6 +106,67 @@ test("the close's stop gives the claim's ledger flush what is left of its window
   Date.now.mock.mockImplementation(() => 7_000 + 60_000);
   assert.equal(close.stopLeftMs(), stopBy - 7_000 - 100, "the monotonic time passed counts; the wall clock's step does not");
 });
+
+// The loops' release is cut its reserve before the window's end (releaseBy), on the same monotonic window: read onto
+// the wall clock as it reads each time, so the cut stays the same time before the runner's wait for that end, whatever
+// a wall-clock step does after the stop began. With no step it is the fixed cut.
+for (const [stepMs, words] of [[-60_000, "back 60 s"], [0, "not at all"], [2_000, "forward 2 s"], [8_000, "forward 8 s"]]) {
+  test(`the close's release cut, read with the wall clock stepped ${words} after the stop began, stays its reserve before the window's end`, (t) => {
+    let mono = 50_000;
+    const close = new ProcessClose(() => mono);
+    assert.equal(close.releaseByNow(), undefined, "none before the stop begins");
+    close.begin();
+    t.mock.method(Date, "now", () => 7_000);
+    const stopBy = close.beginStop(1_000, 2_000, LEASE_MS, 5_000, 30_000, 5_000);
+    const reserve = runnerReserveMs(5_000, 5_000);
+    assert.equal(close.releaseByNow(), close.releaseBy, "unstepped, the fixed cut");
+    mono += 100;
+    Date.now.mock.mockImplementation(() => 7_000 + 100 + stepMs);
+    assert.equal(close.releaseByNow() - Date.now(), stopBy - reserve - 7_000 - 100, "what is left before the cut counts the monotonic time passed alone");
+    assert.equal(close.stopLeftMs() - (close.releaseByNow() - Date.now()), reserve, "the cut stays its reserve before the window's end");
+    if (stepMs === 0) assert.equal(close.releaseByNow(), close.releaseBy, "and with no step, at the same instant as the fixed cut");
+  });
+}
+
+test("a run's process keeps its runner's release cut on its own monotonic clock from when it was said", (t) => {
+  let mono = 10_000;
+  t.mock.method(Date, "now", () => 1_000_000);
+  const releaseBy = monotonicAt(1_005_000, () => mono);
+  assert.equal(releaseBy(), 1_005_000, "said and read at once: as said");
+  mono += 300;
+  Date.now.mock.mockImplementation(() => 1_000_300 - 60_000);
+  assert.equal(releaseBy() - Date.now(), 4_700, "a wall clock stepped back: the cut is still 4.7 s away");
+  Date.now.mock.mockImplementation(() => 1_000_300 + 2_000);
+  assert.equal(releaseBy() - Date.now(), 4_700, "stepped forward: still 4.7 s away");
+});
+
+// The close's cut said to a run's process still starting (run-child-host.ts closing, sayClosing): read as it is said,
+// since the process keeps it on its own monotonic clock from then (monotonicAt). A wall clock stepped while the process
+// starts leaves what the process is told the same time before the window's end; read as the close began, a step back
+// would leave the process's cut past its runner's kill.
+for (const [stepMs, words] of [[-8_000, "back 8 s"], [0, "not at all"], [2_000, "forward 2 s"]]) {
+  test(`the close's cut said to a run's process that came up with the wall clock stepped ${words} is the cut as read when said`, async (t) => {
+    let mono = 50_000;
+    const close = new ProcessClose(() => mono);
+    close.begin();
+    t.mock.method(Date, "now", () => 7_000);
+    const stopBy = close.beginStop(1_000, 2_000, LEASE_MS, 5_000, 30_000, 5_000);
+    const reserve = runnerReserveMs(5_000, 5_000);
+    const up = Promise.withResolvers();
+    const said = [];
+    const saying = host.sayClosing(up.promise, () => close.releaseByNow(), (by) => said.push({ by, now: Date.now(), read: close.releaseByNow() }));
+    await Promise.resolve();
+    assert.deepEqual(said, [], "nothing is said before the process is up");
+    mono += 100;
+    Date.now.mock.mockImplementation(() => 7_000 + 100 + stepMs);
+    up.resolve();
+    await saying;
+    assert.equal(said.length, 1);
+    assert.equal(said[0].by, said[0].read, "the cut as read when it is said");
+    assert.equal(said[0].by - said[0].now, stopBy - reserve - 7_000 - 100, "what is left before the cut counts the monotonic time passed alone");
+    if (stepMs === 0) assert.equal(said[0].by, close.releaseBy, "with no step, the fixed cut");
+  });
+}
 
 test("a claim's loop hands its release the close's end when its runner closes, and the release's margin always", () => {
   const stopLeftMs = () => 1_234;

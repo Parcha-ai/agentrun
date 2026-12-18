@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import { startRunner } from "../dist/runner/runner.js";
+import { createReleaseWindow } from "../dist/runner/loop/release.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { observed, queue, recorder, stores } from "./runner-support.mjs";
 
 const start = 1_000_000;
@@ -23,6 +26,8 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
   const base = observed(raw, recorder());
   let rows = [];
   let wake;
+  /** The claim the runner's loop started on. */
+  let claimed;
   const store = {
     ...base,
     runs: {
@@ -67,7 +72,7 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
     createLoop(deps) {
       deps.signal.addEventListener("abort", () => note("abort"));
       return {
-        start() { note("start"); started.resolve(deps); return end.promise; },
+        start(claim) { note("start"); claimed = claim; started.resolve(deps); return end.promise; },
         keepsComputer: (reason) => reason.kind === "command",
         async stop(reason) { note(`stop ${reason.kind}`); },
         async command(row) { note(`owner ${row.id}`); return { later: true }; },
@@ -93,7 +98,7 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
     rows = kinds.map((kind, i) => ({ kind, id: i + 1, takenAt: null }));
     wake({ runId: id, what: "written" });
   };
-  return { server, runner, trace, deps, tick, close, end, answer, wake, attempts, send, writes };
+  return { server, runner, trace, deps, claim: () => claimed, tick, close, end, answer, wake, attempts, send, writes };
 }
 
 test("intake closes before drain, owner commands continue and a repeat close returns immediately", options, async (t) => {
@@ -212,6 +217,72 @@ for (const [stepMs, words] of [[-60_000, "back 60 s"], [0, "not at all"], [8_000
     assert.ok(trace.some(([, what]) => what === "closed"), "the close ended at the window's end");
     await closing;
     assert.equal(deps.stillHolds(), false);
+    end.resolve({ state: "interrupted" });
+  });
+}
+
+// A loop's release under way as its runner closes (loop/release.ts): its tool host's release never answers, so it is cut
+// at the close's release cut (LoopDeps.releaseBy, its reserve before the window's end), and the cut's booking (each
+// host's releaseCut) and record (KINDS.releaseCut) land after it, while the claim is still held. A wall clock stepped
+// while the close reads its runs' ends moves neither that cut nor the runner's wait for the window's end, so the cut is
+// booked and written before the runner gives up the claim and kills what is left: back (never the step later, past the
+// runner's kill), forward (never early), or not at all (the same instant as the fixed cut).
+for (const [stepMs, words] of [[-8_000, "back 8 s"], [0, "not at all"], [2_000, "forward 2 s"]]) {
+  test(`a release under way, cut by the close, is booked and written before the runner's wait ends (wall clock stepped ${words} as the close reads its runs' ends)`, options, async (t) => {
+    const asked = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    let closing;
+    const { server, claim, close, tick, deps, trace, end } = await fixture(t, {
+      async commandsOf() {
+        if (closing) { asked.resolve(); await held.promise; }
+        return new Map();
+      },
+    });
+    const ticks = Date.now.bind(Date);
+    t.mock.method(performance, "now", () => ticks());
+    closing = close();
+    await tick(1_000);
+    await tick(1_000);
+    await asked.promise;
+    // A paid step of the claim held at 0.5 on the run's ledger, whose cost the tool host knows as 0.3 once its cut books it.
+    const ledger = runnerLedger(server, claim(), 40);
+    const paid = ledger.over(undefined);
+    await paid.admit({ id: "S", name: "browser time", basis: "estimate", holdUsd: 0.5 });
+    // The loop's release, begun before the step: its one tool host's release never answers; its cut's booking does.
+    const cuts = [];
+    const booked = [];
+    const releasing = createReleaseWindow(deps, {
+      gate: undefined, settled: undefined, parked: undefined, clearParked() {}, hostReleased: false,
+      specNow: { lifecycle: { beforeRelease: [() => new Promise(() => {})], releaseCut: [async () => {
+        // Booked as a tool host's cut books (tools.ts releaseCut: its charge, then the ledger idle before it returns).
+        await paid.settle("S", 0.3);
+        assert.equal(await ledger.flush(5_000), true, "the cut's booking written");
+        booked.push(ticks() - start);
+      }] } },
+    }).hooksFor({ commit: async (change) => change({ appendEntry: (_, entry) => void cuts.push([ticks() - start, entry.kind]) }) })();
+    t.mock.method(Date, "now", () => ticks() + stepMs);
+    held.resolve();
+    await turn();
+    // The close's release cut: the cleanup and its margin from the close's start (7 000), a second before its end.
+    for (let i = 0; i < 4; i++) await tick(1_000);
+    await tick(999);
+    assert.deepEqual(cuts, [], "not cut before the close's release cut");
+    await tick(1);
+    // The booking's write is real store I/O: waited for on the process's real clock (a hang guard; the mocked clocks stand).
+    const guard = process.hrtime.bigint() + 10_000_000_000n;
+    while (cuts.length === 0 && process.hrtime.bigint() < guard) await turn();
+    assert.deepEqual(booked, [7_000], "the cut's booking ran at the close's release cut");
+    assert.deepEqual(cuts, [[7_000, KINDS.releaseCut]], "and the cut was written then");
+    assert.equal(deps.stillHolds(), true, "while the claim is still held");
+    assert.equal(trace.some(([, what]) => what === "closed"), false, "before the runner's wait for the window's end ended");
+    await tick(1_000);
+    for (let i = 0; i < 20 && !trace.some(([, what]) => what === "closed"); i++) await turn();
+    // (The trace's times read the stepped wall clock: the close ended at the window's end on the timers' clock.)
+    assert.ok(trace.some(([, what]) => what === "closed"), "the close ended at the window's end, after the cut");
+    await closing;
+    await releasing;
+    // What the run's next claim counts for the step: the 0.3 the cut booked, never its 0.5 hold.
+    assert.equal(await runnerLedger(server, claim(), 40).spentUsd(), 0.3, "the step booked at what it cost, not at its hold");
     end.resolve({ state: "interrupted" });
   });
 }

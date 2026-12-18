@@ -19,6 +19,7 @@ import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
+import { monotonicAt } from "./process-close.js";
 import { runProcessRedactor } from "./redact.js";
 import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
 import { Channel, TurnTooLarge } from "./run-channel.js";
@@ -113,8 +114,11 @@ function remoteJournal(claim: Claim): Journal {
 }
 
 let loop: Loop | undefined;
-/** When the runner's close cuts the claim's tool hosts' release (LoopDeps.releaseBy), as its stop or closing said. */
-let releaseBy: number | undefined;
+/** When the runner's close cuts the claim's tool hosts' release (LoopDeps.releaseBy), as its stop or closing said: kept on
+ *  this process's monotonic clock from when it was said, and read back onto the wall clock each time it is asked for
+ *  (monotonicAt), so a step of the wall clock after it moves the cut with the clock, as the runner's own reading does
+ *  (ProcessClose.releaseByNow), and the runner's wait for its window's end still comes after it. */
+let releaseBy: (() => number) | undefined;
 /** The runner's margin on the release (LoopDeps.releaseMarginMs), once its start said one: a recovery's at the close too. */
 let releaseMarginMs: number | undefined;
 let made!: (loop: Loop) => void;
@@ -159,7 +163,7 @@ channel.expose("loop", async (method, args) => {
         redact: own.redact,
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
-        releaseBy: () => releaseBy,
+        releaseBy: () => releaseBy?.(),
       };
       // A carried name it was not handed fails closed (carriedRecordCut refuses every native journal write of the run);
       // said here, by name only.
@@ -193,11 +197,11 @@ channel.expose("loop", async (method, args) => {
       return (await loopMade).command(args[0] as Command);
     case "stop":
       // A shutdown's stop carries when the runner's close cuts the release (run-child-host.ts): the same clock, one host.
-      if (typeof args[1] === "number") releaseBy = args[1];
+      if (typeof args[1] === "number") releaseBy = monotonicAt(args[1]);
       return (await loopMade).stop(args[0] as StopReason);
     case "closing":
       // The close's cut of the release, for a loop already stopping (run-child-host.ts closing).
-      if (typeof args[0] === "number") releaseBy = args[0];
+      if (typeof args[0] === "number") releaseBy = monotonicAt(args[0]);
       return (await loopMade).closing?.();
     case "ping":
       // The runner's ask that this process answer (run-child-host.ts watch): answered at once, from its event loop, so a
