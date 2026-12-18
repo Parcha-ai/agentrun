@@ -352,7 +352,11 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
       let remembering;
       if (queuedAmend) {
         await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
-        remembering = booking.rememberCharge("B", { key: "B" }).then(() => "written", (error) => String(error?.message ?? error));
+        // A refusal notes the run's state as it lands: only the run's end may refuse it.
+        remembering = booking.rememberCharge("B", { key: "B" }).then(
+          () => ({ written: true }),
+          async (error) => ({ written: false, error: String(error?.message ?? error), state: (await store.runs.get(RUN)).state }),
+        );
         await gate.reached;
         // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
         const realSetTimeout = globalThis.setTimeout;
@@ -391,9 +395,12 @@ for (const order of ["charge first", "end first", "end first, the amend queued"]
       assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
     }
     if (queuedAmend) {
-      if (remembered !== "written") assert.match(remembered, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
-      assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered === "written", "and nothing of it is written when refused");
-      assert.equal((await durable()).includes("runner.pending"), remembered === "written", "nor in the store's journal");
+      if (!remembered.written) {
+        assert.match(remembered.error, /no longer the run's/, "the process's record of B's receipt is refused only under the run's end");
+        assert.equal(remembered.state, "ended", "and only once the run's end has landed");
+      }
+      assert.equal((await cap.records()).some((record) => record.kind === "runner.pending"), remembered.written, "and nothing of it is written when refused");
+      assert.equal((await durable()).includes("runner.pending"), remembered.written, "nor in the store's journal");
       assert.deepEqual((await store.settings.get(runnerLedgerKey(RUN))).open.B.receipt, { key: "B" }, "the runner keeps B's receipt either way");
     }
   });
