@@ -548,10 +548,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // One kept that isn't readable as layers is told as none, never read from the disk again.
             const keptEntry = openPane ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
             const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
-            const layersRead = paneDisk !== undefined && archil !== undefined
+            const layersRead = keptLayers !== undefined || (paneDisk !== undefined && archil !== undefined)
               ? keptLayers !== undefined
                 ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
-                : instructionLayersRead(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
+                : instructionLayersRead(archil!.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -1087,7 +1087,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               // Kept before the CLI starts (a claim that can't keep them ends here, before its first turn), and told as kept:
               // the journal cuts what the run's redactor carries, so this claim is told what every later one will be. A pane
               // with no workspace disk at its start keeps none, so a disk made later is never read for it either.
-              await append(PANE_LAYERS, read?.layers ?? {});
+              // Cut of every value the runner holds (the run's model key, the claim's tool keys), not only what the run carries.
+              await append(PANE_LAYERS, JSON.parse(JSON.stringify({ workspace: read?.layers.workspace && redact(read.layers.workspace), agent: read?.layers.agent && redact(read.layers.agent) })));
               layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
             }
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");

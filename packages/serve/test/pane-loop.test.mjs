@@ -3202,6 +3202,28 @@ test("an open-egress pane started on no workspace disk keeps an empty snapshot: 
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+// Woken after Archil is turned off, an open pane is still told the layers its start kept.
+test("an open-egress pane woken after Archil is turned off is told the instructions its start kept", { timeout: 120_000 }, async (t) => {
+  const { clearArchilSettings } = await import("../dist/archil-settings.js");
+  const { server, told, said } = await openLayersPane(t, new FakeArchilDisk(), "Say MARK-FIRST.");
+  await until(async () => (await told()).length === 1 && (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  await clearArchilSettings(server);
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
+  await until(async () => (await told()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
+  assert.match((await told())[1], /MARK-FIRST/, "the woken claim is told the kept layers");
+});
+
+// A key the runner holds but the run does not carry (here one in the runner's environment) is cut from the kept layers.
+test("an open-egress pane whose desk/AGENTS.md holds a key the runner holds but the run does not carry keeps it cut and tells its CLI the cut words", { timeout: 120_000 }, async (t) => {
+  const held = (process.env.AGENTRUN_ROW_HELD_TOKEN = "row-held-0123456789abcdef0123456789");
+  t.after(() => delete process.env.AGENTRUN_ROW_HELD_TOKEN);
+  const { entries, told, said } = await openLayersPane(t, new FakeArchilDisk(), `Say MARK-FIRST, then ${held}.`);
+  await until(async () => (await told()).length === 1, `the CLI told its instructions: ${said()}`);
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS).map((e) => e.data.workspace);
+  assert.equal(kept.length, 1, "one snapshot");
+  for (const words of [kept[0], (await told())[0]]) assert.ok(words.includes("MARK-FIRST") && words.includes("[redacted]") && !words.includes(held), `cut: ${words}`);
+});
+
 // A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of
 // the pane's ends it, with no CLI started.
 test("an open-egress pane whose snapshot of its layers the store refuses fails, its CLI never started", { timeout: 120_000 }, async (t) => {
