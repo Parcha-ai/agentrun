@@ -5,9 +5,10 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as post } from "undici";
 import { unattachable } from "./attach-images.js";
-import { bytesHold, type Redact } from "./runner/redact.js";
+import type { Redact } from "./runner/redact.js";
 import { signatureOf } from "./standard-webhooks.js";
 import type { LaunchHook } from "./trigger-launch-hook.js";
+import { imageHoldsSecret, warmImageCheck } from "./workspace/held-files.js";
 
 type Image = { readonly data: string; readonly mimeType: string };
 type Tool = "read" | "computer_screenshot";
@@ -102,9 +103,10 @@ interface Deps {
 
 export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, child = false): RunImages | undefined {
   if (deps.env.AGENTRUN_RUN_IMAGE_GUARD?.trim() !== "shadow") return;
-  // A text-only redactor cannot distinguish held values from long runs of binary padding.
-  const holds = deps.redact.heldValues ? bytesHold(deps.redact) : undefined;
+  const heldValues = deps.redact.heldValues;
   const relay = deps.imageChannel;
+  // A short-lived child closes its relay at run end. Start its worker while the run starts.
+  if (typeof relay === "function" && heldValues) warmImageCheck();
   const server = relay ? undefined : servers.get(key(deps.data));
   const channel = typeof relay === "function" ? "available" : relay ?? (!server ? "standalone" : server.hook ? "available" : "unsupported");
   const runner = channel === "standalone" ? "standalone" : child || relay ? "child" : "local";
@@ -118,7 +120,7 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
     }
   };
   const enqueue = (tool: Tool, image: Image) => {
-    if (channel !== "available" || !holds) return record(tool, "unsupported");
+    if (channel !== "available" || !heldValues) return record(tool, "unsupported");
     if (stop.aborted) return record(tool, "cancelled");
     // Keep only the two immutable strings, even when a tool reuses its image object after returning.
     const { data, mimeType } = image;
@@ -133,7 +135,8 @@ export function runImagesFor(deps: Deps, runId: string, signal?: AbortSignal, ch
       try {
         if (stop.aborted) return record(tool, "cancelled");
         // Check before either a child relay or a signed POST. The signing host checks its own held values too.
-        if (holds(Buffer.from(data, "base64").toString("latin1"))) return record(tool, "withheld");
+        if (await imageHoldsSecret(data, heldValues())) return record(tool, "withheld");
+        if (stop.aborted) return record(tool, "cancelled");
         if (typeof relay === "function") {
           await relay(tool, { data, mimeType });
         } else if (server?.hook) {

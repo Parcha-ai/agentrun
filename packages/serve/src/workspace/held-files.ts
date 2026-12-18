@@ -99,16 +99,28 @@ export const heldCutsPooled = { data: 0, holds: 0 };
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
 type HeldCutAsk = WithoutId<HeldCutJob>;
 type HeldCutAnswer = WithoutId<HeldCutReply>;
-let pool: WorkerPool<HeldCutAsk, HeldCutAnswer> | undefined;
-const poolOf = () =>
-  (pool ??= new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
+const makePool = () =>
+  new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
     noun: "secret check of a file",
     unserved: (why) => new HeldCutUnserved(why),
     answer: (reply) => {
       const { id: _id, ...answer } = reply as HeldCutReply;
       return "failed" in answer ? { failed: answer.failed } : { value: answer };
     },
-  }));
+  });
+let pool: ReturnType<typeof makePool> | undefined;
+const poolOf = () => (pool ??= makePool());
+
+// Use the same worker with its own queue so a shadow image cannot delay a workspace write.
+let imagePool: ReturnType<typeof makePool> | undefined;
+const imagePoolOf = () => (imagePool ??= makePool());
+export const warmImageCheck = () => imagePoolOf().warm();
+
+export async function imageHoldsSecret(data: string, values: readonly string[]): Promise<boolean> {
+  const result = await imagePoolOf().run({ kind: "image", data, values }, heldCutTime.ms(Buffer.byteLength(data, "base64")));
+  if (!("holds" in result)) throw new HeldCutUnserved("missing image check");
+  return result.holds;
+}
 
 /** What the run's log says as a big write's check starts in the worker: its kind and size alone. */
 export const heldCutStartWords = (kind: string, bytes: number): string => `a check for values the runner keeps secret started off the runner's event loop, for a ${kind} write of ${bytes} bytes`;
