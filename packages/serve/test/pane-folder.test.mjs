@@ -152,3 +152,10 @@ test("cutLayer: a full read whose last whole word is nearly a long held value of
   assert.ok(kept.startsWith("Say MARK-FIRST.") && Buffer.byteLength(kept) <= LAYER_BYTES, "cut and trimmed");
   assert.ok(ms < 1_000, `cut in ${Math.round(ms)} ms`);
 });
+
+// A layer is trimmed to LAYER_BYTES at a character's start: a character the limit falls inside is left out whole, never
+// kept as a replacement character.
+test("cutLayer: a layer whose read limit falls inside a character keeps none of it", () => {
+  const kept = cutLayer(`${"a".repeat(LAYER_BYTES - 2)}\u{1F600} tail`, Object.assign((text) => text));
+  assert.ok(!kept.includes("\uFFFD") && kept === "a".repeat(LAYER_BYTES - 2), `kept ${Buffer.byteLength(kept)} bytes ending ${JSON.stringify(kept.slice(-3))}`);
+});

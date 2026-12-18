@@ -3433,6 +3433,22 @@ test("an open-egress pane's layer whose read ends inside a held one-word value w
   for (const shown of await heldLayer(t, `${aaaa}${bbbb}`, await fullReadInto(split, split.length - 4))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("splitpart"), `no part kept: ${shown.slice(-80)}`);
 });
 
+// A whole held value written split by a space, whose second half repeats its first, with the read ending inside the word
+// after it: none of it is left out before the cut, which finds it whole, so no half of it is kept.
+test("an open-egress pane's layer whose read ends just after a whole held value written split by a space keeps no part of it", { timeout: 120_000 }, async (t) => {
+  const half = "twinpart-0123";
+  const split = `${half} ${half}`;
+  for (const shown of await heldLayer(t, `${half}${half}`, await fullReadInto(`${split} nextword-here`, split.length + 5))) assert.ok(!shown.includes("twinpart"), `no part kept: ${shown.slice(-80)}`);
+});
+
+// A held JSON value's secret field (its password) written alone, whose read ends inside the field's last word: the
+// words before it are left out too.
+test("an open-egress pane's layer whose read ends inside a held JSON value's password written alone keeps no word of it", { timeout: 120_000 }, async (t) => {
+  const field = "derivedpass-alpha-0123 derivedpass-bravo-4567";
+  const held = JSON.stringify({ user: "row-user", password: field });
+  for (const shown of await heldLayer(t, held, await fullReadInto(field, field.length - 4))) assert.ok(shown.includes("MARK-FIRST") && !shown.includes("derivedpass"), `no word kept: ${shown.slice(-80)}`);
+});
+
 // A key granted to the agent that 1Password answers only after the layer's read is cut before the layer is trimmed all
 // the same: one written JSON-escaped across the read limit keeps no part of it.
 test("an open-egress pane's layer holding a granted key JSON-escaped across the read limit, read before the key, keeps none of it", { timeout: 120_000 }, async (t) => {

@@ -128,6 +128,10 @@ function derivedOf(values: readonly string[]): Needles {
   return derived;
 }
 
+/** Each of `values`, then each string of a held JSON value that may be printed alone (heldFields): every value the cut
+ *  finds whole, for a reader that looks for a value's head where the cut cannot (workspace/pane-folder.ts cutLayer). */
+export const heldStrings = (values: readonly string[]): string[] => [...values, ...values.flatMap((value) => heldFields(value) ?? [])];
+
 /** What the matcher looks for of `values` (derivedOf, cached by array): the scrubber's held rule (secret-rules.ts) cuts
  *  each form, hex and folded identifier in place with redact/match.ts cutSpans. */
 export const heldNeedles = (values: readonly string[]): Needles => derivedOf(values);

@@ -10,6 +10,7 @@
 // a hold read live is read again for a while before the pane is refused.
 import type { ArchilTakeOver } from "@parcha/agentrun-computer";
 import { archilPlacement } from "../archil-settings.js";
+import { heldStrings } from "../redact/secrets.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { Agents, Runs, Settings } from "../store/index.js";
 import type { ArchilClaim } from "./archil-claim.js";
@@ -98,8 +99,8 @@ const SPACE = /\s/;
 /** Where the tail of `text` starts that is the head of one of `values`, as written or JSON-escaped, whitespace in either
  *  aside; text.length when none. A head counts where the value goes on past a space (written whole up to there), or where
  *  the tail starts a word of `text` (the value written split, its rest past the space the read was cut at). Of every
- *  value's, the longest: a value that holds another is left out whole, not from the other's start. A whole value is left
- *  for the cut. Found with a prefix table (Knuth-Morris-Pratt), in time that grows with the values and the text's tail,
+ *  value's, the longest: a value that holds another is left out whole, not from the other's start. A value the text ends
+ *  with whole is left for the cut, none of it left out. Found with a prefix table (Knuth-Morris-Pratt), in time that grows with the values and the text's tail,
  *  never their product: it runs on the runner's loop. */
 function heldHeadStart(text: string, values: readonly string[]): number {
   // Each form's characters, whitespace aside, and after which of them it goes on past a space.
@@ -134,9 +135,10 @@ function heldHeadStart(text: string, values: readonly string[]): number {
       while (k > 0 && (k === n || text[at] !== chars[k])) k = border[k - 1]!;
       if (text[at] === chars[k]) k++;
     }
+    if (k === n) continue;
     for (; k > 0; k = border[k - 1]!) {
       const at = tail[tail.length - k]!;
-      if (k < n && (spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!))) {
+      if (spaced[k - 1] || at === 0 || SPACE.test(text[at - 1]!)) {
         start = Math.min(start, at);
         break;
       }
@@ -150,9 +152,18 @@ function heldHeadStart(text: string, values: readonly string[]): number {
  *  as UTF-8) may end inside a word, or inside a held value: both are left out before the cut, never kept in part. Cut
  *  where the run holds every key it was granted, so `cut` knows them all. */
 export function cutLayer(text: string, cut: LayerCut): string {
-  if (Buffer.byteLength(text) < 2 * LAYER_BYTES) return Buffer.from(cut(text)).subarray(0, LAYER_BYTES).toString("utf8");
+  if (Buffer.byteLength(text) < 2 * LAYER_BYTES) return layerBytes(cut(text));
   const words = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
-  return Buffer.from(cut(words.slice(0, heldHeadStart(words, cut.offered?.() ?? [])))).subarray(0, LAYER_BYTES).toString("utf8");
+  return layerBytes(cut(words.slice(0, heldHeadStart(words, heldStrings(cut.offered?.() ?? [])))));
+}
+
+/** `text` cut to LAYER_BYTES of UTF-8 at a character's start, never inside one. */
+function layerBytes(text: string): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= LAYER_BYTES) return text;
+  let end = LAYER_BYTES;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8");
 }
 
 /** Folder `folder`'s AGENTS.md, else its CLAUDE.md, cut at LAYER_BYTES, or with `wide` at 2 × LAYER_BYTES (for cutLayer);
