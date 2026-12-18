@@ -95,6 +95,9 @@ export const LATE = "1Password answered after its command was refused at its dea
 export const STALE_CONNECTION = "the 1Password connection changed or is unavailable";
 export const INTERRUPTED = "1Password answered after the command was interrupted";
 
+/** Why a key that answered is refused with its command, when another key the command asked for is refused. */
+const NOT_DELIVERED = "another key requested by the command was refused";
+
 /** Why a name a command of the claim was given is refused once its grant is taken back. */
 export const WITHDRAWN = "its grant was taken back";
 const notGranted = (missing: string[]) => `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}`;
@@ -109,14 +112,14 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   let nextRequest = 0;
   const beginGrant = () => ++nextRequest;
   const lastGrant = new Map<string, number>();
-  const record = (request: number, audit: readonly SecretAudit[], reason?: string) => {
+  const record = (request: number, audit: readonly SecretAudit[], reason?: string, dispatched = false) => {
     const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
     const changed = lines.filter((line) => {
       // An interrupted handoff can finish its read after a newer command has received this key.
       // Remember even repeat deliveries that need no new line on the timeline.
       const last = lastGrant.get(line.name) ?? 0;
-      // An older request can observe a real refusal after delivery. Ignore only stale deliveries and cancellations.
-      if (request < last && (line.outcome !== "refused" || line.reason === LATE || line.reason === INTERRUPTED)) return false;
+      // An older request can observe a real refusal, or dispatch, after a newer delivery. Ignore only what never dispatched.
+      if (request < last && !dispatched && (line.outcome !== "refused" || line.reason === LATE || line.reason === INTERRUPTED)) return false;
       if (line.outcome !== "refused" && request > last) lastGrant.set(line.name, request);
       const outcome = line.outcome === "refused" ? `refused:${line.reason}` : line.outcome;
       if (audited.get(line.name) === outcome) return false;
@@ -225,7 +228,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const late = stopped();
       const refused = Object.entries(got.refused);
       const reason = late ? LATE
-        : refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
+        : refused.length ? got.refused[TOKEN_ENV] ?? NOT_DELIVERED
         : undefined;
       // Only a delivered grant can suppress a later grant of the same name.
       if (late || refused.length) record(request, audit, reason);
@@ -244,7 +247,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
             const change = changes?.get(line.name);
             if (change) return [{ ...line, ...change }];
             return delivered[line.name] === got.values[line.name] ? [line] : [];
-          }));
+          }), undefined, true);
         },
         async recheck(readKey, settings = deps.settings) {
           const current = await lease.connectionCheck(issued, token, readKey);
@@ -256,7 +259,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
               refused: `${SECRET_PROGRAM}: ${notGranted(changed)}`,
               audit: () => {
                 record(request, audit.filter((line) => changed.includes(line.name)), WITHDRAWN);
-                if (!valid()) record(request, audit.filter((line) => !changed.includes(line.name)), STALE_CONNECTION);
+                // The command gets none of its keys: none of them reads as given to it.
+                record(request, audit.filter((line) => !changed.includes(line.name)), valid() ? NOT_DELIVERED : STALE_CONNECTION);
               },
             });
           }

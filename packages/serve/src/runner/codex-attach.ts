@@ -37,7 +37,7 @@ import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
 import { codexRelay, type FrontGuard, GRANT_MS, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
-import type { BridgeOperation } from "../store/store.js";
+import { BRIDGE_CLAIM_MS, type BridgeOperation, StoreDeadline } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
@@ -328,6 +328,10 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
   return box;
 }
 
+/** How long a batch's grant rechecks may take from the claim's call: the rest of the store's transaction deadline is
+ *  left to confirm the claim and write. */
+const RECHECK_MS = BRIDGE_CLAIM_MS - 1_000;
+
 /** A JSON-RPC frame's method and id, as far as it has them. */
 function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown } {
   try {
@@ -405,14 +409,30 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       while (queued.length && !stopped.signal.aborted) {
         const batch = queued.splice(0);
         const target = client;
+        const calledAt = performance.now();
+        let overran = false;
         await guarded(async (readKey, checkClaim, settings) => {
           // The pane may have ended while this write waited for the claim or an earlier frame.
           opts.secrets?.tokenInBox?.throwIfAborted();
-          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey, settings)));
+          // A recheck stops waiting before the transaction's deadline, so its refusal still reaches Codex.
+          const budget = AbortSignal.timeout(Math.max(0, Math.floor(RECHECK_MS - (performance.now() - calledAt))));
+          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey, settings, budget)));
+          overran = budget.aborted && checks.some(Boolean);
           // A key lock can wait behind an update until the claim expires on the store clock.
-          if (checks.some(Boolean)) await checkClaim?.();
+          if (checks.some(Boolean) && !overran) await checkClaim?.();
           stopped.signal.throwIfAborted();
           opts.secrets?.tokenInBox?.throwIfAborted();
+          if (overran) {
+            // The read still waiting holds the transaction, so the claim can't be confirmed: write nothing. Refuse what
+            // was not rechecked in time and send the rest, in order, in the next transaction.
+            queued.unshift(...batch.filter((pending, i) => {
+              const status = checks[i]?.();
+              if (status === undefined || status === true) return true;
+              pending.deliver(status, reply);
+              return false;
+            }));
+            return;
+          }
           const data = batch.map((pending, i) => {
             const frame = pending.deliver(checks[i]?.() ?? true, reply);
             if (!frame) return "";
@@ -420,6 +440,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
           }).join("");
           if (!data) return;
           await call(target, "process.write", { id, data: b64(data) }, { signal: stopped.signal });
+        }).catch((error: unknown) => {
+          // That read then outlasts the transaction. Nothing of this batch was written: the connection stays.
+          if (!overran || !(error instanceof StoreDeadline)) throw error;
         });
       }
     } catch (e) {

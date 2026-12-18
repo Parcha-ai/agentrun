@@ -5,9 +5,17 @@ import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DaemonClient } from "@parcha/agentrun-computer";
+import { fakeMaker } from "../dist/onepassword/fake.js";
+import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
+import { VaultLease } from "../dist/onepassword/lease.js";
+import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { activityClock } from "../dist/runner/activity-clock.js";
 import { bridgeConnection } from "../dist/runner/codex-attach.js";
+import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { client as pgClient, onPostgres, schemaOf } from "./store-target.mjs";
 
@@ -200,3 +208,63 @@ for (const reason of ["socket close", "store deadline"]) {
     assert.deepEqual(calls, ["process.start", "process.signal"]);
   });
 }
+
+test("a Codex grant recheck still waiting near the claim transaction's deadline refuses its command to be run again, and the connection goes on", { timeout: 20_000 }, async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  await queued(store);
+  const { store: owner } = await storeOn(t, { file, clock, role: "runner" });
+  const claim = await owner.claim("run-1", "first", { leaseMs: 60_000 });
+  await store.settings.put(SECRET_GRANTS_KEY, { grants: [{ agent: "triage", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" }] });
+  const dir = mkdtempSync(join(tmpdir(), "codex-bridge-claim-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fx = onePasswordFixture(dir);
+  const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const audit = [];
+  const secrets = paneSecrets({ agentId: "triage", settings: store.settings, lease: () => lease, carry() {}, audit: (lines) => audit.push(...lines) });
+  // Postgres runs a transaction's statements one at a time: once its settings read waits on an update's row lock, every
+  // statement after it waits too. The first recheck's read waits past the transaction's deadline.
+  let stall = true;
+  const underClaim = (operation) => owner.runs.withBridgeClaim(claim, async (readKey, checkClaim, settings) => {
+    let held;
+    const read = { get: (key) => (stall ? (held = new Promise(() => {})) : settings.get(key)) };
+    const result = await operation(readKey, async () => { await held; return checkClaim(); }, read);
+    await held;
+    return result;
+  });
+  const writes = [];
+  const reading = Promise.withResolvers(), ended = Promise.withResolvers();
+  const client = {
+    async call(method, params) {
+      if (method === "process.write") writes.push(...Buffer.from(params.data, "base64").toString().split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+      if (method === "process.read") return reading.resolve(), ended.promise;
+      return { ok: true, value: method === "process.start" ? { id: "stub" } : {} };
+    },
+  };
+  const replies = [];
+  const ws = Object.assign(new EventEmitter(), {
+    readyState: 1, OPEN: 1, CONNECTING: 0,
+    send(frame) { replies.push(JSON.parse(frame)); },
+    close() { this.readyState = 3; this.emit("close"); },
+  });
+  t.after(() => { ws.close(); ended.resolve({ ok: true, value: { data: "", nextOffset: 0, exited: true } }); });
+  bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), { underClaim, clock: activityClock(), secrets });
+  const until = async (found) => {
+    for (const end = Date.now() + 10_000; !found() && ws.readyState === ws.OPEN && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  const start = (id) => ws.emit("message", Buffer.from(JSON.stringify({ id, method: "process/start", params: { processId: `p${id}`, argv: ["/bin/bash", "-lc", "agentrun-secret exec --keys GH_TOKEN -- true"], env: {} } })));
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
+  // SQLite has one writer: the poll for output takes its transaction before the stalled one holds it.
+  await reading.promise;
+  start(2);
+  await until(() => replies.some((reply) => reply.method === "process/closed"));
+  assert.equal(ws.readyState, ws.OPEN, "the exec-server connection stays open");
+  assert.match(Buffer.from(replies.find((reply) => reply.method === "process/output").params.chunk, "base64").toString(), /keys did not answer in .*run the command again/);
+  assert.equal(replies.find((reply) => reply.method === "process/exited").params.retryable, true);
+  stall = false;
+  start(3);
+  await until(() => writes.some((frame) => frame.id === 3));
+  assert.equal(ws.readyState, ws.OPEN);
+  assert.deepEqual(writes.map((frame) => frame.id), [1, 3], "nothing of the refused command reached the sandbox");
+  assert.equal(writes[1].params.env.GH_TOKEN, fx.values.github);
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE], ["granted", undefined]]);
+});

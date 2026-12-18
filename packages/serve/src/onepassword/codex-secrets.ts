@@ -76,9 +76,10 @@ async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefi
 }
 
 /** Check queued grants under the claim, then decide the whole batch synchronously at the write. An empty
- *  frame means the relay answered Codex directly, without starting a process in the sandbox. */
+ *  frame means the relay answered Codex directly, without starting a process in the sandbox. A recheck still
+ *  waiting when `budget` aborts is this command's retryable refusal. */
 export type QueuedFrame = {
-  readonly check?: PaneGrant["recheck"];
+  readonly check?: (...args: [...Parameters<PaneGrant["recheck"]>, budget?: AbortSignal]) => ReturnType<PaneGrant["recheck"]>;
   deliver(current: GrantStatus, reply?: (line: string) => void): string;
 };
 
@@ -236,10 +237,10 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: got.env } });
       let recheckTimedOut = false;
       return {
-        async check(readKey, settings) {
+        async check(readKey, settings, budget) {
           const remaining = Math.ceil(deadline - performance.now());
           if (!got.recheck || remaining <= 0) return () => true; // deliver checks the clock again.
-          const timeout = AbortSignal.timeout(remaining);
+          const timeout = budget ? AbortSignal.any([AbortSignal.timeout(remaining), budget]) : AbortSignal.timeout(remaining);
           return until(got.recheck(readKey, settings), timeout).catch((error: unknown) => {
             // The timer can fire just before the deadline on the performance clock.
             recheckTimedOut = timeout.aborted && error === timeout.reason;

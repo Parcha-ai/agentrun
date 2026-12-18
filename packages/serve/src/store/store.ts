@@ -1347,6 +1347,9 @@ export interface Triggers {
 
 export type BridgeOperation<T> = (readKey: SealedKeys["get"], checkClaim: () => Promise<void>, settings: Pick<Settings, "get">) => Promise<T>;
 
+/** How long withBridgeClaim's transaction may stay open, counted from the call: past it, it is rolled back (StoreDeadline). */
+export const BRIDGE_CLAIM_MS = 3_000;
+
 export interface Runs {
   /** Runs without a claim whose open resources are still accruing time. */
   timeSources(): Promise<readonly Pick<Claim, "runId" | "epoch">[]>;

@@ -717,6 +717,34 @@ for (const retry of ["rotation", "recheck"]) {
   });
 }
 
+test("an older Codex grant dispatched after a newer grant and a newer timeout refusal is on the timeline as granted", async (t) => {
+  const { secrets, audit } = await paneKeys(t);
+  const older = secrets.beginGrant(), newer = secrets.beginGrant(), newest = secrets.beginGrant();
+  const grant = (order) => secrets.grant(["GH_TOKEN"], undefined, undefined, order);
+  const [first, second, third] = [await grant(older), await grant(newer), await grant(newest)];
+  second.audit(second.env);
+  third.audit(undefined);
+  first.audit(first.env);
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["granted", undefined], ["refused", LATE], ["granted", undefined]]);
+});
+
+test("a Codex command refused at handoff for one withdrawn key has every key it asked for on the timeline as not given", async (t) => {
+  const grants = GRANTS.slice(0, 2);
+  const { secrets, audit } = await paneKeys(t, grants);
+  const names = ["GH_TOKEN", "LINEAR_API_KEY"];
+  const given = await secrets.grant(names);
+  given.audit(given.env);
+  const pending = await secrets.grant(names);
+  grants.shift();
+  const status = (await pending.recheck())();
+  assert.match(status.refused, /GH_TOKEN is not granted/);
+  status.audit();
+  assert.deepEqual(audit.map(({ name, outcome, reason }) => [name, outcome, reason]), [
+    ["GH_TOKEN", "granted", undefined], ["LINEAR_API_KEY", "granted", undefined],
+    ["GH_TOKEN", "refused", "its grant was taken back"], ["LINEAR_API_KEY", "refused", "another key requested by the command was refused"],
+  ]);
+});
+
 for (const wait of ["recheck", "name lookup"]) {
   test(`the Codex front keeps a newer grant and records its withdrawal after an interrupted ${wait} finishes`, { timeout: 10_000 }, async (t) => {
     const { fx, store, lease } = await savedLease(t);
