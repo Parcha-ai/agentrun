@@ -1195,7 +1195,7 @@ export async function operatorExtra(store: Store, runId: string, entries?: reado
     throw new OperatorPricingUnreadable("Operator decision pricing was unreadable.", { cause });
   };
   const all = entries ?? (await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT).catch(unread)).entries as unknown as EntryLike[];
-  const attempts = await store.runAttempts.forRun(runId);
+  const attempts = await store.runAttempts.forRun(runId).catch(unread);
   const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(unread))
     .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
   const absorbedRanks = new Map<number, Set<string>>();
