@@ -353,7 +353,8 @@ function boardBackend(agents, reply) {
 		}
 		async call(method, params) {
 			if (method !== "wasm.run") return super.call(method, params);
-			return { ok: true, value: reply() };
+			const value = reply();
+			return value?.ok === false ? value : { ok: true, value };
 		}
 	}
 	return fakeBackend({ agents, world: () => new Board({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
@@ -383,14 +384,32 @@ test("setup and oracle require a receipt for the uploaded Wasm bytes before cont
 	}
 });
 
-test("a rejected Wasm setup is an infrastructure failure even when the RPC succeeds", async () => {
-	const [task] = fakeTasks("fake.settings.dark-theme");
-	const backend = boardBackend(FAKE_AGENTS, () => ({ outcome: "rejected", effects: [], effectsApplied: false }));
-	const [result] = await runBench({ tasks: [withSpec(task, { setup: [wasm] })], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never" });
-	assert.equal(result.phase, "setup");
-	assert.equal(result.scored, false);
-	assert.match(result.why, /wasm.run.*rejected/);
-});
+const rejected = { ...completed, outcome: "rejected", result: undefined, reason: "guest trapped" };
+for (const phase of ["setup", "oracle"]) {
+	for (const [reason, reply] of [
+		["a lost reply", () => ({ ok: false, error: { code: "gone", message: "lost connection" } })],
+		["a thrown error", () => { throw new Error("connection closed"); }],
+		["a rejection", () => rejected],
+		["an unbound rejection", () => ({ ...rejected, moduleSha256: "0".repeat(64) })],
+		["a contradictory rejection", () => ({ ...rejected, effectsApplied: true })],
+	]) {
+		test(`Wasm ${phase} stops without retry or scoring after ${reason}`, async () => {
+			const [task] = fakeTasks("fake.settings.dark-theme");
+			let uploads = 0;
+			const backend = boardBackend(FAKE_AGENTS, () => {
+				uploads++;
+				return reply();
+			});
+			const spec = withSpec(task, { [phase]: [wasm, ...task.spec[phase]] });
+			const [result] = await runBench({ tasks: [spec], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never", mode: "oracle", retries: 2 });
+			assert.equal(uploads, 1);
+			assert.equal(result.phase, phase === "setup" ? "setup" : "agent");
+			assert.equal(result.outcome, "refused");
+			assert.equal(result.scored, false);
+			assert.match(result.why, reason.includes("rejection") ? /wasm.run.*rejected/ : /wasm.run.*uncertain/);
+		});
+	}
+}
 
 test("Wasm modules reach the wire but only their size and hash appear in the record", async () => {
 	const s = store();

@@ -172,8 +172,8 @@ A person labels a queued run in `labels.jsonl` (`{run, verdict: pass|fail|infra,
 The judge is a seam (`Judge`); `messagesJudge` calls an Anthropic Messages endpoint and asks once more when the answer
 isn't the JSON, then says unknown.
 
-Setup and oracle calls to `wasm.run` require a completed receipt for the uploaded bytes. A missing
-or mismatched completion receipt leaves execution uncertain. The bench refuses that attempt without
+Setup and oracle calls to `wasm.run` require a completed receipt for the uploaded bytes. A lost
+reply, a reported rejection or an invalid completion leaves execution unconfirmed. The bench refuses that attempt without
 scoring or automatically repeating it. Only agent calls count toward `exec_calls`.
 
 ## The report

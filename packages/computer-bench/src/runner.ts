@@ -344,8 +344,16 @@ async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal,
 			}
 			params = found.value;
 		}
-		const result = await wire.call(call.method, params, { signal });
+		// A lost reply cannot tell us whether the program already moved the device.
+		let result: WireResult;
+		try {
+			result = await wire.call(call.method, params, { signal });
+		} catch (error) {
+			if (call.method !== "wasm.run" || isFatal(error)) throw error;
+			return { uncertain: "wasm.run lost its reply. Execution is uncertain." };
+		}
 		if (!result.ok) {
+			if (call.method === "wasm.run") return { uncertain: "wasm.run did not confirm completion. Execution is uncertain." };
 			if (call.allow?.includes(result.error.code)) continue;
 			return `${call.method} failed: ${result.error.code}: ${result.error.message}`;
 		}
@@ -355,7 +363,7 @@ async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal,
 		}
 		if (call.method === "wasm.run") {
 			const outcome = (result.value as { outcome?: unknown } | null)?.outcome;
-			if (outcome === "rejected") return "wasm.run rejected the program";
+			if (outcome === "rejected") return { uncertain: "wasm.run reported a rejected program. Execution is uncertain." };
 			if (!completedWasm(params, result.value, features)) return { uncertain: "wasm.run returned an invalid receipt. Execution is uncertain." };
 		}
 		if (call.method === "exec.run") {
