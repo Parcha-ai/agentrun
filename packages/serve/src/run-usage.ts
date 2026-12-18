@@ -18,9 +18,12 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // acknowledged with an amount or receipt other than the provider amount this server's runner recorded for it (a charge
 // mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total` follows it
 // (reportedTools). `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged
-// amount. The runner's own check against the cap does not: its ledger counts the runner's amount at the run's rate
-// (runner-ledger.ts amend), so after a mismatch the room it leaves can differ from what those fields show. Only
-// acknowledgements written after this server records mismatches are corrected. Unknown is never $0: a line whose
+// amount. An acknowledgement on another receipt is refused (runner-ledger.ts amend): the run's process books nothing on
+// that receipt, and the run's cap and the runner's ledger both keep the call at its hold while its `tools` line carries
+// the runner's amount, so a runner's amount above the hold is billed and counted at the hold: the run can pass its cap
+// by at most that difference. An acknowledgement on the call's own receipt at another amount is booked at that amount
+// on the run's cap, and the runner's ledger counts the runner's amount at the run's rate. Only acknowledgements written
+// after this server records mismatches are corrected. Unknown is never $0: a line whose
 // charge is unknown says so (`usd` null, what is known beside it), and a run the server cannot split says why
 // (`reason`) with no lines.
 //
@@ -808,12 +811,13 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
 /** What the absorbed lines of a run whose journal is `entries` cost, the run read's absorbed part of `usd`
  *  (`cost.billable_usd` is `usd` less this): the sum of its `absorbed` lines' `usd` as GET /runs/{run_id}/usage serves
  *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
- *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). */
-export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false): number | null {
+ *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). `leaving`: the lines of that kind left out
+ *  of the sum, as the run read's known lines read them (store-view.ts knownLinesOverStore). */
+export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, leaving?: Absorbed): number | null {
   if (!holdsAbsorbed(entries, ended)) return 0;
   let sum = 0;
   for (const line of usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
-    if (!line.absorbed) continue;
+    if (!line.absorbed || line.absorbed === leaving) continue;
     if (line.usd === null) return null;
     sum += line.usd;
   }
@@ -873,12 +877,15 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   const conversation = Number(paid.conversation);
   const intended = new Map(mismatches.map((m) => [m.intended, m.usd]));
   const redirected = new Map<string, Map<string, number>>();
-  for (const { observed, intended, usd, report } of mismatches) {
+  for (const { observed, intended, usd, report, refused } of mismatches) {
     if (observed === intended) continue;
     const misplaced = redirected.get(observed) ?? new Map<string, number>();
+    redirected.set(observed, misplaced);
+    // A refused redirect wrote no copy on the other receipt: its turn is folded again with nothing set aside, so a
+    // report there at the same amount is that receipt's own and counts.
+    if (refused) continue;
     const digest = report ?? reportDigest(observed, usd);
     misplaced.set(digest, (misplaced.get(digest) ?? 0) + 1);
-    redirected.set(observed, misplaced);
   }
   const tools = new Set<number>();
   const reports = new Map<number, EntryLike[]>();

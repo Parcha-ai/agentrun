@@ -1412,30 +1412,31 @@ bridge and its MCP server on the server's loopback (each behind a key of its own
 the environment its driver names and none of the server's, and can signal its own processes alone. Its commands run in
 the run's sandbox, never in the jail.
 
-On runners with `run_isolation: "uid"`, a Codex pane reserves one of the runner's existing accounts. The version
-check and app-server run under that account. All attached clients share the same app-server. The runner restores
-the session in a fresh temporary folder and journals its threads. Parking or stopping the pane releases the account
-after the final journal update and cleanup. Waking a pane restores the conversation under the next available account.
-A runner configured with `AGENTRUN_RUN_USER=same` keeps its existing behavior.
+On runners with `run_isolation: "uid"`, each Codex, Claude Code or agy pane reserves one runner account. The
+version check and CLI run under that account. Codex clients share an app-server. Claude Code and agy can open
+several terminals on the same account. Closing one terminal leaves the others running. Parking or stopping
+the pane returns the account after the final journal update and cleanup. Waking it restores the conversation
+in a fresh folder on the next available account. If you install `agentrun-jail` separately, update it with
+the runner. A jail that rejects terminal sessions fails the startup check before the first attach.
+Before opening a Codex, Claude Code or agy pane, the runner checks whether the jail can
+confine that CLI's files. A shared server requires a working jail, even with a reserved account.
+This also applies when the runner cannot verify who the server serves, including standalone runners.
+If the check fails, use a runner with a compatible kernel and the matching `agentrun-jail` binary.
 
-The signal rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
-Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
-does, the CLI runs in the jail. Where the kernel lacks the required features, a Codex pane with a reserved account
-keeps that account. On a host with neither a dedicated account nor a usable jail, the CLI runs as the server's own
-user. The server's log then says
-`pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
-the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
-it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
-the CLI sees it. Its file reads are not confined then. As the server's user, the CLI can read the server's keys (the
-server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
-such a host a pane is for a server whose users all trust each other.
+The runner logs `pane_isolation: A` for a dedicated uid, `B` for Linux 6.12's Landlock signal scope
+(Landlock ABI 6), or `A+B` for both. Both tiers enforce file rules. The CLI may need a specific tier
+as described below.
+
+Only a server private to its owner can fall back when the host lacks support. The CLI then keeps
+its assigned account if any, otherwise it runs as the server's user. The runner logs
+`pane_isolation: none` with the reason. Its file reads are unconfined. The runner checks the
+server's current callers again before starting each new terminal. Other jail errors fail the pane.
 
 Where a pane has a dedicated account (tier A or A+B), the runner records its uid at startup. The jail checks the
 same uid each time it starts a CLI for that pane. If you install the runner and `agentrun-jail` separately on such a
 host, update both together. The container image already pairs them.
 
-Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
-network-only jail (`agentrun-jail pane --network-only`).
+Where supported, the owner-only fallback uses the network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
   model proxy, bridge and MCP server, and nothing else: no metadata service, no other host, no other server port.
 - It reads no other process's `/proc/<pid>/environ` (Landlock's process rule).
@@ -1445,19 +1446,16 @@ That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says 
 `pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
 of the network-only jail other than the host's facts fails the pane, as the jail's does.
 
-A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
-jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
-of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
-`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
-by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
+A Claude Code pane (`pane: "claude"`) needs its own uid (tier A or A+B) on a shared server.
+Claude Code reads `/proc/self` at startup, and the jail grants access to `/proc` only with a dedicated uid.
+On a host with tier B alone, only the owner-only fallback is available.
 
 An agy pane (`pane: "agy"`) keeps the jail's file and signal rules when the host supports its two private loopback
 listeners. The jail supplies both sockets for the language server. agy reads `/etc/hosts` to resolve localhost and
 runs interactive `!` commands through the sandbox shell. Look for `pane_isolation: A`, `B` or `A+B` in the runner log.
 
-The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). With an older helper or a
-host that lacks support, the runner checks the network-only mode described above. If the log says
-`pane_isolation: none`, file reads are unconfined. Reserve those hosts for a single user or users who trust each other.
+The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). If those listeners are
+unavailable, agy requires another runner on a shared server. An owner-only server can use the fallback above.
 
 On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
@@ -3378,7 +3376,7 @@ run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
 objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
-keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.14.0`) scores each
+keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.16.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
 as the provider gave them). It applies wherever the run's own `web_search` runs (Parallel, keyless Firecrawl or Exa,
@@ -3389,7 +3387,7 @@ held and booked the same way. A fetch with no objective keeps the requested part
 OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
 set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for
-each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.14.0) ranks results …; each
+each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
 search sends that and each result's URL, title, snippet and published date to TypeSafe …`, for `web_fetch` `…; a fetch given an
 objective sends the page's text and the objective to TypeSafe …`, and for either `…; Jev off: no TypeSafe key` or
 `…; Jev off (AGENTRUN_WEB_JEV_OFF)`.
@@ -6119,8 +6117,12 @@ key for it and hands the operator no compute provider key.
      `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
 
    This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
-   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
-   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   (pi's and Claude Code's, through the pane bridge; Codex's, through the runner's relay to its exec server, and a
+   person's own `!command` in a Codex pane), Archil's serverless exec and a computer's `process.start` and `exec.run`
+   (computerd puts a call's environment over the image's). In a Codex pane the variables are added to each
+   `process/start` on its way from Codex to the exec server, after any keys the command asked for with
+   `agentrun-secret`, so Codex, its rollout and the TUI never see them, and what each command prints reaches them cut of
+   the token. A computer with no shell gets nothing. A kept or
    persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
    command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
    remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
@@ -6138,7 +6140,8 @@ key for it and hands the operator no compute provider key.
    git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
    pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
    pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
-   (items 1 to 6). A Codex pane's commands don't run through the bridge and are handed no token. Where the region runs
+   (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
+   exec server instead, and Codex's own process holds none. Where the region runs
    no command on its own, the clone runs in a sandbox the claim starts from the run's own computer, and that sandbox's
    git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
    same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
@@ -6152,7 +6155,7 @@ key for it and hands the operator no compute provider key.
    next keep removes what it left half written. On Archil the token also rides in the exec's line, which holds at most
    1024 bytes: an operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never
    staged on the disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a
-   command that holds a credential, which a Codex pane's commands don't. A repository a run clones, with an operator
+   command that holds a credential. A repository a run clones, with an operator
    token or otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository
    only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
    gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
@@ -6169,15 +6172,15 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
   past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
   give it a fresh token.
-- A background process and a computer's shell op are given their entries counted from the call's own environment, not
-  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A background process, a computer's shell op and a Codex pane's command are given their entries counted from the
+  call's own environment, not the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries
+  replaced for those calls.
 - A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
-  which is handed no token: `git push` and `gh` in its shell have no credential. Its agentrun MCP tools `push_branch` and
-  `open_pull_request`, and the clone of its repository, do use the token, on the server's side (item 7).
+- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
+  variable instead, as a pi or Claude Code pane's does.
 
 ## Uploads
 
@@ -6645,8 +6648,9 @@ A workflow's typed questions (its `judge`, `pick`, `sift`, `route` and `ask` nod
 this server's environment sets the provider's key. They are fast decisions, not agent turns: one request per node, with
 typed answers and their probabilities.
 
-- Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider. Set
-  `TYPESAFE_API_KEY`: it is the route whose key stays out of a run's reach (below). `OPENROUTER_API_KEY` also works,
+- Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider.
+  Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version.
+  Set `TYPESAFE_API_KEY`: it is the route whose key stays out of a run's reach (below). `OPENROUTER_API_KEY` also works,
   for Jev through OpenRouter, and so does a model gateway on OpenRouter: with `AGENT_MODEL_BASE_URL` on the host
   `openrouter.ai` and neither key set, Jev runs on `AGENT_MODEL_API_KEY`.
 - Parallel Decisions, through `@parcha/agentrun-decisions`, answers a node that says `provider: "parallel"`, with web
@@ -7560,12 +7564,14 @@ and says how its figure was reached.
   Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
   claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
   ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
-- `billable_usd` (on `GET /runs/{id}` alone, `billable/1`): `usd` less what its absorbed usage lines cost, the figure a
+- `billable_usd` (on `GET /runs/{id}` alone, `billable/2`): `usd` less what its absorbed usage lines cost, the figure a
   caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time so the run's cost record is
   whole; `billable_usd` alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run
   has none), so a run whose `usd` is known never has it null for want of a race; while the run is at work it is `usd`
   less the absorbed time booked so far, read from the same journal records as `usd`, and a bound `usd` gives a bound. Null only when `usd` is null or an absorbed
-  line's cost is unknown.
+  line's cost is unknown. Since `billable/2`, one exception: an ended run whose every unknown part is a paid call
+  absorbed with no figure (`absorbed: "cut_unpriced"`) reports its known billable lines, those calls left out; its
+  `usd` and `unpriced` stay as they are, and `learning_spend` reads its room and `bill_usd` against those lines.
 - `GET /stats` (`cost.basis`) and `GET /usage` (`basis`) say the same words over the runs they sum: `estimate` when any
   run's is, else `reported` when any run's is, else `unpriced`. A run whose end stored no basis (one that ended before
   this, or a workflow run: its run read still says its basis from its booking) counts as `estimate` when it cost anything.
@@ -7621,9 +7627,12 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for
   it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total`
   follows it. `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount.
-  The runner's own check against the cap does not: it counts the runner's amount at the run's rate, so after a mismatch
-  the room it leaves can differ from what those fields show. Only acknowledgements written after this server records
-  mismatches are corrected.
+  An acknowledgement on another receipt is refused: the run books nothing on that receipt, and the run's cap and the
+  runner's own check against it both keep the call at its hold, while its `tools` line carries the runner's amount. A
+  runner's amount above the hold is billed but counted at the hold, so a run can pass its cap by at most that
+  difference. An acknowledgement on the call's own receipt at another amount is booked at that amount on the run's cap;
+  the runner's own check counts the runner's amount at the run's rate. Only acknowledgements written after this server
+  records mismatches are corrected.
 - For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
   serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
   figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:
@@ -8357,6 +8366,8 @@ carries no cost at all, as from a provider that does not price the model. The te
   reap that does not hold does. SysV IPC objects (`ipcs`) a run leaves are not removed.
   `GET /v2/capabilities` says `run_isolation: "uid"`. A runner shared by many customers: see the threat model,
   [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md).
+- The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
+  `agentrun-runas`, its runner refuses to claim runs. Restore the helper or reinstall the image.
 - A platform that strips the image's file capabilities, or starts it with `no-new-privileges` (Docker's
   `security_opt: no-new-privileges:true`, Kubernetes' `allowPrivilegeEscalation: false`), leaves the helper unable to
   switch, or unable to start (a spawn `EPERM`): the runner then refuses to claim, saying so and naming the setting, and

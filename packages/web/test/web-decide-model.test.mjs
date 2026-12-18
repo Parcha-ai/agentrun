@@ -1,6 +1,6 @@
 // The Jev model a decider sends. A Jev decider on TypeSafe's route (jevProvider reading TYPESAFE_API_KEY) sends
-// JEV_MODEL, the version the thresholds were read on, never the moving jev-latest alias, unless the caller names a
-// model; OpenRouter's route, and any other provider, is sent none. The decider is deciderFrom over the scoring fake
+// JEV_MODEL, the exact TypeSafe patch, unless the caller names a model. Other routes, including OpenRouter, get
+// their provider's own default. The decider is deciderFrom over the scoring fake
 // (fixtures/decide-runs.mjs) under jevProvider's id and needs; no socket leaves the machine.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -25,8 +25,8 @@ test("a Jev decider on TypeSafe's route sends JEV_MODEL with every request, neve
   await w.fetch(PUBLIC, { find: "the registry entry" });
   const kinds = typesafe.asked.map(({ request }) => request.label);
   assert.deepEqual([...new Set(kinds)].sort(), ["web_fetch page guard", "web_fetch passages", "web_search sift"], "a sift, a judge and a page guard were asked");
-  assert.deepEqual(typesafe.asked.map(({ request }) => request.model), kinds.map(() => "jev-1.14.0"), "a Jev request went out on the jev-latest alias, or naming no model, which is the alias");
-  assert.equal(web.JEV_MODEL, "jev-1.14.0");
+  assert.deepEqual(typesafe.asked.map(({ request }) => request.model), kinds.map(() => "jev-1.16.0"), "each TypeSafe call names the exact patch");
+  assert.equal(web.JEV_MODEL, "jev-1.16.0");
 
   const named = jevOn("TYPESAFE_API_KEY");
   await searchOn(named.provider, { ...PRICE, model: "jev-1.13.0" });

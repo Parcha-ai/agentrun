@@ -194,6 +194,7 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-keys",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -280,6 +281,7 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
   const base = scratch(t, "agy-pane-fresh");
   const dir = join(base, "private");
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-fresh",
     makeBox: async () => {
       throw new Error("no sandbox in this test");
@@ -324,6 +326,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // pinned agy makes, its title's and its tool rater's among them, is still answered.
   const enforced = enforcePeers(t);
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
     home,
@@ -450,6 +453,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   rmSync(cwd, { recursive: true, force: true });
   const reHanded = [];
   const woken = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-pane",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: restored,
@@ -519,6 +523,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-leak",
     jail: join(base, "missing-jail"),
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
@@ -629,6 +634,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
   const handed = [];
   const lines = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-route",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base2, "agy-home"),
@@ -749,6 +755,7 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   let capped = true;
   const refused = () => Object.assign(new Error(CAP_WORDS), { code: "spend_cap_reached", figures: { spentUsd: 0.44, heldUsd: 0, needsUsd: 0.63, leastCapUsd: 1.07 } });
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-cap",
     makeBox: async () => ({ client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -831,6 +838,7 @@ for (const [what, cutParts, before] of [
   const lines = [];
   let made = 0;
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-cap",
     makeBox: async () => ((made += 1), { client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
     home: join(base, "agy-home"),
@@ -902,6 +910,7 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
   const lines = [];
   const asked = [];
   const session = await startAgyAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-agy-title",
     makeBox: async () => { throw new Error("no command runs here"); },
     home: join(base, "agy-home"),
