@@ -60,7 +60,8 @@ type Box = { w: number; h: number; cx: number; exit?: boolean; place: (x: number
  *  under the branches, inside a frame. An editor asks for more, for the controls it draws between the nodes. */
 type Room = { pad: number; gap: number; branchGap: number; names: number; join: number; frame: number };
 const ROOM: Room = { pad: PAD, gap: GAP, branchGap: BRANCH_GAP, names: NAMES, join: JOIN, frame: FRAME };
-const ROOMY: Room = { pad: 32, gap: 36, branchGap: 48, names: NAMES + 22, join: JOIN + 14, frame: FRAME + 16 };
+// Across a frame or branch join, controls on either side are 20px tall even at the editor's minimum scale (0.55).
+const ROOMY: Room = { pad: 32, gap: 36, branchGap: 48, names: NAMES + 22, join: 40, frame: 40 };
 
 type Rect = { x: number; y: number; w: number; h: number };
 /** Where the drawing put each node: its whole box (`cx` its spine, from the box's left), and its card or exit pill. A
@@ -242,15 +243,19 @@ function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
 function chainBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
   const parts = kids.map((k) => (k.node.kind === "escalate" ? tracked(ctx, k.node.path, exitRow(ctx, k.node, false)) : layout(ctx, k.node)));
   const { gap } = ctx.room;
+  // Only a chain that is itself a step has insert points both inside and outside its ends.
+  const inset = ctx.room === ROOMY && /\/steps\/\d+$/.test(node.path) ? ctx.room.frame : 0;
   let left = W / 2, right = W / 2, h = -gap;
   for (const p of parts) { left = Math.max(left, p.cx); right = Math.max(right, p.w - p.cx); h += p.h + gap; }
+  const w = left + right + 2 * inset;
   return {
-    w: left + right, h, cx: left,
+    w, h: h + 2 * inset, cx: left + inset,
     place: (x, y) => {
       const g = group(ctx, node, "chain");
-      const spine = x + left;
-      let at = y;
-      let from: number | null = null;
+      const spine = x + left + inset;
+      if (inset) g.appendChild(el("rect", { x, y, width: w, height: h + 2 * inset, class: "frame" }));
+      let at = y + inset;
+      let from: number | null = inset ? y : null;
       parts.forEach((p, i) => {
         if (i) at += gap;
         if (p.exit) { if (from === null) from = at; }
@@ -259,7 +264,7 @@ function chainBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
         at += p.h;
         if (!p.exit) from = at;
       });
-      if (parts[parts.length - 1].exit && from !== null) g.appendChild(wire(spine, from, spine, at, "spine"));
+      if ((inset || parts[parts.length - 1].exit) && from !== null) g.appendChild(wire(spine, from, spine, at + inset, "spine"));
     },
   };
 }
