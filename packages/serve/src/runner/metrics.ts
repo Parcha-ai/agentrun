@@ -62,10 +62,15 @@ export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<s
 export const END_CUT_FIELD = "endCut";
 
 /** A live spend read counts bookings, not pending holds. Keep the matching
- *  request for each booking so the model and session metadata stay available. */
-export function withoutOpenRequests(entries: readonly EntryLike[]): readonly EntryLike[] {
+ *  request for each booking, and after a cut keep unanswered model requests
+ *  as unpriced until their bookings arrive. */
+export function withoutOpenRequests(entries: readonly EntryLike[], cut: boolean): readonly EntryLike[] {
   const booked = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn).map(turnOf));
-  return entries.filter((e) => e.kind !== RUNNER_RECORDS.request || booked.has(turnOf(e)));
+  const sessions = cut ? sessionConversations(entries) : undefined;
+  const paid = sessions?.get(TOOL_SESSION);
+  const decisions = sessions?.get(DECISION_SESSION);
+  return entries.filter((e) => e.kind !== RUNNER_RECORDS.request || booked.has(turnOf(e)) ||
+    (cut && Number(e.conversationId) !== paid && Number(e.conversationId) !== decisions));
 }
 
 /** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:

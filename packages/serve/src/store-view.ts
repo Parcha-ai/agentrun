@@ -796,7 +796,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // reading below.
   // A pane's too while it goes on: its turns are its session's, so it has no usage row to read its cost from.
   const idleCost = idleBooking(records.entries as never, model, !lookingBack && stoppedByPerson(runRow, row.kind));
-  const liveCost = !lookingBack && runRow.state === "running" ? inFlightBooking(records.entries as never) : undefined;
+  const liveCost = !lookingBack && runRow.state === "running" ? inFlightBooking(records.entries as never, turns.cut) : undefined;
   const bookedCost = idleCost ?? liveCost ?? bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
   const endCost = bookedCost?.requests ? bookedCost : undefined;
   const endSaid = (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.costUsd;

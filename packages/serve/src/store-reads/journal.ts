@@ -67,7 +67,7 @@ export async function runReflect(store: Store, runId: string, context: Context):
 type Records = Awaited<ReturnType<typeof journalRecords>>;
 
 /** runReflect over records already read. */
-export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
+export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
   const ranges = reflectRanges(records.submissions ?? [], records.entries);
   const newest = ranges.at(-1);
   if (newest === undefined) return undefined;
@@ -383,10 +383,10 @@ const catalogNamed = (rows: TimelineEvent[], catalog: ReadonlyMap<string, string
 
 /** Whether the run's newest turn is over, cut (turns.ts: no message of the run's open, the newest one's end interrupted),
  *  its end-of-run turn's entries apart, as the run's view reads its status. */
-function turnCutOf(records: Records, reflect: Reflect | undefined): boolean {
+export function turnCutOf(records: Pick<Records, "entries" | "submissions">, reflect = reflectOf(records) as Reflect | undefined): boolean {
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], reflect ? (id: number) => reflects(reflect, id) : undefined);
-  return turns.end()?.status === "interrupted";
+  return turns.cut;
 }
 
 /** `rows` with each tool call's result row carrying the computer protocol calls it made (`computer_calls`, and

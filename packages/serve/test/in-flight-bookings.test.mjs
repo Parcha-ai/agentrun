@@ -68,7 +68,10 @@ async function working(t) {
         listed: listed.costUsd ?? null, single: read.costUsd ?? null, detail: cost.usd,
         billable: served.billable_usd, usage: report.total_usd, unpriced: report.unpriced_runs,
       }, { listed: usd, single: usd, detail: usd, billable: usd, usage: known, unpriced: Number(usd === null) });
-      if (usd === null) assert.deepEqual([cost.so_far_usd, cost.unpriced], [known, 1]);
+      if (usd === null) {
+        assert.deepEqual([served.usd, cost.so_far_usd, cost.unpriced], [null, known, 1]);
+        assert.equal(report.lines.find(line => line.meter === "tokens")?.unpriced_runs, 1);
+      }
       const row = await store.runs.get(id);
       assert.deepEqual([row.state, row.costUsd], ["running", null]);
     },
