@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { isMain } from "../../../../scripts/is-main.mjs";
 import { startUpstream } from "../../dist/runner/codex-upstream.js";
 
-export async function openCodex(t, command, args, wellFormed) {
+export async function startCodex(t, command, args) {
   const { spawn } = await import("node:child_process");
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -24,6 +24,11 @@ export async function openCodex(t, command, args, wellFormed) {
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" },
   });
   app.once("exit", () => app.stdio[3].destroy());
+  return { app, home };
+}
+
+export async function openCodex(t, command, args, wellFormed) {
+  const { app, home } = await startCodex(t, command, args);
   const stderr = [];
   app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
   const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });

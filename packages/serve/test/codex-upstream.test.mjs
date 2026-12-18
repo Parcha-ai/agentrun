@@ -4,13 +4,14 @@
 // exactly one TUI, answered once, never left with no one to answer it. app-server here is a stand-in on two streams.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { openCodex } from "./fixtures/codex-upstream.mjs";
+import { openCodex, startCodex } from "./fixtures/codex-upstream.mjs";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
 import { codexBinary, verifyCodexBinary, wellFormed } from "@parcha/agentrun-harness-codex";
 
@@ -462,6 +463,27 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   inject(4, `whole ${EMOJI}`);
   assert.ok(await answer(4), "control: a whole emoji");
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
+});
+
+test("Codex cleanup keeps the home until a CLI stopped mid-write has exited", { timeout: 15_000 }, async (t) => {
+  // Hold a file open between writes. Signal readiness only once the first part is on disk.
+  const writer = `{
+    printf first
+    echo ready >&3
+    sleep 12
+    printf last
+  } 3>&1 > "$HOME/partial"`;
+  const { app, home } = await startCodex(t, "/bin/sh", ["-c", writer]);
+  const file = join(home, "partial");
+  await once(app.stdout, "data");
+  assert.equal(readFileSync(file, "utf8"), "first");
+  const exited = once(app, "exit", { signal: AbortSignal.timeout(10_000) })
+    .then(([, signal]) => ({ signal, kept: existsSync(file) }));
+  // Runs after the fixture's cleanup hook.
+  t.after(async () => {
+    assert.deepEqual(await exited, { signal: "SIGKILL", kept: true });
+    assert.equal(existsSync(home), false);
+  });
 });
 
 for (const [scenario, phase, action] of [
