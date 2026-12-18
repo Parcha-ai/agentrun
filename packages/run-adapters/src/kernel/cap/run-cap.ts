@@ -32,6 +32,7 @@ export interface RunCapOptions {
   learningCeilingUsd?(capUsd: number): number;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
+  amendReservation?: ModelPortOptions["amendReservation"];
   recoverReservation?: ModelPortOptions["recoverReservation"];
   /** The run's model requests' models, by id and route (BeforeRequestOptions.modelOf; its decisions' are the cap's own). */
   modelOf(id: string, route?: string): CapModel | undefined;
@@ -293,7 +294,7 @@ export function runCap(options: RunCapOptions): RunCap {
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
-  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
+  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
   return {
     before,
     asked: (request) => capRequestOf("asked", request, pricing),
@@ -381,7 +382,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
 }
 
 /** On a run with rates, how its steps' bookings read their figures for the cap (ModelPortOptions.rateOf, servedBy). */
-type StepRating = { readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
+type StepRating = { readonly amendReservation?: ModelPortOptions["amendReservation"]; readonly recoverReservation?: ModelPortOptions["recoverReservation"]; readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */

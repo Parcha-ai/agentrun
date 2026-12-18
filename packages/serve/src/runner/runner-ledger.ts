@@ -50,12 +50,12 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
-type Pending = { ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
+type Pending = { fixedRating?: true; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
 type Open = { readonly meter?: Meter; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
-type Charges = Record<string, { turnId: string; micros: number; inherited?: { meter: Meter; rate?: number } }>;
+type Charges = Record<string, { turnId: string; micros: number; amendRate?: number; corrected?: true; inherited?: { meter: Meter; rate?: number } }>;
 type Folded = { count: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
@@ -112,7 +112,9 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   const { turnId, ledgerCharges, ledgerProof: proof } = budget;
   const prior = at.folded;
   if (guard && at.charges && at.turn?.id !== turnId) {
-    at = { ...at, charges: Object.fromEntries(Object.entries(at.charges).filter(([, charge]) => charge.turnId === turnId)) };
+    // A delayed receipt still corrects the run, never the new turn's guard.
+    at = { ...at, charges: Object.fromEntries(Object.entries(at.charges).filter(([, charge]) =>
+      charge.turnId === turnId || (charge.amendRate !== undefined && !charge.corrected))) };
   }
   if (prior && proof?.hash === prior.hash) {
     return { row: at, included: guard ? (prior.turnId === turnId ? prior.turn : 0) : prior.run };
@@ -121,9 +123,13 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   let run = extendsPrior ? prior.run : 0;
   let turn = extendsPrior && prior.turnId === turnId ? prior.turn : 0;
   const charges = { ...at.charges };
+  let pendingReceipt = false;
   for (const [id, charge] of Object.entries(charges)) {
     const billed = ledgerCharges?.[id];
     if (billed?.turnId !== charge.turnId) continue;
+    // A stale prefix may still name the old price after a correction.
+    // Credit only the overlap and keep the id until the journal agrees.
+    if (charge.amendRate !== undefined && (!charge.corrected || billed.micros !== charge.micros)) pendingReceipt = true;
     const credit = Math.min(charge.micros, billed.micros);
     run += credit;
     if (charge.turnId === turnId) turn += credit;
@@ -132,7 +138,7 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   const included = guard ? turn : run;
   // A concurrent sample may still carry the previous prefix. Keep the
   // checkpoint until the sampler catches up. Amendable steps must stay keyed.
-  if (!proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
+  if (pendingReceipt || !proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
       Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, included };
   const folded = { count: proof.count, hash: proof.hash, run, turn, turnId };
   return { row: { ...at, charges, folded }, included };
@@ -154,7 +160,8 @@ export interface TurnAsk {
 
 export interface TurnReservations {
   reserveTurn(ask: TurnAsk): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
-  settleTurn(id: string, usd: number | null, servedBy?: string, recovered?: boolean): Promise<void>;
+  settleTurn(id: string, usd: number | null, servedBy?: string, recovered?: boolean, amendable?: boolean): Promise<void>;
+  amendSettled(id: string, usd: number): Promise<void>;
 }
 
 /** A claim's ledger of the runner's paid steps for its run. */
@@ -500,7 +507,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number, amendable = false): Promise<void> => inTurn(async () => {
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
@@ -518,11 +525,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const next: Row = { ...at, settled: at.settled + charge, open,
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
       ...(step.ledgerId && at.turn && charge > 0 && {
-        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge } },
+        charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
+          ...(amendable && step.meter && { amendRate: step.rate }) } },
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
         ...(step.computeEnd !== undefined && { compute: metered(at.turn.compute, step.computeEnd, charge) }) } }),
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(turnBudget && step.admittedUsd !== undefined && { fixedRating: true as const }), ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -559,7 +567,26 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       kernel.set(id, ask.meter);
       return { id };
     },
-    async settleTurn(id, usd, servedBy, recovered) {
+    async amendSettled(id, usd) {
+      if (!turnBudget || !Number.isFinite(usd) || usd < 0) return;
+      await inTurn(async () => {
+        const at = row ?? await load();
+        const was = at.charges?.[id];
+        if (!was) return;
+        // A lost settle write can leave the original reservation at its hold.
+        const rate = was.amendRate ?? was.inherited?.rate;
+        if (rate === undefined) return;
+        const micros = Math.min(was.micros, reservationMicros(usd, rate));
+        if (micros === was.micros) return;
+        const released = was.micros - micros;
+        const next = { ...at, settled: at.settled - released,
+          charges: { ...at.charges, [id]: { turnId: was.turnId, micros, amendRate: rate, corrected: true as const } },
+          ...(at.turn?.id === was.turnId && { turn: { ...at.turn, settled: at.turn.settled - released } }) };
+        await persist(next);
+        row = next;
+      });
+    },
+    async settleTurn(id, usd, servedBy, recovered, amendable) {
       const meter = kernel.get(id);
       if (!rateOf) return;
       if (!meter) {
@@ -582,7 +609,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
       const charge = usd !== null && Number.isFinite(usd) && usd >= 0 && servedBy
         ? reservationMicros(usd, rateOf(servedBy, meter)) : undefined;
-      await close(id, usd, undefined, charge);
+      await close(id, usd, undefined, charge, amendable);
       kernel.delete(id);
     },
     over(child, rated) {
@@ -656,7 +683,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const delta = reservationMicros(amount, held.rate) - held.usd;
+              // A sponsored price or a floor cannot be reconstructed from a multiplier.
+              const delta = held.fixedRating ? 0 : reservationMicros(amount, held.rate) - held.usd;
               const next = { ...at, awaiting, settled: at.settled + delta,
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
@@ -664,6 +692,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
               writing = persist(next).then(() => { row = next; });
               await writing;
+              if (held.fixedRating) log(`event=kept_rating step=${held.step} receipt=${digest(key)}`);
               if (live) return (usd = amount);
             })).catch((error: unknown) => {
               if (!misdirected && !redirect) throw error;

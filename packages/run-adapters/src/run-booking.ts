@@ -247,8 +247,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           const flight = admitted.get(key);
           return { verdict: { ...verdict, reservation: {
             id: reservation.id,
-            async settle(usd: number | null, by?: string) {
-              await reservation.settle(usd, by);
+            async settle(usd: number | null, by?: string, amendable?: boolean) {
+              await reservation.settle(usd, by, amendable);
               if (usd === 0 && admitted.get(key) === flight) admitted.delete(key);
             },
           } }, settling };

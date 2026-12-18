@@ -23,14 +23,16 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   });
   const recoverReservation = async (id: string, usd: number | null, servedBy?: string) =>
     (await owner()).settleTurn(id, usd, servedBy, true);
-  return { rateOf, recoverReservation, turnBudget: async () => {
+  const amendReservation = async (id: string, usd: number) => (await owner()).amendSettled(id, usd);
+  return { rateOf, recoverReservation, amendReservation, turnBudget: async () => {
     const budget = await read();
     const reserve = async (ask: TurnAsk) => {
       const ledger = await owner();
       const answer = await ledger.reserveTurn(ask);
       if ("shared" in answer) return;
       if ("refuse" in answer) return answer;
-      return { id: answer.id, settle: (usd: number | null, servedBy?: string) => ledger.settleTurn(answer.id, usd, servedBy) };
+      return { id: answer.id, settle: (usd: number | null, servedBy?: string, amendable?: boolean) =>
+        ledger.settleTurn(answer.id, usd, servedBy, false, amendable) };
     };
     return { ...budget, reserve };
   } };

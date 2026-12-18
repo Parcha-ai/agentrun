@@ -864,6 +864,9 @@ for (const fold of [false, true]) test("a paid receipt lowers the host reservati
   }
   const epoch = fold ? 2 : 1;
   const paid = fold ? await open(epoch) : first;
+  const policy = claim(epoch);
+  await policy.amendReservation(id, 0.11);
+  assert.equal(read().settled, 100_000, "a larger report cannot raise a settled charge");
   assert.equal(await paid.amend("receipt", () => 0.04), 0.04);
   assert.equal(read().settled, 40_000);
   assert.equal(read().turn.settled, 40_000);
@@ -874,6 +877,11 @@ for (const fold of [false, true]) test("a paid receipt lowers the host reservati
   await claim(epoch).amendReservation(id, 0.11);
   assert.equal(read(), corrected, "a replay or a larger report cannot move spend");
   assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+  if (fold) {
+    // A sampler may still give the original amount after the correction.
+    await (await ask(epoch, 0.01)).settle(0);
+    assert.equal(read().charges[id]?.micros, 40_000, "the old prefix cannot absorb the correction");
+  }
   await sample(40_000);
   assert.ok((await ask(epoch, 0.160001)).refuse);
   assert.ok((await ask(epoch, 0.16)).id);
@@ -897,10 +905,10 @@ test("a trusted rated booking keeps its rating on amendment and logs once", asyn
   assert.equal(logs.filter(line => line.includes("event=kept_rating")).length, 1);
 });
 
-test("a synced receipt retries the host correction after a lost write without pricing twice", async () => {
-  const { claim, store, read, turn } = sharedRoom(0.5, { "*": 1, "a/tools": 2 });
+for (const cap of [0.5, null]) test("a synced receipt retries the host correction without pricing twice, cap: " + cap, async () => {
+  const { claim, store, read, turn } = sharedRoom(cap, { "*": 1, "a/tools": 2 });
   const sessions = memorySessionStore();
-  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => 0.5, modelOf: () => model })
+  const open = async epoch => runCap({ ...claim(epoch), sessions, capUsd: () => cap ?? undefined, modelOf: () => model })
     .tools(await sessions.open(TOOL_SESSION));
   const first = await open(1);
   await first.admit({ ...job("lookup", 0.1), chargedBy: "a" });
@@ -916,9 +924,11 @@ test("a synced receipt retries the host correction after a lost write without pr
   store.settings.replaceIf = replace;
   turn.turnId = "second";
   const second = await open(2);
-  await (await (await claim(2).turnBudget()).reserve({ holdUsd: 0.01, provider: "a", meter: "tokens" })).settle(0.01);
+  const budget = await claim(2).turnBudget();
+  const current = await budget.reserve({ holdUsd: 0.01, provider: "a", meter: "tokens" });
+  await current.settle(0.01);
   assert.equal(await second.amend("receipt", () => assert.fail("already priced")), undefined);
-  assert.equal(read().charges[id].micros, 80_000);
+  assert.equal(read().charges[id]?.micros, 80_000);
   assert.equal(read().settled, 90_000);
   assert.equal(read().turn.settled, 10_000);
   assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
