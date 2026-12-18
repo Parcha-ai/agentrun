@@ -952,6 +952,23 @@ for (const billable of [false, true]) test(`a retry bill follows the decision re
   assert.deepEqual(parts.exactBill, { usd: 1.375, billable_usd: billable ? 0.375 : 0.25 });
 });
 
+for (const booked of [true, false]) test(`a retry bill checks measured computer time against usage (booked: ${booked})`, async t => {
+  const { T0 } = await import("./store-helpers.mjs");
+  const { parts, usage } = await retryBill(t, booked ? 0.125 : 0, async (store, claim) => {
+    await store.computerIntervals.opened({ runId: claim.runId, provider: "e2b", providerId: "box", kind: "sandbox",
+      gpuType: null, gpuCount: null, cpus: 2, memoryMb: 1024, diskGb: null, startedAt: T0 });
+    await store.computerIntervals.ended("e2b", "box", T0 + 1_000);
+    if (!booked) return [];
+    await store.computerIntervals.booked("e2b", "box", 1_000);
+    return ["vcpu", "memory"].flatMap((tag, i) => paid(i + 1, "compute", "e2b", 0.0625, { tool: "compute", tag, owed: true }));
+  });
+  assert.deepEqual(usage.lines.filter(l => l.meter === "compute_time").map(l => l.usd), booked ? [0.0625, 0.0625] : [null, null]);
+  if (booked) {
+    assert.equal(usage.total.usd, 1.375);
+    assert.deepEqual(parts.exactBill, { usd: usage.total.usd, billable_usd: 0.375 });
+  } else assert.equal(parts.exactBill, undefined, "unpriced computer time prevents an exact bill");
+});
+
 test("a redirected estimate cannot prove a retry bill without the destination's own report", async t => {
   const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
   const { parts, usage } = await retryBill(t, 0.5, async (store, claim) => {

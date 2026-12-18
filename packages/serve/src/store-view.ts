@@ -956,7 +956,8 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // The job, its full bound and the tools split must use the same checked receipts.
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
-  const priced = (rows: EntryLike[]) => billedEntries(store, runId, rows, reports, unpricedPaidCalls(rows).size > 0);
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const priced = (rows: EntryLike[]) => billedEntries(store, runId, rows, reports, rows === entries ? rawGap : unpricedPaidCalls(rows).size > 0);
   const paid = await priced(entries);
   const full = records.entries as unknown as EntryLike[];
   const checkBound = reports && bound && runRow.costAtMostUsd === bound.usd;
@@ -964,14 +965,17 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // The same decision receipt and claim payer as /usage apply to both sides of the bound.
   const receipts = new Map(decisions.map(receipt => [receiptIdOf(receipt), receipt]));
   const operator = checkBound ? await operatorDecisions(store, runId) : undefined;
-  const book = (rows: EntryLike[]) => usageLinesOf(rows, launch, receipts, undefined, attempts, full, { ended, operator });
+  const rows = checkBound && store.computerIntervals ? await store.computerIntervals.forRun(runId) : [];
+  const computers = { rows, at: Date.now() };
+  const book = (journal: EntryLike[]) => usageLinesOf(journal, launch, receipts, computers, attempts, full, { ended, operator });
   const booked = checkBound ? book(paid) : undefined;
   const whole = booked && entries.length !== full.length ? book(await priced(full)) : booked;
   const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;
-  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(paid, attempts, ended, launch);
+  // Outside the retry proof a settled job keeps its recorded split. Only a raw gap needs a report to complete it.
+  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(rawGap ? paid : entries, attempts, ended, launch);
   const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
@@ -1090,7 +1094,10 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
-  if (ended && bound && runRow.costAtMostUsd === bound.usd) await operatorDecisions(store, runId);
+  if (ended && bound && runRow.costAtMostUsd === bound.usd) {
+    await operatorDecisions(store, runId);
+    if (store.computerIntervals) await store.computerIntervals.forRun(runId);
+  }
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
