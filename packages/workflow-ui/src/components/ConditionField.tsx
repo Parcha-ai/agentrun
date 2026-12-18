@@ -1,10 +1,11 @@
 import { useState, type ReactNode } from "react";
 import type { WorkflowDocument } from "@dsl/edit";
 import { FIELD_TYPES, MECHANICAL_PREDICATES, WORKFLOW_PREDICATES, type WorkflowPredicateName } from "@dsl/vocabulary";
-import { useLabels } from "../labels";
+import { format, useLabels } from "../labels";
 import { schemaScope, schemasOf } from "../lib/nodeChoices";
-import { nodeAt } from "../lib/nodeFields";
+import { nodeAt, readDraft } from "../lib/nodeFields";
 import { completions, pathsInto } from "../lib/stateNames";
+import { DraftText } from "./DraftText";
 import { Button } from "../ui/button";
 import { Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
@@ -32,9 +33,23 @@ function initial(predicate: WorkflowPredicateName): Rule {
 
 type Write = (value: unknown) => void;
 function Numeric({ label, value, write, fallback }: { label: string; value: unknown; write: Write; fallback?: number }) {
-  return <Field label={label}><Input type="number" step="any" value={typeof value === "number" ? value : ""}
-    placeholder={fallback === undefined ? undefined : String(fallback)}
-    onChange={e => write(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : undefined)} /></Field>;
+  const words = useLabels();
+  const [error, setError] = useState<string>();
+  return <Field label={label} error={error}>
+    <DraftText one inputMode="decimal" value={typeof value === "number" ? String(value) : ""}
+      placeholder={fallback === undefined ? undefined : String(fallback)}
+      onRevert={() => setError(undefined)}
+      onCommit={draft => {
+        const result = readDraft(label, { kind: "number", integer: false }, draft, words);
+        if (!result.ok || (result.value === undefined && fallback === undefined)) {
+          setError(result.ok ? format(words.numberError, { name: label }) : result.message);
+          return false;
+        }
+        setError(undefined);
+        write(result.value);
+        return true;
+      }} />
+  </Field>;
 }
 
 function Scalar({ value, write }: { value: unknown; write: Write }) {
@@ -47,7 +62,7 @@ function Scalar({ value, write }: { value: unknown; write: Write }) {
     {typeof value === "boolean" ? <Field label={w.conditionValue}><Picker label={w.conditionValue} className="w-full"
       value={String(value)} onChange={v => write(v === "true")}
       options={[{ value: "true", label: w.conditionTrue }, { value: "false", label: w.conditionFalse }]} /></Field>
-      : typeof value === "number" ? <Numeric label={w.conditionValue} value={value} write={v => write(v ?? 0)} />
+      : typeof value === "number" ? <Numeric label={w.conditionValue} value={value} write={write} />
       : <Field label={w.conditionValue}><Input value={text(value)} onChange={e => write(e.target.value)} /></Field>}
   </div>;
 }
@@ -91,7 +106,7 @@ function Predicate({ value, names, write, mechanical = false }: {
         <Numeric label={w.conditionMinimum} value={rule.gte} fallback={0.6} write={set("gte")} />
       </> : kind && <PathChoice names={names} value={rule[key]} label={w.conditionPath} write={set(key)} />}
     {kind === "field_equals" && <Scalar value={rule.value} write={set("value")} />}
-    {["count_gte", "gte", "lt"].includes(kind) && <Numeric label={w.conditionValue} value={rule.n} write={set("n")} />}
+    {["count_gte", "gte", "lt"].includes(kind) && <Numeric key={kind} label={w.conditionValue} value={rule.n} write={set("n")} />}
     {kind === "field_type" && <Field label={w.type}><Picker className="w-full" label={w.type} value={text(rule.type)}
       options={FIELD_TYPES.map(value => ({ value, label: w[`condition_${value}`] }))} onChange={set("type")} /></Field>}
     {kind === "quote_missing" && <Field label={w.conditionQuote}>

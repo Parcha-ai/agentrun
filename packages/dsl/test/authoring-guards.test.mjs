@@ -69,3 +69,21 @@ test('a code patch inside a loop leaves a missing output as a warning', () => {
   assert.equal(result.ok, true);
   assert.match(result.warnings[0], /reply/);
 });
+
+test('a child output is checked on save even though the parent supplies its input keys', async () => {
+  const code = { node: 'code', label: 'prepare', code: 's => ({ copy: s.topic })' };
+  const child = flow(code);
+  child.output.path = 'reply';
+  const doc = flow({ node: 'workflow', label: 'sub', workflow: child, input: { topic: '{topic}' }, out: 'Answer', as: 'result' });
+  doc.output.path = 'result';
+  const broken = check(doc);
+  assert.equal(broken.ok, false);
+  assert.equal(broken.issues[0].path, '/root/steps/0/workflow');
+  assert.match(broken.issues[0].message, /reply/);
+  const run = await runWorkflow(doc, { topic: 'fruit' }, { runCode: async () => ({ reply: { text: 'fruit' } }) });
+  assert.deepEqual(run.output, { text: 'fruit' });
+  code.code = 's => ({ ...s })';
+  assert.match(check(doc).warnings[0], /at \/root\/steps\/0\/workflow: .*reply/);
+  code.code = 's => ({ reply: { text: s.topic } })';
+  assert.deepEqual(check(doc), { ok: true });
+});

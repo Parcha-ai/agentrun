@@ -696,7 +696,7 @@ export type ValidateWorkflowOptions = {
 };
 
 export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[]; reserved?: ReservedName[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[]; reserved?: ReservedName[] } {
-  return checkDocument(workflow, opts, true);
+  return checkDocument(workflow, opts, opts?.input === undefined && opts?.inputKeys === undefined);
 }
 
 // A stored document is checked before the run has supplied input keys or host patches.
@@ -1002,7 +1002,7 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
         if (reachability) {
           // Authoring only. At run time the host can supply runCode and afterNode patches.
           // Keep those contracts and the existing checks for reads after code unchanged.
-          if (authoring && derived && workflow.output?.path) {
+          if (authoring && workflow.output?.path) {
             const names = node.as ? [node.as] : codeOutputKeys(node.code);
             if (names) for (const key of names) written.add(key);
             else dynamicPatch = true;
@@ -1290,7 +1290,8 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
         else {
           if (containsReportNode(child.root, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
-          const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) });
+          // The invocation fixes the child's input keys even while authoring the parent.
+          const validated = checkDocument(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) }, authoring);
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
           // The child's findings that warn (past a map or a loop in it, or against derived keys) are the parent's too, at their
           // place in the parent, as its errors are. Its cost advice is the parent's own walk's (workflowWarnings visits a
@@ -1385,7 +1386,7 @@ function checkDocument(workflow: Workflow, opts: ValidateWorkflowOptions | undef
   if (reachability && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
     if (reachability.unknowable) {
-      if (authoring && derived && !reached(head) && !written.has(head)) {
+      if (authoring && !reached(head) && !written.has(head)) {
         if (dynamicPatch) derivedWarnings.push(formatPointerWarning("STATE_PATH_UNPRODUCED", "", `output: no step declares "${head}". Check that a code step returns this field.`));
         else unreached("STATE_PATH_UNPRODUCED", "", `output: no step writes "${head}". Save a result under that name or change the output path.`);
       }
