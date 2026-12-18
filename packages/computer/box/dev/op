@@ -132,10 +132,11 @@ put() {
 	mv -f -T "$1" "$2"
 }
 
-# put_stamp KIND: the stamp, put after op and op.sig, naming the check KIND (gpg or sha256), op's sum and op's size.
+# put_stamp KIND: the stamp, put after op and op.sig, naming the check KIND (gpg or sha256), op's sum and op's size;
+# non-zero when it cannot be written.
 put_stamp() {
-	new_stamp=$(mktemp "$dir/.op.verified.$$.XXXXXX")
-	printf '%s %s %s\n' "$1" "$sum" "$(wc -c <"$dir/op" | tr -d ' ')" >"$new_stamp"
+	new_stamp=$(mktemp "$dir/.op.verified.$$.XXXXXX") || return 1
+	printf '%s %s %s\n' "$1" "$sum" "$(wc -c <"$dir/op" | tr -d ' ')" >"$new_stamp" || return 1
 	put "$new_stamp" "$stamp"
 }
 
@@ -156,16 +157,24 @@ signed() {
 	return 1
 }
 unchecked() { say "op.sig could not be checked ($why), so the pinned sha256 sums are all that was checked, as without gpgv"; }
-# ident PATH: its device and inode, which renaming keeps and putting another entry there changes.
+# ident PATH: its device and inode, which renaming keeps and putting another entry there changes; empty without stat.
 ident() { stat -c '%d:%i' "$1" 2>/dev/null || :; }
-# set_aside PATH ID: PATH renamed into $aside if it is still the entry ID that this call checked. One another call has
-# put there since is left as it is, and one that changed between the look and the rename goes back unless taken.
+# set_aside PATH ID: PATH renamed into $aside, its name added to $moved. The identity check needs stat. With an ID, PATH
+# goes only while it is still the entry this call checked: one another call has put there since stays, and one that
+# changed between the look and the rename goes back unless its path is taken. With no ID (no stat), PATH goes as it is:
+# a refused cache left in place would be refused on every call, and a call racing here fails safe at worst.
 set_aside() {
-	[ -n "$2" ] && [ "$(ident "$1")" = "$2" ] || return 0
-	mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
-	[ "$(ident "$aside/${1##*/}")" = "$2" ] || mv -n -T "$aside/${1##*/}" "$1" 2>/dev/null || :
+	[ -n "$aside" ] || return 0
+	if [ -n "$2" ]; then
+		[ "$(ident "$1")" = "$2" ] || return 0
+		mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
+		[ "$(ident "$aside/${1##*/}")" = "$2" ] || { mv -n -T "$aside/${1##*/}" "$1" 2>/dev/null || :; return 0; }
+	else
+		mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
+	fi
+	moved="${moved:+$moved, }${1##*/}"
 }
-refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so $1 and nothing runs"; exit 1; }
+refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ (gpgv says $why)}, so $1"; exit 1; }
 
 kind= stamped_sum= stamped_size=
 if [ -f "$dir/op" ] && [ ! -L "$dir/op" ] && [ -x "$dir/op" ] && [ -f "$stamp" ] && [ ! -L "$stamp" ]; then
@@ -177,21 +186,32 @@ gpg) exec "$dir/op" "$@" ;;
 sha256)
 	command -v gpgv >/dev/null || exec "$dir/op" "$@"
 	if [ -f "$dir/op.sig" ] && [ ! -L "$dir/op.sig" ]; then
-		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX")
 		seen_stamp=$(ident "$stamp") seen_op=$(ident "$dir/op") seen_sig=$(ident "$dir/op.sig")
-		rc=0
-		signed "$dir/op" "$dir/op.sig" || rc=$?
+		# No scratch folder for the key and gpgv's home is no check at all.
+		rc=2 why="no scratch folder could be made in ${TMPDIR:-/tmp} (TMPDIR)"
+		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX" 2>/dev/null) || part=
+		if [ -n "$part" ]; then
+			rc=0
+			signed "$dir/op" "$dir/op.sig" || rc=$?
+		fi
 		if [ "$rc" = 1 ]; then
 			# What this call checked goes aside, the stamp first so no call trusts op from here: the next call downloads
 			# again. An entry another call has put since is not what was checked, and stays.
-			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX")
+			moved=
+			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX" 2>/dev/null) || aside=
 			set_aside "$stamp" "$seen_stamp"
 			set_aside "$dir/op" "$seen_op"
 			set_aside "$dir/op.sig" "$seen_sig"
-			refused "the cached op, op.sig and stamp were set aside"
+			[ -z "$moved" ] || refused "it set aside $moved and nothing runs"
+			refused "nothing runs; nothing was set aside (none of it is still what this call checked, or $dir cannot be written)"
 		fi
-		# No check could be made: the cache runs as it would without gpgv, its stamp still sha256 for a later call.
-		if [ "$rc" = 0 ]; then put_stamp gpg; else unchecked; fi
+		# No check could be made: the cache runs as it would without gpgv, its stamp still sha256 for a later call. A
+		# stamp that cannot be upgraded (a folder made read-only) leaves op to run all the same.
+		if [ "$rc" != 0 ]; then
+			unchecked
+		elif ! put_stamp gpg 2>/dev/null; then
+			say "op.sig is good, but the stamp in $dir could not be upgraded to gpg, so a later call checks op.sig again"
+		fi
 		rm -rf "$part"
 		trap - EXIT
 		exec "$dir/op" "$@"
@@ -200,7 +220,10 @@ sha256)
 esac
 
 for x in curl unzip sha256sum base64; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
-part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX")
+part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX" 2>/dev/null) || {
+	say "no download folder could be made in ${TMPDIR:-/tmp}: set TMPDIR to a folder this user can write"
+	exit 1
+}
 url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
 say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
 curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
@@ -218,7 +241,7 @@ if command -v gpgv >/dev/null; then
 	signed "$part/unpacked/op" "$part/unpacked/op.sig" || rc=$?
 	case "$rc" in
 	0) checked=gpg ;;
-	1) refused "the download was removed" ;;
+	1) refused "the download was removed and nothing runs" ;;
 	*) unchecked ;;
 	esac
 else

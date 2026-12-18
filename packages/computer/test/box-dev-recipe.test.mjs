@@ -600,7 +600,7 @@ test("op refuses a cached op stamped by its sums alone whose signature gpgv now 
     assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"));
     const ran = fx.run();
     assert.equal(ran.status, 1, ran.stderr);
-    assert.match(ran.stderr, new RegExp(`op\\.sig is not a good signature by 1Password's code-signing key \\(${key.fingerprint}\\) \\(gpgv says ${why}\\), so the cached op, op\\.sig and stamp were set aside and nothing runs`));
+    assert.match(ran.stderr, new RegExp(`op\\.sig is not a good signature by 1Password's code-signing key \\(${key.fingerprint}\\) \\(gpgv says ${why}\\), so it set aside op\\.verified, op, op\\.sig and nothing runs`));
     assert.doesNotMatch(ran.stdout, /fake op/, `${why}: op did not run`);
     assert.deepEqual(cacheEntries(fx), [], `${why}: op, op.sig and the stamp are set aside, and nothing is left`);
     assert.deepEqual(fx.requests(), [url("amd64")], `${why}: no download yet`);
@@ -638,8 +638,66 @@ test("op that refuses a cached op.sig sets aside only what it checked: a set ano
   const refused = await a;
   assert.deepEqual([b.status, b.stdout], [0, "fake op amd64: --version\n"], `B: ${b.stderr}`);
   assert.equal(refused.status, 1, refused.stderr);
-  assert.match(refused.stderr, /\(gpgv says BADSIG\), so the cached op, op\.sig and stamp were set aside and nothing runs/);
+  assert.match(refused.stderr, /\(gpgv says BADSIG\), so it set aside op\.verified and nothing runs/);
   verifiedCache(fx);
+});
+
+/** A sha256-stamped cache (installed without gpgv), with its op.sig swapped for SIG when given. */
+function sha256Cache(t, sig) {
+  const fx = opFixture(t);
+  assert.equal(fx.run({ path: noGpgv(fx) }).status, 0, "installed without gpgv");
+  if (sig) writeFileSync(join(fx.cache, "op.sig"), Buffer.from(sig, "base64"));
+  return fx;
+}
+
+test("op without stat still refuses a bad cached signature and sets the cache aside as it is, so the next call downloads fresh", { skip: NEEDS.gpgv }, (t) => {
+  const fx = sha256Cache(t, OP_FAKE.arm64.sig);
+  let ran = fx.run({ path: noGpgv(fx, { name: "no-stat", with: ["gpgv"], without: ["stat"] }) });
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.doesNotMatch(ran.stdout, /fake op/, "op did not run");
+  assert.match(ran.stderr, /\(gpgv says BADSIG\), so it set aside op\.verified, op, op\.sig and nothing runs/);
+  assert.deepEqual(cacheEntries(fx), [], "the entries are set aside");
+  ran = fx.run();
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.deepEqual(fx.requests(), [url("amd64"), url("amd64")], "and the next call downloads fresh");
+  verifiedCache(fx);
+});
+
+test("op with no scratch folder (TMPDIR missing or read-only) runs a sha256-stamped cache unchecked, and on first use says TMPDIR cannot be written", { skip: NEEDS.gpgv }, (t) => {
+  const fx = sha256Cache(t);
+  const readOnly = join(fx.root, "read-only-tmp");
+  mkdirSync(readOnly);
+  chmodSync(readOnly, 0o555);
+  try {
+    for (const tmp of [join(fx.root, "missing"), readOnly]) {
+      const ran = fx.run({ env: { TMPDIR: tmp } });
+      assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+      assert.match(ran.stderr, new RegExp(`op\\.sig could not be checked \\(no scratch folder could be made in ${tmp} \\(TMPDIR\\)\\)`));
+      assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"), "the stamp is unchanged");
+    }
+  } finally {
+    chmodSync(readOnly, 0o755);
+  }
+  const first = opFixture(t);
+  const ran = first.run({ env: { TMPDIR: join(first.root, "missing") } });
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, new RegExp(`no download folder could be made in ${join(first.root, "missing")}: set TMPDIR to a folder this user can write`));
+  assert.deepEqual(first.requests(), []);
+});
+
+test("op runs a verified sha256-stamped cache whose folder is read-only, saying the stamp could not be upgraded", { skip: NEEDS.gpgv }, (t) => {
+  const fx = sha256Cache(t);
+  chmodSync(fx.cache, 0o555);
+  let ran;
+  try {
+    ran = fx.run();
+  } finally {
+    chmodSync(fx.cache, 0o755);
+  }
+  assert.deepEqual([ran.status, ran.stdout], [0, "fake op amd64: --version\n"], ran.stderr);
+  assert.match(ran.stderr, /op\.sig is good, but the stamp in \S+ could not be upgraded to gpg, so a later call checks op\.sig again/);
+  assert.equal(readFileSync(join(fx.cache, "op.verified"), "utf8"), stampOf("sha256"), "the stamp is still sha256");
+  assert.deepEqual(fx.requests(), [url("amd64")]);
 });
 
 test("op trusts a gpg stamp without checking op.sig again", { skip: NEEDS.gpgv }, (t) => {
