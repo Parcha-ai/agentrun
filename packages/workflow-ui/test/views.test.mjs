@@ -159,3 +159,12 @@ test('the editor translates its syntax errors without replacing the source text'
   assert.match(html, /Syntax: Extra separator/);
   assert.doesNotMatch(html, /a trailing comma/);
 });
+
+test('Path is only offered for file artifacts, without dropping a saved prose path', () => {
+  for (const type of ['markdown', 'report', 'pdf', '']) {
+    const artifact = { node: 'artifact', type, label: 'deliver', path: 'result.md' };
+    const html = render(views.NodeForm, { doc: { ...doc, root: artifact }, path: '/root' });
+    assert.equal(html.includes('result.md'), type === 'pdf', type);
+    assert.equal(artifact.path, 'result.md');
+  }
+});

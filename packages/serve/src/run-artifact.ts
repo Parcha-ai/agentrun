@@ -189,6 +189,7 @@ function fileArtifact(raw: unknown, field: string, title: unknown): { main: Main
 export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; readonly schema: unknown; readonly output: unknown; readonly finalAnswer: string | null; readonly selects?: string }): RunArtifact {
   const { kind, schema, output, finalAnswer, selects } = run;
   if (kind === "workflow") {
+    if (finalAnswer) return { main: report("final_answer", undefined), embeds: embedsOf(finalAnswer), problem: null };
     const out = isObject(output) ? output : {};
     const text = typeof out.report_markdown === "string" ? out.report_markdown : undefined;
     const embeds = text ? embedsOf(text) : [];

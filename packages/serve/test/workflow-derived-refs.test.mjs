@@ -48,3 +48,13 @@ test("a workflow whose steps read only declared keys and earlier writes has no r
   const checked = await api("POST", "/workflows/validate", { workflow: fixed, tools: ["llm"] });
   assert.deepEqual([checked.body.ok, checked.body.issues, checked.body.warnings ?? []], [true, [], []], JSON.stringify(checked.body));
 });
+
+test("a stored file artifact with no producer names the missing file at launch", async () => {
+  const { inputIssuesOf } = await import("../dist/routes/run-input.js");
+  const workflow = renamed();
+  workflow.root.steps = [{ node: "artifact", label: "invoice", type: "pdf", path: "out/invoice.pdf" }];
+  workflow.output = { schemaId: "Llm", path: "artifact" };
+  const [problem] = await inputIssuesOf({ kind: "workflow", body: { workflow } }, { question: "Do not echo this input." });
+  assert.match(problem.message, /out\/invoice.pdf/);
+  assert.doesNotMatch(problem.message, /Do not echo/);
+});
