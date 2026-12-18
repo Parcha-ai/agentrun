@@ -134,6 +134,10 @@ test("after a held port and release, a stop cuts the vendor confirmation wait bu
   const { serve } = await import("./support.mjs");
   const { fakeLambda } = await import("../../computer/test/fake-lambda.mjs");
   const { stopOnSignals } = await import("../dist/stop-signals.js");
+  const { endingDeletes, figuresOf, intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { sweepServerComputers } = await import("../dist/workspace/computer-janitor.js");
+  const { PROVIDERS } = await import("@parcha/agentrun-computer");
+  const { create } = await import("@parcha/agentrun-computer/lambda");
   const f = fakeLambda();
   const ctx = { timeoutMs: 30_000 };
   const name = "computer-0123456789ab";
@@ -160,10 +164,13 @@ test("after a held port and release, a stop cuts the vendor confirmation wait bu
           "agentrun.computer": "1", "agentrun.computer.name": name, "agentrun.computer.deadline": deadline },
       }, ctx);
       const [row] = f.instances;
+      const writes = intervalWrites(store);
+      await writes.opened(provider.id, id, launch.runId, "sandbox", figuresOf({ gpu: { type: "H100", count: 1 } }));
+      const metered = endingDeletes(provider, provider.id, writes);
       return {
         ...await seam.computerForClaim(launch, store),
         port: async (port) => ({ ok: true, value: await provider.host.port(id, port, ctx) }),
-        release: () => release ??= provider.release({ id, name }, "delete"),
+        release: () => release ??= metered.release({ id, name }, "delete"),
       };
     },
   });
@@ -181,4 +188,33 @@ test("after a held port and release, a stop cuts the vendor confirmation wait bu
   assert.deepEqual(f.killed, ["1"]);
   assert.equal((await release).error?.code, "aborted", "the runner stopped polling without claiming the instance was gone");
   await assert.rejects(fetch(opened.body.url), /fetch failed/);
+
+  // The next runner sees an empty listing. Only a read of this id can confirm the end.
+  const next = await serve(t, { data: server.data, runner: false });
+  const interval = async () => (await next.store.computerIntervals.forRun(got.body.id))[0];
+  const seconds = async () => (await next.api("GET", path)).body.gpu_seconds;
+  const open = await interval();
+  assert.equal(open.endedAt, null);
+  assert.deepEqual(f.instances, []);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 120_000 });
+  const before = await seconds();
+  t.mock.timers.tick(10_000);
+  assert.equal(await seconds(), before + 10, "the interrupted delete left the GPU meter running");
+  f.reads.length = 0;
+  const computers = {
+    kinds: { PROVIDERS }, keyOf: async () => f.options.apiKey,
+    providers: { lambda: () => create({ ...f.options, fetch: async (url, init) => {
+      const response = await f.options.fetch(url, init);
+      if (url.endsWith("/instances/1")) t.mock.timers.tick(3_000);
+      return response;
+    } }) },
+  };
+  await sweepServerComputers({ store: next.store, computers });
+  const confirmed = Date.now();
+  const after = await seconds();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual({ endedAt: (await interval()).endedAt, seconds: await seconds() }, { endedAt: confirmed, seconds: after });
+  assert.equal(after, before + 13);
+  assert.deepEqual(f.reads.map(({ path }) => path), ["/instances", "/instances/1"]);
+  assert.deepEqual(f.killed, ["1"]);
 });

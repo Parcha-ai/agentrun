@@ -14,9 +14,9 @@ import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
 import { ed25519PublicOf, newEd25519 } from "./hosted/ssh-key.js";
 import { epochOf, EPOCH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
-import type { AvailabilityContext, AvailabilityRow, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import type { AvailabilityContext, AvailabilityRow, CallContext, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import { packLabels, unpackLabels } from "./hosted/values.js";
-import { failFor } from "./result.js";
+import { failFor, ok } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
 export interface LambdaOptions extends HostedOptions {
@@ -398,12 +398,20 @@ class LambdaHost implements MachineHost {
 		if (!/^[a-zA-Z0-9_-]+$/.test(id)) return;
 		try {
 			const { data } = await this.#api<Instance>("/instances/" + id, ctx);
-			const machine = data.id === id && this.#owned(data);
+			if (data.id !== id) return;
+			const machine = this.#owned(data);
 			if (machine) return { machine, status: data.status };
+			if (data.status === "terminated") return { gone: true };
 		} catch (error) {
 			if (!(error instanceof HostError && error.code === "not_found")) throw error;
 			this.#forget(id);
+			return { gone: true };
 		}
+	}
+
+	// get also hides foreign or unrecognizable rows. Only the id's own 404 or terminated status is proof.
+	async confirmGone(id: string, ctx: HostCall) {
+		return (await this.#read(id, ctx))?.gone === true;
 	}
 
 	async list(labels: Record<string, string>, ctx: HostCall) {
@@ -589,6 +597,14 @@ export class LambdaProvider extends HostedProvider {
 			const id = "id" in ref ? ref.id : (await this.machines.list(ref.labels, ctx))[0]?.id;
 			const gpu = id ? await this.machines.session(id, ctx) : undefined;
 			return this.hostFor(gpu) === this.host ? super.attach(...args) : this.#arm.attach(...args);
+		} catch (error) {
+			return failFor(this.id)(codeOfError(this.host, error), words(error));
+		}
+	}
+
+	async confirmGone(id: string, context?: CallContext) {
+		try {
+			return ok(await this.machines.confirmGone(id, { timeoutMs: 30_000, ...context }));
 		} catch (error) {
 			return failFor(this.id)(codeOfError(this.host, error), words(error));
 		}

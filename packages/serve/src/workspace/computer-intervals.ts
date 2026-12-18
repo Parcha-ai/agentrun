@@ -3,7 +3,8 @@
 // invoice by the provider's own id. Written where the runner already acts: the claim's create (computer-for-claim.ts
 // providerLaunch, and a lost sandbox's new one), the run's park (kept), and every delete whose provider answered ok (the
 // claim's release, an older claim's computers let go, the run's end, a kept computer's end, the janitor's sweeps). A
-// delete that failed, or whose answer is unknown, writes nothing: the row stays open, never a guessed end.
+// delete that failed, or whose answer is unknown, writes nothing. For a terminal, unheld run the janitor can also
+// end the interval when a read by provider id proves the computer is gone. It uses that read's time.
 //
 // What the computer was made with (figuresOf): the provider's own figures where its answer gave them (CreatedComputer.
 // resources: the CPUs, memory, disk and GPUs its vendor bills by), else what its create asked (spec.gpu, spec.cpus,

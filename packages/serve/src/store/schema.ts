@@ -263,8 +263,8 @@ export const MINTED_TOKENS = `CREATE TABLE IF NOT EXISTS minted_tokens (
  *  provider's own figures where its answer gave them (CreatedComputer.resources), else what its create asked, null where
  *  neither says (a hosted vendor that sizes its own machines and says nothing): never a guess. `booked_ms`: how much of
  *  its time a claim of its run booked on the run's ledger (compute-cost.ts), the rest being time no claim held. `kept`: 1 once
- *  the run's park kept it past the claim (computer-kept.ts). `ended_at`: written once, only when the provider's delete of
- *  it answered ok; null while none did (still running, or its delete failed or was never asked), never a guessed end. Not
+ *  the run's park kept it past the claim (computer-kept.ts). `ended_at` is written once, when the provider confirms
+ *  deletion or a later read of its id proves it is gone. It stays null while the end is unknown. Not
  *  the agent's own computer (it outlives every run), a paired one or --faux's. In STORE_DDL, and added at a server open to
  *  a store an earlier build of this version made, as MINTED_TOKENS is. */
 export const COMPUTER_INTERVALS = `CREATE TABLE IF NOT EXISTS computer_intervals (

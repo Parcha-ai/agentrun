@@ -1466,3 +1466,74 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep reco
   await sweepServerComputers(deps, undefined, { state: 0, before: {} });
   assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
 });
+
+test("only a positive id check ends a terminal run's interval, even without a listing hit", async (t) => {
+  const server = await sweptStore(t);
+  await server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
+  const [claim] = await server.runs.claimMany("runner-other", 1, { leaseMs: 600_000 });
+  assert.equal(await server.runs.heldAt(claim.runId), claim.epoch);
+  const intervals = server.computerIntervals;
+  const open = (providerId, runId = "run-over") => intervals.opened({
+    runId, provider: "boxes", providerId, kind: "sandbox", gpuType: "H100", gpuCount: 1,
+    cpus: null, memoryMb: null, diskGb: null, startedAt: START,
+  });
+  for (const id of ["failed", "gone", "present", "unread"]) await open(id);
+  await open("held", claim.runId);
+  const boxes = provider("boxes", []);
+  const reads = [];
+  boxes.made.confirmGone = async id => {
+    reads.push(id);
+    if (id === "failed") throw new Error("connection lost");
+    if (id === "unread") return { ok: false, error: { code: "timeout", message: "no answer" } };
+    return { ok: true, value: id !== "present" };
+  };
+  const pass = keys => sweepServerComputers({ store: server, computers: computers([boxes], keys), now: () => NOW });
+  await pass({});
+  assert.deepEqual(reads, [], "no key configured");
+  await pass({ BOXES_KEY: "fake-test-key" });
+  assert.deepEqual(reads, ["failed", "gone", "present", "unread"]);
+  assert.deepEqual(boxes.released, [], "confirmation never calls release");
+  assert.equal((await intervals.forRun(claim.runId))[0].endedAt, null);
+  assert.deepEqual((await intervals.forRun("run-over")).map(row => [row.providerId, row.endedAt]),
+    [["failed", null], ["gone", NOW], ["present", null], ["unread", null]]);
+});
+
+test("a run reclaimed while absence is checked keeps its interval open", async (t) => {
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, clock } = await storeOn(t);
+  await queued(store);
+  const first = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.computerIntervals.opened({ runId: first.runId, provider: "boxes", providerId: "one", kind: "sandbox",
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: clock.now });
+  await store.runs.update(first, { state: "ended", costUsd: 0 });
+  const boxes = provider("boxes", []);
+  boxes.made.confirmGone = async () => {
+    await store.runs.reopen(first.runId, { kind: "steer", body: { text: "Continue." } });
+    await store.claim(first.runId, "runner-b", { leaseMs: 30_000 });
+    return { ok: true, value: true };
+  };
+  await sweepServerComputers({ store, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => clock.now });
+  assert.ok(await store.runs.heldAt(first.runId), "another claim took the run during confirmation");
+  assert.equal((await store.computerIntervals.forRun(first.runId))[0].endedAt, null);
+});
+
+test("an inconclusive page of interval checks leaves a turn for later ids", async (t) => {
+  const server = await sweptStore(t);
+  const boxes = provider("boxes", []);
+  const reads = [];
+  boxes.made.confirmGone = async id => {
+    reads.push(id);
+    return { ok: true, value: id === "last" };
+  };
+  for (const providerId of [..."abcdefgh", "last"]) await server.computerIntervals.opened({
+    runId: "run-over", provider: "boxes", providerId, kind: "sandbox", startedAt: START,
+    gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null,
+  });
+  const cursor = { state: 0, before: {} };
+  const pass = () => sweepServerComputers({ store: server, computers: computers([boxes], { BOXES_KEY: "fake-test-key" }), now: () => NOW }, undefined, cursor);
+  await pass();
+  assert.deepEqual(reads, [..."abcdefgh"]);
+  await pass();
+  assert.deepEqual(reads, [..."abcdefgh", "last"]);
+  assert.equal((await server.computerIntervals.forRun("run-over")).at(-1).endedAt, NOW);
+});

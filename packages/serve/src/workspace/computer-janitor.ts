@@ -93,6 +93,8 @@ export const JANITOR_PROVIDER_MS = 5 * 60_000;
 const SCOPED_PROVIDER_MS = 30_000;
 const SCOPED_RUNS = 2;
 const SCOPED_RUN_PAGE = 8;
+const INTERVAL_BATCH = 8;
+const INTERVAL_PASS_MS = 30_000;
 const UNUSED_DISK_BATCH = 16;
 const UNUSED_DISK_TTL_MS = 7 * 24 * 60 * 60_000;
 
@@ -231,7 +233,7 @@ async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, starte
     (run.endedAt === null || (run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter)));
 }
 
-type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
+type ScopedCursor = { intervals?: Map<string, string>; state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
 type RecoveryList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
 /** Rotate terminal states and keep each state's position between passes, even when its latest runs keep changing. */
@@ -488,6 +490,37 @@ export async function cleanupProviderOptions(id: string, region: string | undefi
   return providerOptions(id, keys, settings, computers.keyTable ?? KEY_TABLE);
 }
 
+/** A shutdown can cut the delete confirmation and leave no machine for any subsequent listing.
+ *  Check open intervals independently, read-only. Advance before each read so a stuck or live id
+ *  cannot starve later ids. The store checks the run and interval again at the write. */
+async function confirmIntervals(
+  deps: Pick<JanitorDeps, "store" | "now" | "providerMs"> & { readonly log?: (line: string) => void },
+  id: string, confirm: NonNullable<ComputerProvider["confirmGone"]>, cursor: ScopedCursor, signal?: AbortSignal,
+): Promise<void> {
+  const intervals = deps.store.computerIntervals;
+  if (!intervals?.pendingEnds || signal?.aborted) return;
+  const after = cursor.intervals ??= new Map();
+  const result = await bounded(Math.min(deps.providerMs ?? INTERVAL_PASS_MS, INTERVAL_PASS_MS), signal, async cut => {
+    const rows = await intervals.pendingEnds(id, after.get(id) ?? "", INTERVAL_BATCH);
+    let failed = 0;
+    for (const row of rows) {
+      if (cut.aborted) break;
+      after.set(id, row.providerId);
+      try {
+        const found = await confirm(row.providerId, { signal: cut });
+        if (cut.aborted) break;
+        if (!found.ok) failed++;
+        else if (found.value === true) await intervals.ended(id, row.providerId, (deps.now ?? Date.now)(), row);
+      } catch {
+        failed++;
+      }
+    }
+    if (!cut.aborted && rows.length < INTERVAL_BATCH) after.delete(id);
+    return failed ? fail("refused", `${failed} interval checks failed`) : ok(undefined);
+  });
+  if (!result.ok && !signal?.aborted) deps.log?.(`the computer janitor left ${id} intervals for another sweep: ${result.error.message}`);
+}
+
 /** One sweep of each configured provider: expiry on janitor providers, terminal-run recovery on supported vendor
  *  providers. A provider that fails is answered in its words. */
 export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>): Promise<ProviderSweep[]> {
@@ -560,6 +593,8 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
         const boxRegion = regional ? region ?? archilBoxRegion(providerSettings) : undefined;
         const account = boxRegion ? { region: boxRegion, byDefault: !region } : undefined;
         if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", undefined, account);
+        // An interval has no regional account key. A miss in another account proves nothing.
+        if (!regional && provider.confirmGone) await confirmIntervals(deps, entry.id, provider.confirmGone.bind(provider), cursor, signal);
       } catch (error) {
         failed(entry.id, error, region);
       }

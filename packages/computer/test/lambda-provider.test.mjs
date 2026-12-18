@@ -562,3 +562,23 @@ test("runner shutdown drops a remaining relay and SSH session without deleting a
 	assert.deepEqual(f.killed, []);
 	await assert.rejects(host.port(id, 8765, ctx), /shut down/);
 });
+
+test("only a missing instance or that id terminated proves a Lambda interval ended", async () => {
+	const f = fakeLambda();
+	const provider = await create(f.options);
+	f.instances.push({ id: "1", status: "active" });
+	for (const status of ["active", "terminating", "unknown", "terminated"]) {
+		f.instances[0].status = status;
+		const read = await provider.confirmGone("1");
+		assert.equal(read.ok, true, read.error?.message);
+		assert.equal(read.value, status === "terminated", "a row with unreadable ownership can still be running");
+	}
+	f.instances.length = 0;
+	assert.deepEqual(await provider.confirmGone("1"), { ok: true, value: true });
+	for (const answer of [Response.json({ data: { id: "2", status: "terminated" } }), Response.json({}, { status: 503 })]) {
+		const other = await create({ ...f.options, fetch: async () => answer });
+		const read = await other.confirmGone("1");
+		assert.ok(!read.ok || !read.value, "a mismatched or failed read proves nothing");
+	}
+	assert.deepEqual(f.killed, []);
+});

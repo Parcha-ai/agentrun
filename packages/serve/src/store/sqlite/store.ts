@@ -3250,6 +3250,9 @@ class SqliteStore implements Store, LeaseStore {
       },
     };
 
+    // Use the store's clock for leases, both when selecting a page and after the provider read.
+    const terminalUnheld = (at: StoreNow) => `r.state IN (${FINAL_SQL}) AND r.purged_at IS NULL AND r.imported_from IS NULL
+      AND (r.runner IS NULL OR r.claimed_until < ${at.sql})`;
     this.computerIntervals = {
       custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
@@ -3261,11 +3264,22 @@ class SqliteStore implements Store, LeaseStore {
       kept: async (provider, providerId) => {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
       },
-      ended: async (provider, providerId, at) => {
+      pendingEnds: async (provider, after, limit) => {
+        const at = clock();
+        const rows = await db.all<{ provider_id: string; run_id: string; started_at: number | string; epoch: number | string }>(
+          `SELECT i.provider_id, i.run_id, i.started_at, r.epoch FROM computer_intervals i JOIN runs r ON r.id = i.run_id
+            WHERE i.provider = ? AND i.provider_id > ? AND i.ended_at IS NULL AND ${terminalUnheld(at)}
+            ORDER BY i.provider_id LIMIT ?`, provider, after, ...at.params, limit);
+        return rows.map(row => ({ providerId: row.provider_id, runId: row.run_id, startedAt: Number(row.started_at), epoch: Number(row.epoch) }));
+      },
+      ended: async (provider, providerId, at, expected) => {
         const ended = await db.transaction(async tx => {
+          const check = expected && clock();
+          const guard = check ? ` AND run_id = ? AND started_at = ? AND EXISTS (
+            SELECT 1 FROM runs r WHERE r.id = computer_intervals.run_id AND r.epoch = ? AND ${terminalUnheld(check)})` : "";
           const row = await tx.get<{ run_id: string }>(
-            "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id",
-            at, provider, providerId);
+            `UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL${guard} RETURNING run_id`,
+            at, provider, providerId, ...(expected && check ? [expected.runId, expected.startedAt, expected.epoch, ...check.params] : []));
           if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
           return row;
         }, { full: true });
