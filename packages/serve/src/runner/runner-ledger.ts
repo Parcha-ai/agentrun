@@ -74,7 +74,7 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
 type Pending = { fixedRating?: true; by?: string; ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
-type Open = { readonly jevEpoch?: number; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+type Open = { readonly jevEpoch?: number; readonly jevTurn?: string; readonly unpriced?: true; readonly meter?: Meter; readonly by?: string; readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
@@ -339,8 +339,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     stored = value;
   };
 
-  // Keep a reclaimed decision open until its own admission proves the
-  // operator paid. The answer can arrive after this claim loaded the ledger.
+  // A decision can answer after this claim loaded the ledger. Only a frozen
+  // answer releases the hold. An ordinary one belongs to its original turn.
   const readJev = async () => {
     try { return await store.settings.get(jevAllowanceKey(claim.runId)) as JevAllowanceRow | undefined; }
     catch { return undefined; } // No evidence: keep the entire hold.
@@ -350,12 +350,27 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (!prior.length) return at;
     const evidence = await readJev();
     let open: Record<string, Open> | undefined;
+    let next = at;
     for (const [id, step] of prior) {
-      if (evidence?.late?.[id]?.epoch !== step.jevEpoch) continue;
+      const epoch = step.jevEpoch!;
+      if (evidence?.late?.[id]?.epoch !== epoch) {
+        const usage = evidence?.decisions?.[epoch];
+        if (!usage?.bound || evidence?.pending?.[id]) continue;
+        // Only a matching booking proves an actual. Without one, keep the
+        // full charge as load does, but stop reserving it on the next turn.
+        const usd = usage.bookings?.find(b => b.id === step.ledgerId)?.usd;
+        const charge = usd !== undefined && usd > 0 ? reservationMicros(usd, step.rate) : step.usd;
+        const turnId = step.jevTurn ?? next.turn?.id;
+        next = { ...next, settled: next.settled + charge,
+          ...(step.by && { by: { ...next.by, [step.by]: (next.by?.[step.by] ?? 0) + charge } }),
+          ...(next.turn && next.turn.id === turnId && { turn: { ...next.turn, settled: next.turn.settled + charge } }),
+          ...(step.ledgerId && turnId && { charges: { ...next.charges, [step.ledgerId]: { turnId, micros: charge } } }),
+        };
+      }
       open ??= { ...at.open };
       delete open[id];
     }
-    return open ? { ...at, open } : at;
+    return open ? { ...next, open } : at;
   };
 
   // The receipt is durable before local settlement. A crash or a failed
@@ -571,7 +586,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }
     }
     const usd = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(options?.operator && { jevEpoch: claim.epoch }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(options?.operator && { jevEpoch: claim.epoch, ...(at.turn && { jevTurn: at.turn.id }) }), ...(unpriced && { unpriced: true as const }), ...(meter && { meter }), ...((limits || request.tag === "operator_jev") && request.chargedBy && { by: request.chargedBy }), ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
