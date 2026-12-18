@@ -897,6 +897,37 @@ for (const unknown of [false, true]) test(`a decision outstanding at the job-end
   assert.deepEqual(await f.operator(), row);
 });
 
+for (const reclaim of [false, true]) test(`a new decision after the job-end marker stays operator spend (reclaim=${reclaim})`, async t => {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, ceiling: "0.01", gateway: { cost: 0.01 } });
+  let claim = await f.firstClaim();
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await appendJobEnd(journal); // No Jev activity yet.
+  if (reclaim) {
+    await f.store.release(claim);
+    claim = await f.store.claim("run", "another");
+  }
+  const turn = decisionTurn(f, claim, reclaim ? 0.000001 : 1);
+  await turn.decide();
+  assert.equal(await f.customer(), 0);
+  const row = await f.operator();
+  assert.equal(row.spent, 10_000);
+  assert.deepEqual(Object.values(row.late), [{ epoch: claim.epoch, turnId: "one", usd: 0.01, billable: false }]);
+  await assert.rejects(turn.decide(), /operator.*ceiling/i);
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal((await f.operator()).spent, 10_000);
+  assert.equal(await f.customer(), 0);
+  await f.store.runs.update(claim, { state: "ended", costUsd: 0.035, metrics: { path: "agent" } }, {
+    also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: {
+      state: "dropped", reason: "empty", answered_at: "2026-12-08T00:00:00.000Z", job_cost_usd: 0.03, look_back_usd: 0.005,
+    } } }],
+  });
+  const { rows } = await f.store.learning.ledger("agent");
+  assert.deepEqual(rows.map(r => [r.jobUsd, r.lookBackUsd]), [[0.03, 0.005]]);
+  assert.equal((await f.store.runs.get("run")).costUsd, 0.035);
+  assert.deepEqual((await runUsageOverStore(f.store, "run")).lines.filter(l => l.charged_by === "typesafe"), []);
+});
+
 for (const when of ["before reclaim", "after reclaim", "after next end"]) test(`a frozen decision ${when} stays on turn one as operator evidence`, async t => {
   const f = await fixture(t, { live: true, turnRoom: 1_000_000_000 });
   const { store } = f;
