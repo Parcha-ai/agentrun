@@ -436,6 +436,13 @@ describe("the Dev tools tab", () => {
     expect([...host.querySelectorAll("h2, h3")].map((h) => h.textContent)).not.toContain("Cost by line");
   });
 
+  it("says a line's calls on the run's key with no known cost, and nothing on a fully known line", async () => {
+    const fal = (quantity: number, extra = {}) => ({ meter: "tools" as const, model: null, provider: "fal", charged_by: "fal", quantity, unit: "call" as const, basis: "estimate" as const, attempt: 1, billable: true, usd: 0.3, on_model_key: true as const, ...extra });
+    const host = await open(TRACE_CLI, { readUsage: vi.fn(async () => ({ ...USAGE_CLI, lines: [fal(2, { key_metered_unknown_calls: 1 }), fal(3, { key_metered_unknown_calls: 2 }), fal(1)] })), view: "breakdown" });
+    const notes = [...host.querySelectorAll("section[aria-label='Where the cost went'] [role=region] tbody tr th")].map((th) => [...th.querySelectorAll("span")].slice(2).map((span) => span.textContent));
+    expect(notes).toEqual([["1 call on the run's key has no known cost yet; this line's total leaves it out"], ["2 calls on the run's key have no known cost yet; this line's total leaves them out"], []]);
+  });
+
   it("shows a computer's time by provider and resource, its unit and the time no claim held, and an unpriced resource as no price, never $0", async () => {
     const compute = (resource: "vcpu" | "gpu" | "disk", quantity: number, unit: "vcpu_second" | "gpu_second" | "gb_month", usd: number | null, extra = {}) =>
       ({ meter: "compute_time" as const, model: null, provider: "daytona", charged_by: "daytona", quantity, unit, basis: usd === null ? ("unpriced" as const) : ("estimate" as const), attempt: 1, billable: true, usd, resource, gpu_type: resource === "gpu" ? "H100" : null, unheld_quantity: 0, open_computers: 0, ...extra });
