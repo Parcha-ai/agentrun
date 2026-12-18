@@ -9,8 +9,9 @@ import { paneAttach } from "../dist/agent-attach.js";
 import { PANE_WAKE_SAMPLE_MS, paneWake } from "../dist/pane-wake.js";
 import { readTurnLimits } from "../dist/store/turn-limits.js";
 import { TURN_GUARD_MICROS } from "../dist/turn-budget.js";
+import { openPostgresStore } from "../dist/store/index.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { raw } from "./store-target.mjs";
+import { dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const RUN = "run-1";
 const scope = { source: "sample", kind: "session", id: "example", version: "1" };
@@ -186,6 +187,22 @@ test("the attach wakes the pane on its turn, nothing written to its usage, unles
       assert.deepEqual(await cuts(tx), before);
     });
   }
+});
+
+test("on Postgres, a server clock behind the database's still opens the turn on a cut observed after the park", postgresOnly("the database's deadlines clock beside the server's"), async (t) => {
+  // No test clock for the deadlines: left_running_at is the database's time, the samples' times this server's, 2 s behind.
+  const schema = await freshSchema();
+  const clock = { now: Date.now() - 2_000 };
+  const store = await openPostgresStore({ url: PG_URL, schema, role: "server", now: () => clock.now });
+  t.after(async () => { await store.close(); await dropSchema(schema); });
+  await agentWithRevision(store);
+  await createRun(store, RUN);
+  await interaction(store, clock, 1_000_000);
+  // The person attaches a second after the park, and the wake observes the parked run again on the server's clock.
+  clock.now += 1_000;
+  await observe(store, clock.now, { micros: 1_000_000 });
+  assert.deepEqual(await store.runs.wakeTurn(RUN), { woken: true, advanced: true });
+  assert.notEqual((await store.usageSnapshots.head(RUN)).turnId, "one");
 });
 
 test("only a protected pane advances: a protected run that is no pane, and a pane without turn budgets, keep their turn and their usage bytes", async (t) => {

@@ -469,7 +469,7 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
 /** A parked pane a person attached to opens a new turn, its boundary after every claim so far, as an ended run's
  * next turn does. The caller holds the command and run locks and has checked the run is a parked pane no claim holds.
  * False, nothing written, unless the cut is complete and fresh at `at`, every source observed through `parkedAt` (when the
- * run left running), and settles everything: no exposure, open resource or unpriced line keeps the turn open. A source
+ * run left running), both on the clock its samples' times are on, and settles everything: no exposure, open resource or unpriced line keeps the turn open. A source
  * observed only before the park could miss an exposure made before it, as an ended run's cut must reach its end
  * (consumeUsageEndCut). Once per park: a claim must work the turn before it advances again. */
 export async function advanceParkedUsageTurn(tx: Tx, runId: string, nextTurnId: string, at: number, parkedAt: number | null): Promise<boolean> {

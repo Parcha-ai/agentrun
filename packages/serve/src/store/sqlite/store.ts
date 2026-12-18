@@ -2551,13 +2551,17 @@ class SqliteStore implements Store, LeaseStore {
           await lockCommandsOf(tx, runId);
           await d.lockRow(tx, "runs", "id", runId, "update");
           const n = clock();
+          // This server's clock, the one a usage sample's times are on, read after the deadlines' clock below.
+          const sampled = now();
           const row = await tx.get<{ at: number | string; parked: number | string | null; free: number | string }>(
             `SELECT ${n.sql} AS at, r.left_running_at AS parked, CASE WHEN r.state = 'parked' AND r.purged_at IS NULL AND (r.runner IS NULL OR r.claimed_until < ${n.sql})
                AND ${d.jsonText(readableJson(d, "l.body"), ["pane"])} IS NOT NULL THEN 1 ELSE 0 END AS free
              FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ?`, ...n.params, ...n.params, runId);
-          // Its cut must reach the park (left_running_at, on the same clock): what came before it is all in.
-          const parked = row?.parked == null ? null : Number(row.parked);
-          const advanced = Number(row?.free) === 1 && await advanceParkedUsageTurn(tx, runId, randomUUID(), Number(row!.at), parked);
+          // Its cut must reach the park, so what came before it is all in. left_running_at and `at` are on the deadlines'
+          // clock (the database's on Postgres), a sample's times on this server's: the park on the samples' clock is
+          // `sampled` less how long ago the deadlines' clock says the run parked, whatever the two clocks' offset.
+          const parked = row?.parked == null ? null : sampled - (Number(row.at) - Number(row.parked));
+          const advanced = Number(row?.free) === 1 && await advanceParkedUsageTurn(tx, runId, randomUUID(), sampled, parked);
           const woken = await tx.runCounted(`UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked'`, ...n.params, runId);
           return { woken: woken > 0, advanced };
         }, { full: true });
