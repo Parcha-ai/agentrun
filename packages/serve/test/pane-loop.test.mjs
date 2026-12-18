@@ -52,6 +52,9 @@ const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { KINDS, PANE_LAYERS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
+const { SECRET_GRANTS_KEY } = await import("../dist/onepassword/grants.js");
+const { onePasswordFixture } = await import("./fixtures/onepassword.mjs");
+const { createHash } = await import("node:crypto");
 const { momentOverStore, paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { raiseCap } = await import("../dist/runs-over-store.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
@@ -592,7 +595,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -645,7 +648,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
     computerForClaim: sandbox.computerForClaim,
     computerDeps: {},
     log: (line) => logged.push(line),
-    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}) },
+    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}), ...(layerMs !== undefined ? { layerMs } : {}) },
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
     ...hosted,
   };
@@ -2797,6 +2800,99 @@ for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} 
     assert.ok(/MARK-LATER/.test(woken) && !/MARK-FIRST/.test(woken), `the woken listed pane reads the disk again: ${woken}`);
     assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "a listed pane keeps none");
   }
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+/** An open-egress pane on its workspace's disk, desk/AGENTS.md written first, parking after 1.5 s idle; `told()`: what each
+ *  of its CLI's starts was told, in order. */
+async function openLayersPane(t, disk, desk, { grants, ...extra } = {}) {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  await disk.putObject("desk/AGENTS.md", Buffer.from(desk));
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
+    if (grants) await server.settings.put(SECRET_GRANTS_KEY, { grants });
+  };
+  const run = await paneRun(t, { setup, idleMs: 1_500, turnSettleMs: 100, launched: { egress: "open" }, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } }, ...extra });
+  const told = async () => (await run.entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined).map((line) => line.instructions);
+  return { ...run, told, said: () => run.logged.join("\n") };
+}
+
+// An open pane keeps its start's layers for good, so whole or not at all: a layer its first claim could not read, or not
+// within its time (layerMs), keeps none and starts no CLI, the claim handed back to be tried again; the next claim, the
+// disk answering, reads them whole.
+for (const how of ["fails", "hangs"]) test(`an open-egress pane whose first claim's read of a workspace disk instruction ${how} keeps none and starts no CLI; the next claim reads them whole, keeps them and starts on them`, { timeout: 120_000 }, async (t) => {
+  class FlakyDisk extends FakeArchilDisk {
+    misses = 1;
+    async getRange(key, range) {
+      if (key === "desk/AGENTS.md" && this.misses > 0) {
+        this.misses -= 1;
+        if (how === "hangs") return new Promise(() => {});
+        throw Object.assign(new Error("the disk did not answer"), { status: 503 });
+      }
+      return super.getRange(key, range);
+    }
+  }
+  const disk = new FlakyDisk();
+  const { server, entries, told, said } = await openLayersPane(t, disk, "Say MARK-FIRST.", { layerMs: 1_000 });
+  await until(async () => (await told()).length === 1, `a claim's CLI told its instructions: ${said()}`);
+  assert.equal(disk.misses, 0, "the first read missed");
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.equal(kept.length, 1, "one snapshot: the claim whose read missed kept none");
+  assert.match(kept[0].data.workspace, /MARK-FIRST/, "the snapshot is whole");
+  assert.match((await told())[0], /MARK-FIRST/, "the one CLI start is told the whole layers");
+  assert.notEqual((await server.runs.get(RUN)).state, "failed", "the missed read was a retry, not the run's end");
+  assert.match(said(), /desk\/ on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim/, "the claim whose read missed says why it handed the pane back");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+// A read that missed is tried again; a snapshot the store refuses to keep is not: the run fails, as any refused write of
+// the pane's ends it, with no CLI started.
+test("an open-egress pane whose snapshot of its layers the store refuses fails, its CLI never started", { timeout: 120_000 }, async (t) => {
+  const journalOf = (journal) => new Proxy(journal, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (key === "commit") return (batches, ...rest) => (batches.flat().some((write) => write?.type === "entry" && write.value?.kind === PANE_LAYERS) ? Promise.reject(new Error("the store refused the write")) : value.call(target, batches, ...rest));
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const { server, told, said } = await openLayersPane(t, new FakeArchilDisk(), "Say MARK-FIRST.", { journalOf });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now;
+  }, `the pane fails: ${said()}`);
+  assert.match(JSON.stringify(row), /the store refused the write/, JSON.stringify(row));
+  assert.deepEqual(await told(), [], "no CLI started");
+});
+
+// The journal cuts every value the run carries (runner.ts fenced, cutCarriedWrites), among them each key granted to the
+// agent, which the claim carries at its start (pane-secrets.ts prime). The first claim is told the layers as kept, cut,
+// byte for byte what a woken claim is told; the CLI reports a digest of the words it was given, which no cut changes.
+test("an open-egress pane's first claim is told its layers as the journal kept them, cut of a key the run carries, the same bytes as a woken claim", { timeout: 120_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "pane-1password"));
+  const secret = fx.values.linear;
+  const disk = new FakeArchilDisk();
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const run = await openLayersPane(t, disk, `Say MARK-FIRST, then ${secret}.`, {
+    hostEnv: { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path },
+    grants: [{ agent: "*", name: "LINEAR_API_KEY", reference: "op://Panes/Linear/credential" }],
+  });
+  const { server, entries, said } = run;
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.instructions !== undefined);
+  await until(async () => (await lines()).length === 1, `the first claim's instructions mirrored: ${said()}`);
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
+  await until(async () => (await lines()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
+  const [first, woken] = await lines();
+  for (const [name, line] of [["first", first], ["woken", woken]]) {
+    assert.ok(line.instructions.includes("MARK-FIRST") && !line.instructions.includes(secret), `the ${name} claim's words, cut: ${line.instructions}`);
+    assert.equal(line.instructionsSha256, sha(line.instructions), `the ${name} claim's CLI was given the cut words, not the raw layer`);
+  }
+  assert.equal(woken.instructionsSha256, first.instructionsSha256, "a woken claim is given the same bytes");
+  const kept = (await entries()).filter((e) => e.kind === PANE_LAYERS);
+  assert.ok(kept.length === 1 && !JSON.stringify(kept[0].data).includes(secret), "the snapshot is kept cut");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });

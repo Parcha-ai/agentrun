@@ -44,7 +44,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
@@ -530,8 +530,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};
             const layersRead = paneDisk !== undefined && archil !== undefined
               ? keptLayers !== undefined
-                ? Promise.resolve(keptLayers)
-                : instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
+                ? Promise.resolve({ layers: keptLayers, unread: [] as string[] })
+                : instructionLayersRead(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`), host.paneTimes?.layerMs)
               : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
@@ -1016,10 +1016,22 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
-            const layers = layersRead === undefined ? undefined : await layersRead;
-            // Kept before the CLI starts: a claim that can't keep them ends here, before its first turn, and the next one reads
-            // the disk again as this pane's start.
-            if (openPane && layers !== undefined && keptLayers === undefined) await append(PANE_LAYERS, layers);
+            const read = layersRead === undefined ? undefined : await layersRead;
+            let layers = read?.layers;
+            if (openPane && read !== undefined && keptLayers === undefined) {
+              // An open pane's start keeps its layers for good, so it keeps them whole or not at all: a layer that could not
+              // be read, or not in time, keeps none, and the claim ends before its CLI starts, handed back to be tried again
+              // (no turn has run), so the next claim reads the disk again as this pane's start.
+              if (read.unread.length) {
+                paneLog(`open egress: the instructions in ${read.unread.join(" and ")} on the workspace disk were not read, and this pane keeps its start's instructions for good, so it does not start on this claim; the next claim reads them again`);
+                await paneSlot?.release();
+                return { state: "interrupted" as const };
+              }
+              // Kept before the CLI starts (a claim that can't keep them ends here, before its first turn), and told as kept:
+              // the journal cuts what the run's redactor carries, so this claim is told what every later one will be.
+              await append(PANE_LAYERS, read.layers);
+              layers = layersKept((await journalEntries(journal, ctx)).findLast((e) => e.kind === PANE_LAYERS && atRoot(e))?.data) ?? {};
+            }
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
               serverFacts: host.serverFacts,

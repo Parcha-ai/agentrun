@@ -6,6 +6,7 @@
 // environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
 // the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
 // and calls a web tool its instructions name.
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -96,7 +97,10 @@ if (mcp) {
     fallbacks: /^project_doc_fallback_filenames = (.*)$/m.exec(config)?.[1] ?? null,
     trust: /^\[projects\."\/workspace"\]\n(?:#.*\n)*trust_level = "([a-z]+)"$/m.exec(config)?.[1] ?? null,
   };
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null, folder })}\n`);
+  // And a digest of the words as this CLI was given them, which a cut of the mirrored line's text leaves as it is.
+  const given = instructions ? JSON.parse(instructions[1]) : null;
+  const instructionsSha256 = given === null ? null : createHash("sha256").update(given).digest("hex");
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: given, folder, instructionsSha256 })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;

@@ -114,6 +114,13 @@ export const LAYER_MS = 30_000;
  *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read,
  *  or isn't read within `ms`, is said on `log` and left out: the pane starts with the others, never held by a slow disk. */
 export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ workspace?: string; agent?: string }> {
+  return (await instructionLayersRead(disk, agentId, log, ms)).layers;
+}
+
+/** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
+ *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+  const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -121,9 +128,11 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
       const got = await Promise.race([layerOf(disk, folder), late]);
       if (got !== "late") return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
+      unread.push(`${folder}/`);
       return undefined;
     } catch (error) {
       log(`the instructions in ${folder}/ on the workspace disk could not be read, so the pane starts without them: ${error instanceof Error ? error.message : String(error)}`);
+      unread.push(`${folder}/`);
       return undefined;
     } finally {
       clearTimeout(timer);
@@ -134,5 +143,5 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
   // Said at every pane's start, found or not, so a pane that starts without them shows why in the server's log.
   const said = (folder: string, text: string | undefined) => `${folder}/ ${text === undefined ? "none" : `${Buffer.byteLength(text)} bytes`}`;
   log(`the instructions on the workspace disk at this pane's start: ${said("desk", workspace)}, ${said(own, agent)}`);
-  return { ...(workspace !== undefined ? { workspace } : {}), ...(agent !== undefined ? { agent } : {}) };
+  return { layers: { ...(workspace !== undefined ? { workspace } : {}), ...(agent !== undefined ? { agent } : {}) }, unread };
 }
