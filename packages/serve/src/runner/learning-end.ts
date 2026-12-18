@@ -649,7 +649,7 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
 
 /** A run's trace from its timeline rows, the end-of-run turn's (LEARNING_LABEL) left out: its first message (the
  *  person's, or a trigger's firing: what it was asked), each tool call its job made at the top level, its answer, and
- *  each message the person sent after the first (`user_message`: their feedback), never the server's words (an
+ *  each message the person sent after the first (`user_message`: their feedback), never a subagent's task prompt or the server's words (an
  *  approval's resume, which can carry a call's result, a raised cap's follow-up, a hand-back), a trigger's or a grade's
  *  (its feedback round is no turn of the job's: withoutFeedbackRounds); every text cut of `refuse` and every secret's
  *  shape. A person's message is read as ownerWords reads it (`taken`, messagesOf over the run's commands): its `said`
@@ -658,7 +658,8 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL);
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
   const cut = (text: string | null | undefined) => excerptShown(String(text ?? ""), shown, TRACE_TEXT);
-  const messages = rows.filter(isMessageRow);
+  // A subagent's rows (parent_tool_use_id, its spawning call) are its own: its task prompt is the model's, never the person's.
+  const messages = rows.filter((row) => !row.parent_tool_use_id && isMessageRow(row));
   const failed = new Set(rows.filter((row) => row.kind === "tool_result" && row.tool_status === "failed").map((row) => row.tool_use_id));
   const models = modelsOwn(rows);
   const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));

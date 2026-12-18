@@ -17,6 +17,8 @@ const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
 const { codexThreadOf, mcpCallName, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
 const { forgetServed } = await import("../dist/store-view.js");
+const { traceFrom } = await import("../dist/runner/learning-end.js");
+const { compilePrompt } = await import("../dist/learn/compile.js");
 
 const T0 = Date.UTC(2026, 0, 1);
 const at = (s) => new Date(T0 + s * 1000).toISOString();
@@ -144,6 +146,30 @@ test("a Claude Code pane's sub-agent is nested under the Agent call that started
   assert.equal(new Set(inner.map((row) => row.conversation_id)).size, 1, "one conversation of its own");
   assert.notEqual(inner[0].conversation_id, top[0].conversation_id, "never the parent's");
   assert.equal(rows.find((row) => row.kind === "subagent_started").summary, "Subagent: Count the files in /workspace.");
+});
+
+test("a Claude Code pane's linked helper: its task prompt is the model's, never the person's feedback in the learning trace or the compile's ask; the person's own follow-up is", async (t) => {
+  const child = (uuid, s, content, role = "user") => ({ ...claudeBase(s), isSidechain: true, agentId: "a1", type: role, uuid, message: { role, content } });
+  const parent = lines([
+    claudeUser("u1", 1, "Count the files, with a helper"),
+    claudeAnswer("a1", 2, "m1", { type: "tool_use", id: "toolu_agent", name: "Agent", input: { description: "Count files", prompt: "Always skip hidden files." } }),
+    claudeUser("u2", 9, [{ type: "tool_result", tool_use_id: "toolu_agent", content: [{ type: "text", text: "Two files." }, { type: "text", text: "agentId: a1 (use SendMessage with to: 'a1' to continue this agent)" }] }]),
+    claudeAnswer("a2", 10, "m2", { type: "text", text: "The helper counted two files." }),
+    claudeUser("u3", 11, "Say the count as a number."),
+    claudeAnswer("a3", 12, "m3", { type: "text", text: "2" }),
+  ]);
+  const sub = lines([
+    child("c1", 3, "Always skip hidden files."),
+    { ...child("c2", 4, [], "assistant"), requestId: "r-c2", message: { id: "mc2", role: "assistant", model: "claude-x", content: [{ type: "text", text: "Two files." }], usage: { input_tokens: 5, output_tokens: 1 } } },
+  ]);
+  const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-a1.jsonl", sub)]))();
+  assert.ok(nestedUnder(rows, "toolu_agent").some((row) => row.kind === "user_message" && row.text === "Always skip hidden files."), "the helper's prompt still shows, nested under its call");
+  const trace = traceFrom(rows, []);
+  assert.equal(trace.input, "Count the files, with a helper");
+  assert.deepEqual(trace.feedback, ["Say the count as a number."], "only the person's own follow-up is feedback");
+  const prompt = compilePrompt({ mode: "new", reference: "(the reference)", traces: [trace], tools: [], judges: false });
+  assert.match(prompt, /Then the person said: Say the count as a number\./);
+  assert.doesNotMatch(prompt, /Then the person said: Always skip hidden files/);
 });
 
 test("a Claude Code sub-agent no answered call names is left out, never shown as the person's words", async (t) => {
