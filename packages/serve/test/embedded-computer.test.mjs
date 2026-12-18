@@ -233,3 +233,59 @@ test("direct run uploads work and two different inputs with the same name are am
   assert.ok(!direct.isError, direct.text);
   assert.deepEqual(sent, ["wasm.run"]);
 });
+
+test("the inline skill distinguishes a simulation from evidence of physical playback", async (t) => {
+  for (const simulated of [false, true]) {
+    const features = { ...spoken.features, "wasm.simulated": simulated };
+    const { spec } = await specFor(t, { body: authorized, computer: claimed({ ...spoken, features }, assert.fail) });
+    assert.equal(spec.session.system.join("\n").includes("You are connected to a simulator."), simulated);
+  }
+});
+
+test("the loaded clap example runs once in Code Mode and the guest checks the event before moving", async (t) => {
+  const event = "3b".repeat(16);
+  const peak = 2134;
+  const sent = [];
+  const { spec } = await specFor(t, {
+    body: { computer, tools: [], toolSettings: { embedded: { permission: "allow" } } },
+    computer: claimed(hello, async (method, params) => {
+      const bytes = Buffer.from(params.module, "base64");
+      sent.push({ method, params });
+      const effects = [];
+      const guest = await WebAssembly.instantiate(bytes, { board: {
+        mic_peak: () => peak,
+        emit: (kind, value) => effects.push({ kind: ["display", "led", "pan", "clip"][kind], value }),
+      } });
+      return { ok: true, value: { tool: params.tool, moduleBytes: bytes.length, moduleSha256: createHash("sha256").update(bytes).digest("hex"),
+        sequence: 1, outcome: "completed", result: guest.instance.exports.run(), elapsedMs: 4, effects, effectsApplied: false } };
+    }),
+  });
+  const tool = spec.session.tools.find((one) => one.name === wasm);
+  assert.deepEqual(tool.inputSchema.properties.preset.enum, ["dance", "mail", "clap"]);
+  assert.deepEqual([tool.inputSchema.properties.peak.minimum, tool.inputSchema.properties.peak.maximum], [500,32768]);
+  const prompt = spec.session.system.join("\n");
+  const script = /return await tools\.computer_wasm_run\(\{ preset: "clap", event: "EVENT_ID", peak: PEAK \}\);/.exec(prompt)?.[0];
+  assert.ok(script, "the loaded skill contains a copyable clap call");
+  const signal = new AbortController().signal;
+  const result = await runScript(script.replace("EVENT_ID",event).replace("PEAK",String(peak)), spec.session.tools, {
+    memo: async (_, value) => value,
+    async call(name, args, callId) {
+      assert.equal(name, wasm);
+      assert.equal(await spec.gate({ callId, tool: name, args }), "allow");
+      return { ...await tool.call(args, { callId, signal, attempt: 0 }), fresh: true };
+    },
+  }, signal);
+  assert.ok(!result.isError, result.text);
+  assert.equal(sent.length, 1);
+  const [{ method, params }] = sent;
+  assert.equal(method, "wasm.run");
+  assert.deepEqual([params.tool, params.event], ["clap", event]);
+  for (const reading of [0, peak - 1, peak]) {
+    const outputs = [];
+    const guest = await WebAssembly.instantiate(Buffer.from(params.module, "base64"), {
+      board: { mic_peak: () => reading, emit: (kind, value) => outputs.push([kind, value]) },
+    });
+    assert.equal(guest.instance.exports.run(), reading === peak ? 1 : 0);
+    assert.deepEqual(outputs, reading === peak ? [[1,255],[2,-45],[2,45],[2,-45],[2,45],[2,0],[3,2]] : []);
+  }
+});
