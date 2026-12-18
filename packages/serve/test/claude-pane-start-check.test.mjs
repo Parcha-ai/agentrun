@@ -116,6 +116,7 @@ async function onePrompt(t, words) {
   const cwd = join(base, "pane-workspace");
   const dir = join(base, "private");
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "01a25f2e-e005-7000-a46a-789aa42c7b6c",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "claude-home"),

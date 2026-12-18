@@ -22,8 +22,7 @@ that no longer mentions the old column and wait until every rollback target has 
 | Add a CHECK or foreign key | Verify older writes, then add it named and `NOT VALID`. | Validate existing rows after commit. | No cleanup needed. |
 | Rewrite data | Ship readers of both formats before writing the new one. | Change writers, backfill in bounded batches and verify completion. | Stop reading the old format after rollback can no longer produce it. |
 
-These are release sequences. The runner currently uses a single transaction, so defer concurrent indexes and
-unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
+These are release sequences. Defer unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
 step is supported. Never bypass the policy with a procedural block or a `-- runners: breaking` header.
 
 ## Retire one object
@@ -42,10 +41,75 @@ and the last use. The declaration covers only a single-object `DROP TABLE`, `DRO
 use `CASCADE`. This declaration cannot waive any other rule or authorize a preflight. Review procedural guards
 and assembled SQL by hand. The policy checks literal DDL in routine bodies and `EXECUTE` strings.
 
-Every ordinary `CREATE INDEX` blocks writers. Defer index builds until the runner supports concurrent execution.
 For added columns, choose a literal default or a known stable time expression such as `now()`. A default outside
 the supported forms is refused, including a function call hidden inside a larger expression. Adding serial,
 identity or stored generated columns can rewrite an existing table and is refused as well.
+
+## Build an index
+
+Ordinary upgrades end with `UPDATE store_meta SET schema_version = N WHERE singleton = 1`, using
+the file's version for `N`. A concurrent index is the only exception. Use a numbered SQL file with
+this first line and exactly one statement, for example
+
+```sql
+-- index: concurrent
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_by_slot ON jobs (slot, id);
+```
+
+Use unqualified, unquoted names and plain columns in key order. Only non-unique default btree indexes
+are supported. Leave out predicates, expressions and the usual `store_meta` update.
+The runner updates that version together with the ledger after it verifies the index. A companion
+`.check.sql` still runs in the preceding transaction. Ordinary index builds block writers and are refused.
+The release upgrade tests compare the full catalog. If the index is specific to Postgres, record it in
+[the expected schema differences](../packages/serve/test/store-schema-known-differences.mjs).
+
+Use a direct connection or session pooling. The migration lock spans the whole run. Before each index,
+the runner commits the preceding batch and validates outstanding registered checks after releasing the
+table locks. If any check remains unvalidated, migration stops before the index, even on a retry.
+
+A concurrent build waits for older transactions. Only `CREATE INDEX CONCURRENTLY` runs with
+`lock_timeout`, `statement_timeout` and, on Postgres 17 or newer, `transaction_timeout` disabled.
+The client uses its longest timer for this statement. The runner restores the session settings before
+recording the index. Inspection, removal of an invalid index and ledger writes retain their usual bounds.
+
+**Recovery.** Earlier batches stay committed. A crash between commit and validation can leave both
+pending SQL and outstanding checks. Run `agentrun-serve migrate --plan` to inspect both. Resolve any
+validation error and run `agentrun-serve migrate` again. It retries the checks even if the index is now
+first. If deployment requires all checks validated before applying pending SQL, have the table owner
+validate the named constraints separately with `ALTER TABLE ... VALIDATE CONSTRAINT ...`, then plan again.
+Do not edit the ledger.
+
+The runner reuses a matching valid index and drops a matching invalid index concurrently before rebuilding it.
+A different definition under the same name stops the migration. Resolve the conflict before retrying.
+Keep other schema changes under the migration lock so they cannot replace an index during repair.
+
+## Check an application rollback
+
+Run the target build's `migrate --plan --json` against the newer store. A successful exit alone says nothing
+about rollback compatibility. On a proven path the version 1 plan keeps the later version numbers in `unknown`
+and adds `rollback` with `formatVersion: 1`, `compatible: true` and two [ordered digests](../deploy/README.md).
+Require `prefixSha256` to equal `buildSha256` and `verifiedLedgerSha256` to equal `ledgerSha256`. Treat a missing
+or unrecognized proof as unknown. Planning reads one snapshot and leaves the database in place.
+
+The applying build records its file digest through each eligible version and its registered validation targets
+in the same ledger insert. No older row is backfilled. The planner checks the exact prefix, every intervening
+record against the live ledger, the runner floor and the presence and validation of all required constraints,
+including ones the target build has never seen. The checksum detects accidental changes. As with migration
+hashes, this assumes a trusted ledger writer.
+
+Plain table and column additions need no declaration. The exact `store_meta` version update can accompany
+them. A [concurrent non-unique index](#build-an-index) without a preflight also qualifies after the runner
+verifies it and records the file. A companion preflight leaves rollback unproven for an index file because
+the index header must come first.
+
+A registered `CHECK` or foreign key added `NOT VALID` with the replay guard from 0046 needs explicit
+review, as does a companion preflight. Only a literal refusal like `SELECT 'missing id' AS refusal FROM runs
+WHERE id IS NULL LIMIT 1` or the paired NULL comparison in 0046 qualifies. Other queries, including function
+calls, leave rollback unproven. Put `-- rollback: compatible` on the first nonblank line of the migration
+only after reviewing the preflight and every older writer allowed by the runner floor.
+Leave it out when that guarantee is unavailable. No declaration can authorize a contract, data rewrite,
+arbitrary procedural code or other unrecognized statement. Such a file interrupts the proof even if later changes
+are additive. The usual forward migration policy still applies.
 
 ## Review each file
 

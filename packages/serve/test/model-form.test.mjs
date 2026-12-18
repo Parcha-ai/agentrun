@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve, withEnv } from "./support.mjs";
 import { FEATURED, likelyModel, modelFormWhy } from "../dist/model-form.js";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY"];
 const withKey = (t, env) => {
@@ -98,4 +102,8 @@ test("a model one letter off a pickable one is refused with that one as the like
   });
   // Two letters off any id: none is obvious, so none is named.
   assert.deepEqual(["openai/gpt-7-mars", "anthropic/claude-sonnet-4-4", "openai/x"].map((given) => likelyModel({}, "pi", given)), [undefined, undefined, undefined]);
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

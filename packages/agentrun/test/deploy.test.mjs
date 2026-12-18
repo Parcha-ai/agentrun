@@ -13,6 +13,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startFakeComposio } from "../../serve/test/fixtures/fake-composio.mjs";
 import { serve, withEnv } from "../../serve/test/support.mjs";
 import { main } from "../lib/cli.mjs";
@@ -1567,4 +1568,48 @@ test("a workflow path that could reach past the package (a backslash, absolute o
   const done = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
   assert.equal(done.code, 0, done.err);
   assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "flows/main.workflow.json"]);
+});
+
+test("agentrun deploy accepts agy, a harness module id, and the four built-in harnesses when the target serves them, and refuses an unknown harness naming the served ids", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const runnerIndex = pathToFileURL(fileURLToPath(new URL("../../serve/dist/runner/adapters/index.js", import.meta.url))).href;
+  const customModule = join(dir, "custom-harness.mjs");
+  writeFileSync(customModule, `import { RUNNER_HARNESSES } from ${JSON.stringify(runnerIndex)};
+export const entries = (builtins) => ({ "custom-mod": {
+  label: "Custom", steer: false, runMib: 64, oneAlwaysFits: false,
+  runs: () => true, onWire: () => false,
+  model: (env, ref, available) => builtins.pi.model(env, ref, available),
+  priceModel: (_env, model) => model,
+  refusal: async () => undefined,
+  runner: { adapter: (launch, extra) => RUNNER_HARNESSES.pi.adapter(launch, extra) },
+} });\n`);
+  const agyTable = join(dir, "agy-table.mjs");
+  writeFileSync(agyTable, `export const entries = () => ({ agy: {
+  hidden: () => undefined,
+  refusal: async () => undefined,
+} });\n`);
+  const target = await serve(t, { runner: false, harnessTable: agyTable, harnessModules: [customModule] });
+  const base = `${target.url}/v2`;
+  const caps = (await target.api("GET", "/capabilities")).body;
+  const servedIds = caps.harnesses.map((offer) => offer.id);
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    assert.ok(servedIds.includes(id), `target capabilities list ${id}: ${servedIds.join(", ")}`);
+  }
+
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    const pkg = folder(dir, { name: `deploy-${id}`, extra: [`harness: [${id}]`] });
+    const done = await cli(env, ["deploy", pkg, "--to", base, "--yes"], { AGENTRUN_API_KEY: target.token });
+    assert.equal(done.code, 0, `${id}: ${done.err}`);
+    const deployed = done.json();
+    assert.equal(deployed.status, "deployed", id);
+    const agent = (await target.api("GET", `/agents/${deployed.agent_id}`)).body;
+    assert.equal(agent.definition.harness, id);
+  }
+
+  const badPkg = folder(dir, { name: "deploy-unknown", extra: ["harness: [no-such-harness]"] });
+  const refused = await cli(env, ["deploy", badPkg, "--to", base, "--yes"], { AGENTRUN_API_KEY: target.token });
+  assert.equal(refused.code, 2, refused.err);
+  for (const id of servedIds) {
+    assert.match(refused.err, new RegExp(`\\b${id}\\b`), `refusal names ${id}: ${refused.err}`);
+  }
 });

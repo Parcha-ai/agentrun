@@ -20,7 +20,7 @@
 import { connect } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { PROVIDERS } from "@parcha/agentrun-computer";
-import { ARCHIL_SETTINGS_ENV } from "../archil-settings.js";
+import { ARCHIL_PLACEMENT_ENV, ARCHIL_SETTINGS_ENV } from "../archil-settings.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { TOOL_KEY_ROWS } from "../key-words.js";
 import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
@@ -60,6 +60,7 @@ const FIXED: ReadonlySet<string> = new Set([
   ...TOOL_KEY_ROWS.flatMap((row) => row.fields as readonly string[]),
   ...PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)),
   ...Object.values(ARCHIL_SETTINGS_ENV),
+  ARCHIL_PLACEMENT_ENV,
   // The model of each tier (model.ts TIER_ENV): the default, and the fast and strong ones a subagent may pick.
   "AGENT_MODEL",
   "AGENT_MODEL_FAST",

@@ -60,8 +60,9 @@ export const KEEP_MS = 10 * 60_000;
 export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
- *  ended at a refusal of the cap's (paused there), or its learned workflow's call's approval. */
-export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow";
+ *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
+ *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on). */
+export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
@@ -74,14 +75,22 @@ const WAITING: Record<ParkCause, string> = {
   cap: "Waiting for you to raise the spend cap.",
   refusal: "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.",
   workflow: "Waiting for your approval of the workflow's step.",
+  delivery: "Collecting fal output.",
 };
 
 /** The live view's words while the run is parked with its computer kept, such as "Waiting for your approval. The desktop
- *  is kept for 10 minutes." */
-export const parkedWords = (kind: string, cause: ParkCause): string => `${WAITING[cause]} The ${kind} is kept for ${KEEP_WORDS}.`;
+ *  is kept for 10 minutes." A delivery's park keeps it only until the delivery's wait ends (runner/fal-delivery.ts), often
+ *  far less than KEEP_MS, so its words name no length: the viewer counts down the time actually left (keptMs). */
+export const parkedWords = (kind: string, cause: ParkCause): string =>
+  cause === "delivery" ? `${WAITING.delivery} The ${kind} is kept until the delivery's wait ends.` : `${WAITING[cause]} The ${kind} is kept for ${KEEP_WORDS}.`;
 
-/** Why the run's computer at its resume is a new one: the one kept at its park was ended at its time. */
+/** The live view's words once the kept computer's time passed, for a park whose cause keeps it KEEP_MS (lapsedWords). */
 export const computerLapsedWords = (kind: string): string => `The ${kind} wasn't kept: ${KEEP_WORDS} passed.`;
+
+/** That the kept computer's time passed, said where the park's cause is not known: the keep's row alone, whose `until`
+ *  may be a delivery's wait, far under KEEP_MS (GET /computer, lapsedWords with no cause), and the run's resume on a new
+ *  computer (computerReadyWords). Names no length. */
+export const keptExpiredWords = (kind: string): string => `The time to keep the ${kind} has expired.`;
 
 /** Why the run's computer at its resume is a new one: the one kept at its park was pinned to the runner that kept it
  *  (pinnedOf), that runner was gone by the resume, and the claiming runner could not reach it. Never names the runner:
@@ -99,8 +108,11 @@ export const computerHeldWords = (kind: string): string => `The ${kind} wasn't k
  *  its settings, so they go to the runner's log alone (computer-for-claim.ts reattach), never to the person. */
 export const computerRefusedWords = (kind: string): string => `The ${kind} wasn't kept: it couldn't be taken back.`;
 
-/** The live view's words once the kept computer's time passed, the run still parked. */
-export const lapsedWords = (kind: string): string => `${computerLapsedWords(kind)} A new one starts when the run goes on.`;
+/** The live view's words once the kept computer's time passed, the run still parked. With its park's cause known (the live
+ *  view), they name it: the delivery's wait, or KEEP_WORDS. Without it (GET /computer reads only the keep's row, whose
+ *  `until` may be a delivery's, far under KEEP_MS), they name no length. */
+export const lapsedWords = (kind: string, cause?: ParkCause): string =>
+  `${cause === undefined ? keptExpiredWords(kind) : cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
 
 /** The live view's words, the run still parked, for a kept computer whose end began before its time: a claim that could
  *  not reach it went on without it (restoreKept), or a later park kept nothing beside another runner's row (keepKept).
@@ -131,6 +143,8 @@ export type Kept = {
    *  the credential there, whatever became of the run's row or its agent's disk since. Absent: none is removed, and the
    *  credential ends at its ttl. */
   readonly disk?: string;
+  /** The Archil box or mount's region. Older rows use the server's default account. */
+  readonly region?: string;
   /** The runner that kept it and that runner's process (its presence incarnation), where only that runner can reach it
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
@@ -204,18 +218,19 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, region, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
   if (disk !== undefined && typeof disk !== "string") return undefined;
+  if (region !== undefined && (typeof region !== "string" || !region.trim())) return undefined;
   // Its runner and incarnation together, or neither.
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -228,6 +243,7 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
+  ...(kept.region === undefined ? {} : { region: kept.region }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
@@ -338,7 +354,7 @@ export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf
  *  runner may still be there and its row unmarked (that runner died before its run's end ran, or the end could not mark
  *  it): marked first, no claim takes the machine back mid-delete. A row a claim is taking back, or one gone since the
  *  read (a claim took it), is a claim's: `left`, and the sweep leaves the machine. A row that keeps another machine
- *  now, or already reads ending or ended, needs no mark. Terminal recovery supplies the exact observed setting value
+ *  now, or already reads ending or ended, needs no mark. Terminal recovery and Archil supply the exact observed value
  *  so a replacement keep for the same machine is left even after a compare-and-set retry. */
 export async function endingKeptMachine(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, machine: { readonly provider: string; readonly id: string }, expected?: unknown): Promise<KeptEnding> {
   return markEnding(settings, runId, (kept, was) => keptEvents.endMachine(kept, machine, was, expected));
@@ -411,11 +427,14 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
  *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
- *  words. True when this call ended it. */
-export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>): Promise<boolean> {
+ *  words. A reclaim changing regions can retire the box before expiry only under its live claim,
+ *  while no other claim is taking or ending it. True when this call ended it. */
+export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim): Promise<boolean> {
   const key = keptKeyOf(runId);
   const ending = rowOf(kept, "ending");
-  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending))) {
+  if (claim && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
+  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
+    if (claim) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
     if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending)))) return false;
@@ -490,7 +509,7 @@ export async function sweepKept(deps: {
   readonly runs: Pick<Store["runs"], "get">;
   /** Now on the store's clock, the one each row's `until` is stamped on (Kept.until). */
   readonly now: number;
-  readonly providerOf: (id: string) => Promise<ComputerProvider | undefined>;
+  readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
   readonly deleteMs?: number;
   /** Told of each kept computer whose delete answered ok, by its provider and id (its interval's end,
    *  computer-intervals.ts). Never throws. */
@@ -541,7 +560,7 @@ export async function sweepKept(deps: {
         next = Math.min(next ?? kept.until, kept.until);
         continue;
       }
-      const provider = await deps.providerOf(kept.provider);
+      const provider = await deps.providerOf(kept.provider, kept.region);
       if (!provider) {
         failed.push(`${kept.name} of run ${runId}: this server can't reach ${kept.provider} to end it`);
         continue;

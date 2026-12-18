@@ -17,7 +17,8 @@ import { BOX_IDS } from "../dist/place-offers.js";
 import { providerOptions } from "../dist/computer-keys.js";
 import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
-import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
+import { ARCHIL_API_KEY_ENV, archilKeyEnv } from "../dist/workspace/archil-key.js";
+import { ARCHIL_CONTROL_URLS } from "../dist/workspace/archil-mount-credential.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
@@ -294,7 +295,7 @@ test("started by its launcher, no process of its user holds a secret in its envi
 
 /** The account keys serve reads for its computer providers and for Archil, by the modules that name them: each key a
  *  computer descriptor declares that is named like a key (not DAYTONA_API_URL or ORGO_WORKSPACE_ID), and Archil's. */
-const ACCOUNT_KEYS = [...new Set([...COMPUTER_PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)).filter(keyShaped), ARCHIL_API_KEY_ENV])];
+const ACCOUNT_KEYS = [...new Set([...COMPUTER_PROVIDERS.flatMap((provider) => provider.keys.map((key) => key.name)).filter(keyShaped), ARCHIL_API_KEY_ENV, ...Object.keys(ARCHIL_CONTROL_URLS).map(archilKeyEnv)])];
 
 // The boxes' keys are read from the descriptors, so a change to which providers are boxes could shrink them unseen:
 // Daytona's and Modal's, the boxes the hand list named before, stay among them.

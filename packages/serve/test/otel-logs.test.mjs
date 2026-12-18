@@ -127,8 +127,12 @@ test("a line as a record: its fields (logLine) as attributes under agentrun., it
   const ofRun = logRecordOf("Runner r1: renew run_9: the store said no", "error", 1_000, "run_9");
   assert.deepEqual(ofRun.attributes, { "agentrun.run": "run_9" });
   assert.equal(ofRun.run, "run_9");
-  // A line's own run field is its run, whatever its caller names.
-  assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000, "run_other").run, "run_own");
+  // The run its caller names is the record's, whatever run field the line holds (a line a run wrote names no other run).
+  const named = logRecordOf(logLine("run_started", { run: "run_said" }), "info", 1_000, "run_caller");
+  assert.equal(named.run, "run_caller");
+  assert.equal(named.attributes["agentrun.run"], "run_caller");
+  // With no run its caller names, the line's own field is its run.
+  assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000).run, "run_own");
 });
 
 test("a line's own level field (logLine's level: warn or error) raises its record's severity and never lowers it; a level in a quoted value, one that is no level, or one in a line in words leaves the caller's", () => {
@@ -399,4 +403,45 @@ test("a runner's gauge and its renew keeper's start are records under a deploy's
     ["r1", "2", 300, 42],
     "the gauge's runner, runs held, memory and loop delay",
   );
+});
+
+test("watch: a line's record counts as taken once an export that carried it succeeded; a failed export, or a record never exported, is not taken, though flush answers true; each watch is its own, and a stopped one is let go", async () => {
+  const { otlpLogs } = await import("../dist/otel/logs.js");
+  let answer = 0;
+  const exporter = { export: (records, done) => setImmediate(() => done({ code: answer })), shutdown: async () => {} };
+  const env = { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:1/v1/logs" };
+  const shipper = await otlpLogs(env, { exporter, log: () => {} }, {});
+  assert.ok(shipper);
+  const note = "agentrun-serve runner: a note";
+  const first = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(first.taken(), true);
+  // One begun while the first still watches, its words' export failing: what the first saw before it began is not its.
+  answer = 1;
+  const beside = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(beside.taken(), false);
+  beside.stop();
+  answer = 0;
+  first.stop();
+  // The same words again, from a later close: its record's export fails, and the first's success is not its own.
+  answer = 1;
+  const again = shipper.watch(note);
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(again.taken(), false);
+  again.stop();
+  // A stopped watch is let go: a later export of its words does not reach it.
+  answer = 0;
+  const stopped = shipper.watch(note);
+  stopped.stop();
+  shipper.ship(note, "warn", Date.now());
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(stopped.taken(), false);
+  const never = shipper.watch("agentrun-serve runner: a note never shipped");
+  assert.equal(await shipper.flush(5_000), true);
+  assert.equal(never.taken(), false);
+  never.stop();
 });

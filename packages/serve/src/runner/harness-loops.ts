@@ -26,6 +26,7 @@ import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES, runAndRevision } from "./adapter-run-spec.js";
 import { createAdapterLoop } from "./adapter-loop.js";
+import { webCheckFor } from "./web-check.js";
 import { savedModelKeys, withModelKeys } from "./claim-secrets.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { noServerKeyFor } from "../run-model-key.js";
@@ -37,6 +38,10 @@ import { SECRET_NAMES } from "../secrets.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { held } from "./held.js";
+import { monidWebOf, parseToolName } from "../tool-names.js";
+import { builtInWebOn } from "./monid-run.js";
+import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -168,16 +173,44 @@ async function savedNamesOver(deps: AdapterSpecDeps): Promise<NodeJS.ProcessEnv>
   return out;
 }
 
+const directToolsOf = (deps: AdapterSpecDeps) =>
+  "directTools" in deps && typeof deps.directTools === "function" ? deps.directTools : undefined;
+
+/** Check the effective revision before handing a claim to its process and
+ * when choosing a loop. Only the parent needs a direct sender and seal key. */
+export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
+  const tooling = await toolingOf(revision);
+  const on = builtInWebOn(tooling.tools, launch.plane);
+  const required = requiredCarriers(launch, { ...tooling, tools: tooling.tools.filter(name => {
+    const tool = parseToolName(name);
+    const web = !tooling.workflow && tool?.kind === "monid" && monidWebOf(tool.provider, tool.endpoint);
+    return !web || !on.includes(web.tool);
+  }) });
+  const isolated = deps.sealKey === undefined && held() !== undefined;
+  if (required.includes("monid") || (required.includes("web") && !directToolsOf(deps) && !isolated)) {
+    throw new Error("Protected direct tool route is unavailable.");
+  }
+}
+
 /** The loop a claimed run runs on, over `deps` (the saved gateway laid over its environment). */
 async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch, runId: string): Promise<LoopFactory | undefined> {
   // A workflow revision runs on the workflow loop whatever the harness its body names (its default is pi): read the
   // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
-  const { revision } = await runAndRevision(deps, runId);
+  const { run, revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  const directTools = directToolsOf(deps);
+  if (launch.features?.tool_admission_v1) {
+    if (!revision) throw new Error("Protected tool grants are unavailable.");
+    await checkProtectedRoutes(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  }
   if (launch.mediaProgram) {
     const { createMediaLoop } = await import("./media-loop.js");
     return createMediaLoop(launch, launch.mediaProgram, deps);
+  }
+  if (run && !launch.sdk && !launch.cli_learning && !launch.native) {
+    const check = await webCheckFor(deps);
+    if (check) deps = { ...deps, webResult: { agentId: run.agentId, labels: run.labels, check } };
   }
   if (revision && isWorkflowRevision(revision)) {
     // A workflow run on the workflow loop: its claim-time spec (workflow-spec.ts) resolves each tier's model the one way
@@ -188,7 +221,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
     const [{ createWorkflowLoop }, { workflowSpecOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js")]);
-    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
+    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.

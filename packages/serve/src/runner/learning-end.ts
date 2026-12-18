@@ -35,7 +35,7 @@ import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Probl
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
-import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
+import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
@@ -180,7 +180,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
       compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string; skipped?: (why: CompileSkip) => void }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
-      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
+      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, { ...input, round }),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
       compileStarts: ({ runId, until }: { runId: string; until: number }) => noteLearningDeadline(deps.store.settings, runId, until),
@@ -515,18 +515,25 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   if (problems.length) return refused(problems);
   // With learning.repick on, what is committed is the draft with its answer's re-pick reading the run's pages on its
   // second pass (learn/repick.ts), through the same checks and dry run, so the digest that serves is the doc the
-  // promotion check replays. A re-pick the rewrite does not reach, or a rewrite they refuse (one past CAPS.file even on
-  // one line), leaves the draft as compiled, which the log says (the latter by rule alone).
+  // promotion check replays. The host's marker is not counted against CAPS.file (check.ts unmarkedBytes): the cap bounds
+  // what the compile model wrote. A re-pick the rewrite does not reach, or a rewrite they refuse, leaves the draft as
+  // compiled, which the log and the compile's record (`repick`) say (the latter by rule alone).
   let text = json;
+  let said: DraftRepick | undefined;
   const doc: unknown = repick?.repick ? JSON.parse(json) : undefined;
   const site = repickSiteOf(doc);
   const rewritten = repick?.repick ? repickRewrite(doc, site, repick.repick_max_chars) : undefined;
-  if (site && repick?.repick && !rewritten) deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  if (site && repick?.repick && !rewritten) {
+    said = { outcome: "unreached" };
+    deps.log?.(`learning.repick: workflow ${name} is kept as compiled: its re-pick ${JSON.stringify(repickLabelOf(site))} is not one the rewrite reaches`);
+  }
   if (rewritten) {
     const marked = workflowText(rewritten);
     const again = marked === json ? [] : await checked(marked);
-    if (!again.length) text = marked;
-    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
+    const rules = [...new Set(again.map((problem) => problem.rule))];
+    said = rules.length ? { outcome: "refused", rules } : { outcome: "rewritten" };
+    if (!rules.length) text = marked;
+    else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${rules.join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
   // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
@@ -542,6 +549,7 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     errors: [],
     kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
+    ...(said ? { repick: said } : {}),
   };
 }
 
@@ -601,14 +609,17 @@ async function loopOfRun(store: Store, runId: string) {
   return loopOf(await learningOfRun(store, runId));
 }
 
-/** A rewritten workflow.json's text: indented as JSON.stringify indents, or on one line when only that fits CAPS.file. */
+/** A rewritten workflow.json's text: indented as JSON.stringify indents when that fits CAPS.file, else on one line (the
+ *  checks measure it without the host's marker, check.ts unmarkedBytes: the draft's own bytes on one line). */
 const workflowText = (doc: unknown): string => {
   const text = `${JSON.stringify(doc, null, 2)}\n`;
   return Buffer.byteLength(text) <= CAPS.file ? text : `${JSON.stringify(doc)}\n`;
 };
 
-/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per run. */
-export const draftFailedDigest = (runId: string): string => createHash("sha256").update(`draft-failed\n${runId}`).digest("hex").slice(0, 16);
+/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per `(runId, round)`
+ *  (round 1 keeps the unrounded digest for existing records; a reopened run's later round namespaces by round so it
+ *  neither collides with round 1's record nor is ignored as round 1's stop proposal in reviseAskedOf). */
+export const draftFailedDigest = (runId: string, round = 1): string => createHash("sha256").update(round > 1 ? `draft-failed\n${runId}\n${round}` : `draft-failed\n${runId}`).digest("hex").slice(0, 16);
 
 /** Compile once: run `runId`'s compile turn whose drafts all failed their checks is the compile's attempt, kept as a
  *  promotion record of the shape a check's stop has (runner/promotion.ts stopUnchecked): a hold with nothing checked,
@@ -616,15 +627,15 @@ export const draftFailedDigest = (runId: string): string => createHash("sha256")
  *  does (the agent's next due run compiles once more: learn/compile.ts newCompileAttempt); a recompile's (a revision of
  *  a held workflow, or a new one after a first compile's failed drafts) stops (compileStoppedOf, heldNamesOf): nothing
  *  compiles it again. A revision of a connected agent's hold on give-backs is no recompile (runner/promotion.ts
- *  reviseAttemptOf). One record per run (its digest is the run's, and the record is the run's: its purge takes it, and
- *  one written after that purge writes nothing), written once: a claim that ends the run again writes none. */
-export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }): Promise<void> {
+ *  reviseAttemptOf). One record per `(runId, round)` (its digest is the round's, and the record is the run's: its purge
+ *  takes it, and one written after that purge writes nothing), written once: a claim that ends the round again writes none. */
+export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[]; round?: number }): Promise<void> {
   try {
     const records = await promotionsOf(deps.store.learning, input.agentId);
     const attempt = input.compile.mode === "revise" ? reviseAttemptOf(records, input.compile.held) : newCompileAttempt(records);
     const { compile_after, agree_min, alone_min } = await loopOfRun(deps.store, input.runId);
     const workflow = input.compile.mode === "revise" ? input.compile.workflow : input.workflow;
-    const digest = draftFailedDigest(input.runId);
+    const digest = draftFailedDigest(input.runId, input.round ?? 1);
     const failed = input.errors.join("; ").slice(0, CHECK_TEXT_MAX) || "no draft passed";
     const reason = `${DRAFT_FAILED}: ${failed}. ${attempt === 2 ? `It was the recompile, so it stops: ${STOP_RESTARTS}` : "It is not promoted; the next due run compiles it once more"}`;
     const check = { compile_after, agree_min, alone_min, attempt, n: 0, agreed: 0, alone: 0, agent_agreed: 0, of: [], ...(attempt === 2 ? { stopped: true as const } : {}) };
@@ -689,14 +700,46 @@ const compiledOf = (kept: LearningProposal | undefined) => (kept?.proposal as { 
 /** Whether hold `held` was asked its one revise since `from` (the hold's time, or the stop a restart counts from): a run
  *  whose kept learning since names the held digest as the one it revised, whatever came of it. A draft that failed since,
  *  not stopped (only a revise of a connected agent's hold on give-backs: reviseAttemptOf), asks once more: counted from
- *  it, its own run's kept learning (written after its record, at the run's end) not counted. Undefined when the agent's
+ *  it, its own run's kept learning (written after its record, at the run's end) not counted. Likewise, when restarting
+ *  from a failed-draft stop (`from === stop.at`), that stop run's own kept learning (written milliseconds after its stop
+ *  record, at the run's end) is excluded so it never deadlocks the restart with `revise_asked`. Undefined when the agent's
  *  kept learning can't be read. */
 async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, records: readonly PromotionRecord[], held: PromotionRecord, from: string): Promise<boolean | undefined> {
   const failed = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && !one.check?.stopped && !(one.at < from));
+  const stopped = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && Boolean(one.check?.stopped) && one.at === from);
   const since = Date.parse(failed?.at ?? from);
   const kept = await store.learning.proposals(agentId, { limit: HELD_ASKED_READ }).catch(() => undefined);
   if (!kept) return undefined;
-  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && draftFailedDigest(one.runId) !== failed?.digest);
+  const ownProposalOf = async (rec: PromotionRecord | undefined): Promise<{ runId: string; round: number } | "unreadable" | undefined> => {
+    if (!rec) return undefined;
+    const at = Date.parse(rec.at);
+    const matching = kept.filter((one) => !(one.createdAt < at) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest);
+    const exact = matching.find((one) => draftFailedDigest(one.runId, one.round) === rec.digest);
+    if (exact) return { runId: exact.runId, round: exact.round };
+    // Legacy pre-round-namespacing failed-draft records used draftFailedDigest(runId) for round 2+ too: exclude only
+    // the earliest matching proposal of that run at/after the record, and only if no earlier round of that run already
+    // produced the stop proposal outside the HELD_ASKED_READ window (so a reopened follow-up round still counts as asked).
+    let legacy: { runId: string; round: number } | undefined;
+    for (const one of matching) {
+      if (draftFailedDigest(one.runId) !== rec.digest) continue;
+      if (!legacy || one.round < legacy.round) legacy = { runId: one.runId, round: one.round };
+    }
+    if (!legacy) return undefined;
+    for (let r = 1; r < legacy.round; r++) {
+      let prior: LearningProposal | undefined;
+      try {
+        prior = await store.learning.proposal(legacy.runId, r);
+      } catch {
+        return "unreadable";
+      }
+      if (prior && !(prior.createdAt < at) && compiledOf(prior)?.workflow === held.workflow && compiledOf(prior)?.held === held.digest) return undefined;
+    }
+    return legacy;
+  };
+  const checked = await Promise.all([ownProposalOf(failed), ownProposalOf(stopped)]);
+  if (checked.includes("unreadable")) return undefined;
+  const ignored = checked.filter((one): one is { runId: string; round: number } => typeof one === "object" && one !== undefined);
+  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignored.some((skip) => skip.runId === one.runId && skip.round === one.round));
 }
 
 /** The revision of main a revise is asked of for a run of this job (compileAskOf): of `active` (main's active workflows

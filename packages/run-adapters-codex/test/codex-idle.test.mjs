@@ -2,13 +2,14 @@
 // caller gives up on the run. Nothing out: no model request at the proxy, no tool call (a request of Codex's to the harness)
 // or command running, no script with the code-mode host. Quiet: no notification, no request and no rollout line for
 // CODEX_IDLE_MS. The turn is interrupted; a Codex that does not end it on the interrupt has it ended by the harness after
-// CODEX_IDLE_GRACE_MS. A tool's answer Codex dropped leaves the call's item open, and that is not work out. The controls: a
+// CODEX_IDLE_GRACE_MS. A tool's answer Codex dropped leaves the call's item open, and that is not work out. A command's
+// item is work out only while it is open: once completed, or left open by a turn that ended, it holds nothing. The controls: a
 // tool call that runs past the bound, a command open past it, Codex writing its rollout and saying nothing, and a turn that
 // ends inside the bound, are left alone.
 // On the stand-in app-server (fake-app-server.mjs): no key, no network, no Codex. Time is the adapter's idle clock, which the
 // test moves.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,8 +52,9 @@ function manualClock() {
   return clock;
 }
 
-/** A session on the stand-in whose turns do `script`'s steps in order, timed on `clock`. */
-async function session(t, script, tools, clock, env = {}) {
+/** A session on the stand-in whose turns do `script`'s steps in order, timed on `clock`. `steer`: a person's steer, placed
+ *  in the log beside the first prompt's placement, as the host places one. */
+async function session(t, script, tools, clock, env = {}, steer) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -67,7 +69,16 @@ async function session(t, script, tools, clock, env = {}) {
   });
   const spec = { key: 's1', label: 'root', system: [], tools, context: 'fresh' };
   const store = memorySessionStore();
-  const s = await codex.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: () => {} });
+  const inner = await store.open(spec.key);
+  let steered = false;
+  const writer = !steer ? inner : { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: (records) => {
+    if (!steered && records.some((r) => r.kind === 'kernel.start' && Array.isArray(r.data?.placed) && r.data.placed.length)) {
+      steered = true;
+      records.push({ kind: 'kernel.submission', data: { id: 'steer-1', kind: 'steer', text: steer, receivedAt: new Date().toISOString() } });
+    }
+    return inner.append(records);
+  } };
+  const s = await codex.open(spec, { writer, models: MODELS, signal: new AbortController().signal, onEvent: () => {} });
   t.after(() => s.close());
   return { s, logs };
 }
@@ -164,6 +175,52 @@ test('Codex that dropped a tool\'s answer fails the turn at the bound: the call\
   assert.equal(end.status, 'failed', JSON.stringify(end));
   assert.match(end.error, /^Codex stopped working: it went 10 min with no model request, tool call or command out/);
   assert.match(end.error, /\(its last: item\/tool\/call answered at /, 'what it did last: it was answered');
+});
+
+test('a command that completed is no longer work out: Codex quiet after it fails the turn at the bound', async (t) => {
+  const clock = manualClock();
+  const lookup = tool('lookup');
+  const { s, logs } = await session(t, ['idle ran dropped lookup'], [lookup.spec], clock);
+  await s.send('Run it, look it up, then go on.');
+  // The command's item started and completed before the tool was called: the harness has read both.
+  await lookup.calledNow;
+  await settle();
+  clock.advance(CODEX_IDLE_MS - 1);
+  assert.ok(!logs.some((line) => /went quiet/.test(line)), `inside the bound nothing happens: ${logs.join('\n')}`);
+  clock.advance(1);
+  const end = await endWithin(s);
+  assert.notEqual(end, 'open', `the completed command held nothing, and the turn ended at the bound: ${logs.join('\n')}`);
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /^Codex stopped working: it went 10 min with no model request, tool call or command out/);
+});
+
+// A steer Codex refuses (its turn ended first) runs as one more Codex turn of the same app-server: the item the first left
+// open must not carry into it.
+nodeTest('a command item an earlier Codex turn left open holds nothing in the next: Codex quiet there fails it at the bound', { timeout: 60_000 }, async (t) => {
+  const clock = manualClock();
+  const lookup = tool('lookup');
+  const dir = mkdtempSync(join(ROOT, 'r-'));
+  const release = join(dir, 'release');
+  const methods = join(dir, 'methods');
+  const { s, logs } = await session(t, ['left open', 'idle dropped lookup'], [lookup.spec], clock, { FAKE_CODEX_RELEASE: release, FAKE_CODEX_LOG: methods, FAKE_CODEX_STEER: 'reject' }, 'and look it up');
+  await s.send('Start it.');
+  // The harness sends the steer on its inbox poll while the first turn runs, and Codex refuses it: it is carried.
+  for (let i = 0; !(existsSync(methods) && readFileSync(methods, 'utf8').split('\n').includes('turn/steer')); i++) {
+    assert.ok(i < 400, 'setup: the harness sent the steer while the first turn ran');
+    await delay(50);
+  }
+  await settle();
+  writeFileSync(release, '');
+  await lookup.calledNow;
+  await settle();
+  clock.advance(CODEX_IDLE_MS - 1);
+  assert.ok(!logs.some((line) => /went quiet/.test(line)), `inside the bound nothing happens: ${logs.join('\n')}`);
+  clock.advance(1);
+  const end = await endWithin(s);
+  assert.notEqual(end, 'open', `the first turn's item did not carry over, and the turn ended at the bound: ${logs.join('\n')}`);
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /^Codex stopped working: it went 10 min with no model request, tool call or command out/);
+  assert.equal(readFileSync(methods, 'utf8').split('\n').filter((m) => m === 'initialize').length, 1, 'setup: both Codex turns ran on one app-server');
 });
 
 test('the bound runs from the last thing Codex said: a tool answered mid-bound moves it, and it fires then, not a bound later', async (t) => {

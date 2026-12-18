@@ -31,6 +31,8 @@
  * and its approval); `silent` ends the turn with nothing said; `idle [after <tool>] [deaf]` stops mid-turn (after the
  * tool's call and output, with `after`) with nothing out and nothing more said, until `turn/interrupt` (never, `deaf`);
  * `idle dropped <tool>` does so after the tool's answer, which it drops: no output line and no `item/completed`;
+ * `idle ran ...` runs a command first (a `commandExecution` item started and completed); `left open` starts a command
+ * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
  * a `[Recovery]` message is acknowledged; anything else
@@ -553,13 +555,19 @@ async function runTurn(turnId, clientId, text) {
       last = `Searched for ${second ?? first}.`;
       await say(turnId, last);
     }
-  } else if (/^idle(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
+  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
     // Codex stopped mid-turn: it says a word (and with `after <tool>` calls the tool and writes its output first, the
     // result in hand), then makes no request, sends no notification and writes no line. On `turn/interrupt` it ends the
     // turn interrupted, unless `deaf`: then it never ends it. `dropped <tool>`: the tool's answer is lost on the way, as
     // Codex drops a message it cannot read, so its call's item is never completed.
-    const [, how, tool] = /^idle(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
+    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
     await say(turnId, 'Working on it.');
+    if (ran) {
+      // `ran`: a command ran to its end first (its item started and completed), before anything else.
+      const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'true', cwd: thread.cwd, status: 'inProgress' };
+      notify('item/started', { threadId: thread.id, turnId, item });
+      notify('item/completed', { threadId: thread.id, turnId, item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: '' } });
+    }
     if (tool) {
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       write('response_item', { type: 'function_call', name: tool, arguments: '{}', call_id: callId });
@@ -588,6 +596,13 @@ async function runTurn(turnId, clientId, text) {
       await sleep(50);
     }
     if (trimmed === 'busy item') notify('item/completed', { threadId: thread.id, turnId, item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: '' } });
+    last = 'Done.';
+    await say(turnId, last);
+  } else if (trimmed === 'left open') {
+    // A turn that ends with a command's item started and never completed: its end never reached the harness.
+    const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
+    notify('item/started', { threadId: thread.id, turnId, item });
+    while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) await sleep(50);
     last = 'Done.';
     await say(turnId, last);
   } else if (trimmed === 'silent') {

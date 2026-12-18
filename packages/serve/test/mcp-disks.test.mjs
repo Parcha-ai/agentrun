@@ -9,12 +9,16 @@ import { mcpClient } from "./computers-held-fixture.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
 
-async function setup(t) {
+async function setup(t, env = {}) {
   const region = "aws-us-east-1";
-  withEnv(t, { ARCHIL_API_KEY: randomUUID(), AGENTRUN_ARCHIL_REGION: region }, ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  withEnv(t, { ARCHIL_API_KEY: randomUUID(), AGENTRUN_ARCHIL_REGION: region, ...env }, ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const control = archilControlFetch({ region, strict: true });
   const disk = new FakeArchilDisk();
-  const makeDisk = (options) => Object.assign(disk, { id: options.disk });
+  const opened = [];
+  const makeDisk = (options) => {
+    opened.push([options.region, options.key()]);
+    return Object.assign(disk, { id: options.disk });
+  };
   const server = await serve(t, { runner: false, archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   const mcp = mcpClient(server);
   const { tools } = (await mcp.request("tools/list")).result;
@@ -46,8 +50,24 @@ async function setup(t) {
     assert.equal(made.status, 200, JSON.stringify(made.body));
     return made.body.workspace_disk;
   };
-  return { ...server, disk, call, make };
+  return { ...server, disk, call, make, opened };
 }
+
+test("MCP opens the workspace disk once in its saved region for each file request", async (t) => {
+  const { call, make, opened } = await setup(t, {
+    AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1",
+    ARCHIL_API_KEY_AWS_US_EAST_1: "fake-desk-key",
+  });
+  const disk = await make();
+  delete process.env.AGENTRUN_ARCHIL_PLACEMENT;
+  assert.equal((await call("disks_list")).workspace_disk.disk_id, disk.disk_id);
+  const path = "desk/note.md";
+  await call("disks_write", { path, content: "hello" });
+  assert.equal((await call("disks_read", { path })).text, "hello");
+  assert.ok((await call("disks_files")).files.some(file => file.path === path));
+  await call("disks_delete", { path });
+  assert.deepEqual(opened, Array(5).fill(["aws-us-east-1", "fake-desk-key"]));
+});
 
 test("the disk tools say how to make a missing disk and leave it unmade", async (t) => {
   const { api, call } = await setup(t);

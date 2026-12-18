@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
@@ -10,6 +10,10 @@ import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices } = {}) {
   const launcher = join(await scratch(t), "launch");
@@ -72,6 +76,7 @@ for (const max of [0.5, 1]) {
     const calls = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
     t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+    t.mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       calls.push(new URL(url).pathname);
@@ -83,7 +88,8 @@ for (const max of [0.5, 1]) {
     assert.deepEqual(jobsOf(rows), [{ index: 1, model: "demo/edit", status: "refused", reason: "budget", meter: "none" }]);
     assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_name === "media.run")?.refused, true);
     assert.doesNotMatch(JSON.stringify(rows.filter((row) => row.tool_name === "media.run")), /\$/);
-    assert.deepEqual(calls, ["/fal-models"]);
+    // fal's price is read before admission (it names none here), and no job is submitted.
+    assert.deepEqual(calls.filter((path) => path !== "/fal-pricing"), ["/fal-models"]);
     assert.equal(run.cost.usd, 0);
     assert.equal(run.error.code, "media_failed");
     assert.equal(run.error.limit, undefined);
@@ -452,3 +458,26 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     assert.equal(run.cost.usd, 0);
   });
 }
+
+test("an unavailable input check returns the media hold and a retryable run error", async (t) => {
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname, searchParams } = new URL(url);
+    if (init?.method === "POST") posts.push([pathname, searchParams.has("media_step")]);
+    if (pathname === "/fal-submit/demo/edit") return Response.json({
+      error: { type: "moderation_unavailable", code: "moderation_unavailable", message: "private" },
+    }, { status: 503, headers: { "Retry-After": "30", "x-litellm-response-cost": "0" } });
+    return listed(pathname) ?? new Response(null, { status: 404 });
+  });
+  const { run, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+  assert.deepEqual(posts, [["/fal-submit/demo/edit", true]]);
+  assert.deepEqual(jobsOf(rows), [{ index: 1, model: "demo/edit", status: "refused", reason: "submission", meter: "none" }]);
+  assert.equal(run.cost.usd, 0);
+  assert.equal(run.error.retryable, true);
+  assert.match(run.error.message, /Try again in a minute/);
+  assert.doesNotMatch(run.error.message, /private/);
+});

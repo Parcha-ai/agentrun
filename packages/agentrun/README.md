@@ -8,7 +8,7 @@ tokens with every run. Start it on your machine with one command:
 npx @parcha/agentrun
 ```
 
-To report existing Codex and Claude Code sessions to a workspace, run `agentrun connect`.
+To report existing coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, or Copilot) to a workspace, run `agentrun connect`.
 On your first interactive connection, a server that offers device sign-in gives you a code to approve in your browser.
 Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
 starts its bundled observer and sends newly reported input and output tokens when the server
@@ -209,6 +209,17 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 `unsupported_here`, its error saying why). The token is never a flag and never printed. A list command (`agents list`,
 `runs list` and every other that takes `--cursor`) prints one page; `--all` follows `next_cursor` and prints every page
 as one list.
+
+`agentrun codex`, `pi`, `claude` and `agy` (EXPERIMENTAL) put your own terminal on a pane, a run of the agent bound to
+the checkout's GitHub repo that is a live session of that CLI. Each joins the agent's newest live pane, or starts one.
+`--pane NAME` starts or joins the agent's pane of that name instead (1 to 32 lowercase letters, digits and dashes), and
+the line printed when you leave attaches again by that name, the agent's id and the server you named, so it reaches the
+same pane from any folder. On a server that runs named panes, each name is a pane of its own beside the others. On a
+server that holds an agent to one live pane, the CLI refuses every name but `main`, and makes no agent for the checkout.
+A name other than `main` needs an agent on the server to start from: run once without `--pane`, or pass `--agent`.
+`agentrun panes ls` lists the agent's panes (name, run, CLI, state, folder), and `agentrun panes rm NAME` removes an
+ended pane and its folder. The server refuses that while the pane is live, for `main`, and for a name it doesn't have.
+Both commands take `--agent AGENT_ID` to name another agent.
 
 Any other word runs `agentrun-NAME` from an absolute folder of your `PATH`, as git does, when it comes first:
 `agentrun NAME [args]` passes the rest as given, with no shell, on this terminal, and exits with its code. A tool adds a

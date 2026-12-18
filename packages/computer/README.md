@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -766,6 +766,7 @@ live under:
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
+  | `TENSORLAKE_API_KEY` | Tensorlake's `apiKey`: the name Tensorlake's own CLI and SDK read |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -2504,6 +2505,66 @@ A live run must show:
 `packages/envd/internal/services/process/start.go`, `.../process/handler/handler.go:395-420`), and E2B's docs
 (network/restrict-public-access and network/internet-access, read 2026-11-07). Each is cited where it is used above and in `src/e2b.ts`.
 
+## Capacity checks
+
+A provider can implement `available({signal, deadline, cpus, memoryGb, size})`. The deadline
+is an absolute Unix time in milliseconds. A successful check returns rows for the shapes checked.
+An empty `regions_with_capacity` means no supply was observed. A null list means unknown.
+A check neither starts nor reserves a machine.
+
+* [Lambda](https://docs.lambda.com/api/cloud) lists every GPU instance type, its whole-instance
+  price and available regions in one `GET /instance-types`. A row with `startable: false` is
+  visible for discovery only. An omitted flag means the adapter supports the shape. A fresh
+  selection can carry over to that start once.
+* [Daytona](https://www.daytona.io/docs/en/gpu-sandboxes/#gpu-capacity) exposes on-demand GPU
+  availability for `earth` at `GET /organizations/{organizationId}/gpu-capacity`. The provider
+  uses `DAYTONA_ORGANIZATION_ID` if configured. Otherwise it reads `organizationId` once per
+  provider from `GET /api-keys/current` with the same key. Each check lists every GPU type and
+  count with a positive `availableSandboxes[].onDemand` value. Only the snapshot's exact type
+  and count can start. Other rows carry `startable: false`. Spot capacity and aggregate GPU
+  totals do not determine sandbox availability. This check does not measure remaining quota.
+* [Fly](https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843) supplies
+  regional capacity only for the requested shared CPU size via `GET /v1/platform/regions?size=…`. The default
+  is two shared CPUs. A sized request checks the smallest supported shape that fits.
+
+## Lambda Cloud
+
+Use a sandbox with provider `lambda` and an explicit GPU request, for example
+`{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 30 minutes
+for startup, within the run's own limit. Read the returned computer id while it is starting.
+The provider uses the default Lambda Stack image. Files use the normal computer file operations.
+
+[Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
+the instance type catalog, launch limits and the instance lifecycle. The adapter reads
+`GET /instance-types` once and picks a region with capacity. Only an explicit insufficient-capacity
+answer permits a second catalog read and one launch in a different region. Requests sharing a key
+in this process are spaced a second apart, launches at least twelve seconds apart. The catalog's
+`price_cents_per_hour` is for the whole instance. Discovery shows the [published list price](https://lambda.ai/pricing)
+and `billing: "per hour, from launch"`. That label gives the rate unit and warns that startup counts
+toward the reservation. [Lambda's billing guide](https://docs.lambda.com/on-demand-cloud/billing/)
+describes one-minute increments after the instance launches and passes health checks.
+The static price and a capacity read are estimates. Neither reserves a machine.
+
+The [launch API](https://docs.lambda.com/api/cloud) accepts one registered SSH key, cloud-init user data
+and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint
+in the provider store. Use the server's sealed store for SSH across restarts. Direct library
+users must supply a persistent `secrets` store for that guarantee. A fresh host key is installed
+through [cloud-init ssh_keys](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh).
+SSH verifies that key before sending the login. It connects directly to the
+[instance IP as ubuntu](https://docs.lambda.com/public-cloud/on-demand/creating-managing-instances/)
+on port 22. The server uploads the arm64 daemon for [GH200](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)
+and amd64 for the other supported types. A port URL works on the server's loopback only.
+Send the returned header to that address. The server forwards the request over SSH to the guest's
+loopback. The guest relay binds only there, even when the account firewall permits inbound traffic.
+
+Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
+and checks the scoped run hash in the instance name and the run, epoch, deadline, agent and lease tags.
+It can list and terminate an instance even after losing the entire local store. Losing the SSH pin
+prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
+requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
+and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
+
 ## Agent37
 
 ```ts
@@ -2815,6 +2876,9 @@ computer.
     scroll, and `hold`;
   - on macOS, a right-button double click or drag;
   - `+` as a key, since it joins Orgo's combinations.
+- **Scrolling.** Each Windows or macOS connection accepts up to 100 scroll calls across running and queued
+  batches. Each call covers up to 50 wheel clicks. A 120-click scroll uses three calls. If a batch would exceed
+  the limit, it returns `limit` with `done: 0`. Wait for earlier input to finish or split the batch.
 - **down and up.** Orgo has no separate press and release. A `down` is held in the client, across batches as the
   protocol says. Its `up` becomes one click (the pointer did not move) or one drag (from where it went down). A batch
   that fails releases a press it holds.
@@ -3809,6 +3873,53 @@ reaching its process through `sudo`'s kept names; the data plane running command
 `sudo`; the box build's time on `base`; a VM from the snapshot at another
 size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
 VM ended making a new VM.
+
+## Tensorlake
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's TENSORLAKE_API_KEY).
+const tensorlake = await providerFor("tensorlake", { apiKey });
+const made = await tensorlake.create({ image: "tensorlake/ubuntu-minimal", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Tensorlake computer is a [Tensorlake](https://docs.tensorlake.ai/llms.txt) sandbox: a microVM from one of Tensorlake's
+images (`"tensorlake/ubuntu-minimal"` by default) or a sandbox image registered in the key's project, by name. It is a
+sandbox alone: Tensorlake boots only images registered in the project, never the box image by its OCI name, so there is
+no desktop and no Archil mount, and a sandbox can't dial the server. Tensorlake runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)): `src/tensorlake.ts` is its `MachineHost`, over the Tensorlake API
+(`https://api.tensorlake.ai`, `Authorization: Bearer <key>`, [OpenAPI](https://docs.tensorlake.ai/api-reference/openapi.yaml))
+with `fetch` and the shared REST client, and over SSH with the host's `ssh2` package, as Agent37 (no SDK).
+
+| MachineHost | Tensorlake |
+| --- | --- |
+| `create` | `POST /sandboxes` with the name, the image, the size, `timeout_secs` (an idle threshold) at the backstop's span within 60 s and a day, `network.allow_internet_access` as the request reaches out, `auto_resume: false`, `wait: false` and `max_pending_secs` at create's own bound; a 409 is a sandbox of that name, `exists`. Then the sandbox is read until it runs (`terminated` first is the reason in Tensorlake's words, `no_capacity` a `limit`), and the labels are written to a file only root reads, through the sandbox proxy's `POST /api/v1/processes/run` under `sudo` |
+| `get` | `GET /sandboxes/{id}`: pending is starting, running and snapshotting are running, suspending, suspended and resume_failed are stopped (resume_failed in its `error_details` words); a 404 or `terminated` is none |
+| `list` | `GET /sandboxes`, every page by `next_cursor` within the call's one bound (each page asked for what is left of it, none after it); only sandboxes named as computers whose name may carry the labels asked, a label beyond the name's read from the labels file, which fails the listing closed, naming the sandbox, where it can't be read within the call's bound, or at all as the sandbox stands (not running, or no file yet) |
+| `delete` | `DELETE /sandboxes/{id}`, a 404 done; then the sandbox's SSH connections end |
+| `exec` | The [certificate flow](https://docs.tensorlake.ai/sandboxes/pty-sessions) uses the system OpenSSH client and logs in as `tl-user`. After `POST /api/v1/ssh/setup`, the host reads `ssh_host_public_key` from the control plane, then obtains a sandbox-specific certificate from `POST /_tensorlake/ssh/certificate`. The transport pins the reported key before opening a channel through the authenticated WebSocket. An absent or mismatched pin refuses the connection. |
+
+A sandbox has no labels, only a name unique in the project, so the name carries the adapter's name, the run's hash, the
+epoch and the deadline (`computer-<12 hex>-r<run hash>-e<epoch>-d<deadline>`, base 36, a DNS label): the janitor reads
+the deadline from the name, so a sandbox still pending, or one Tensorlake suspended, is never ended for a label it
+can't read. Every other label is in `/var/lib/agentrun-computer/labels.json`, read once and kept for the process. The
+name holds only the run's hash, so the run itself is read from that file. A sandbox whose labels file can't be read
+(suspended, or the read fails) carries the hash as `agentrun.run.hash`, and serve's janitor sweeps it by that: at once
+when its run is over, at the deadline in its name when no claim holds the run, never while one does, and never a
+sandbox whose name has no run hash. Run cleanup scopes the hash to the original server, run and start time.
+The processes API answers output as lines with their line ends dropped, so it can't carry the exec contract's bytes: it
+reads and writes the labels file alone. No `upload` (the daemon goes through exec's stdin) and no `extend` (the janitor
+moves the deadline label). `check()` takes a Tensorlake or project image by name, at most 16 vCPUs, and 1024 to 8192 MB
+a vCPU. The daemon user can't be uid 1000, `tl-user`'s.
+
+The client needs `ssh` with OpenSSH certificate and control socket support, plus a writable private temporary
+directory. It ignores local SSH configuration and agents. Each connection uses its own short-lived identity.
+The provider strips the API key from the child environment. The control socket and files are removed on close.
+
+Run the [conformance suite](src/conformance/tensorlake.ts) with `AGENTRUN_COMPUTER_LIVE_TENSORLAKE=1` and
+`COMPUTER_TENSORLAKE_API_KEY` for a dedicated test project. Use `--kind sandbox --concurrency 4` between
+the shared sweep's before and after checks. A project key used for normal operations never enables the suite.
 
 ## Northflank
 

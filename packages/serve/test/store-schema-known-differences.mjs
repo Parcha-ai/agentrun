@@ -7,6 +7,7 @@ const defaultText = { type: "text", nullable: false, default: null, collation: "
 const migrationLedger = {
   columns: {
     applied_at: integer, name: defaultText,
+    rollback_evidence: { ...defaultText, nullable: true },
     runners_breaking: { type: "boolean", nullable: false, default: "false", collation: null },
     sha256: defaultText, version: integer,
   },
