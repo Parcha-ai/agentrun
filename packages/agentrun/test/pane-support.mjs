@@ -12,9 +12,10 @@ import { runLocal } from "../lib/cli.mjs";
  *  ...more of the error }) the refusal every other start gets), and, when `run` is given, a run's read: `run.cap` its cap
  *  (null for none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. With
  *  `panes`, a listed agent's panes read (GET /agents/{id}/panes) answers that body, and an agent not listed the server's
- *  JSON 404; without it, a bare 404 as a server with no such route. `seen.requests` in order; the bodies of `seen.agents`
- *  and `seen.runs`; the ids of `seen.archived`. */
-export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run, panes } = {}) {
+ *  JSON 404; without it, a bare 404 as a server with no such route; `panesRefuse` ({ status, code, message }) the refusal
+ *  every panes read gets instead. `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`; the ids of
+ *  `seen.archived`. */
+export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run, panes, panesRefuse } = {}) {
   const seen = { requests: [], agents: [], runs: [], archived: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -37,6 +38,10 @@ export async function projectServer(t, token, { agents = [], existing = false, m
       return json(201, { agent_id: made.definition.id });
     }
     const panesOf = /^\/v2\/agents\/([^/]+)\/panes$/.exec(req.url);
+    if (req.method === "GET" && panesRefuse && panesOf) {
+      const { status, ...error } = panesRefuse;
+      return json(status, { error });
+    }
     if (req.method === "GET" && panes && panesOf) {
       const id = decodeURIComponent(panesOf[1]);
       return listed.some((agent) => agent.agent_id === id) ? json(200, panes) : json(404, { error: { code: "not_found", message: `no agent ${id}` } });

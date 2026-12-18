@@ -6,7 +6,7 @@
 // as for the pane commands; neither command makes one.
 import { printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
-import { boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED } from "./pane.mjs";
+import { boundAgent, call, githubRepo, ID, noRoute, originOf, paneNameRefusal, panesOf, REFUSED, targetFlags } from "./pane.mjs";
 
 /** The exit for a server that has no such route (cli.mjs: 5, the command not offered there). */
 const UNSUPPORTED = 5;
@@ -87,8 +87,8 @@ export const PANES_RM = {
     const words = `${plain(code)}: ${plain(message)}`;
     if (status === 401 || status === 403) throw cli.fail(refusalExit(status), `${say}: ${words}`);
     if (status === 404) throw cli.fail(1, `${say}: agent ${agent} has no pane ${name} to remove (${words}). \`agentrun panes ls\` lists its panes.`);
-    // Live (or main): the server's words, and for a live one how to end it first.
-    const live = status === 409 && typeof details?.run_id === "string" && ID.test(details.run_id) ? ` To end it: agentrun runs stop ${details.run_id}` : "";
+    // Live (or main): the server's words, and for a live one how to end it first, on the server this command named.
+    const live = status === 409 && typeof details?.run_id === "string" && ID.test(details.run_id) ? ` To end it: agentrun runs stop ${details.run_id}${targetFlags(values)}` : "";
     throw cli.fail(1, `${say}: pane ${name} of agent ${agent} was not removed: ${words}${live && !/[.!?]$/.test(words) ? "." : ""}${live}`);
   },
 };

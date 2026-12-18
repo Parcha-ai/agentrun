@@ -167,7 +167,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       const listed = agents.find((agent) => agent?.agent_id === fallback)?.agent_id ?? agents.find((agent) => typeof agent?.agent_id === "string" && ID.test(agent.agent_id))?.agent_id;
       const refused = await namedPaneCheck({ cli, target, io, say, agent: listed ?? id, name: pane });
       if (refused && !listed) throw cli.fail(1, `${say}: --pane ${pane}: named panes need an existing agent: run once without --pane, or pass --agent.`);
-      if (refused) throw cli.fail(refusalExit(refused.status), `${say}: --pane ${pane}: the server's panes were not read: ${printable(refused.code)}: ${printable(refused.message)}`);
+      if (refused) throw paneReadFailed({ cli, say, name: pane, refused });
       checked = true;
     }
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
@@ -211,7 +211,7 @@ const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${
 
 /** The server a command named (--base-url, --data), as flags that name it again; never a token, which no flag carries.
  *  As cli.mjs's targetFlags. */
-const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
 
 /** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags): by the
  *  pane's name when it was given one (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the
@@ -251,17 +251,28 @@ async function namedPaneCheck({ cli, target, io, say, agent, name }) {
   return read.refused;
 }
 
+/** The failure of a start of the pane `name` whose panes read (namedPaneCheck) was refused other than as a server with
+ *  named panes off says: the server's words, printable, exit 4 for a token refused (401, 403), else 1; `missing`, said
+ *  after them when the server has no such agent (not_found), as the start would. */
+const paneReadFailed = ({ cli, say, name, refused, missing }) => {
+  const words = `${printable(refused.code)}: ${printable(refused.message)}`;
+  const next = missing && refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+  return cli.fail(refusalExit(refused.status), `${say}: --pane ${name}: the server's panes were not read: ${words}${next}`);
+};
+
 /** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
 /** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
  *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
- *  than main is checked first against a server with named panes off (namedPaneCheck). A refused start fails the command
+ *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
+ *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
  *  with the server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the
  *  command: "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
 export async function startPane({ cli, target, io, say, agent, body, missing }) {
-  await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
+  const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
+  if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;

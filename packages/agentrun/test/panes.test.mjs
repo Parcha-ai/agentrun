@@ -3,7 +3,9 @@
 // named panes on, one that holds an agent to one live pane, and one that has no panes routes at all.
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
+import { join } from "node:path";
 import { test } from "node:test";
 import { claudePane } from "../lib/claude.mjs";
 import { CLAUDE } from "../lib/claude.mjs";
@@ -133,6 +135,28 @@ test("--pane NAME on a server with named panes off, in a checkout with no agent 
   assert.equal(made.pane.agent, "widget");
 });
 
+test("--pane NAME on an agent there whose panes read is refused (a 500, a 429): the start stops with the server's words, no run posted; a token refused exits 4", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("panes-read-refused");
+  delete env.AGENTRUN_PI_AGENT;
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+  for (const [status, code, message, exit] of [[500, "internal", "the store is down", 1], [429, "rate_limited", "too many requests", 1], [401, "unauthorized", "token refused", 4]]) {
+    for (const [argv, gitDir] of [[["--agent", "widget"], undefined], [[], git]]) {
+      const server = await projectServer(t, TOKEN, { agents: [WIDGET], panes: ON, panesRefuse: { status, code, message } });
+      const out = await paneOf(piPane, TOKEN, server.base, [...argv, "--pane", "feat-x"], env, gitDir);
+      assert.equal(out.code, exit, out.said);
+      assert.match(out.said, new RegExp(`agentrun pi: --pane feat-x: the server's panes were not read: ${code}: ${message}\\n`));
+      assert.deepEqual(server.seen.runs, [], "no run posted");
+      assert.ok(!server.seen.requests.some((request) => request.endsWith("/runs")), server.seen.requests.join(", "));
+    }
+  }
+  // An agent the server does not have, chosen with no checkout to go by: the start's own next step, not the 404 alone.
+  const none = await projectServer(t, TOKEN, { panes: ON });
+  const out = await paneOf(piPane, TOKEN, none.base, ["--pane", "feat-x"], env);
+  assert.equal(out.code, 1, out.said);
+  assert.match(out.said, /agentrun pi: --pane feat-x: the server's panes were not read: not_found: no agent pi\. Run agentrun pi in a checkout whose origin is on GitHub/);
+  assert.deepEqual(none.seen.runs, []);
+});
+
 test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
   const { env } = scratch("panes-flags");
   for (const [argv, said] of [
@@ -236,7 +260,17 @@ test("agentrun panes rm NAME: removed; the server's refusals said plainly (live,
 
   const live = await rm("live");
   assert.equal(live.code, 1);
-  assert.equal(live.err, "agentrun panes rm: pane live of agent widget was not removed: pane_live: Pane live is live (run run-9): stop it first. To end it: agentrun runs stop run-9\n");
+  assert.equal(live.err, `agentrun panes rm: pane live of agent widget was not removed: pane_live: Pane live is live (run run-9): stop it first. To end it: agentrun runs stop run-9 --base-url ${base}\n`);
+
+  // The stop advice names the server this command did (--base-url, --data, quoted for a shell), never the token.
+  const { dir } = scratch("panes-rm-target");
+  const data = join(dir, "it's data");
+  mkdirSync(data);
+  const aimed = await cli(env, ["panes", "rm", "live", "--agent", "widget", "--base-url", base, "--data", data]);
+  assert.equal(aimed.code, 1);
+  assert.ok(aimed.err.endsWith(` To end it: agentrun runs stop run-9 --base-url ${base} --data '${data.replace("'", "'\\''")}'\n`), aimed.err);
+  assert.ok(!aimed.err.includes(TOKEN), "no token in the advice");
+  assert.doesNotMatch(aimed.err, /--(token|api-key)\b/);
 
   const unknown = await rm("gone");
   assert.equal(unknown.code, 1);
