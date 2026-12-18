@@ -32,7 +32,12 @@ export async function bookToolReceipts(journal: Journal, context: Context, flush
     if (!reports.length) return;
     // Amend only the matching receipt. A price already delivered wins.
     const booking = await modelPortFor(writer, { key: TOOL_SESSION });
-    for (const { key, usd } of reports) await booking.amend(key, () => usd);
+    for (const { key, usd } of reports) {
+      // Outside the live stop retry, only lower an existing price. A report
+      // cannot supply a first price after the journal refused that charge.
+      await booking.amend(key, (_unit, _receipt, ceiling) =>
+        pending || (ceiling !== undefined && usd < ceiling) ? usd : undefined);
+    }
   } finally {
     await harness.close(context).catch(() => undefined);
   }
