@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
-import { catalogIds, diffCatalogs, diffVendor, issuePlan, readCatalog, report, unpricedOnGateway, gatewayIds } from './model-freshness.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { catalogIds, diffCatalogs, diffVendor, isolatedReadArgs, issuePlan, modelsOf, readCatalog, report, unpricedOnGateway, unreviewedImportRefusal, gatewayIds } from './model-freshness.mjs';
+
+const SCRIPT = fileURLToPath(new URL('./model-freshness.mjs', import.meta.url));
 
 test('a catalog is each provider\'s chat ids, sorted; an image or classifier model is no chat model', () => {
   assert.deepEqual(catalogIds([
@@ -100,4 +107,49 @@ test('a gateway with no /model/info: its /v1/models, which names no mode, is rea
   } finally {
     globalThis.fetch = real;
   }
+});
+
+test('npm\'s latest pi-ai is imported in this process only in a GitHub Actions job', () => {
+  assert.equal(unreviewedImportRefusal({ GITHUB_ACTIONS: 'true' }), undefined);
+  for (const env of [{}, { GITHUB_ACTIONS: 'false' }, { CI: 'true' }]) assert.match(unreviewedImportRefusal(env), /runs only in the workflow's latest-catalog job/);
+});
+
+test('--catalog-out off GitHub Actions refuses before it installs or imports anything', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mf-out-'));
+  try {
+    const out = join(dir, 'latest.json');
+    const env = { ...process.env, GITHUB_ACTIONS: '' };
+    // npm is off the PATH: a refusal that came after an install would fail differently.
+    const run = spawnSync(process.execPath, [SCRIPT, '--catalog-out', out, '--against', '0.0.1'], { encoding: 'utf8', env: { ...env, PATH: '' } });
+    assert.equal(run.status, 2);
+    assert.match(run.stderr, /code nobody here has reviewed/);
+    assert.throws(() => readFileSync(out), /ENOENT/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the container that reads the catalog has no network, no home folder of this machine\'s, no capability and a read-only root', () => {
+  const args = isolatedReadArgs('/tmp/model-freshness-abc', 'node:24-slim');
+  const after = flag => args[args.indexOf(flag) + 1];
+  assert.equal(args[0], 'run');
+  assert.equal(after('--network'), 'none');
+  assert.ok(args.includes('--read-only') && args.includes('--rm'));
+  assert.equal(after('--cap-drop'), 'ALL');
+  assert.equal(after('--security-opt'), 'no-new-privileges');
+  assert.equal(after('--user'), '65534:65534');
+  assert.equal(after('--env'), 'HOME=/tmp');
+  const mounts = args.filter((arg, at) => args[at - 1] === '--mount' || args[at - 1] === '-v' || args[at - 1] === '--volume');
+  assert.deepEqual(mounts, ['type=bind,src=/tmp/model-freshness-abc,dst=/catalog,readonly'], 'the install, read-only, is its one mount');
+  assert.ok(!args.some(arg => /env-file|--privileged|--network=host/.test(arg)));
+});
+
+test('the models a container lists are { provider, id, type } of strings, or refused; a provider named __proto__ is just a name', () => {
+  assert.deepEqual(modelsOf([{ provider: 'xai', id: 'grok-4.8', extra: 1 }, { provider: 'openai', id: 'gpt-image-2', type: 'image' }]), [{ provider: 'xai', id: 'grok-4.8' }, { provider: 'openai', id: 'gpt-image-2', type: 'image' }]);
+  assert.throws(() => modelsOf({ models: [] }), /listed no models/);
+  assert.throws(() => modelsOf([{ provider: 'xai', id: 7 }]), /model 0 is not/);
+  assert.throws(() => modelsOf([null]), /model 0 is not/);
+  const ids = catalogIds(modelsOf([{ provider: '__proto__', id: 'x' }, { provider: 'xai', id: 'grok-4.8' }]));
+  assert.deepEqual(Object.keys(ids).sort(), ['__proto__', 'xai']);
+  assert.deepEqual(readCatalog({ latest: '1.0.0', ids }).ids.xai, ['grok-4.8']);
 });
