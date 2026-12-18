@@ -144,9 +144,9 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   const model = bookedSpend(raw, "model");
-  // When a stopped turn is unpriced, usage still includes its known bookings.
+  // A stopped turn keeps its booked model spend even when a tool makes the total unknown.
   if (!costIsBooked(raw, isCliRecord(raw))) {
-    if (!model.requests || !(model.unpriced || model.atMost) || !(await idleTurn(store, runId))) return figures;
+    if (!model.requests || !(await idleTurn(store, runId))) return figures;
   }
   if (!model.requests) return unbookedCli(raw) ? { ...figures, tokens: null } : figures;
   // /usage says no "at most": a request booked at its hold (`bounded`) is no spend there, so its meter is unknown, as for
