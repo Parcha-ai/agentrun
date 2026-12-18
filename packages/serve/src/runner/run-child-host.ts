@@ -1469,7 +1469,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
       // (run-tools.ts agentsShut).
       const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
-      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, granted)), ...claimMetering(deps, undefined, launch) });
+      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, granted)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
@@ -2098,6 +2098,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // harnessLook) reads only what changed since.
   warmHarnessLooks(options.deps.env ?? process.env);
   return createDispatchLoop({
+    recoveryStore: options.deps.store,
     // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
     // its process reads its launch (learning-reseed.ts).
     launchOf: async (runId, epoch, signal) => {
@@ -2106,11 +2107,11 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       stepMarks(runId, (line) => options.log(line, runId))("runner.reseed", at);
       return row;
     },
-    resolve: async (harness, launch, runId) => {
+    resolve: async (harness, launch, runId, claim) => {
       const at = stepNow();
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
-      if (place.stays) return here(harness, launch, runId);
+      if (place.stays) return here(harness, launch, runId, claim);
       await refuseInactiveDevice(options.deps, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;

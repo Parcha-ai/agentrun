@@ -667,7 +667,7 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
   assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: this tool result was withheld by result moderation mcp:fake/add");
 });
 
-for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses the operator judge saved only in " + source, async t => {
+for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavailable"]) test("an MCP result checks injection on the operator route with " + source, async t => {
   const checkLocal = localResultChecks(t);
   withEnv(t, {}, ["TYPESAFE_API_KEY"]);
   const { CANARY } = await import("./fixtures/faux-jev.mjs");
@@ -685,7 +685,15 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
     AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_SERVE_FAUX: FAUX_MCP,
     AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname,
   }, "all", name => source === "withSecrets" && name === "TYPESAFE_API_KEY" ? CANARY : undefined);
-  if (source === "sealed store") await putSealedKey(store, sealKey, "TYPESAFE_API_KEY", CANARY);
+  const gateway = source.startsWith("gateway");
+  const gw = gateway && await (await import("./fixtures/faux-typesafe-gateway.mjs")).startTypesafeGateway({ keys: ["operator-test"] });
+  if (gw) {
+    t.after(() => gw.close());
+    Object.assign(env, { AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: gw.url,
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname });
+    if (source === "gateway") env.AGENTRUN_JEV_OPERATOR_KEY = "operator-test";
+  }
+  if (gateway || source === "sealed store") await putSealedKey(store, sealKey, "TYPESAFE_API_KEY", CANARY);
   assert.equal(savedIn(env).has("TYPESAFE_API_KEY"), source === "withSecrets");
   assert.equal(Object.keys(env).includes("TYPESAFE_API_KEY"), false);
 
@@ -704,7 +712,10 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
   t.after(() => mcp.release());
   const result = await mcp.tools[0].call({ a: 2, b: 3 }, { callId: "call-1", signal: new AbortController().signal });
   checkLocal();
-  assert.equal(result.text, "this tool result was withheld by result moderation mcp:fake/add");
+  if (gw) assert.ok(gw.requests.every(r => r.model === "jev-1.16.0"));
+  if (gw) assert.deepEqual(gw.requests.map(r => r.bearer), source === "gateway" ? ["operator-test"] : []);
+  if (source === "gateway unavailable") assert.match(result.text, /result moderation is unavailable/);
+  else assert.equal(result.text, "this tool result was withheld by result moderation mcp:fake/add");
   assert.equal(hook.got.length, 1);
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
 });
@@ -720,4 +731,26 @@ test("shadow startup reports the configured MCP judge without warning", async t 
   assert.equal(starts.length, 1);
   assert.match(starts[0], /mode=shadow harm=yes injection=no/);
   assert.doesNotMatch(starts[0], /level=warn/);
+});
+
+test("an in-process MCP guard with no operator room withholds before dispatch", { timeout: 90_000 }, async t => {
+  const checkLocal = localResultChecks(t);
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const gw = await (await import("./fixtures/faux-typesafe-gateway.mjs")).startTypesafeGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "0" });
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  const envWith = { AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: gw.url,
+    AGENTRUN_JEV_OPERATOR_KEY: "test", AGENTRUN_JEV_OPERATOR_RUN_USD: "0.000001" };
+  const { api } = await serve(t, { envWith, faux: FAUX_MCP, fauxJev: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname,
+    harnesses: true, launchHook: { url: hook.url, secret: mintSecret() } });
+  await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
+  const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  checkLocal();
+  assert.equal(last.status, "completed");
+  assert.equal(gw.requests.length, 0);
+  assert.match((await api("GET", "/runs/" + runId)).body.result.final_answer, /operator Jev ceiling/);
 });
