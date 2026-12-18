@@ -761,7 +761,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
               // A sponsored price or a floor cannot be reconstructed from a multiplier.
               const delta = held.fixedRating ? 0 : reservationMicros(amount, held.rate) - held.usd;
-              const next = { ...at, awaiting, settled: at.settled + delta,
+              // An ordinary step closed at a hold of 0 (its figure unknown) is booked once its report gives it a charge.
+              const booked = !held.turnId && held.usd + delta > 0 ? bookedWith(at.booked, held.ledgerId) : undefined;
+              const next = { ...at, awaiting, settled: at.settled + delta, ...(booked && { booked }),
                 ...(held.by && { by: { ...at.by, [held.by]: (at.by?.[held.by] ?? 0) + delta } }),
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
@@ -804,7 +806,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               // or `reported` itself), so there is nothing more to count.
               const kept = base.awaiting?.[key];
               const raise = amount !== undefined && kept && kept.reported === undefined ? Math.max(0, reservationMicros(amount, kept.rate) - kept.usd) : 0;
-              const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise,
+              const booked = raise > 0 && kept && !kept.turnId ? bookedWith(base.booked, kept.ledgerId) : undefined;
+              const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise, ...(booked && { booked }),
                 ...(kept.by && { by: { ...base.by, [kept.by]: (base.by?.[kept.by] ?? 0) + raise } }),
                 ...(kept.ledgerId && kept.turnId && { charges: { ...base.charges, [kept.ledgerId]: { turnId: kept.turnId, micros: kept.usd + raise } } }),
                 ...(base.turn && base.turn.id === kept.turnId && { turn: { ...base.turn, settled: base.turn.settled + raise } }) } : base;

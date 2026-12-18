@@ -911,7 +911,8 @@ for (const related of [true, false]) test("ordinary paid tool overlap requires t
 // `reclaims`: claims taken after the tool, each with a fresh ledger, before the read (`settle` false leaves it open).
 // `listed`: the row already lists the open step's id in `booked` when the reclaims start (a write retried after it landed).
 // `given`: the step carries its own booking id, as a turn's child asks do (runner-ledger.ts take), on any run.
-async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = true, reclaims = 0, listed = false, given } = {}) {
+// `kept`: the row is left as a runner from before `booked` wrote it, the tool's charge in `settled` and its id nowhere.
+async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = true, reclaims = 0, listed = false, given, kept = false } = {}) {
   const { besideHostSpend } = await import("../dist/runner/metrics.js");
   const { journalEntries } = await import("../dist/runner/journal-reader.js");
   const f = await fixture(t);
@@ -940,6 +941,10 @@ async function paidToolThenRoom(t, { childId = id => id, bound = true, settle = 
   // The host names a paid tool's booking only for a cap that reads the child's spend beside it.
   assert.equal(hostId !== undefined, bound || given !== undefined);
   if (listed) await f.store.settings.put(runnerLedgerKey("run"), { ...(await f.ledger()), booked: [hostId] });
+  if (kept) {
+    const { booked: _, ...before } = await f.ledger();
+    await f.store.settings.put(runnerLedgerKey("run"), before);
+  }
   for (let i = 0; i < reclaims; i++) {
     await ledger.flush(5000);
     await f.store.release(claim);
@@ -976,4 +981,86 @@ for (const [why, options] of [["settled before them", { settle: true }], ["open 
   const { hostId, room, row } = await paidToolThenRoom(t, { ...options, reclaims: 2 });
   await room(0.6);
   assert.deepEqual((await row()).booked, [hostId]);
+});
+
+// The upgrade's one transition, accepted: a run resumed from a row a runner kept before `booked` holds no id for a paid tool
+// it closed then, so the child's record of that tool is counted beside the host as well. That over-counts (the cap refuses
+// early, by that tool's cost at most, and never admits above itself), and only on runs that span the upgrade. Changing
+// this figure is a decision about that transition, not a fix to it.
+test("a run resumed from a row kept before booking ids counts a paid tool it closed then beside the host as well", async t => {
+  const { room } = await paidToolThenRoom(t, { settle: true, kept: true, reclaims: 1 });
+  await room(0.2);
+});
+
+// A tool held at 0 whose figure is unknown at its settle (a receipt awaiting its report), its report then amended at
+// `amount`. `redirect`: the report names the receipt of step "c" (held at 0.1, awaiting its own), which the runner refuses
+// and counts at the source's own figure (runner-ledger.ts, the raise). `other`: a second tool held at 0 awaits beside it,
+// and only that one is amended. `turn`: the run has a turn budget, so its holds are the turn's.
+async function zeroHoldAmended(t, { amount = 0.4, redirect = false, other = false, turn = false } = {}) {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const f = await fixture(t, turn ? { turnRoom: 1_000_000_000 } : {});
+  const claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const beside = async host => {
+    const journal = f.store.readJournal("run");
+    try { return besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), undefined, host); }
+    finally { await journal.close(BACKGROUND_CONTEXT); }
+  };
+  const ledger = runnerLedger(f.store, claim, 1, undefined, undefined, turn ? () => f.store.runs.turnBudget(claim) : undefined, undefined, beside);
+  const ids = {};
+  const parent = ledger.over({ ...paid, admit: request => { ids[request.id] = request.ledgerId; return paid.admit(request); } });
+  const unknown = async (id, holdUsd) => {
+    await parent.admit({ ...toolStep(id, holdUsd), reported: true });
+    await parent.settle(id, null, { awaitingCharge: { key: id } });
+  };
+  await unknown("lookup", 0);
+  if (other) await unknown("second", 0);
+  if (redirect) {
+    await unknown("c", 0.1);
+    const onC = ledger.over({ ...paid, amend: (_, price) => paid.amend("c", async (...read) => { await price(...read); return amount; }) });
+    assert.equal(await onC.amend("lookup", () => amount), undefined, "the redirect is refused");
+  } else assert.equal(await parent.amend(other ? "second" : "lookup", () => amount), amount);
+  await ledger.flush(5000);
+  const operator = ledger.over(undefined);
+  const room = async usd => {
+    const ask = holdUsd => operator.admit({ id: `room ${holdUsd}`, name: "Jev decision", tag: "operator_jev",
+      chargedBy: "typesafe", holdUsd, basis: "test" });
+    await assert.rejects(ask(usd + 0.000001), { name: "CapRefusal" });
+    await ask(usd);
+  };
+  return { ids, room, row: () => f.ledger() };
+}
+
+test("a tool held at 0 and amended to a charge keeps its host booking id, counted once", async t => {
+  const { ids, room, row } = await zeroHoldAmended(t);
+  await room(0.6);
+  assert.deepEqual((await row()).booked, [ids.lookup]);
+});
+
+test("a tool held at 0 whose report is refused on another receipt keeps its host booking id at the raised figure", async t => {
+  const { ids, room, row } = await zeroHoldAmended(t, { redirect: true });
+  // The host counts "c" at 0.1 and the source at its refused report's 0.4; the child wrote nothing on the source.
+  await room(0.5);
+  assert.deepEqual((await row()).booked, [ids.c, ids.lookup]);
+});
+
+test("one tool's amended charge books only its own host booking id", async t => {
+  const { ids, room, row } = await zeroHoldAmended(t, { other: true });
+  await room(0.6);
+  assert.deepEqual((await row()).booked, [ids.second]);
+});
+
+test("a tool held at 0 and amended to 0 books nothing", async t => {
+  const { room, row } = await zeroHoldAmended(t, { amount: 0 });
+  await room(1);
+  assert.equal("booked" in (await row()), false);
+});
+
+test("a turn's tool held at 0 and amended keeps its charge under the turn, not in booked", async t => {
+  const { ids, row } = await zeroHoldAmended(t, { turn: true });
+  const at = await row();
+  assert.equal("booked" in at, false);
+  assert.equal(at.charges?.[ids.lookup]?.micros, 400_000);
 });
