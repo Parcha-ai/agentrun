@@ -180,6 +180,23 @@ test("a copied driver needs only its installed dependencies", async (t) => {
   assert.equal(typeof (await import(copy)).enrollVirtualBoard, "function");
 });
 
+test("a six-second store wait during pairing still returns the enrollment on the first POST", { timeout: 20_000 }, async (t) => {
+  let posts = 0;
+  const computer = "cmp-abcdefgh23456789";
+  const { server } = await listen(t, (req, res) => {
+    if (req.url !== "/v2/computers/pair") return res.writeHead(404).end();
+    assert.equal(req.method, "POST");
+    posts++;
+    req.resume();
+    const token = "art_" + randomBytes(32).toString("base64url");
+    const reply = setTimeout(() => res.writeHead(201).end(JSON.stringify({ computer, token })), 6000);
+    res.once("close", () => clearTimeout(reply));
+  });
+  const enrolled = await enrollVirtualBoard({ server, code });
+  assert.equal(enrolled.computer, computer);
+  assert.equal(posts, 1);
+});
+
 test("the CLI keeps its pairing while the server takes six seconds to admit it", { timeout: 20_000 }, async (t) => {
   const { server, ws, computer } = await endpoints(t);
   ws.on("connection", (socket) => {

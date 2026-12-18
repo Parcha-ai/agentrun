@@ -89,13 +89,16 @@ function endpointOf(server) {
   return url.origin + (url.pathname.startsWith("/v2/embedded-device") ? "/v2/embedded-device" : "/v2/computers");
 }
 
+// A store writer can block for ten seconds. Allow for that wait separately on pairing and socket admission.
+const admissionTimeoutMs = 15_000;
+
 // Pairing and clap delivery are single-use. Never follow a redirect or retry a POST.
 function post(endpoint, path, data, token) {
   return new Promise((resolve, reject) => {
     const headers = { "content-type": "application/json" };
     if (token) headers.authorization = `Bearer ${token}`;
     const req = request(endpoint + path, {
-      agent: false, method: "POST", signal: AbortSignal.timeout(5000), headers,
+      agent: false, method: "POST", signal: AbortSignal.timeout(path === "/pair" ? admissionTimeoutMs : 5000), headers,
     }, async (response) => {
       try {
         let text = "";
@@ -154,14 +157,11 @@ export async function enrollVirtualBoard({ server, code }) {
   return { computer, connect: (signal) => connect(endpoint, computer, token, state, signal) };
 }
 
-// A store writer can hold up admission for ten seconds. Bound the whole attach, including the upgrade.
-const attachTimeoutMs = 15_000;
-
 async function connect(endpoint, computer, token, state, signal) {
   signal?.throwIfAborted();
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
-    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: attachTimeoutMs,
+    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: admissionTimeoutMs,
   });
   let armedUntil = 0;
   function arm() {
@@ -205,7 +205,7 @@ async function connect(endpoint, computer, token, state, signal) {
   let online = false;
   const ready = Promise.withResolvers();
   const closed = Promise.withResolvers();
-  const timeout = setTimeout(() => ws.terminate(), attachTimeoutMs);
+  const timeout = setTimeout(() => ws.terminate(), admissionTimeoutMs);
   let lastSeen = performance.now();
   function heard() { lastSeen = performance.now(); }
   const heartbeat = setInterval(() => {
