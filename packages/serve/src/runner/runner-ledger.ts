@@ -96,8 +96,7 @@ function sampled(booked: Metered, through: number) {
 }
 type Row = { readonly by?: Record<string, number>; readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
-/** Only durable positive charges can stand in for unknowns. A missed
- * write, a given-back hold or another turn cannot open room. */
+/** Only positive durable charges from this turn can cover unknowns. Failed writes and releases cannot. */
 export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const result = new Map<string, number>();

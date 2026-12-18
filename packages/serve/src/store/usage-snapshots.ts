@@ -102,8 +102,7 @@ export type LedgerProof = { count: number; hostCount?: number; hash: string; aft
 /** Negative entry numbers belong to host settlements, in their own append order. */
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
-// Only the admission reader may substitute a kept reservation for
-// missing evidence. Neither the live read nor a follow-up can use it.
+// Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
 export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
   readonly lines: readonly UsageCutLine[];
   readonly reserved: number;

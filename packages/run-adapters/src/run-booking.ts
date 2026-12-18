@@ -250,8 +250,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           // Whose allowance its hold counts against, on a run with allowances.
           ...(chargedBy === undefined ? {} : { chargedBy }),
         });
-        // If the request never reaches the journal, the normal sweep
-        // cannot remove its flight. The host reservation is its proof.
+        // Only the host reservation identifies a flight missing from the journal when the sweep runs.
         const reservation = verdict?.reservation;
         if (reservation) {
           const key = idOf(request.key, request.turn);

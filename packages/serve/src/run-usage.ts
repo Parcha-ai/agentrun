@@ -605,13 +605,11 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if ((options.prefixes || options.ledgerCharges) && (group.meter === "tools" || group.meter === "tokens")) {
       const words = costWordsOf(booked.parts);
       const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
-      // When an unanswered request still has a reservation, priced
-      // siblings in the same group still prove their own overlap.
+      // Even beside a reserved unknown, priced siblings still prove their own overlap.
       const billed = group.at.billable && !group.absorbed
         ? (words.upper_bound ? null : words.usd) ?? (options.unknowns ? words.so_far_usd ?? null : null) : null;
       options.prefixes?.include(requests, provider ?? undefined, billed, group.meter);
-      // A request alone proves no overlap. Attribute at most the amount in
-      // this billed line, and only to steps with a matching settled turn.
+      // Only matching settled turns can overlap, up to the amount billed on this line.
       if (options.ledgerCharges && billed !== null) {
         const ids = new Map<string, string>();
         let left = actualMicros(billed) ?? 0;
@@ -1243,8 +1241,7 @@ class JournalPrefixes {
       const numbers = requests.get(e.conversationId) ?? [];
       const { turn, ledgerId } = e.data as { turn?: number; ledgerId?: string };
       numbers.push(turn ?? NaN);
-      // Only a reservation proved by this observation bridges a gap. The
-      // ordinary journal prefix still stops at the first unknown turn.
+      // Only a reservation proved here can bridge a gap. The ordinary prefix stops at the first unknown.
       if (overlap && turn && ledgerId && Object.hasOwn(overlap, ledgerId)) {
         const figures = this.figures.get(e.conversationId) ?? new Map<number, number>();
         if (!figures.has(turn)) figures.set(turn, overlap[ledgerId]!);
@@ -1264,8 +1261,7 @@ class JournalPrefixes {
   }
 }
 
-/** A missing answer is still unknown for billing. For admission alone a
- * matched reservation supplies a ceiling. Never infer a zero from a gap. */
+/** A matched hold bounds admission only. Missing answers stay unknown for billing. */
 export async function boundedJournal(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
   lines: UsageCutLine[], originals: RunUsageLine[], unknowns: Map<RunUsageLine, string[]>) {
   const charges = await keptCharges(store, runId, turnId);
@@ -1302,8 +1298,7 @@ export async function boundedJournal(store: Store, runId: string, turnId: string
   return reserved > 0 && Number.isSafeInteger(reserved) ? { lines: projected, reserved, overlap } : undefined;
 }
 
-// The operator allowance aggregates decisions by epoch. Match the whole
-// group, including retries, without assigning a price to a missing reply.
+// Match the entire decision epoch including retries. A missing reply still has no price.
 async function decisionRoom(store: Store, runId: string, turnId: string, boundaries: readonly UsageTurnBoundary[],
   charges: Map<string, number>, unpriced: number, known: number) {
   const allowance = await store.settings.get(`runner-jev.${runId}`) as {

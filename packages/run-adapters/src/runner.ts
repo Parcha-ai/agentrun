@@ -800,8 +800,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     const turn = turns + 1;
     const reservation = verdict?.reservation;
     if (reservation) reservations.set(turn, reservation);
-    // Until a ticket leaves this function the request cannot have been sent.
-    // Late withdrawals also use settleReservation, which consumes the id once.
+    // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
     try {
       return await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid });
     } catch (error) {
@@ -970,8 +969,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // its end names one.
       const servedAs = rateOf && usage.servedHost !== undefined ? options.servedBy?.(usage.servedHost) : undefined;
       if (servedAs !== undefined) chargers.set(turn, servedAs);
-      // A lost answer names no deployment. Its journal bound is not a price
-      // at the primary rate. Settle the reservation at its full routed hold.
+      // Without a serving deployment, keep the full routed hold. The journal bound cannot prove the primary rate.
       const reservationUsd = ended?.end === "lost" && !servedAs ? null : figure ?? null;
       const capFigure = figure === null || figure === undefined ? undefined : figure * rateFor(turn);
       if (rateOf) {
@@ -987,8 +985,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
       // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
       if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
-      // A parent-owned step has its own amendment path. Only a reservation
-      // minted for this kernel request can be corrected by this receipt.
+      // Only kernel reservations accept this correction. A parent amends its own steps.
       const reservation = data.awaitingCharge && reservations.get(turn);
       if (reservation) {
         data.reservationId = reservation.id;
@@ -1107,14 +1104,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       for (const t of inherited) if (answered.has(t)) {
         const previous = handed.refused.get(t);
         if (previous?.finish) {
-          // The answer can be durable while the replacement ledger write failed.
-          // Retry that write only for the same recorded answer and reservation.
+          // If the ledger write failed after the answer landed, retry only that answer and reservation.
           const recover = options.recoverReservation;
           await previous.finish(recover && ((id, usd, provider) => {
             const dataOf = (kind: string) => now.find(r => r.kind === kind && (r.data as { turn?: number })?.turn === t)?.data;
             const request = dataOf(RUNNER_RECORDS.request) as { ledgerId?: string } | undefined;
-            // Compare the cap booking. An answer with no reported usage
-            // has a known bound here while its bill remains unknown.
+            // Match the booked bound even when missing usage leaves the bill unknown.
             const recorded = dataOf(RUNNER_RECORDS.turn) as { usd?: number | null; bookedUsd?: number | null; servedHost?: string } | undefined;
             if (request?.ledgerId !== id || !recorded || recorded.servedHost !== (previous.data as { servedHost?: string }).servedHost ||
                 (recorded.bookedUsd === undefined ? turnCostOf(recorded).usd : recorded.bookedUsd) !== usd) return Promise.resolve();
@@ -1298,8 +1293,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         if (!paidTurns.has(turn)) return;
         const id = data.reservationId;
         if (data.usd !== null && !priced) {
-          // A sync or ledger failure can leave the first report in the journal.
-          // Retry that amount only, never ask the provider to price it again.
+          // After a sync or ledger failure, retry only the journaled amount without repricing.
           if (id && options.amendReservation && typeof data.usd === "number") {
             await writer.sync();
             await options.amendReservation(id, data.usd, data.unpricedReservation);
