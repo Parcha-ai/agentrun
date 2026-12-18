@@ -731,3 +731,25 @@ test("shadow startup reports the configured MCP judge without warning", async t 
   assert.match(starts[0], /mode=shadow harm=yes injection=no/);
   assert.doesNotMatch(starts[0], /level=warn/);
 });
+
+test("an in-process MCP guard with no operator room withholds before dispatch", { timeout: 90_000 }, async t => {
+  const checkLocal = localResultChecks(t);
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const gw = await (await import("./fixtures/faux-typesafe-gateway.mjs")).startTypesafeGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "0" });
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  const envWith = { AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: gw.url,
+    AGENTRUN_JEV_OPERATOR_KEY: "test", AGENTRUN_JEV_OPERATOR_RUN_USD: "0.000001" };
+  const { api } = await serve(t, { envWith, faux: FAUX_MCP, fauxJev: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname,
+    harnesses: true, launchHook: { url: hook.url, secret: mintSecret() } });
+  await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
+  const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  checkLocal();
+  assert.equal(last.status, "completed");
+  assert.equal(gw.requests.length, 0);
+  assert.match((await api("GET", "/runs/" + runId)).body.result.final_answer, /operator Jev ceiling/);
+});

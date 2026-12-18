@@ -653,7 +653,7 @@ test("a workflow with room for exactly one Jev hold does not reserve the same de
 
 for (const placement of ["documents", "login", "child"]) test(`operator decisions share the run ceiling on ${placement}`, async t => {
   const gw = await gatewayFor(t, { cost: 0.01 });
-  const env = { ...hosted(gw), PATH: process.env.PATH, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.01" };
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, PATH: process.env.PATH, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.01" };
   const { rows, store, journal } = await workflowRuns(t, { gw, env, isolated: [], placement, triple: true, runs: [{ id: "run-1", doc: "sample" }] });
   assert.equal(gw.requests.length, 1, rows["run-1"].summary);
   assert.equal(rows["run-1"].state, "failed");
