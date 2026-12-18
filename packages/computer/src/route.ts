@@ -78,6 +78,8 @@ export interface RouteRow {
 }
 
 export interface RouteOptions {
+	/** Whole-machine quotes observed for this request, before ranking by price. */
+	readonly livePrices?: ReadonlyMap<string, number>;
 	/** The oldest conformance pass that still counts, in days before the selected sweep's newest measuredAt. */
 	readonly maxAgeDays: number;
 }
@@ -137,12 +139,13 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 		const conformance = rows.length > 0 ? conformanceOf(request.kind, rows, sweptAt, options) : undefined;
 		const reason = candidates.ready(entry.id) ?? conformance?.stale;
 		// A list price: the size it gets, where its vendor prices each size, else the provider's one price.
-		const listed = size?.usdPerHour ?? entry.usdPerHour;
+		const live = options.livePrices?.get(entry.id);
+		const listed = live ?? size?.usdPerHour ?? entry.usdPerHour;
 		if (reason !== undefined) skipped.push({ provider: entry.id, reason });
 		else if (rows.length === 0) unmeasured.push({ ...pick, unmeasured: true, ...(listed === undefined ? {} : { usdPerHour: listed }) });
 		else {
 			const row = latest(rows.filter((one) => one.measuredFrom === request.region)) ?? latest(rows)!;
-			const why = row.usdPerHour === undefined && listed !== undefined ? { ...row, usdPerHour: listed } : row;
+			const why = (live !== undefined || row.usdPerHour === undefined) && listed !== undefined ? { ...row, usdPerHour: listed } : row;
 			const inRegion = request.region !== undefined && why.measuredFrom === request.region;
 			if (conformance?.unpassed === undefined) measured.push({ ...pick, unmeasured: false, inRegion, why });
 			else demoted.push({ ...pick, unmeasured: false, inRegion, why, demoted: conformance.unpassed });

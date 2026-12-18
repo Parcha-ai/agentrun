@@ -95,6 +95,34 @@ function heldOf(store, { env = {}, githubApi, data = "/nonexistent-data", revisi
   return host.heldFor(deps, reads, cut, (line) => void lines.push(line)).held;
 }
 
+test("a held computer starts the journal worker during boot and reuses it for the first large file answer", async (t) => {
+  const { answersCutOf, heldRedactorOf } = await import("../dist/runner/redact.js");
+  const cut = heldRedactorOf(["fake-test-key"], []);
+  const { Worker } = await import("node:worker_threads");
+  // The pool unrefs each new worker synchronously, before its first post.
+  const starts = t.mock.method(Worker.prototype, "unref").mock;
+  heldOf({}, { cut });
+  assert.equal(starts.callCount(), 0);
+  const launch = { hold: { agent: false } };
+  heldOf({}, { cut, launch });
+  heldOf({}, { cut, launch });
+  assert.equal(starts.callCount(), 1, "one worker while the computers start, before any file is read");
+
+  const answers = [];
+  const target = host.journalTarget({ stage: (write) => answers.push(write.take[0].answer.value.data) }, cut, () => undefined);
+  const send = (data) => target("stage", [{ take: [{ command: 1, effect: 1, answer: { ok: true, value: { data, eof: true } } }] }]);
+  const bytes = Buffer.alloc(128 * 1024, 97);
+  const file = bytes.toString("base64");
+  await send(file);
+  bytes.write("fake-test-key", 80_000);
+  const encoded = bytes.toString("base64");
+  await send(encoded);
+  assert.ok(answers[0] === file, "the entire file arrived");
+  assert.ok(answers[1].includes("[redacted]"), "the encoded held value was cut");
+  assert.ok(answers[1] === answersCutOf(cut)(encoded), "the worker applies the same in-place cut");
+  assert.equal(starts.callCount(), 1);
+});
+
 /** A held run's deferred refusal: its model kept from running (run-launch.ts hold.refused), every word fake. */
 const REFUSAL = {
   message: "No OpenRouter key here for openrouter/anthropic/claude-sonnet-5.5: add one in Settings → Model keys, or set OPENROUTER_API_KEY where AgentRun starts.",

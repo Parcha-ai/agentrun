@@ -23,6 +23,8 @@ export function requiredCarriers(launch: RunLaunch, tooling: Tooling): Carrier[]
   if (tooling.browserComputer) throw unsupported();
   const required = new Set<Carrier>();
   for (const name of tooling.tools) {
+    // Native search runs inside a CLI or a model request, outside the direct web sender.
+    if (name === "web_search" && launch.plane?.web_search === "native") throw unsupported();
     const tool = parseToolName(name);
     if (name === "web_search" || name === "web_fetch") required.add("web");
     else if (!tooling.workflow && (tool?.kind === "mcp" || tool?.kind === "mcp-server")) required.add("mcp");
