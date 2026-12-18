@@ -12,6 +12,22 @@ describe("RunResult", () => {
     expect(html).toContain("The rest of the output");
     expect(html).toContain("&quot;tally&quot;");
   });
+  it("draws a workflow's selected output under the report it ends in, and leaves out what repeats the report", () => {
+    const report = "# Summary\n\nOne item was counted.";
+    const run = { kind: "workflow", status: "completed", result: { final_answer: report, output: { count: 1 } } } as unknown as Run;
+    const html = renderToStaticMarkup(<RunResult run={run} rows={[]} />);
+    expect(html).toContain("<h1");
+    expect(html).toContain("Output");
+    expect(html).toContain("&quot;count&quot;: 1");
+    expect(html.indexOf("Summary")).toBeLessThan(html.indexOf("&quot;count&quot;"));
+    // An output that is the report itself, or a field that repeats it, is not drawn a second time.
+    const same = { kind: "workflow", status: "completed", result: { final_answer: report, output: report } } as unknown as Run;
+    expect(renderToStaticMarkup(<RunResult run={same} rows={[]} />)).not.toContain("workflow-output");
+    const field = { kind: "workflow", status: "completed", result: { final_answer: report, output: { report, count: 2 } } } as unknown as Run;
+    const fieldHtml = renderToStaticMarkup(<RunResult run={field} rows={[]} />);
+    expect(fieldHtml.match(/One item was counted/g)).toHaveLength(1);
+    expect(fieldHtml).toContain("&quot;count&quot;: 2");
+  });
   it("reads the root's answer from the rows, never a sub-agent's that came after it", () => {
     const run = { kind: "agentic", status: "running", result: null } as unknown as Run;
     const rows = [
