@@ -4,7 +4,8 @@
 // and everything it started. A SIGKILLed host runs no close, and a detached child outlives it: reparented, it sleeps on
 // (the pinned Claude Agent CLI does not exit when its stdin closes), one more per crash. So the child is started with a
 // watch on its parent:
-//  - Linux with util-linux setpriv: `setpriv --pdeathsig KILL -- /bin/sh -c <check> sh <host pid>` in front of it.
+//  - Linux with util-linux setpriv and a /bin/sh that proves inert (shellIsInert):
+//    `setpriv --pdeathsig KILL -- /bin/sh -c <check> sh <host pid>` in front of it.
 //    setpriv sets the parent-death signal and execs the shell in place, which execs the child in place (the same pid,
 //    still the host's direct child), so the kernel sends it SIGKILL the moment the host's spawning thread exits: libuv
 //    spawns from the event loop's thread, the main one, so a worker thread's exit does not trigger it. The signal
@@ -19,7 +20,7 @@
 // The watch goes INSIDE the host's confinement (the machine applies its confine prefix to the watched command): the
 // kernel clears a parent-death signal when credentials change, so it is set after any switch of user the prefix makes.
 // The child's environment is the machine's: the watch adds nothing to it.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -46,8 +47,8 @@ export const PARENT_CHECK_SHELL = "/bin/sh";
  *  one it was spawned with (a PWD in it would be dropped; no machine's allowlist has one). /bin/sh is dash where this
  *  watch is picked (Debian's and Ubuntu's, and the serve image asserts it): dash, run with -c, reads no startup file
  *  (ENV, BASH_ENV), expands no prompt and imports no functions, so nothing in the child's environment runs before the
- *  exec. A bash as /bin/sh would read BASH_ENV and honor SHELLOPTS and PS4; a recipe can name none of them (launchEnv)
- *  and a machine's environment is its allowlist. Its limits: a variable whose name is not a shell identifier (`A-B`,
+ *  exec. A bash as /bin/sh would honor SHELLOPTS (xtrace expands PS4) and could read BASH_ENV, so parentWatchHere
+ *  picks this watch only where the shell proves inert (shellIsInert), and the shim elsewhere. Its limits: a variable whose name is not a shell identifier (`A-B`,
  *  `a.b`) is not passed on, and PWD, IFS, OPTIND and PPID reach the child as the shell sets them. A recipe that names
  *  either is refused (ENV_NAME, SHELL_ENV) and no machine's allowlist has one, so neither is ever dropped silently. */
 export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exec "$@"';
@@ -55,18 +56,37 @@ export const PARENT_CHECK = '[ "$PPID" = "$1" ] || exit 1; shift; unset PWD; exe
 /** The shim, run with this process's node where setpriv cannot be. */
 export const PARENT_WATCH_SHIM = fileURLToPath(new URL("./parent-watch.js", import.meta.url));
 
-let here: ParentWatch | undefined;
-/** The watch this machine supports: pdeathsig on Linux with a setpriv that has `--pdeathsig` and the shell that re-checks
- *  the parent (PARENT_CHECK_SHELL), else the shim. Read once. */
-export function parentWatchHere(): ParentWatch {
-  if (here) return here;
+/** Whether `shell` runs a `-c` script without acting on its environment, as PARENT_CHECK needs: run once with SHELLOPTS
+ *  naming xtrace and ENV and BASH_ENV naming a file that does not exist, it must exit 0 having written nothing. dash
+ *  ignores all three. A bash, under any name, imports SHELLOPTS and traces the script to stderr (expanding PS4, which a
+ *  PS4 of `$(...)` would run), and one that reads BASH_ENV says the file is missing: either output is a refusal. */
+export function shellIsInert(shell: string): boolean {
+  const missing = "/nonexistent/agentrun-parent-check-probe";
+  const probe = spawnSync(shell, ["-c", ":"], {
+    encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin", SHELLOPTS: "xtrace", PS4: "+ ", ENV: missing, BASH_ENV: missing },
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+  });
+  return probe.status === 0 && probe.stdout === "" && probe.stderr === "";
+}
+
+/** The watch a machine whose check shell is `shell` supports: pdeathsig on Linux with a setpriv that has `--pdeathsig`
+ *  and a `shell` that exists and proves inert (shellIsInert), else the shim. */
+export function parentWatchFor(shell: string): ParentWatch {
   let pdeathsig = false;
-  if (process.platform === "linux" && existsSync(SETPRIV) && existsSync(PARENT_CHECK_SHELL)) {
+  if (process.platform === "linux" && existsSync(SETPRIV) && existsSync(shell) && shellIsInert(shell)) {
     try {
       pdeathsig = execFileSync(SETPRIV, ["--help"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5_000 }).includes("--pdeathsig");
     } catch {}
   }
-  return (here = pdeathsig ? "pdeathsig" : "shim");
+  return pdeathsig ? "pdeathsig" : "shim";
+}
+
+let here: ParentWatch | undefined;
+/** The watch this machine supports: parentWatchFor its check shell (PARENT_CHECK_SHELL). Read once. */
+export function parentWatchHere(): ParentWatch {
+  return (here ??= parentWatchFor(PARENT_CHECK_SHELL));
 }
 
 /** What a caller asks of the watch. `termGraceMs` (a positive whole number of milliseconds): under the shim, the child is

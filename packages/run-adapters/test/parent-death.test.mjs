@@ -4,13 +4,13 @@
 // process tree is read from /proc, so the behaviour tests run on Linux.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV, watchedProcessOf } from '@parcha/agentrun-kernel/host';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, shellIsInert, watchedProcessOf } from '@parcha/agentrun-kernel/host';
 
 const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url));
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
@@ -174,6 +174,23 @@ test('under the parent-death signal, a hostile environment runs nothing before t
   assert.equal(existsSync(pwned), false, 'no prompt was expanded');
   assert.deepEqual(seen.argv, ['a b', '$IFS', '--x'], 'its arguments as given');
   assert.deepEqual(seen.env, { ...kept, IFS: ' \t\n', OPTIND: '1', PPID: String(process.pid) }, 'identifier-named variables as given; non-identifier names dropped; IFS, OPTIND and PPID set by the shell; nothing added');
+});
+
+test('the parent-death signal is picked only where the check shell proves inert: dash does, a bash as sh does not', { skip: process.platform !== 'linux' && 'Linux only' }, (t) => {
+  if (parentWatchHere() === 'pdeathsig') assert.equal(shellIsInert(PARENT_CHECK_SHELL), true, 'the shell the watch runs proved inert');
+  if (existsSync('/usr/bin/dash')) assert.equal(shellIsInert('/usr/bin/dash'), true, 'dash ignores SHELLOPTS, ENV and BASH_ENV');
+  if (!existsSync('/usr/bin/bash')) return t.skip('no bash here');
+  const dir = mkdtempSync(join(tmpdir(), 'parent-check-bash-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sh = join(dir, 'sh');
+  symlinkSync('/usr/bin/bash', sh);
+  // The hazard the probe guards: a bash as sh imports SHELLOPTS and expands PS4 before the check runs.
+  const pwned = join(dir, 'pwned');
+  spawnSync(sh, ['-c', ':'], { env: { PATH: '/usr/bin:/bin', SHELLOPTS: 'xtrace', PS4: `$(touch ${pwned})+ ` }, stdio: 'ignore' });
+  assert.equal(existsSync(pwned), true, 'a bash as sh ran the PS4 substitution');
+  assert.equal(shellIsInert(sh), false, 'so the probe refuses it');
+  assert.equal(parentWatchFor(sh), 'shim', 'and a machine whose check shell it is takes the shim');
+  if (pdeathsig) assert.equal(parentWatchFor(PARENT_CHECK_SHELL), 'pdeathsig', 'the inert shell keeps the parent-death signal');
 });
 
 test('the parent-death signal follows the thread that spawned the child, the event loop\'s: a worker thread ending does not end it, the host dying does', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
