@@ -1606,3 +1606,26 @@ test("the provider writes nowhere but its results, and reads no environment: its
 	assert.doesNotMatch(source, /console\.|process\.std(out|err)/);
 	assert.doesNotMatch(source, /process\.env/);
 });
+
+test("a GPU sandbox that reports running at 120 seconds reaches setup, with an explicit create timeout still respected", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	for (const explicit of [false, true]) {
+		const { createMs, ...timeouts } = TIMEOUTS;
+		const { provider } = setup({}, { timeouts: { ...timeouts, listedStableMs: 0, ...(explicit ? { createMs } : {}) } });
+		const { host } = fakeHostFor(provider, { starting: 2 });
+		const get = host.get.bind(host);
+		let polls = 0;
+		host.get = async (...args) => {
+			const machine = await get(...args);
+			if (machine && ++polls <= 2) t.mock.timers.tick(polls === 1 ? 119_999 : 1);
+			return machine;
+		};
+		const made = await provider.create({ ...SPEC, image: "default", gpu: GPU }, { requestId: "slow-gpu" });
+		if (explicit) assert.match(made.error.message, /did not start within 2 s/);
+		else {
+			assert.equal(made.ok, true, made.error?.message);
+			assert.ok(polls >= 2);
+			assert.equal((await provider.release(made.value, "delete")).ok, true);
+		}
+	}
+});

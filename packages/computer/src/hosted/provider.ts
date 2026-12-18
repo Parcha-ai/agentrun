@@ -551,6 +551,7 @@ export class HostedProvider implements ComputerProvider {
 	readonly #uid: string;
 	readonly #gid: string;
 	readonly #timeouts: HostedTimeouts;
+	readonly #gpuStartMs: number;
 	readonly #probeTargets: string[];
 	readonly #onNote: ProviderNote | undefined;
 	readonly #archilEgress: ArchilEgress | undefined;
@@ -671,6 +672,9 @@ export class HostedProvider implements ComputerProvider {
 		this.#maxLifetimeMs = maxLifetimeMs;
 		[this.#uid, this.#gid] = [String(Number(user[1])), String(Number(user[2]))];
 		this.#timeouts = merged;
+		// The held start and the wait for the vendor to report running share
+		// the GPU window. A caller's explicit create timeout still wins.
+		this.#gpuStartMs = timeouts.createMs ?? host.descriptor.gpuStartMs ?? merged.createMs;
 		this.#probeTargets = [...probeTargets];
 		this.#dial = host.facts.connect === "dial" ? options.dial : undefined;
 		// The descriptor's keyed mounts are the host's already (Daytona's): no key is read here.
@@ -1761,8 +1765,8 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The machine running, read while it starts (within createMs); gone or failed is refused in words. */
-	async #running(ref: ComputerRef, signal?: AbortSignal): Promise<Result<Machine>> {
-		const until = Date.now() + this.#timeouts.createMs;
+	async #running(ref: ComputerRef, signal?: AbortSignal, startMs = this.#timeouts.createMs): Promise<Result<Machine>> {
+		const until = Date.now() + startMs;
 		for (;;) {
 			// Its labels are read after this, as written (#prepare).
 			const read = await readMachine(this.host, ref.id, this.#timeouts.requestMs, signal);
@@ -1772,7 +1776,7 @@ export class HostedProvider implements ComputerProvider {
 			if (machine?.why !== undefined && (machine.state === "gone" || machine.state === "stopped")) return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
 			if (machine === undefined || machine.state === "gone") return this.#fail("gone", `${ref.name} was gone before it ran`);
 			if (machine.state !== "starting") return ok(machine);
-			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(startMs)}`);
 			await pause(this.#startPollMs(), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while the machine started");
 		}
@@ -1800,7 +1804,7 @@ export class HostedProvider implements ComputerProvider {
 		// while it starts.
 		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
 		const asAnswered = answered !== undefined && this.#machineDrift(answered, labels).length === 0;
-		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
+		const running = asAnswered ? ok(answered) : await this.#running(ref, signal, spec.gpu ? this.#gpuStartMs : undefined);
 		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);

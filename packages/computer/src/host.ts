@@ -389,7 +389,7 @@ export interface MachineProcess {
  * What the host reads of its provider's descriptor: its id and label, its network forms and mounts, and its
  * configurations, each kind's groups and GPUs.
  */
-export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports">;
+export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports" | "gpuStartMs">;
 
 /**
  * What a vendor's machines are, static: with its descriptor (network, mounts, each kind's groups and GPUs) and the
