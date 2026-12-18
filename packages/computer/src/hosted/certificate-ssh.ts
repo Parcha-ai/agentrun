@@ -134,7 +134,12 @@ class CertificateClient extends EventEmitter {
 		this.#server?.close();
 		this.#bridge?.destroy();
 		this.#master?.kill();
-		if (this.#directory) rmSync(this.#directory, { recursive: true, force: true });
+		if (this.#directory) {
+			// OpenSSH also unlinks control on exit. If the socket vanishes during
+			// a recursive walk, Node can stop at ENOENT and leave the directory.
+			rmSync(join(this.#directory, "control"), { force: true });
+			rmSync(this.#directory, { recursive: true, force: true });
+		}
 		this.emit("close");
 	}
 
