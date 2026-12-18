@@ -1004,7 +1004,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the agent's work, never its learning: a run that spent its whole cap still sends its compile turn, held only by
    *  learning's runaway bound, and what it spends past the cap is the server's (the run read's `cost.learning_spend`). A
    *  learning child (AdapterRunSpec.learningChild: a replay, a shadow) is held to its own cap, already learning's share. */
-  const learnsPastCap = (): boolean => claimPhase.reflecting && specNow?.learningChild !== true;
+  // Only the host's current compile ask may lift a protected job cap. A look-back
+  // is also reflective, but has no compile budget. No request field grants it.
+  let compiling = false;
+  const learnsPastCap = (): boolean => claimPhase.reflecting && specNow?.learningChild !== true &&
+    (!specNow?.runCap.turnBudget || compiling);
   const learningCeilingUsd = (cap: number) => learnsPastCap() ? learningCeilingOf(cap) : cap;
   const capAdmitting = (): number | undefined => {
     const cap = capNow();
@@ -1498,7 +1502,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const ceiling = ceilingNow();
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE;
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);
@@ -3902,6 +3906,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const theRecord = cliRecord;
     let timer: NodeJS.Timeout | undefined;
     try {
+      compiling = opts.origin === "reflect" && /^compile-[1-9]\d*$/.test(step ?? "");
       // A turn already answered (an earlier claim's) is read from its submission; a CLI's record answers one it already
       // wrote from it too, as pi does: its CLI is never asked twice.
       const prior = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), context);
@@ -3948,6 +3953,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const answer = (await entriesOf(gate.journal, conversation.id, context)).find((entry) => entry.id === record.answer);
       return withKept({ ended: true, answer: answerText(answer) });
     } finally {
+      compiling = false;
       clearTimeout(timer);
     }
   }

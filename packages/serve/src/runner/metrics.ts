@@ -63,6 +63,26 @@ export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<s
  *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
 export const END_CUT_FIELD = "endCut";
 
+/** Pending holds are not spend. Once cut, any unanswered request may
+ *  still book a charge and must keep the total unknown until it does. */
+export function withoutOpenRequests(entries: readonly EntryLike[], cut: boolean): readonly EntryLike[] {
+  if (cut) return entries;
+  const booked = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn).map(turnOf));
+  return entries.filter((e) => e.kind !== RUNNER_RECORDS.request || booked.has(turnOf(e)));
+}
+
+/** Keep the first booking of each paid turn when projecting the tools meter, as bookedSpend does. */
+export function firstPaidBookings(entries: EntryLike[]): EntryLike[] {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return entries;
+  const seen = new Set<number>();
+  return entries.filter((e) => {
+    if (e.kind !== RUNNER_RECORDS.turn || Number(e.conversationId) !== paid) return true;
+    const turn = (e.data as { turn?: unknown } | undefined)?.turn;
+    return !rebooked(seen, typeof turn === "number" ? turn : undefined);
+  });
+}
+
 /** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:
  *  each request once, and only where that cut is its booking (the first runner.turn of its turn, as every reader of the
  *  booking takes it). The run read's `cut_at_end`: why its cost is a bound, or unknown. */
@@ -213,13 +233,12 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}), ...(stopped.requests > 0 ? { stopped } : {}) };
 }
 
-/** The run's decisions whose ids are in `ids` (each booked as `decision:<id>`), as bookedSpend reads its decisions, with
- *  every other decision left out: the ones a vendor charged as a paid call (store-reads/decisions.ts
- *  parallelChargedDecisions), which the run's tools figures count beside its paid tool calls. */
-export function bookedDecisionsOf(entries: readonly EntryLike[], ids: ReadonlySet<string>): BookedSpend {
+/** The decisions a vendor charged as paid calls, selected by receipt id. The tools meter takes
+ *  those turns and the live token subtotal takes the rest, including decisions without a receipt. */
+export function bookedDecisionsOf(entries: readonly EntryLike[], ids: ReadonlySet<string>, select: "only" | "except" = "only"): BookedSpend {
   const named = (e: EntryLike) => (e.data as { model?: unknown } | undefined)?.model;
   const kept = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && typeof named(e) === "string" && (named(e) as string).startsWith("decision:") && ids.has((named(e) as string).slice("decision:".length))).map(turnOf));
-  return bookedSpend(entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || kept.has(turnOf(e))), "decisions");
+  return bookedSpend(entries.filter((e) => !(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || kept.has(turnOf(e)) === (select === "only")), "decisions");
 }
 
 /** What one call of a tool booked, over `entries` (every conversation of the run's journal, in log order), by the run's

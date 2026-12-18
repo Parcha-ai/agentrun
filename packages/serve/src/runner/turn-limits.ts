@@ -12,6 +12,7 @@ import type { TurnLedgerReads } from "./learning-end.js";
 export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, "runs" | "settings" | "commands">, claim: Claim | { runId: string; epoch?: number }) {
   if (!launch?.features?.turn_budget_v1) return {};
   const rateOf = turnRate(launch.turnRates, claim.runId);
+  const reserving = turnRate(launch.turnRates, claim.runId, true);
   const read = () => {
     if (claim.epoch === undefined) throw new Error("Missing turn claim.");
     return store.runs.turnBudget({ runId: claim.runId, epoch: claim.epoch });
@@ -28,15 +29,17 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   const amendReservation = async (id: string, usd: number, unpriced?: boolean) => (await owner()).amendSettled(id, usd, unpriced);
   return { rateOf, keyRateOf: rateOfLimits(launch.limits) ?? (() => 1), recoverReservation, amendReservation, turnBudget: async () => {
     const budget = await read();
-    const reserve = async (ask: TurnAsk) => {
+    const { routedTokenRate } = await import("./runner-ledger.js");
+    const routedRate = (provider?: string) => routedTokenRate(reserving, provider);
+    const reserve = async (ask: TurnAsk, compiling?: () => boolean) => {
       const ledger = await owner();
-      const answer = await ledger.reserveTurn(ask);
+      const answer = await ledger.reserveTurn(ask, compiling);
       if ("shared" in answer) return;
       if ("refuse" in answer) return answer;
       return { id: answer.id, settle: (usd: number | null, servedBy?: string, amendable?: boolean) =>
         ledger.settleTurn(answer.id, usd, servedBy, false, amendable) };
     };
-    return { ...budget, reserve };
+    return { ...budget, routedRate, reserve };
   } };
 }
 

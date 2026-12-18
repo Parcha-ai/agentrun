@@ -2874,6 +2874,75 @@ test("a priced computer's first stretch is held before its create; a cap with no
   assert.deepEqual(admits, [], "nothing held");
 });
 
+for (const answer of ["immediate", "delayed", "failed"]) test(`a pane start deadline keeps the interval open until confirmed deletion: ${answer}`, { timeout: 10_000 }, async (t) => {
+  const { sharedBox } = await import("../dist/runner/codex-attach.js");
+  const { boxWork } = await import("../dist/runner/pane-bridge.js");
+  const { boxRun } = await import("../dist/runner/pi-box.js");
+  const { activityClock } = await import("../dist/runner/activity-clock.js");
+  const one = await server({ setting: { kind: "sandbox", provider: "e2b" }, groups: SANDBOX.groups });
+  let metering = false;
+  const every = () => {
+    metering = true;
+    return () => { metering = false; };
+  };
+  const held = await one.claim(3, { spec: SIZED, noFolder: true, startNow: true, compute: { ledger: ledgerOf().ledger, env: PRICES, every } });
+  assert.equal(metering, true);
+  const finish = Promise.withResolvers();
+  const requested = [];
+  const release = one.account.provider.release;
+  one.account.provider.release = async (ref, how) => {
+    requested.push([ref.id, how, one.clock.now]);
+    if (answer !== "immediate") await finish.promise;
+    if (answer === "failed") return { ok: false, error: { code: "unavailable", message: "delete refused" } };
+    return release(ref, how);
+  };
+  const log = [];
+  const clock = activityClock();
+  const box = sharedBox(async () => ({
+    client: { call: () => new Promise(() => {}) },
+    release: () => held.release(),
+  }), 60_000, clock, (line) => log.push(line));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const start = boxWork(box, clock, (client) => boxRun(client, ["true"])).catch((e) => e.message);
+  await new Promise(setImmediate);
+  one.clock.now = T0 + 30_000;
+  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(requested, [["c1", "delete", one.clock.now]]);
+  assert.match(await start, /timed out/);
+  assert.equal(clock.busy(), false);
+  if (answer !== "immediate") {
+    assert.equal(metering, true);
+    assert.equal((await intervalsOf(one))[0].endedAt, null);
+    one.clock.now += 9_000;
+    t.mock.timers.tick(9_000);
+    assert.equal(metering, true);
+    finish.resolve();
+    await new Promise(setImmediate);
+  }
+  if (answer !== "failed") {
+    assert.equal(metering, false);
+    const [closed] = await intervalsOf(one);
+    assert.equal(closed.endedAt, one.clock.now);
+    assert.equal(closed.bookedMs, answer === "immediate" ? 30_000 : 39_000);
+    assert.deepEqual(deletes(one.account), ["c1"]);
+    return;
+  }
+  assert.match(log.join(" "), /delete refused/);
+  const [open] = await intervalsOf(one);
+  assert.equal(open.endedAt, null);
+  assert.equal(open.bookedMs, 39_000);
+  t.mock.timers.reset();
+  one.account.provider.release = release;
+  one.store.runs.set("run-1", "stopped");
+  one.clock.now += 60_000;
+  const { store, sealKey } = one;
+  const computers = { kinds: KINDS, providers: { e2b: () => one.account.provider }, keyOf: (name) => getSealedKey(store, sealKey, name) };
+  await sweepServerComputers({ store, computers, env: {}, sealKey, now: () => one.clock.now });
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.equal((await intervalsOf(one))[0].endedAt, one.clock.now);
+});
+
 test("a priced computer's time is booked each stretch, the next held; the rest is booked at its delete, its holds given back, and its interval says how much was booked", async () => {
   const one = await server();
   const { ledger, admits, settles } = ledgerOf();
