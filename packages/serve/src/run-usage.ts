@@ -920,23 +920,14 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return;
   const receipts = new Map<number, { turn: number; key: string }>();
-  let estimated = false;
-  let keyed = 0;
   for (const [index, entry] of entries.entries()) {
     if (entry.kind !== RUNNER_RECORDS.turn || entry.conversationId !== paid) continue;
     const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
-    if (data?.awaitingCharge) {
-      keyed++;
-      if (data.awaitingCharge.unitLimit !== undefined) estimated = true;
-    }
     if (typeof data?.turn === "number" && typeof data.usd === "number" && data.awaitingCharge?.ceilingUsd === data.usd) {
       receipts.set(index, { turn: data.turn, key: data.awaitingCharge.key });
     }
   }
-  // Redelivery to the estimated job's own receipt removes its ceiling.
-  // It cannot rule out an earlier delivery to another receipt. Only a job
-  // with a unit bound can commit a report to another receipt.
-  if (!receipts.size && !(estimated && keyed > 1)) return;
+  if (!receipts.size) return;
   return (reports: ReceiptReports | null) => {
     const prices = new Map(reports?.committed.map(report => [report.key, report.usd]));
     const projected = entries.slice();
@@ -973,6 +964,23 @@ export function receiptProjection(entries: readonly EntryLike[]) {
     }
     return projected;
   };
+}
+
+/** After a retry, a delivery on the original receipt can remove its ceiling
+ *  without resolving an earlier delivery to another receipt. Only a source
+ *  with a unit bound can commit to a different receipt. */
+export function mayHaveRedelivered(entries: readonly EntryLike[]): boolean {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return false;
+  let keyed = 0, delivered = false;
+  for (const entry of entries) {
+    if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
+    const data = entry.data as { usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
+    if (!data?.awaitingCharge) continue;
+    keyed++;
+    if (data.awaitingCharge.unitLimit !== undefined && typeof data.usd === "number") delivered = true;
+  }
+  return delivered && keyed > 1;
 }
 
 // Only turns with a receipt can have been amended.
@@ -1034,10 +1042,16 @@ export function displayReceipts(entries: readonly EntryLike[], pending: ReceiptR
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return entries;
   const destinations = new Set(pending.map(m => m.observed));
+  const positive = new Set(pending.filter(m => m.usd > 0).map(m => m.observed));
   return entries.map(entry => {
     if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) return entry;
-    const data = entry.data as { turn?: number; awaitingCharge?: AwaitingCharge } | undefined;
-    if (!data?.awaitingCharge || !destinations.has(receiptDigest(data.awaitingCharge.key))) return entry;
+    const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
+    if (!data?.awaitingCharge) return entry;
+    const receipt = receiptDigest(data.awaitingCharge.key);
+    if (!destinations.has(receipt)) return entry;
+    // Whether copied or independent, a recorded zero beside a zero
+    // report leaves exactly the same total.
+    if (data.usd === 0 && !positive.has(receipt)) return entry;
     return { ...entry, data: { turn: data.turn, usd: null } };
   });
 }

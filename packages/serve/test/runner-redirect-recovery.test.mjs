@@ -9,7 +9,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { receiptDigest, runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
-import { healedOverStore } from "../dist/store-view.js";
+import { healedOverStore, runCostOverStore } from "../dist/store-view.js";
 import { call } from "./tool-admission-support.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
@@ -17,7 +17,7 @@ const id = "run-1", source = "job", destination = "render";
 const key = runnerLedgerKey(id);
 const marker = { intended: receiptDigest(source), observed: receiptDigest(destination), usd: 0.4 };
 
-async function fixture(t, { estimated = true, live = false } = {}) {
+async function fixture(t, { estimated = true, live = false, ordinary = false, offline = false, report = 0.4 } = {}) {
   const { store } = await storeOn(t);
   if (live) {
     await store.runs.createInline({
@@ -32,8 +32,10 @@ async function fixture(t, { estimated = true, live = false } = {}) {
   const first = runnerLedger(store, claim, 40).over(await open());
   await first.admit({ id: destination, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await first.settle(destination, null, { awaitingCharge: { key: destination } });
-  await first.admit({ id: source, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
-  await first.rememberCharge(source, { key: source, ceilingUsd: 2.6, limitUsd: 2.6, ...(estimated ? { unitLimit: 260 } : {}) });
+  if (!ordinary) {
+    await first.admit({ id: source, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
+    await first.rememberCharge(source, { key: source, ceilingUsd: 2.6, limitUsd: 2.6, ...(estimated ? { unitLimit: 260 } : {}) });
+  }
   const paid = await open();
   let ledger = runnerLedger(store, claim, 40);
   await ledger.spentUsd();
@@ -44,18 +46,20 @@ async function fixture(t, { estimated = true, live = false } = {}) {
       if (name === "snapshot") return work => target.snapshot(inner => work(counted(inner)));
       if (name === "settings") return { ...target.settings, get(k) {
         if (k === key) reads++;
+        if (k === key && offline) return Promise.reject(new Error("ledger unavailable"));
         return target.settings.get(k);
       } };
       const value = Reflect.get(target, name, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
   }
+  const from = counted(store);
   const { runRead } = runReadRoutes({
-    ctx, readSources: { store: counted(store) }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    ctx, readSources: { store: from }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
     learning: "off", learningShown: async () => ({ name: x => x }),
   });
   return {
-    store, read,
+    store, read, usage: () => runUsageOverStore(from, id),
     async seed(update) {
       const row = await read();
       assert.equal(await store.settings.replaceIf(key, row, update(row), claim), true);
@@ -69,7 +73,7 @@ async function fixture(t, { estimated = true, live = false } = {}) {
         });
         if (loss === "after") throw new Error("delivery lost");
         return result;
-      } }).amend(source, () => 0.4);
+      } }).amend(source, () => report);
       if (loss) await assert.rejects(delivery, /delivery lost/);
       else await delivery;
     },
@@ -109,7 +113,7 @@ async function fixture(t, { estimated = true, live = false } = {}) {
       reads = 0;
       const cost = (await runRead(id, "")).cost;
       assert.equal(reads, 1, "the view, tools and bill share one receipt read");
-      const usage = await runUsageOverStore(store, id);
+      const usage = await runUsageOverStore(from, id);
       return { cost, usage, line: name => usage.lines.find(l => l.charged_by === name) };
     },
   };
@@ -268,3 +272,54 @@ test("delivering the source on reclaim cannot confirm an earlier charge on anoth
   assert.equal(await healedOverStore(f.store, id), false);
   checkPartial(await f.view(), 0.4, 1.3);
 });
+
+test("an unpriced paid line alone preserves the stored amount unless its ceiling check failed", async t => {
+  const f = await fixture(t, { ordinary: true });
+  await f.finish({ stored: 0.9 });
+  const { epoch } = await f.store.runs.get(id);
+  const reports = { committed: [], mismatches: [] };
+  for (const storedCeiling of [true, false]) {
+    const read = await runCostOverStore(f.store, id, null, undefined, true, { epoch, storedCeiling, reports });
+    assert.deepEqual([read.all.usd, read.all.all_in_usd], [0.9, 0.9]);
+  }
+  const unread = await runCostOverStore(f.store, id, null, undefined, true, { epoch, storedCeiling: true, reports: null });
+  assert.equal(unread.all.usd, null);
+});
+
+test("a failed estimate check keeps the tools lines and withholds the bill without a redirect", async t => {
+  const f = await fixture(t, { offline: true });
+  await f.finish({ independent: 0.9 });
+  const { cost, usage, line } = await f.view();
+  assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced, cost.billable_usd, cost.learning_spend.bill_usd], [null, 0, 2, null, null]);
+  assert.deepEqual(usage.total, { usd: null, so_far_usd: 0, unpriced: 2 });
+  assert.deepEqual([line("fal").usd, line("other").usd], [2.6, 0.9]);
+  assert.ok(usage.lines.every(l => l.billable));
+});
+
+test("once both receipts have folded, a failed ledger read still rejects the run and usage reads", async t => {
+  const f = await fixture(t, { offline: true });
+  await f.deliver(0.4, undefined, source);
+  await f.finish({ independent: 0.9 });
+  await assert.rejects(f.view(), /ledger unavailable/);
+  await assert.rejects(f.usage(), /ledger unavailable/);
+});
+
+for (const child of [0, 0.9]) for (const loss of [undefined, "before", "after"]) {
+  for (const stored of [undefined, 2.6 + child]) test(`zero report to ${child}, loss ${loss}, stored ${stored} keeps only a proven zero`, async t => {
+    const f = await fixture(t, { report: 0 });
+    await f.deliver(child, loss);
+    await f.finish({ stored });
+    const view = await f.view();
+    const { cost, usage } = view;
+    if (loss === "after" && child === 0) {
+      // Even if the destination charge is independent, it cannot change the total.
+      assert.deepEqual([cost.usd, usage.total.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0, 0, 0, 0]);
+      return;
+    }
+    // Without a stored figure or a child write, the original missing line
+    // already left only the source's known zero on the bill.
+    const bill = loss === "after" ? child : loss === "before" && stored === undefined ? 0 : null;
+    checkPartial(view, 0, bill);
+    assert.equal(cost.learning_spend.bill_usd, bill);
+  });
+}
