@@ -47,7 +47,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AwaitingCharge, bookingNumbersValid, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { type ReceiptReports, receiptReports, journalBookings, keptCharges, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -899,7 +899,7 @@ export function retriesPriced(entries: readonly EntryLike[], attempts: readonly 
   const cuts: { session: string; attempt: number }[] = [];
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request && entry.kind !== RUNNER_RECORDS.turn) continue;
-    const data = entry.data as { turn?: number; paid?: boolean; cut?: boolean; givenBack?: boolean; unsent?: boolean; usd?: number | null };
+    const data = entry.data as Parameters<typeof turnCostOf>[0] & { turn?: number; paid?: boolean; givenBack?: boolean; unsent?: boolean };
     if (entry.conversationId === undefined || data?.turn === undefined) continue;
     const key = `${entry.conversationId}:${data.turn}`;
     if (entry.kind === RUNNER_RECORDS.request) {
@@ -912,7 +912,8 @@ export function retriesPriced(entries: readonly EntryLike[], attempts: readonly 
     const session = `${entry.conversationId}:${claim.turn}`;
     const cost = turnCostOf(data);
     if (cost.atMost && data.cut) cuts.push({ session, attempt: claim.attempt });
-    else if (!data.cut && !cost.atMost && cost.usd !== null && typeof data.usd === "number") {
+    else if (!data.cut && !cost.atMost && cost.usd !== null && (typeof data.usd === "number" ||
+      (data.rule === STOPPED_RULE && data.streamed === true && typeof data.bookedUsd === "number"))) {
       priced.set(session, Math.max(priced.get(session) ?? 0, claim.attempt));
     }
   }
@@ -1049,11 +1050,19 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
  *  whose redirect was refused included (reportedTools over the runner ledger row's mismatches). The run read's figures
  *  that leave out a call with no figure (store-view.ts knownLinesOverStore, paidPartsOverStore) read these, so a call
  *  /usage bills is never left out of them as one with none. */
-export async function billedEntries(store: Pick<Store, "settings">, runId: string, entries: EntryLike[], checked?: ReceiptReports | null, correctMismatches = true): Promise<EntryLike[]> {
+export async function billedEntries(store: Pick<Store, "settings">, runId: string, entries: EntryLike[], checked?: ReceiptReports | null, correctAmounts = true): Promise<EntryLike[]> {
   const reports = checked === undefined ? await usageReports(store, runId, entries) : checked;
-  if (!reports) return entries;
+  return reports ? reportedEntries(entries, reports, correctAmounts) : entries;
+}
+
+/** Lower the source ceiling first, then undo confirmed copies. A folded
+ * destination has a price in the journal even when no price belongs to it. */
+export function reportedEntries(entries: EntryLike[], reports: ReceiptReports, correctAmounts = true): EntryLike[] {
   const priced = reports.committed.length ? receiptProjection(entries)?.(reports) : undefined;
-  return correctMismatches ? reportedTools(priced ?? entries, reports.mismatches) : priced ?? entries;
+  // For a priced journal the run read keeps a same-receipt disagreement
+  // at the acknowledged amount. A redirect changes the receipt itself.
+  const mismatches = correctAmounts ? reports.mismatches : reports.mismatches.filter(m => m.intended !== m.observed);
+  return reportedTools(priced ?? entries, mismatches);
 }
 
 /** Correct the usage copy only. The journal reader has already folded the first

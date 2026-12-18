@@ -900,12 +900,80 @@ test("a retry bound including learning keeps an acknowledged tool charge beside 
   assert.deepEqual(parts.exactBill, { usd: 1.875, billable_usd: 0.875 });
 });
 
+// Keep the retry, the job's other bookings and a separate learning turn in one stored bound.
+async function retryBill(t, extra, prepare) {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { runCostOverStore } = await import("../dist/store-view.js");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { store } = await storeOn(t);
+  const runId = "retry";
+  await queued(store, runId);
+  const append = async (claim, records, writes = []) => {
+    const journal = store.journal(claim);
+    for (const record of records) writes.push({ type: "entry", value: { ...record, id: await journal.mintId() } });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  };
+  const first = await store.claim(runId, "first", { leaseMs: 60_000 });
+  await append(first, [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
+    e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })],
+  [1, 7, 8, 9].map(id => ({ type: "conversation", value: { id } })));
+  await store.release(first, { cut: "drain" });
+  const next = await store.claim(runId, "second", { leaseMs: 60_000 });
+  await append(next, [...reported(7, 2, "m", 0.25, usage(2, 1)), ...await prepare(store, next),
+    e(7, "agentrun.end-of-run.turn", { role: "person", requestId: "learn-reflect-1" }),
+    ...reported(7, 3, "m", 0.5, usage(4, 1)), e(1, "agentrun.end", { status: "completed" })]);
+  const usd = 1.75 + extra;
+  await store.runs.update(next, { state: "ended", outcome: "completed", costUsd: usd, costUpperBound: true });
+  const bound = { usd, upper_bound: true, so_far_usd: usd - 1, unpriced: 1 };
+  const parts = await runCostOverStore(store, runId, usd, undefined, false, undefined, bound);
+  return { parts, usage: await runUsageOverStore(store, runId) };
+}
+
+for (const billable of [false, true]) test(`a retry bill follows the decision receipt and operator payer (billable: ${billable})`, async t => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { decisionKey } = await import("../dist/workflow/decisions.js");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { parts, usage } = await retryBill(t, 0.125, async (store, claim) => {
+    const settle = await jevAllowance(store, claim, {}, assert.fail)(0.125);
+    await settle(0.125, billable);
+    const journal = store.journal(claim);
+    const doc = async (kind, value, key) => ({ type: "document.create", record: { id: await journal.mintId(), kind,
+      scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key && { key }) }, content: { kind: "base", version: 1, value } });
+    await commitWrites(journal, [
+      await doc("agentrun.decisions.count", { count: 1 }),
+      await doc("agentrun.decisions", { decision_id: "d1", provider: "jev", model: "jev-1.14.0" }, decisionKey(0)),
+    ], BACKGROUND_CONTEXT);
+    return decision(1, "d1", 0.125);
+  });
+  assert.equal(usage.lines.find(l => l.charged_by === "typesafe").billable, billable);
+  assert.deepEqual(parts.exactBill, { usd: 1.375, billable_usd: billable ? 0.375 : 0.25 });
+});
+
+test("a redirected estimate cannot prove a retry bill without the destination's own report", async t => {
+  const { receiptDigest, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { parts, usage } = await retryBill(t, 0.5, async (store, claim) => {
+    const source = paid(1, "lookup", "tools", 0.25);
+    source[1].data.awaitingCharge = { key: "source", ceilingUsd: 0.25 };
+    const destination = paid(2, "lookup", "tools", null);
+    destination[1].data.awaitingCharge = { key: "destination" };
+    const mismatch = { intended: receiptDigest("source"), observed: receiptDigest("destination"), usd: 0.25 };
+    await store.settings.putIfAbsent(runnerLedgerKey(claim.runId), { mismatches: [mismatch] }, undefined, claim);
+    return [...source, ...destination, e(9, "runner.charge", { turn: 2, key: "destination", usd: 0.25 })];
+  });
+  assert.equal(usage.lines.find(l => l.meter === "tools").usd, null);
+  assert.equal(parts.exactBill, undefined);
+});
+
 test("a priced request proves a resend only in the cut session and logical turn", async () => {
   const { paidPartsOverStore } = await import("../dist/store-view.js");
   const first = [...keys(), e(7, "runner.request", { turn: 1, model: "m", heldUsd: 1 }),
     e(7, "runner.turn", { turn: 1, usd: null, bookedUsd: 1, cut: true, atMost: true, rule: "cut" })];
-  const read = async (conversation, turn) => {
+  const read = async (conversation, turn, stop) => {
     const next = reported(conversation, 2, "m", 0.25, usage(2, 1));
+    if (stop) Object.assign(next[1].data, { rule: "stopped", usd: null, ...stop });
     const entries = [...first, ...next];
     const rows = [
       { epoch: 1, turn: 1, attempt: 1, from: "queued", journalFrom: Number(first[0].id) },
@@ -919,6 +987,9 @@ test("a priced request proves a resend only in the cut session and logical turn"
     return parts.exactBill;
   };
   assert.deepEqual(await read(7, 1), { usd: 1.25, billable_usd: 0.25 });
+  assert.deepEqual(await read(7, 1, { streamed: true }), { usd: 1.25, billable_usd: 0.25 });
+  assert.equal(await read(7, 1, { atMost: true }), undefined);
+  assert.equal(await read(7, 1, {}), undefined);
   assert.equal(await read(8, 1), undefined, "a different session cannot answer for the cut");
   assert.equal(await read(7, 2), undefined, "a follow-up cannot answer for an earlier turn");
 });

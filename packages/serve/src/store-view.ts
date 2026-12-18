@@ -62,9 +62,10 @@ import { reflects, type Reflect } from "./reflect-range.js";
 import { billAtBound, billedEntries, infraUsdOf, nonBillableUsdOf, retriesPriced, usageLinesOf, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
+import { operatorDecisions } from "./runner/jev-allowance.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
-import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
+import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
@@ -957,18 +958,21 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
   const priced = (rows: EntryLike[]) => billedEntries(store, runId, rows, reports, unpricedPaidCalls(rows).size > 0);
   const paid = await priced(entries);
-  const booked = reports && bound && runRow.costAtMostUsd === bound.usd
-    ? usageLinesOf(paid, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended })
-    : undefined;
   const full = records.entries as unknown as EntryLike[];
-  const whole = booked && entries.length !== full.length
-    ? usageLinesOf(await priced(full), launch, new Map(), { rows: [], at: 0 }, attempts, full, { ended }) : booked;
+  const checkBound = reports && bound && runRow.costAtMostUsd === bound.usd;
+  const decisions = booksDecisions(checkBound ? full : entries) ? await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL) : [];
+  // The same decision receipt and claim payer as /usage apply to both sides of the bound.
+  const receipts = new Map(decisions.map(receipt => [receiptIdOf(receipt), receipt]));
+  const operator = checkBound ? await operatorDecisions(store, runId) : undefined;
+  const book = (rows: EntryLike[]) => usageLinesOf(rows, launch, receipts, undefined, attempts, full, { ended, operator });
+  const booked = checkBound ? book(paid) : undefined;
+  const whole = booked && entries.length !== full.length ? book(await priced(full)) : booked;
   const bill = booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
     ? { usd: booked.total.usd, billable_usd: bill } : undefined;
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(paid, attempts, ended, launch);
-  const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
+  const parallel = parallelChargedDecisions(decisions);
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
@@ -1051,7 +1055,7 @@ export function billableUsdOf(usd: unknown, nonBillable: number | null): number 
 export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false, checked?: CheckedReceipts, bound?: CostWords): Promise<PaidParts & { all: RunAllIn | undefined; known_lines?: { usd: number; billable_usd: number } }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
-  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork, checked), async (snapshot) => {
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork, checked, bound), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork, bound, checked) : { tools_usd: null, absorbed_usd: null };
@@ -1073,7 +1077,7 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
  *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
  *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
  *  early returns: a run at work whose view gave `atWork` reads no journal. */
-async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined, checked?: CheckedReceipts): Promise<void> {
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined, checked?: CheckedReceipts, bound?: CostWords): Promise<void> {
   if (!(await runOwnOverStore(store, runId, own))) return;
   const runRow = await store.runs.get(runId);
   if (!runRow) return;
@@ -1086,6 +1090,7 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   if (ended && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, jobEntriesOf(records));
+  if (ended && bound && runRow.costAtMostUsd === bound.usd) await operatorDecisions(store, runId);
   if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
