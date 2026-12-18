@@ -324,6 +324,11 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Waits for the runner's own ledger of the claim's paid steps (runner-ledger.ts) to write what it holds, up to the
+   *  release's margin: asked by the run's end before it reads its cost and a person's stop that came meanwhile, so a stop
+   *  that arrives while those writes land is this end's. Set by a run in a process of its own (run-child.ts), whose
+   *  runner's ledger is across the channel; absent in the runner's own process, where nothing is waited for. */
+  ledgerSettled?: () => Promise<unknown>;
   /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */

@@ -4287,6 +4287,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
     // before the end's patch reads the cost (releaseHost's `end` left it owed).
     await settleHost(on);
+    // The runner's ledger of the claim's paid steps written (LoopDeps.ledgerSettled), its settles above among them, before
+    // the late stop below is read: a stop that comes while those writes land is this end's, never refused as an ended
+    // run's. The end's own commit still waits for anything left (run-child-host.ts journalTarget), with nothing to wait
+    // for then. An answer that never comes is no end's: the end goes on.
+    await deps.ledgerSettled?.().catch(() => undefined);
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
