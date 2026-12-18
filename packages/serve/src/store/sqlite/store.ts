@@ -9,7 +9,6 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
-import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
 import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
@@ -24,11 +23,11 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
-import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
+import { refreshEndedJournal, requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
-  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
+  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunPatch, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
@@ -69,6 +68,8 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { jevAllowanceKey, lateDecision } from "../../runner/jev-allowance.js";
+import { usageWritten } from "../usage-wake.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -1013,6 +1014,8 @@ const RENEW_CHUNK = 250;
 /** A claim as renewMany matches it to the rows its update returned: its run, epoch and runner, each string as the store
  *  writes text (cleanText: a NUL as U+FFFD), so a claim and the row the database wrote for it make one key. */
 const renewKey = (runId: string, epoch: number, runner: string): string => `${cleanText(runId)}\u0000${epoch}\u0000${cleanText(runner)}`;
+
+const plus = (usd: number, extra: number) => Math.round((usd + extra) * 1e12) / 1e12;
 
 /** The key of a claim's one journal: its run and epoch. */
 const journalKey = (claim: Pick<Claim, "runId" | "epoch">): string => `${claim.runId}\u0000${claim.epoch}`;
@@ -2250,9 +2253,12 @@ class SqliteStore implements Store, LeaseStore {
         if (!Number.isFinite(costUsd) || costUsd < 0) throw new TypeError(`a healed cost is a figure of $0 or more (got ${costUsd})`);
         // Its ledger row is recorded again with it, in the same transaction: the job's cost it reads is the healed one.
         return db.transaction(async (tx) => {
+          await d.lockRow(tx, "runs", "id", runId, "update");
+          const priced = await this.#priceEnd(tx, runId, { state: "ended", costUsd });
+          if (priced.costUsd == null) return false;
           const row = await tx.get<RunRecord>(
             `UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? AND ${COST_UNKNOWN} AND epoch = ? AND ended_at = ? RETURNING ${RUN_COLUMNS}`,
-            costUsd, costUpperBound ? 1 : 0, runId, epoch, endedAt,
+            priced.costUsd, costUpperBound ? 1 : 0, runId, epoch, endedAt,
           );
           if (!row) return false;
           await recordLedger(tx, runOf(row), now());
@@ -2267,10 +2273,12 @@ class SqliteStore implements Store, LeaseStore {
       repairEnd: async (runId, epoch, { cost, metrics }) => {
         if (cost && (!Number.isFinite(cost.costUsd) || cost.costUsd < 0)) throw new TypeError(`a repaired cost is a figure of $0 or more (got ${cost.costUsd})`);
         return db.transaction(async (tx) => {
+          await d.lockRow(tx, "runs", "id", runId, "update");
           const ended = await tx.get<{ id: string }>(`SELECT id FROM runs WHERE id = ? AND epoch = ? AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch);
           if (!ended) return undefined;
-          const wroteCost = cost
-            ? (await tx.get<{ id: string }>(`UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? AND ${COST_UNKNOWN} AND epoch = ? RETURNING id`, cost.costUsd, cost.costUpperBound ? 1 : 0, runId, epoch)) !== undefined
+          const priced = cost && await this.#priceEnd(tx, runId, { ...cost, state: "ended" });
+          const wroteCost = cost && priced?.costUsd != null
+            ? (await tx.get<{ id: string }>(`UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? AND ${COST_UNKNOWN} AND epoch = ? RETURNING id`, priced.costUsd, cost.costUpperBound ? 1 : 0, runId, epoch)) !== undefined
             : false;
           const wroteMetrics = metrics !== undefined && metrics !== null
             ? (await tx.get<{ id: string }>(`UPDATE runs SET metrics = ? WHERE id = ? AND metrics IS NULL AND epoch = ? AND state IN (${FINAL_SQL}) RETURNING id`, JSON.stringify(metrics), runId, epoch)) !== undefined
@@ -2557,7 +2565,7 @@ class SqliteStore implements Store, LeaseStore {
           // A run update may end the run, moving its epoch on: held against every write under the claim (dialect lockRow).
           await d.lockRow(tx, "runs", "id", claim.runId, "update");
           const at = now();
-          const row = await applyRunPatch(tx, claim, patch, also, at, d, storeNow(d, () => at));
+          const row = await applyRunPatch(tx, claim, await this.#priceEnd(tx, claim.runId, patch), also, at, d, storeNow(d, () => at));
           for (const commandId of take) {
             if ((await tx.runCounted(`UPDATE commands SET taken_at = ?, ${settledBody(d)} WHERE id = ? AND run_id = ? AND taken_at IS NULL`, at, commandId, claim.runId)) === 0) {
               throw new CommandTaken(claim.runId, commandId);
@@ -2971,6 +2979,33 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.settings = {
+      settleLateDecision: async (runId, id, epoch, decision) => {
+        await db.transaction(async tx => {
+          await d.lockRow(tx, "runs", "id", runId, "update");
+          const run = await tx.get<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ? AND purged_at IS NULL`, runId);
+          if (!run) throw new Fenced(runId, epoch);
+          const key = jevAllowanceKey(runId);
+          const prior = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
+          const next = lateDecision(prior && JSON.parse(prior.value), id, epoch, decision);
+          const ended = isFinalRunState(run.state) && run.cost_usd !== null;
+          const before = ended ? await this.#extra(tx, runId) : undefined;
+          await tx.run("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?", json(next), now(), key);
+          // An open run's next end reads every settlement. An ended run and its
+          // learning ledger move together, by just the change in unmatched spend.
+          if (ended) {
+            const after = await this.#extra(tx, runId);
+            const amount = after?.unpriced ? null : plus(run.cost_usd!, (after?.known ?? 0) - (before?.known ?? 0));
+            const row = await tx.get<RunRecord>(`UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? RETURNING ${RUN_COLUMNS}`,
+              amount, amount === null ? 0 : run.cost_upper_bound, runId);
+            await recordLedger(tx, runOf(row!), now());
+          }
+          if (run.ended_at !== null) {
+            const snapshot = new SqliteStore(snapshotOf(db, tx), now, this.#knows, this.origin);
+            await refreshEndedJournal(tx, snapshot, runId, now());
+          }
+        });
+        usageWritten(this.where, runId, true);
+      },
       get: async (key) => {
         const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
         return row === undefined ? undefined : JSON.parse(row.value);
@@ -3992,7 +4027,10 @@ class SqliteStore implements Store, LeaseStore {
     const journal: RunStorage = new RunStorage(this.#db, claim, this.#now, () => {
       if (this.#journals.get(key) === journal) this.#journals.delete(key);
       this.#keepLanding(key);
-    }, this.where, landing, { browserEnded: () => this.#sampleReleased(claim.runId) });
+    }, this.where, landing, {
+      browserEnded: () => this.#sampleReleased(claim.runId),
+      endPrice: (tx, patch) => this.#priceEnd(tx, claim.runId, patch),
+    });
     this.#journals.set(key, journal);
     return journal;
   }
@@ -4015,6 +4053,25 @@ class SqliteStore implements Store, LeaseStore {
    *  readers of one run never share ids, since neither mints any. A run with no journal yet reads as empty. */
   readJournal(runId: string, options?: JournalReadOptions): JournalReads {
     return new RunStorage(this.#db, { runId, epoch: 0 }, this.#now, undefined, undefined, undefined, options?.light === true ? { keep: options.keep } : {});
+  }
+
+  // Reconcile against the journal in the same transaction that writes the run
+  // and learning ledger. Most runs have no host decisions and need no journal scan.
+  async #extra(tx: Tx, runId: string) {
+    const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", jevAllowanceKey(runId));
+    if (!row) return;
+    const operator = JSON.parse(row.value).decisions;
+    if (!operator) return;
+    const reader = new SqliteStore(snapshotOf(this.#db, tx), this.#now, this.#knows, this.origin);
+    const { operatorExtra } = await import("../../run-usage.js");
+    return operatorExtra(reader, runId, undefined, operator);
+  }
+
+  async #priceEnd(tx: Tx, runId: string, patch: RunPatch): Promise<RunPatch> {
+    if (!isFinalRunState(patch.state) || patch.costUsd == null) return patch;
+    const extra = await this.#extra(tx, runId);
+    if (!extra) return patch;
+    return { ...patch, costUsd: extra.unpriced ? null : plus(patch.costUsd, extra.known) };
   }
 
   async snapshot<T>(read: (store: Store) => Promise<T>): Promise<T> {

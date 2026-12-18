@@ -63,7 +63,8 @@ import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds
 import { reflectRanges } from "./end-of-run.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
+import { operatorExtra } from "../run-usage.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf, withOperatorCost } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -135,12 +136,17 @@ async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "ju
  *  first entry (end-of-run.ts reflectRanges, metrics.ts runCostApart); none for a CLI's model work that booked no model
  *  request at all (runCostOf's `unbooked` rule: its requests went past its model proxy), of which no side can be told. A
  *  CLI run whose requests are booked is told apart as any run is. */
-export function stepCostOf(entries: readonly EntryLike[], submissions: Parameters<typeof reflectRanges>[0]): { costUsd: number | null; open: number; apart?: CostApart } {
+export function stepCostOf(entries: readonly EntryLike[], submissions: Parameters<typeof reflectRanges>[0], extra?: { known: number; unpriced: number }): { costUsd: number | null; open: number; apart?: CostApart } {
   const unbooked = isCliRecord(entries) && cliModelWorked(entries);
-  const booked = runCostOf(entries, { unbooked });
+  const journal = runCostOf(entries, { unbooked });
+  const booked = extra ? withOperatorCost(journal, extra) : journal;
   const newest = reflectRanges(submissions, entries).at(-1);
   const unread = unbooked && bookedSpend(entries, "model").requests === 0;
   const apart = newest && newest.until === undefined && !unread ? runCostApart(entries, newest.from) : undefined;
+  if (apart && extra && apart.job !== null) {
+    const job = extra.unpriced ? null : Math.round((apart.job + extra.known) * 1e12) / 1e12;
+    return { costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries), apart: { ...apart, job } };
+  }
   return { costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries), ...(apart ? { apart } : {}) };
 }
 
@@ -164,7 +170,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     facts: async (runId) => {
       const journal = deps.store.readJournal(runId);
       const [entries, submissions] = await Promise.all([journalEntries(journal, BACKGROUND_CONTEXT).then(inLogOrder), journalSubmissions(journal, BACKGROUND_CONTEXT)]);
-      return { learns: true, ...stepCostOf(entries, submissions) };
+      return { learns: true, ...stepCostOf(entries, submissions, await operatorExtra(deps.store, runId, entries)) };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),

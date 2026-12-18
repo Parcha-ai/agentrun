@@ -47,6 +47,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
+import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import { operatorDecisions } from "./runner/jev-allowance.js";
 import { chargeMismatches, journalBookings, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -1021,10 +1022,13 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
     group.balance -= bookedCost?.known ?? 0;
     group.unpriced -= bookedCost?.unpriced ?? 0;
   }
+  let known = 0, unknown = 0;
   for (const { tag, missing, balance, unpriced, tools } of groups.values()) {
     const extra = Math.max(0, Math.round(balance * 1e12) / 1e12);
     if (!extra && unpriced <= 0) continue;
     const part = { known: extra, unpriced: Math.max(0, unpriced), bounded: 0, atMost: 0 };
+    known += extra;
+    unknown += part.unpriced;
     booked.total = costWordsOf([usageParts(booked.total), part]);
     if (tools) {
       tools.quantity = (tools.quantity ?? 0) + Math.max(0, missing);
@@ -1034,7 +1038,22 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { ab
         quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
     }
   }
-  return charges;
+  return { charges, known: Math.round(known * 1e12) / 1e12, unpriced: unknown };
+}
+
+/** The part of the host's decision total absent from the journal. Match the same attempts,
+ *  payers, receipts and ranking tags as /usage, without adding the journal itself a second time. */
+export async function operatorExtra(store: Store, runId: string, entries?: readonly EntryLike[],
+  operator?: Awaited<ReturnType<typeof operatorDecisions>>) {
+  operator ??= await operatorDecisions(store, runId);
+  if (!operator) return;
+  const all = entries ?? (await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT)).entries as unknown as EntryLike[];
+  const attempts = await store.runAttempts.forRun(runId);
+  const receipts = booksDecisions(all) ? new Map((await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL))
+    .map(receipt => [receiptIdOf(receipt), receipt])) : undefined;
+  const absorbedRanks = new Map<number, Set<string>>();
+  const lines = usageLinesOf(all, await launchOf(store, runId), receipts, undefined, attempts, all, { ended: true, operator, absorbedRanks });
+  return includeOperatorDecisions({ ...lines, absorbedRanks }, operator, attempts);
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
@@ -1071,7 +1090,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator, absorbedRanks }) };
   if (prefixes) prefixes.write(entries, journalThrough!);
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
-  if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
+  if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges.charges);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);

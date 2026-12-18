@@ -51,7 +51,7 @@ import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
-import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
+import { type Claim, CommandTaken, Fenced, type Journal, type RunPatch, type Staged } from "../store.js";
 
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
 export type JournalClaim = Pick<Claim, "runId" | "epoch">;
@@ -275,8 +275,11 @@ function watchCalls(executor: SqliteExecutor, calls: { failed: boolean }): Sqlit
   };
 }
 
+type EndPrice = (tx: Tx, patch: RunPatch) => Promise<RunPatch>;
+
 /** pi-durable's Storage for one run in the one store. */
 export class RunStorage implements Journal {
+  readonly #endPrice?: EndPrice;
   readonly #db: JournalConnection;
   /** What the connection's database says differently (store/dialect.ts): SQLite's when it names none. */
   readonly #dialect: Dialect;
@@ -316,8 +319,9 @@ export class RunStorage implements Journal {
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `keep`: see `keep`; one
    *  that is not a positive whole number reads whole. */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, browserEnded }: { keep?: number; browserEnded?: () => Promise<void> } = {}) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep, browserEnded, endPrice }: { endPrice?: EndPrice; keep?: number; browserEnded?: () => Promise<void> } = {}) {
     this.#browserEnded = browserEnded;
+    this.#endPrice = endPrice;
     this.#landing = landing;
     this.keep = keep !== undefined && Number.isSafeInteger(keep) && keep > 0 ? keep : undefined;
     this.#db = db;
@@ -382,7 +386,7 @@ export class RunStorage implements Journal {
   }
 
   /** One transaction of the store's connection, its work stepping only its own statements (it holds every other call). */
-  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
+  #transaction<R>(work: (tx: Tx) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
     return this.#db.transaction((tx) => work(tx), options);
   }
 
@@ -561,7 +565,9 @@ export class RunStorage implements Journal {
         // them), then the takes.
         const now = this.#now();
         if (patching && (staged?.run !== undefined || (staged?.also ?? []).length > 0)) {
-          await applyRunPatch(tx, { runId: this.#runId, epoch: this.#epoch }, staged?.run ?? {}, staged?.also ?? [], now, this.#dialect);
+          const patch = staged?.run ?? {};
+          const priced = this.#endPrice ? await this.#endPrice(tx, patch) : patch;
+          await applyRunPatch(tx, { runId: this.#runId, epoch: this.#epoch }, priced, staged?.also ?? [], now, this.#dialect);
         }
         for (const commandId of taking) {
           if ((await tx.runCounted(`UPDATE commands SET taken_at = ?, answer = ?, ${settledBody(this.#dialect)} WHERE id = ? AND run_id = ? AND taken_at IS NULL`, now, this.#takes.get(commandId)?.answer ?? null, commandId, this.#runId)) === 0) {

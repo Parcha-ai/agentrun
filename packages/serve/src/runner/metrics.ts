@@ -61,6 +61,15 @@ export function extraBatchItems(entries: readonly EntryLike[], calls = new Set<s
  *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
 export const END_CUT_FIELD = "endCut";
 
+/** Add the part of the host's decision total missing from a journal booking. */
+export function withOperatorCost(cost: RunCost, extra: { known: number; unpriced: number }): RunCost {
+  if (!extra.known && !extra.unpriced) return cost;
+  const known = floatNoiseOff(cost.known + extra.known);
+  const usd = cost.usd === null || extra.unpriced ? null : floatNoiseOff(cost.usd + extra.known);
+  return { ...cost, usd, known, requests: cost.requests + 1,
+    ...(usd === null && { bounded: 0, atMost: 0, unpriced: cost.unpriced + extra.unpriced + cost.atMost }) };
+}
+
 /** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:
  *  each request once, and only where that cut is its booking (the first runner.turn of its turn, as every reader of the
  *  booking takes it). The run read's `cut_at_end`: why its cost is a bound, or unknown. */

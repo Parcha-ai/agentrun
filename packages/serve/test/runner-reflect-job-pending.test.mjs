@@ -213,3 +213,12 @@ test("on the store: a pending job settles at the end that knows the run's cost, 
   const stays = await kept("r-follow");
   assert.deepEqual([stays.job_cost_usd, stays.job_pending], [null, true], `a later end's cost never settles an earlier round's job: ${JSON.stringify(stays)}`);
 });
+
+test("a direct decision is job spend when the compile step takes its split", () => {
+  const submissions = [{ type: "input", requestId: "learn-reflect-run-1:compile-1", entry: 10 }];
+  const entries = [request(1, 1), booked(2, 1, 1), { id: 10, conversationId: 1, kind: "pi.user", model: [] }, request(11, 3), booked(12, 3, COMPILE)];
+  const cost = stepCostOf(entries, submissions, { known: 0.03, unpriced: 0 });
+  assert.ok(near(cost.costUsd, 1.03 + COMPILE));
+  assert.deepEqual(cost.apart, { job: 1.03, jobOpen: 0, turn: COMPILE, turnOpen: 0 });
+  assert.equal(stepCostOf(entries, submissions, { known: 0, unpriced: 1 }).apart.job, null);
+});

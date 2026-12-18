@@ -3,6 +3,7 @@ import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } f
 import { usageWritten } from "./usage-wake.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
+import type { Store } from "./store.js";
 import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
 
@@ -395,6 +396,17 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   value.closed = closed;
   await save(tx, value);
   return "stored";
+}
+
+/** A closed end retires from the sampler. Publish its late charge on a new
+ * revision under the same run lock, preserving the other sources' evidence. */
+export async function refreshEndedJournal(tx: Tx, snapshot: Store, runId: string, now: number) {
+  const value = await saved(tx, runId);
+  const prior = value?.evidence.journal;
+  if (!value?.live || !value.completedTurn || !prior) return;
+  const { usageJournalSample } = await import("../run-usage.js");
+  const sample = await usageJournalSample(snapshot, runId, Math.max(now, Date.parse(prior.observedThrough)));
+  if (sample && await recordUsageSample(tx, sample) === "stale") throw new UsageCutUnavailable(runId);
 }
 
 export function recordUsageTimeSample(tx: Tx, sample: UsageTimeSample): Promise<Result> {
