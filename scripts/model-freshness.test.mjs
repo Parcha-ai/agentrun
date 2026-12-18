@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
-import { catalogIds, diffCatalogs, diffVendor, issuePlan, readCatalog, report, unpricedOnGateway, gatewayIds } from './model-freshness.mjs';
+import { catalogIds, diffCatalogs, diffOpenRouter, diffVendor, fetchOpenRouter, issuePlan, modelKey, OPENROUTER_VENDORS, readCatalog, readOpenRouter, report, unpricedOnGateway, gatewayIds } from './model-freshness.mjs';
 
 test('a catalog is each provider\'s chat ids, sorted; an image or classifier model is no chat model', () => {
   assert.deepEqual(catalogIds([
@@ -99,5 +101,181 @@ test('a gateway with no /model/info: its /v1/models, which names no mode, is rea
     assert.deepEqual(asked, ['https://gw.example/model/info', 'https://gw.example/v1/models']);
   } finally {
     globalThis.fetch = real;
+  }
+});
+
+// OpenRouter's /api/v1/models, trimmed to the fields the check reads (as the reading job writes it). Per-token USD strings.
+const NOW = Date.UTC(2026, 11, 8, 12);
+const DAY = 86_400;
+const ago = days => Math.floor(NOW / 1000) - days * DAY;
+const orModel = (id, days, prompt, completion, { open = false, out = ['text'], expires = null } = {}) => ({ id, created: ago(days), is_open_weight: open, expiration_date: expires, pricing: { prompt, completion }, architecture: { output_modalities: out } });
+const OPENROUTER = {
+  data: [
+    orModel('meta/muse-ember', 29, '0.0000001', '0.0000005'),
+    orModel('meta/muse-ember-1.1', 1, '0.0000001', '0.0000005'),
+    orModel('anthropic/claude-opus-5.5', 2, '0.000004', '0.00002'),
+    orModel('google/gemini-4-neon-preview-11-2026', 3, '0.000003', '0.000015'),
+    orModel('openai/gpt-6.3-sol-20261201', 4, '0.000002', '0.00001'),
+    orModel('qwen/qwen4-35b-a3b:tee', 1, '0.0000002', '0.0000008', { open: true }),
+    orModel('qwen/qwen4-35b-a3b', 1, '0.0000001', '0.0000004', { open: true }),
+    orModel('stealth/tinsel-alpha', 0, '0', '0'),
+    orModel('google/gemini-omni-1.2-flash', 2, '0.000001', '0.000004', { out: ['text', 'image'] }),
+    orModel('x-ai/grok-4.8', 20, '0.000002', '0.000006'),
+    orModel('openai/gpt-5.6-sol', 60, '0.0000055', '0.000033', { expires: '2026-12-11' }),
+    orModel('openai/gpt-4o-2024-05-13', 900, '0.000005', '0.000015', { expires: '2027-01-13' }),
+    orModel('meta/muse-ember-1.2:free', 1, '0', '0'),
+    orModel('meta/muse-ember:free', 3, '0', '0'),
+    orModel('openai/gpt-7-preview', 2, '0', '0'),
+    orModel('google/gemma-5-it', 30, '0', '0'),
+    orModel('z-ai/glm-5.1', 90, '0.00000085', '0.0000027', { open: true }),
+    orModel('~anthropic/claude-fable-latest', 40, '0.000008', '0.00004'),
+    orModel('deepseek/deepseek-flash', 50, '0.000000303', '0.0000012'),
+    orModel('openrouter/auto', 300, '-1', '-1'),
+    orModel('particle-ai/particle-2', 2, '0.000001', '0.000002'),
+    orModel('aion-labs/aion-3', 200, '0.000002', '0.000002'),
+  ],
+};
+const CATALOG = {
+  anthropic: ['claude-opus-5-5'], google: ['gemini-4-neon'], meta: ['muse-ember-1.0'], openai: ['gpt-6.1-sol'], deepseek: ['deepseek-flash'],
+  openrouter: ['meta/muse-ember', 'openai/gpt-5.6-sol', 'z-ai/glm-5.1', '~anthropic/claude-fable-latest', 'deepseek/deepseek-flash', 'aion-labs/aion-3', 'google/gemma-5-it'],
+};
+const COSTS = {
+  'meta/muse-ember': { input: 0.1, output: 0.5 }, 'openai/gpt-5.6-sol': { input: 5, output: 30 }, 'z-ai/glm-5.1': { input: 1.4, output: 4.4 },
+  '~anthropic/claude-fable-latest': { input: 8, output: 40 }, 'deepseek/deepseek-flash': { input: 0.3, output: 1.2 },
+  'aion-labs/aion-3': { input: 1, output: 2 }, 'google/gemma-5-it': { input: 0.1, output: 0.2 },
+};
+
+test('OpenRouter\'s answer is read as ids, dates and per-1M prices; a router\'s -1 is no fixed price', () => {
+  const models = readOpenRouter(OPENROUTER);
+  assert.equal(models.length, OPENROUTER.data.length);
+  assert.deepEqual(models.find(m => m.id === 'meta/muse-ember'), { id: 'meta/muse-ember', created: ago(29), chat: true, openWeight: false, input: 0.1, output: 0.5, expires: null });
+  assert.equal(models.find(m => m.id === 'openai/gpt-5.6-sol').expires, '2026-12-11');
+  assert.deepEqual(models.find(m => m.id === 'openrouter/auto').input, null);
+  assert.equal(models.find(m => m.id === 'google/gemini-omni-1.2-flash').chat, false);
+});
+
+test('a malformed OpenRouter answer is refused whole, and what it says is never repeated', () => {
+  const bad = (change) => { const body = structuredClone(OPENROUTER); change(body.data[1]); return body; };
+  assert.throws(() => readOpenRouter(null), /lists no models/);
+  assert.throws(() => readOpenRouter({ data: [] }), /lists no models/);
+  assert.throws(() => readOpenRouter({ data: Array.from({ length: 5001 }, () => OPENROUTER.data[0]) }), /more than 5000 models/);
+  assert.throws(() => readOpenRouter(bad(m => { m.id = 'meta/muse ember](https://evil.test)'; })), error => /model 2 has no valid id/.test(error.message) && !/evil/.test(error.message));
+  assert.throws(() => readOpenRouter(bad(m => { m.id = 'no-vendor'; })), /model 2 has no valid id/);
+  assert.throws(() => readOpenRouter(bad(m => { m.pricing.prompt = '-0.5'; })), /meta\/muse-ember-1\.1 has no valid price/);
+  assert.throws(() => readOpenRouter(bad(m => { m.pricing.completion = 'Infinity'; })), /no valid price/);
+  assert.throws(() => readOpenRouter(bad(m => { m.pricing.prompt = 1e-7; })), /no valid price/);
+  assert.throws(() => readOpenRouter(bad(m => { delete m.pricing; })), /no valid price/);
+  assert.throws(() => readOpenRouter(bad(m => { m.created = 'yesterday'; })), /no valid date/);
+  assert.throws(() => readOpenRouter(bad(m => { m.created = NOW * 1000; })), /no valid date/, 'a date in microseconds cannot be printed');
+  assert.equal(readOpenRouter(bad(m => { m.created = 1e10; })).length, OPENROUTER.data.length, 'the year 2286 can');
+  assert.throws(() => readOpenRouter(bad(m => { m.architecture.output_modalities = 'text'; })), /no valid output/);
+  assert.throws(() => readOpenRouter(bad(m => { m.expiration_date = 'soon](https://evil.test)'; })), error => /meta\/muse-ember-1\.1 has no valid expiration date/.test(error.message) && !/evil/.test(error.message));
+});
+
+test('OpenRouter\'s new models: listed in the last 8 days, from a vendor the catalog covers, chat, under an id the catalog lacks however it is spelled', () => {
+  const { added } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(added.map(m => m.id), ['meta/muse-ember-1.1', 'openai/gpt-6.3-sol-20261201', 'particle-ai/particle-2', 'qwen/qwen4-35b-a3b']);
+  assert.deepEqual(added[0], { id: 'meta/muse-ember-1.1', created: ago(1), input: 0.1, output: 0.5 });
+});
+
+test('an id is matched across spellings: vendor prefix, dots or dashes, a preview or dated suffix, a variant', () => {
+  assert.equal(modelKey('anthropic/claude-opus-5.5'), modelKey('claude-opus-5-5'));
+  assert.equal(modelKey('google/gemini-4-neon-preview-11-2026'), modelKey('gemini-4-neon'));
+  assert.equal(modelKey('~openai/gpt-6.1-sol-20261101:batch'), modelKey('gpt-6.1-sol'));
+  assert.equal(modelKey('minimax/MiniMax-M3'), modelKey('minimax-m3'));
+  assert.notEqual(modelKey('meta/muse-ember-1.1'), modelKey('muse-ember-1.0'));
+});
+
+test('the vendors OpenRouter is read for are data, and each maps to providers the pinned catalog has', async () => {
+  const { builtinModels } = await import('../node_modules/@earendil-works/pi-ai/dist/providers/all.js');
+  const providers = new Set(builtinModels().getModels().map(m => m.provider));
+  for (const prefix of ['anthropic', 'openai', 'google', 'x-ai', 'deepseek', 'meta', 'mistralai', 'moonshotai', 'z-ai', 'minimax', 'qwen', 'particle-ai']) assert.ok(OPENROUTER_VENDORS[prefix], prefix);
+  for (const [prefix, list] of Object.entries(OPENROUTER_VENDORS)) for (const provider of list) assert.ok(providers.has(provider), `${prefix} maps to ${provider}, which the pinned catalog lacks`);
+  assert.ok(providers.has('openrouter'));
+});
+
+test('a free or preview listing (an id ending :free, or a price of 0) is told on its own line, never as new and priced, nor as a price mismatch', () => {
+  const { added, free, repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(free.map(m => m.id), ['meta/muse-ember-1.2:free', 'openai/gpt-7-preview']);
+  assert.ok(!added.some(m => free.some(f => f.id === m.id)));
+  const both = diffOpenRouter(readOpenRouter({ data: [orModel('meta/muse-ember-2:free', 1, '0', '0'), orModel('meta/muse-ember-2', 1, '0.0000002', '0.000001')] }), CATALOG, COSTS, NOW);
+  assert.deepEqual([both.added.map(m => m.id), both.free], [['meta/muse-ember-2'], []], 'a model listed priced and free is told once, priced');
+  assert.ok(!repriced.some(m => m.id === 'google/gemma-5-it'), 'a catalog model OpenRouter lists at 0 is no price mismatch');
+  const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added, free, repriced, expiring: [] } });
+  assert.match(text, /^Free or preview, not priced:\n- `meta\/muse-ember-1\.2:free`: listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.2:free\n- `openai\/gpt-7-preview`: listed 2026-12-06\. https:\/\/openrouter\.ai\/openai\/gpt-7-preview$/m);
+});
+
+test('a catalog model OpenRouter will stop serving (its expiration_date) is told with the date', () => {
+  const { expiring } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(expiring, [{ id: 'openai/gpt-5.6-sol', expires: '2026-12-11' }]);
+  const { behind, text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring } });
+  assert.equal(behind, true);
+  assert.match(text, /^Expiring on OpenRouter, though serve's catalog lists them:\n- `openai\/gpt-5\.6-sol`: expires 2026-12-11\. https:\/\/openrouter\.ai\/openai\/gpt-5\.6-sol$/m);
+});
+
+test('OpenRouter is the first check in the issue', () => {
+  const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring: [] } });
+  assert.ok(text.startsWith('## OpenRouter\n'), text.slice(0, 40));
+});
+
+test('a catalog model OpenRouter prices otherwise is told with both prices per 1M, from any vendor; an open-weight model, priced by its host, is not compared', () => {
+  const { repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(repriced, [
+    { id: 'aion-labs/aion-3', listed: { input: 2, output: 2 }, catalog: { input: 1, output: 2 } },
+    { id: 'openai/gpt-5.6-sol', listed: { input: 5.5, output: 33 }, catalog: { input: 5, output: 30 } },
+  ]);
+});
+
+test('the report lists OpenRouter\'s new and repriced models, one line each, with the price per 1M tokens and a link', () => {
+  const openrouter = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  const { behind, failed, text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter });
+  assert.deepEqual([behind, failed], [true, false]);
+  assert.match(text, /^## OpenRouter\n/);
+  assert.match(text, /^- `meta\/muse-ember-1\.1`: \$0\.1 in, \$0\.5 out per 1M tokens, listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.1$/m);
+  assert.match(text, /^- `openai\/gpt-5\.6-sol`: OpenRouter \$5\.5 in, \$33 out per 1M tokens; the catalog \$5 in, \$30 out\. https:\/\/openrouter\.ai\/openai\/gpt-5\.6-sol$/m);
+  const current = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring: [] } });
+  assert.deepEqual([current.behind, current.failed], [false, false]);
+  assert.match(current.text, /## OpenRouter\nNo new model in the last 8 days that serve's catalog lacks, none of its models expiring, and every one it prices at the catalog's price\./);
+});
+
+test('an OpenRouter read that fails is a failed check, never nothing new: the issue stays open with the failure', async () => {
+  const failing = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { failed: 'openrouter.ai answered 503' } });
+  assert.deepEqual([failing.behind, failing.failed], [false, true]);
+  assert.match(failing.text, /## OpenRouter\nThe check failed \(openrouter\.ai answered 503\)\./);
+  assert.equal(issuePlan({ ...failing, open: 12 }).action, 'update');
+  const real = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response('busy', { status: 503 });
+    await assert.rejects(fetchOpenRouter(), /openrouter\.ai answered 503/);
+    globalThis.fetch = async () => new Response('{"data":', { status: 200 });
+    await assert.rejects(fetchOpenRouter(), /not JSON/);
+    globalThis.fetch = async () => new Response('x'.repeat(2048), { status: 200 });
+    await assert.rejects(fetchOpenRouter({ maxBytes: 1024 }), /more than 1024 bytes/);
+    globalThis.fetch = async (url, init) => { assert.ok(init.signal, 'the read has a deadline'); assert.equal(init.headers, undefined, 'the read sends no credential'); return new Response(JSON.stringify(OPENROUTER), { status: 200 }); };
+    assert.equal((await fetchOpenRouter()).length, OPENROUTER.data.length);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('the workflow runs daily; OpenRouter and npm are read in a job with no secret and no write permission, and only their JSON reaches the job with keys', () => {
+  const workflow = parse(readFileSync(new URL('../.github/workflows/model-freshness.yml', import.meta.url), 'utf8'));
+  const [cron] = workflow.on.schedule.map(s => s.cron.trim().split(/\s+/));
+  assert.deepEqual(cron.slice(2), ['*', '*', '*'], 'every day');
+  assert.match(workflow.name, /daily/i);
+  const reads = Object.entries(workflow.jobs).filter(([, job]) => job.steps.some(step => /--openrouter-out/.test(step.run ?? '')));
+  assert.equal(reads.length, 1);
+  const [readsId, readsJob] = reads[0];
+  assert.deepEqual(readsJob.permissions, { contents: 'read' });
+  assert.doesNotMatch(JSON.stringify(readsJob), /secrets\.|github\.token|GH_TOKEN/);
+  assert.ok(readsJob.steps.filter(step => /actions\/checkout/.test(step.uses ?? '')).every(step => step.with?.['persist-credentials'] === false));
+  const orStep = readsJob.steps.find(step => /--openrouter-out/.test(step.run ?? ''));
+  assert.match(String(orStep.if), /!cancelled\(\)/, 'read even when npm\'s read failed');
+  const keyed = Object.entries(workflow.jobs).filter(([, job]) => /secrets\./.test(JSON.stringify(job)));
+  for (const [id, job] of keyed) {
+    assert.notEqual(id, readsId);
+    assert.ok([job.needs].flat().includes(readsId));
+    assert.doesNotMatch(JSON.stringify(job), /--openrouter-out|--catalog-out/);
+    assert.match(job.steps.at(-1).run, /--openrouter "\$RUNNER_TEMP\/[^"]+\.json"/);
   }
 });

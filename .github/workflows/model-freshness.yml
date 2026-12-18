@@ -1,12 +1,14 @@
-name: Model freshness weekly
+name: Model freshness daily
 
-# Says when serve's model list falls behind (scripts/model-freshness.mjs): pi-ai's catalog against npm's latest, each
-# model vendor's own list where its key is a secret here, and the model gateway's list where its URL is. Report only: what
-# is behind goes in one issue, opened or rewritten each week and closed once nothing is, instead of a red run. A vendor
-# or gateway with no secret is not checked, and the issue says so; a check that fails keeps the issue open.
+# Says when serve's model list falls behind (scripts/model-freshness.mjs), every day. The source is OpenRouter's public
+# model list, read with no key: its new models, list prices and expiration dates against the pinned pi-ai catalog. Then
+# pi-ai's catalog against npm's latest. Each model vendor's own list, and the model gateway's, are checked only where
+# their secret is set here; without it they are not checked, and the issue says so. Report only: what is behind goes in
+# one issue, opened or rewritten each day and closed once nothing is, instead of a red run. A check that fails keeps the
+# issue open.
 on:
   schedule:
-    - cron: '23 6 * * 1'
+    - cron: '23 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,9 +20,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # npm's latest pi-ai is code nobody here has reviewed: it runs in a job with no secret, no write permission and no
-  # credential left in the checkout, and only its ids leave it, as JSON the report checks (readCatalog).
-  latest-catalog:
+  # npm's latest pi-ai is code nobody here has reviewed, and OpenRouter's answer is input nobody here wrote: both are read
+  # in a job with no secret, no write permission and no credential left in the checkout, and only checked ids and
+  # prices leave it, as JSON the report checks again (readCatalog, readOpenRouter).
+  public-reads:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -32,17 +35,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      - run: node scripts/model-freshness.mjs --catalog-out "$RUNNER_TEMP/latest-catalog.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - run: mkdir -p "$RUNNER_TEMP/public-reads" && node scripts/model-freshness.mjs --catalog-out "$RUNNER_TEMP/public-reads/latest-catalog.json"
+      # Read even when npm's read failed: each failure is told on its own.
+      - if: ${{ !cancelled() }}
+        run: mkdir -p "$RUNNER_TEMP/public-reads" && node scripts/model-freshness.mjs --openrouter-out "$RUNNER_TEMP/public-reads/openrouter.json"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: latest-catalog
-          path: ${{ runner.temp }}/latest-catalog.json
+          name: public-reads
+          path: ${{ runner.temp }}/public-reads/
           retention-days: 7
 
   model-freshness:
-    needs: latest-catalog
-    # Even when the catalog job failed: the vendors and the gateway are still checked, and the issue says the catalog
-    # could not be read rather than closing as current.
+    needs: public-reads
+    # Even when a read failed: the other sources are still checked, and the issue says what could not be read rather
+    # than closing as current.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -64,8 +71,8 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true
         with:
-          name: latest-catalog
-          path: ${{ runner.temp }}/latest-catalog
+          name: public-reads
+          path: ${{ runner.temp }}/public-reads
       - name: File what is behind in the one issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,4 +83,4 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.MODEL_FRESHNESS_DEEPSEEK_API_KEY }}
           MODEL_GATEWAY_URL: ${{ secrets.MODEL_FRESHNESS_GATEWAY_URL }}
           MODEL_GATEWAY_KEY: ${{ secrets.MODEL_FRESHNESS_GATEWAY_KEY }}
-        run: node scripts/model-freshness.mjs --catalog "$RUNNER_TEMP/latest-catalog/latest-catalog.json" --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: node scripts/model-freshness.mjs --catalog "$RUNNER_TEMP/public-reads/latest-catalog.json" --openrouter "$RUNNER_TEMP/public-reads/openrouter.json" --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
