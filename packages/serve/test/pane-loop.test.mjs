@@ -591,7 +591,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await meter?.stop("archil", id); await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -1079,6 +1079,51 @@ test("a runner gone between a stopped pane's end and its sandbox's release: the 
   finish();
   await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
   assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
+});
+
+for (const end of ["parked", "failed", "stopped"]) storeTest(`a pane waits for a release already in progress unless a person stops it: ${end}`, { timeout: 60_000 }, async (t) => {
+  const { piDriver } = await import("../dist/runner/pane-drivers.js");
+  const deleted = Promise.withResolvers();
+  t.after(() => deleted.resolve());
+  let stopped = false;
+  let metering = false;
+  const every = () => {
+    metering = true;
+    return () => { metering = false; };
+  };
+  t.mock.method(piDriver, "start", async ({ common }) => {
+    const box = sharedBox(common.makeBox, 60_000, common.clock);
+    const held = await box.get(() => undefined);
+    void box.drop("process start timed out", held, "idle");
+    return {
+      ended: new Promise(() => {}),
+      async stop() {
+        await box.drop("the session stopped");
+        stopped = true;
+        if (end === "failed") throw new Error("session cleanup failed");
+      },
+    };
+  });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const { server, sandbox, logged } = await paneRun(t, {
+    storeOpen: (options) => openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } }),
+    launched: { pane: "pi" }, idleMs: 100, mirrorMs: 20, metered: true, every, intervals: true, releaseWaits: deleted.promise,
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  await until(() => stopped && sandbox.made.releasing === 1, `the session ended during release: ${logged.join("\n")}`);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal((await server.runs.get(RUN)).state, "running");
+  assert.equal(metering, true);
+  if (end === "stopped") {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "a person's stop still ends the run immediately");
+    assert.equal(sandbox.made.released, 0);
+  }
+  deleted.resolve();
+  await until(async () => sandbox.made.released === 1 && (await server.runs.get(RUN)).state === end, "release finished once");
+  assert.equal(metering, false);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.endedAt !== null && interval.bookedMs >= 250);
 });
 
 test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {

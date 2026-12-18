@@ -259,8 +259,8 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
 export type SharedBox<H = Held> = {
   get(gone: () => void): Promise<H>;
   /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
-   *  nothing). */
-  drop(why: string, only?: H): Promise<void>;
+   *  nothing). With "idle", keep it while other work is using it. */
+  drop(why: string, only?: H, when?: "idle"): Promise<void>;
 };
 
 export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
@@ -299,21 +299,23 @@ export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise
       users.add(gone);
       return current;
     },
-    async drop(why, only) {
-      if (only !== undefined && settled !== only) return;
+    async drop(why, only, when) {
+      // Like get, check and change the slot synchronously. Even a user calling get from gone must see the release.
+      if ((only !== undefined && settled !== only) || (when === "idle" && clock.busy())) return;
       settled = undefined;
       clearTimeout(timer);
       timer = undefined;
       const was = current;
       current = undefined;
-      for (const gone of [...users]) gone();
+      const release = was?.then(async (made) => {
+        log?.(`the sandbox goes (${why})`);
+        await made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      }, () => undefined);
+      if (release) releasing = release;
+      const previous = [...users];
       users.clear();
-      if (!was) return;
-      const made = await was.catch(() => undefined);
-      if (!made) return;
-      log?.(`the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
-      releasing = release;
+      for (const gone of previous) gone();
+      if (!release) return;
       await release;
       if (releasing === release) releasing = undefined;
     },
