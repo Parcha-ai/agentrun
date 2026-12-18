@@ -120,17 +120,32 @@ async function beside(t, status = 202) {
   return { got, secret: launchHook.secret, logs, deps, observer: (id = "run", signal) => runImagesFor(deps, id, signal) };
 }
 
+test("a PNG with 10,000 zero bytes is observed when the runner holds an unrelated value", async t => {
+  const { deps, observer, got, logs, secret } = await beside(t);
+  const seen = observer();
+  deps.redact.hold(["synthetic-" + randomBytes(32).toString("hex")]);
+  const padded = png(10_000);
+  await call(seen, "read", [image(padded)]);
+  await t.waitFor(() => assert.ok(logs.length));
+  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=sent count=1"]);
+  assert.equal(got.length, 1);
+  checkPost(got[0], secret, "run", "read", padded);
+});
+
 test("a held value after a valid PNG stays out of the image hook without changing the read", async t => {
   const { deps, observer, got, logs } = await beside(t);
   const seen = observer();
   const key = "synthetic-" + randomBytes(32).toString("hex");
   deps.redact.hold([key]);
-  const images = [image(Buffer.concat([pixel, Buffer.from(key)]))];
-  const expected = structuredClone(await call(undefined, "read", images));
-  assert.deepEqual(await call(seen, "read", images), expected);
-  await t.waitFor(() => assert.ok(logs.length || got.length));
-  assert.equal(got.length, 0);
-  assert.deepEqual(logs, ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+  const padded = png(10_000);
+  for (const suffix of [key, Buffer.from(key).toString("base64"), Buffer.from(key).toString("hex")]) {
+    const images = [image(Buffer.concat([padded, Buffer.from(suffix)]))];
+    const expected = structuredClone(await call(undefined, "read", images));
+    assert.deepEqual(await call(seen, "read", images), expected);
+    await t.waitFor(() => assert.ok(logs.length || got.length));
+    assert.equal(got.length, 0);
+    assert.deepEqual(logs.splice(0), ["run_image_observation runner=local source=read outcome=withheld count=1"]);
+  }
 });
 
 test("a standalone runner on the closed server's data finds no image hook", async t => {
