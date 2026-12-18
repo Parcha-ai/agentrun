@@ -175,6 +175,7 @@ import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
+import { paneWake } from "./pane-wake.js";
 import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
@@ -5274,7 +5275,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     get closing() { return closing; },
     workspaceRequired,
     canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),
-    pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
+    pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal, wake: paneWake(store, process.env) }),
     runOver: (runId) => runOver(store, runId),
     proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
   });

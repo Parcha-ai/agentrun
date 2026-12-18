@@ -66,17 +66,17 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
 export const WAKE_MS = 120_000;
 
 /** Run `runId`'s live session for `cli`, as readAgentAttach reads it; a pane run parked with none (nothing used it) woken
- *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
- *  the run ends or `signal` aborts.
+ *  (`opts.wake` once, the person's wake, pane-wake.ts; store.runs.wake again at each look while it is parked), its
+ *  session's hand-over waited for up to `waitMs`, or until the run ends or `signal` aborts.
  *  Undefined: no session, and none coming. */
-export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal } = {}): Promise<AttachHandover | undefined> {
+export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: (runId: string) => Promise<boolean> } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
   if (now) return now;
   const run = await store.runs.get(runId);
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
   if (body?.pane !== cli) return undefined;
-  if (run.state === "parked") await store.runs.wake(runId);
+  if (run.state === "parked") await (opts.wake ?? ((id: string) => store.runs.wake(id)))(runId);
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
@@ -85,7 +85,8 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, 
     const later = await store.runs.get(runId);
     if (!later || (later.state !== "parked" && later.state !== "running" && later.state !== "queued")) return undefined;
     // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
-    // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
+    // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone. A plain wake:
+    // the person's came first, and one that came while a claim still held the run left it on its turn.
     if (later.state === "parked") await store.runs.wake(runId);
   }
   return undefined;
