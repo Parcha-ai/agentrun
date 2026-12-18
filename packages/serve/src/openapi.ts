@@ -809,7 +809,7 @@ const TOOL_KEYS_VIEW = closed({
           type: "object", additionalProperties: false, required: ["name", "set", "source"],
           properties: {
             name: { type: "string" }, set: { type: "boolean" },
-            source: { enum: ["server", "stored", "host", null], description: "`server`: the server is started with it (its launcher), and that one wins; `stored`: saved here, sealed; `host`: the 1Password connection is its host's, per run (AGENTRUN_SECRET_HOOK_URL), and none is saved or read here (a PUT or DELETE of it is 409 host_managed); null: neither." },
+            source: { enum: ["server", "stored", "host", null], description: "`server`: the server is started with it (its launcher), and that one wins; `stored`: saved here, sealed; `host`: the 1Password connection is its host's, per run (AGENTRUN_SECRET_HOOK_URL), and none is saved or read here (a PUT of it is 409 host_managed; a DELETE removes a token saved here before); null: neither." },
             stored_unreadable: { type: "boolean", const: true, description: "A value is stored for it that does not open here: `reenter` says why." },
           },
         },

@@ -45,8 +45,9 @@ export async function secretsMain(args: readonly string[], dataOf: () => string,
     io.err(USAGE);
     return 2;
   }
-  // Host-keys mode: the host keeps each workspace's connection, and this server saves none.
-  if (hostKeysOn(io.env)) {
+  // Host-keys mode: the host keeps each workspace's connection, and this server saves none. A disconnect still removes
+  // a token saved before the install moved to the host.
+  if (verb === "connect" && hostKeysOn(io.env)) {
     io.err(`agentrun-serve secrets: ${HOST_MANAGED}`);
     return 1;
   }

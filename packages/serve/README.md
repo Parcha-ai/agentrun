@@ -4130,9 +4130,10 @@ This is host-keys mode:
   and held for the claim as any value is: at most 5 minutes, dropped when the claim ends, cut from what the run writes.
   An Environment reference (`op-env://`) is refused by name; use an `op://` item reference. A lease outside a run (a
   listing on save) refuses every reference.
-- Settings lists the 1Password row's field with `source: "host"`, and `PUT`/`DELETE /v2/settings/tool-keys/onepassword`,
-  `PUT /v2/settings/secret-grants` and `agentrun-serve secrets connect|disconnect 1password` are refused (409
-  `host_managed`): the host keeps the connection and the grants.
+- Settings lists the 1Password row's field with `source: "host"`, and `PUT /v2/settings/tool-keys/onepassword`,
+  `PUT /v2/settings/secret-grants` and `agentrun-serve secrets connect 1password` are refused (409 `host_managed`): the
+  host keeps the connection and the grants. `DELETE /v2/settings/tool-keys/onepassword` and `agentrun-serve secrets
+  disconnect 1password` still remove a token saved before the install moved to the host.
 
 Each ask is a POST signed as [webhooks](#webhooks) are, under the hook's own secret, its `webhook-id` the ask's
 `event_id` (`<run_id>:<claim_epoch>:<uuid>`, the same if it is tried again), and at most 16 KiB:

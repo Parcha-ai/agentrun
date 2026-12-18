@@ -7,6 +7,8 @@
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { secretsMain } from "../dist/onepassword/connect-command.js";
@@ -16,8 +18,11 @@ import { runnerMain } from "../dist/runner/main.js";
 import { forRun, RUN_ENV_NAMES } from "../dist/runner/run-env.js";
 import { RUN_SECRETS } from "../dist/run-secrets.js";
 import { askHost, HOST_MANAGED, hostKeysRefusal, SECRET_ANSWER_MAX_BYTES, SECRET_HOOK_RETRY_MS, secretHookFrom, valuesOf } from "../dist/secret-hook.js";
+import { getSealedKey } from "../dist/server-keys.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { serve, withEnv } from "./support.mjs";
+import { openStore } from "../dist/store/open.js";
+import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { scratch, serve, withEnv } from "./support.mjs";
 
 const made = (prefix) => `${prefix}_${randomBytes(12).toString("hex")}`;
 /** A 1Password service account token's shape, made here: never a real one. */
@@ -247,7 +252,7 @@ test("host-keys mode: Settings lists the 1Password connection as the host's, and
   const row = (await api("GET", "/settings/tool-keys")).body.keys.find((key) => key.id === "onepassword");
   assert.deepEqual(row.fields, [{ name: TOKEN_ENV, set: false, source: "host" }]);
   assert.equal(row.check, null);
-  for (const [method, path, body] of [["PUT", "/settings/tool-keys/onepassword", { values: { [TOKEN_ENV]: ACCOUNT_TOKEN } }], ["DELETE", "/settings/tool-keys/onepassword"], ["PUT", "/settings/secret-grants", { grants: [{ agent: AGENT, name: "GH_TOKEN", reference: REF }] }]]) {
+  for (const [method, path, body] of [["PUT", "/settings/tool-keys/onepassword", { values: { [TOKEN_ENV]: ACCOUNT_TOKEN } }], ["PUT", "/settings/secret-grants", { grants: [{ agent: AGENT, name: "GH_TOKEN", reference: REF }] }]]) {
     const refused = await api(method, path, body);
     assert.equal(refused.status, 409, `${method} ${path}`);
     assert.equal(refused.body.error.code, "host_managed");
@@ -259,4 +264,50 @@ test("host-keys mode: Settings lists the 1Password connection as the host's, and
   const io = { stdin: Readable.from([Buffer.from(ACCOUNT_TOKEN)]), out: (line) => said.out.push(line), err: (line) => said.err.push(line), env: process.env };
   assert.equal(await secretsMain(["connect", "1password"], () => "/nonexistent", io), 1);
   assert.deepEqual(said.err, [`agentrun-serve secrets: ${HOST_MANAGED}`]);
+});
+
+test("host-keys mode: a token saved before the move to the host is removed by DELETE and by disconnect, and a PUT is still 409", async (t) => {
+  const dir = await scratch(t);
+  const fx = onePasswordFixture(dir);
+  const key = randomBytes(32).toString("base64");
+  const seal = Buffer.from(key, "base64");
+  const data = join(dir, "agents");
+  await mkdir(data, { recursive: true });
+  const host = { AGENTRUN_SECRET_HOOK_URL: "https://host.example/secret-hook", AGENTRUN_SECRET_HOOK_SECRET: mintSecret() };
+  const connect = async (verb, env) => {
+    const said = { out: [], err: [] };
+    const io = { stdin: Readable.from([Buffer.from(fx.token)]), out: (line) => said.out.push(line), err: (line) => said.err.push(line), env };
+    return { code: await secretsMain([verb, "1password"], () => data, io), said };
+  };
+  const saved = async () => {
+    const store = await openStore({ dataDir: data, role: "runner" });
+    try {
+      return await getSealedKey(store, seal, TOKEN_ENV);
+    } finally {
+      await store.close();
+    }
+  };
+  withEnv(t, { AGENTRUN_SEAL_KEY: key, AGENTRUN_1PASSWORD_FAKE: fx.path }, ["OP_SERVICE_ACCOUNT_TOKEN", ...Object.keys(host)]);
+
+  // The command: connected before the move, then disconnected after it; a connect after it is refused.
+  assert.equal((await connect("connect", process.env)).code, 0);
+  assert.equal(await saved(), fx.token);
+  const gone = await connect("disconnect", { ...process.env, ...host });
+  assert.equal(gone.code, 0, gone.said.err.join("\n"));
+  assert.equal(await saved(), undefined);
+  const refused = await connect("connect", { ...process.env, ...host });
+  assert.deepEqual([refused.code, refused.said.err], [1, [`agentrun-serve secrets: ${HOST_MANAGED}`]]);
+  assert.equal(await saved(), undefined);
+
+  // Settings: saved before the move, removed by DELETE on the server started in host-keys mode.
+  assert.equal((await connect("connect", process.env)).code, 0);
+  Object.assign(process.env, host);
+  const { api, store } = await serve(t, { data });
+  assert.equal(await getSealedKey(store, seal, TOKEN_ENV), fx.token);
+  const put = await api("PUT", "/settings/tool-keys/onepassword", { values: { [TOKEN_ENV]: fx.token } });
+  assert.deepEqual([put.status, put.body.error.code], [409, "host_managed"]);
+  assert.equal((await api("DELETE", "/settings/tool-keys/onepassword")).status, 204);
+  assert.equal(await getSealedKey(store, seal, TOKEN_ENV), undefined, "the saved row is gone");
+  const row = (await api("GET", "/settings/tool-keys")).body.keys.find((one) => one.id === "onepassword");
+  assert.deepEqual(row.fields, [{ name: TOKEN_ENV, set: false, source: "host" }]);
 });

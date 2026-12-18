@@ -221,10 +221,10 @@ class ToolKeysOverStore {
     await this.store.flush();
   }
 
-  /** DELETE: the key's stored fields gone, and its check. Refused only when the server sets every field of it. */
+  /** DELETE: the key's stored fields gone, and its check. Refused only when the server sets every field of it. In
+   *  host-keys mode too: a 1Password token saved before the install moved to the host is removed, never read. */
   async remove(id: string): Promise<void> {
     const row = this.row(id);
-    if (row.kind === "vault" && hostKeysOn(this.env)) throw hostManaged();
     if (row.fields.every((name) => this.env[name])) this.notServers(row.fields);
     if (!row.fields.some((name) => this.snapshot.fields.has(name))) return;
     for (const name of row.fields) {
