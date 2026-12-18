@@ -69,6 +69,8 @@ export interface RunSessions {
 }
 
 export interface RunBookingOptions {
+  /** Read provider records once when the key and the turn use distinct prices. */
+  keyPricing?: { turn: RateOf; key: RateOf };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
@@ -162,6 +164,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // On a run with allowances, the part of that spend each provider charged (by its runner.request's charged_by).
       const charging = options.charges?.() === true;
       const spentByUsd: Record<string, number> = {};
+      const prices = options.keyPricing;
+      let keySpentUsd = 0;
       // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
       // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
       let freeRequestsMade = 0;
@@ -170,7 +174,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       const recorded = new Set<string>();
       const answered = new Set<string>();
       for (const key of await sessions.keys()) {
-        const records = await sessions.read(key);
+        const raw = await sessions.read(key);
+        const records = prices ? ratedRecords(raw, prices.turn, options.servedBy) : raw;
         const spend = sessionSpendOf(records);
         freeRequestsMade += freeRequestsIn(records);
         localRequestsMade += localRequestsIn(records);
@@ -180,6 +185,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
         const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
+        if (prices) for (const { turn, usd } of sessionSpendOf(raw).figures) {
+          if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
+          if (usd !== null) keySpentUsd += usd * prices.key(chargers?.get(turn));
+        }
         const proven = journal && bookingNumbersValid(spend.turns);
         for (const { turn, usd } of spend.figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
@@ -191,7 +200,9 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
       }
       if (sessions.beside) {
-        const beside = await sessions.beside();
+        const raw = await sessions.beside();
+        if (prices && raw !== null) keySpentUsd += raw * prices.key(undefined);
+        const beside = prices && raw !== null ? raw * prices.turn(undefined) : raw;
         spentUsd = spentUsd === null || beside === null || !Number.isFinite(beside) ? null : spentUsd + beside;
       }
       for (const id of [...admitted.keys()]) if (answered.has(id)) admitted.delete(id);
@@ -209,7 +220,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
-      const verdict = await before({ ...request, spentUsd, ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
+      const verdict = await before({ ...request, spentUsd, ...(prices && { keySpentUsd }), ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
         const chargedBy = charging ? (request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined)) : undefined;

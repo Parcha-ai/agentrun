@@ -1,3 +1,4 @@
+import { rateOfLimits } from "../run-limits.js";
 import { turnRate } from "../turn-rates.js";
 import { checkRaise, parkOf, type CapRefused } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Claim, Store } from "../store/store.js";
@@ -24,7 +25,7 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   const recoverReservation = async (id: string, usd: number | null, servedBy?: string) =>
     (await owner()).settleTurn(id, usd, servedBy, true);
   const amendReservation = async (id: string, usd: number, unpriced?: boolean) => (await owner()).amendSettled(id, usd, unpriced);
-  return { rateOf, recoverReservation, amendReservation, turnBudget: async () => {
+  return { rateOf, keyRateOf: rateOfLimits(launch.limits) ?? (() => 1), recoverReservation, amendReservation, turnBudget: async () => {
     const budget = await read();
     const reserve = async (ask: TurnAsk) => {
       const ledger = await owner();

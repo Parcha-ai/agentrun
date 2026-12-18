@@ -88,6 +88,8 @@ export interface RunCapOptions {
    *  each step is booked with its provider, so its rate is known. What is held and booked stays the providers' dollars.
    *  Undefined: every figure is the provider's, as ever. */
   rateOf?: RateOf;
+  /** Optional separate launch rate for the model key, independent of the turn card. */
+  keyRateOf?: RateOf;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -190,6 +192,7 @@ export function runCap(options: RunCapOptions): RunCap {
     capUsd: options.capUsd,
     ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
+    keyRateOf: options.keyRateOf,
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
@@ -286,7 +289,9 @@ export function runCap(options: RunCapOptions): RunCap {
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
-  const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const keyRate = options.modelKeyUsd && options.keyRateOf;
+  const separate = keyRate && options.rateOf;
+  const sessions = options.rateOf && !separate ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
   const before = runBooking(sessions, options.judged ? async (request) => {
@@ -294,7 +299,12 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, {
+    ...(keyRate && separate && { keyPricing: {
+      turn: separate,
+      key: (by: string | undefined) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by),
+    } }),
+    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
