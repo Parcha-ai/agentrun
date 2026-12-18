@@ -129,6 +129,18 @@ test("a 5xx or no answer is tried once more after a second; a 4xx or a redirect 
   assert.deepEqual(await askHost(held.hook, asker, ask, stop.signal, Date.now, sleep), { failed: "the ask was cut before the host answered", late: true });
 });
 
+test("a retry the host answers 409 replayed (it answered the first try, whose answer was lost) is final, in its own words, under the first try's webhook-id", async (t) => {
+  const secret = mintSecret();
+  const ask = { kind: "secret_values", purpose: "command", names: ["GH_TOKEN"], refs: [] };
+  // The first try times out on the install's side (the hook's test seam); the host answered it, so the retry is replayed.
+  const late = await host(t, secret, (res, _sent, n) => (n > 1 ? res.writeHead(409, json).end(JSON.stringify({ code: "replayed" })) : new Promise(() => {})));
+  const got = await askHost({ ...late.hook, bound: () => AbortSignal.timeout(100) }, { ...CLAIM, agentId: AGENT }, ask, undefined, Date.now, async () => {});
+  assert.deepEqual(got, { failed: "the host already answered this ask; the first answer was lost (a slow 1Password read?) (replayed)", code: "replayed" });
+  assert.equal(late.got.length, 2, "no try after the replayed answer");
+  assert.equal(late.got[0].headers["webhook-id"], late.got[1].headers["webhook-id"], "the retry is the same message");
+  assert.ok(late.got.every((one) => one.signed), "both tries are signed");
+});
+
 test("a 200 whose body is cut part way is tried once more within the ask's time, and the second answer is used", async (t) => {
   const secret = mintSecret();
   const value = `v_${randomBytes(12).toString("hex")}`;
@@ -364,6 +376,7 @@ test("host-keys mode: a token saved before the move to the host is removed by DE
   assert.equal(await saved(), fx.token);
   const gone = await connect("disconnect", { ...process.env, ...host });
   assert.equal(gone.code, 0, gone.said.err.join("\n"));
+  assert.deepEqual(gone.said.out, ["The 1Password token saved here is removed. Runs still read 1Password through this server's host, which keeps the connection: change it there."], "it never says runs stop reading 1Password");
   assert.equal(await saved(), undefined);
   const refused = await connect("connect", { ...process.env, ...host });
   assert.deepEqual([refused.code, refused.said.err], [1, [`agentrun-serve secrets: ${HOST_MANAGED}`]]);

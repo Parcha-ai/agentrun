@@ -4150,7 +4150,8 @@ Each ask is a POST signed as [webhooks](#webhooks) are, under the hook's own sec
 `unsupported` or `unresolved`, said in words where the run sees it. A value is kept only for what was asked, and only when it is 8
 characters or more, at most 64 KiB, holds no 1Password service account token (`ops_…`) and, unless it is only masked,
 is not shaped like a model provider's key; any other is refused `value_refused`. Each try has 10 s; a 5xx, no answer, an answer cut off
-part way or no connection is tried once more 1 s later, a 4xx or a redirect is final, the whole ask has 23 s, and an answer over
+part way or no connection is tried once more 1 s later under the same `webhook-id`, a 4xx or a redirect is final (a
+409 `replayed`, the host's answer to a retry of an ask it already answered, among them), the whole ask has 23 s, and an answer over
 256 KiB is refused. A failed ask refuses each reference by name and drops what the claim held.
 
 ## MCP servers

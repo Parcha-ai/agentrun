@@ -62,6 +62,9 @@ export const REFUSAL_WORDS: Readonly<Record<string, string>> = {
   value_refused: "its value was refused (too short, too long, or shaped like a credential no command is given)",
   unsupported: "this kind of reference is not supported here",
   unresolved: "1Password did not find it (its item or field was renamed or deleted)",
+  // An ask's one retry under the same webhook-id, after the host had already answered the first try: that answer was lost
+  // on the way (a slow 1Password read past the try's time), and the host gives no second.
+  replayed: "the host already answered this ask; the first answer was lost (a slow 1Password read?)",
 };
 
 /** Words for `code`, ending with the code itself, never the host's free text. */
@@ -188,7 +191,8 @@ async function tryOnce(hook: SecretHook, id: string, body: string, left: number,
   if (res.status >= 400 && res.status <= 499) {
     const read = await bodyOf(res);
     const code = typeof read === "object" ? read.code : undefined;
-    return typeof code === "string" && CODE.test(code) ? { failed: `the host refused the ask (${code})`, code } : { failed: `the host refused the ask (${res.status})` };
+    if (typeof code !== "string" || !CODE.test(code)) return { failed: `the host refused the ask (${res.status})` };
+    return { failed: Object.hasOwn(REFUSAL_WORDS, code) ? refusalWords(code) : `the host refused the ask (${code})`, code };
   }
   await res.body?.cancel().catch(() => undefined);
   if (res.status >= 300 && res.status <= 399) return { failed: `the host answered ${res.status}, a redirect, which is not followed` };
