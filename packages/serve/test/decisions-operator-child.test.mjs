@@ -8,7 +8,9 @@ import { openToolSession } from "./tool-admission-support.mjs";
 import { serve, follow, flowAgent, withEnv } from "./support.mjs";
 import { jevAllowance } from "../dist/runner/jev-allowance.js";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
-import { raw } from "./store-target.mjs";
+import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
+import { lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
+import { STEADY_LEASE, within } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -1045,6 +1047,44 @@ for (const hostSpend of [false, true]) test(`an independent Jev decision keeps i
     ["tokens", "jev", null, true, 0.01],
     ...(hostSpend ? [["tools", "typesafe", "typesafe", false, 0.01]] : []),
   ]);
+});
+
+// A lost runner's end names no cost. Until the run read uses the stored total,
+// its bill still subtracts the absorbed host decision from the journal alone.
+test("a lost runner on a mixed claim leaves the settlement read at the journal figure", async t => {
+  const schema = PG_URL && await freshSchema();
+  if (schema) {
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    atTestEnd(() => dropSchema(schema));
+  }
+  const server = await serve(t, { runner: false });
+  const file = schema ? "pg:" + schema : server.data + "/store.sqlite";
+  const { store, clock } = await storeOn(t, { file, role: "runner", clock: { now: Date.now() } });
+  const f = await fixture(t, { server: { store }, absorbed: true, gateway: { cost: 0.01 } });
+  let claim = await f.firstClaim();
+  const host = explicitCapTurn(f, claim);
+  await workflowBooking(f, claim, { bound: false, independentUsd: 0.01 });
+  await host.decide();
+  for (let lost = 1; lost <= MAX_LOST_RUNNERS; lost++) {
+    clock.now = claim.until + 1;
+    if (lost < MAX_LOST_RUNNERS) claim = await store.claim("run", "lost-" + lost, STEADY_LEASE);
+  }
+  const ended = Promise.withResolvers();
+  const runner = startRunner({
+    store, name: "last", live: false, ...STEADY_LEASE, now: () => clock.now,
+    createLoop() { throw new Error("the lost-runner limit must end this turn"); },
+    onEvent(event) { if (event.type === "ended") ended.resolve(event); },
+  });
+  try {
+    assert.equal((await within(ended.promise, "lost-runner end", 20_000)).costUsd, 0.02);
+    const row = await store.runs.get("run");
+    assert.equal(row.summary, lostTooOftenWords(MAX_LOST_RUNNERS));
+    assert.equal(row.costUsd, 0.02);
+    const { body: usage } = await server.api("GET", "/runs/run/usage");
+    assert.equal(usage.total.usd, 0.02);
+    const { body: { cost } } = await server.api("GET", "/runs/run");
+    assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd], [0.01, 0, 0]);
+  } finally { await runner.close(); }
 });
 
 for (const mode of ["before", "after", "same price", "unrelated"]) test(`one host charge per decision when a crash loses the receipt (${mode})`, async t => {
