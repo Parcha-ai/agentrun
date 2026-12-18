@@ -193,8 +193,8 @@ const scratchDirs = new Set();
 // Added as this module loads, so it is the file's own hook (one added inside a test would be that test's).
 after(() => Promise.all([...scratchDirs].map((dir) => writableTree(dir).then(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })))));
 
-export async function scratch(_t) {
-  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+export async function scratch(_t, root = process.env.TMPDIR ?? tmpdir()) {
+  const dir = await mkdtemp(join(root, "agentrun-serve-"));
   // Writable first, when it goes: a first use leaves its harness read-only (harness-install.ts).
   scratchDirs.add(dir);
   return dir;

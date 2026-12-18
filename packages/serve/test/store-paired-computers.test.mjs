@@ -45,3 +45,26 @@ test("a paired computer is found by its token's hash and listed with what it pai
   assert.equal((await paired.get("cmp_one")).revokedAt, clock.now, "get still reads it, revoked");
   assert.equal(await paired.revoke("cmp_none"), false, "an unknown id revokes nothing");
 });
+
+test("a reservation expires, rotates one pending code and cannot replace a live or revoked id", async (t) => {
+  const { store, clock } = await storeOn(t);
+  const paired = store.pairedComputers;
+  const board = computer("cmp_board");
+  const reserve = (slot, code) => paired.reserveCode(slot, code, clock.now + 1_000, board.id);
+  assert.equal(await reserve("slot", "expired"), true);
+  clock.now += 1_000;
+  assert.equal(await paired.pair("expired", board), false);
+  assert.equal(await reserve("slot", "old"), true);
+  assert.equal(await reserve("slot", "current"), true);
+  assert.equal(await paired.pair("old", board), false);
+  // Two configurations once reserved the same id. Only one can ever take it.
+  assert.equal(await reserve("other", "pending"), true);
+  assert.equal(await reserve("third", "stale"), true);
+  const attempts = await Promise.all(["current", "pending"].map((code) => paired.pair(code, computer(board.id, code + "-token"))));
+  assert.deepEqual(attempts.sort(), [false, true]);
+  assert.equal(await reserve("slot", "replacement"), false);
+  assert.equal(await paired.revoke(board.id), true);
+  assert.equal(await paired.pair("stale", board), false);
+  assert.equal(await reserve("slot", "revoked"), false);
+  assert.deepEqual(await paired.list(), []);
+});

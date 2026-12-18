@@ -172,4 +172,4 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
 }
 
 /** The kinds whose computer brings the computer's tools, each under its own settings key. */
-export const CAPABILITY_KINDS: readonly CapabilityKind[] = Object.freeze(["desktop", "phone"]);
+export const CAPABILITY_KINDS: readonly CapabilityKind[] = Object.freeze(["desktop", "phone", "embedded"]);

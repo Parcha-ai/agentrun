@@ -144,7 +144,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return body;
   }
 
-  async function startCreatedRun(req: IncomingMessage, agentId: string) {
+  async function startCreatedRun(req: IncomingMessage, agentId: string, deviceBackend = false) {
     const entry = await needRunnableAgent(agentId);
     const raw = await runBody(req, "saved");
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
@@ -180,7 +180,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutStart(rest, handedSecretValues(secrets));
         return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      });
+      }, { deviceBackend });
       if (run.replayed && body.host_scope !== undefined &&
           !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");

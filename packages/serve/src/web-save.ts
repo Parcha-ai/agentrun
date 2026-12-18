@@ -46,7 +46,13 @@ export type Unsaved = { ok: false; url: string; path?: string; refused: string }
  *  named the path itself from a type someone else declared (fal's outputs), never for a path a person chose: bytes of one
  *  of those types save under its extension whatever the path's extension or the host's Content-Type said. Unset (web_save,
  *  and every other caller): the path's and the host's types are checked against the bytes, and a disagreement refused. */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { beforeWrite?: () => Promise<void>; maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & {
+  maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>;
+  beforeWrite?: () => Promise<void>;
+  bySignature?: ReadonlySet<string>;
+  /** Internal observer of a fresh, successful save. Never passed to the network or tool. */
+  onSaved?: (url: string, type: string, bytes: Uint8Array) => void;
+};
 
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
@@ -202,7 +208,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, beforeWrite, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, beforeWrite, onSaved, ...guard } = options;
   // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
@@ -276,6 +282,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       return { ...failed(error), url: final };
     }
     const seconds = lengthOf(file.bytes, typed.type);
+    onSaved?.(file.url, typed.type, file.bytes);
     return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
   } finally {
     release();

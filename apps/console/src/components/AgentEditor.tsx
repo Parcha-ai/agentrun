@@ -6,7 +6,7 @@ import { MonidGrants, monidCards } from "@/components/MonidGrants";
 import { ComputerSetting } from "@/components/ComputerSetting";
 import { PlaceSetting } from "@/components/PlaceSetting";
 import { Button } from "@/components/ui/button";
-import { Field, Input, Textarea } from "@/components/ui/field";
+import { Checkbox, Field, Input, Textarea } from "@/components/ui/field";
 import { Chip } from "@/components/ui/chip";
 import { NavItem } from "@/components/ui/nav-item";
 import { Picker } from "@/components/ui/picker";
@@ -36,7 +36,7 @@ import type { ComputerKindView } from "@/lib/v2";
 import type { Places } from "@/lib/place";
 import type { FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
 import { FalModels } from "@/components/FalModels";
-import { callNodeTools, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
+import { callNodeTools, withPermission, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { pageToolbarClass } from "@/components/ui/toolbar";
@@ -332,6 +332,8 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
   const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
+  const selectedComputer = f.computer ?? (d?.computer as AgentFields["computer"]);
+  const allowDevice = toolSettings.embedded?.permission === "allow";
   // An agent moved from a source gets no default (its runs have its source's tools alone): only what it names is ticked.
   const moved = !!agent?.source_sync;
   const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices, { moved });
@@ -485,16 +487,23 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                   default for a new agent), or none picked where the server has no default (choosePlace). A pick sets the place it is too, so a tool a box opens (bash) follows it. With no
                 tools listed yet (the capabilities not read, or their read failed), a pick for the runner can't tell which
                 tools to drop: it changes nothing and says so. */}
-              <ComputerSetting kinds={caps.computers} value={f.computer ?? (d?.computer as AgentFields["computer"]) ?? (choosePlace ? null : computerOfPlace(f.place ?? { mode: "runner" }))}
+              <ComputerSetting kinds={caps.computers} value={selectedComputer ?? (choosePlace ? null : computerOfPlace(f.place ?? { mode: "runner" }))}
                 onChange={(computer) => {
                   const fields = computerFields(computer, f.tools ?? [], caps.tools, caps.computers);
                   setToolsUnread(!fields);
                   if (!fields) return;
                   const kept = fields.tools;
                   setShellOff(kept ? (f.tools ?? []).filter((tool) => !kept.includes(tool)) : []);
-                  set(fields);
+                  // An explicit grant belongs to the device the user saw when granting it.
+                  const changedDevice = selectedComputer?.kind !== computer.kind || selectedComputer?.provider !== computer.provider;
+                  set(allowDevice && changedDevice ? { ...fields, tool_settings: withPermission(toolSettings, "embedded", undefined, "deny") } : fields);
                   leavePlace(fields.place, runnerShellOf(computer, caps.computers));
                 }} error={(toolsUnread ? "The server's tools haven't been read, so which of this agent's tools run only in a box is unknown: the computer was not changed. Try again, or reload the page if this stays." : undefined) ?? fieldError("computer") ?? fieldError("place")} warning={fieldWarning("computer") ?? fieldWarning("place")} />
+              {selectedComputer?.kind === "embedded" && (
+                <Checkbox name="allow-embedded" label="Allow this agent to run code on this device" checked={allowDevice}
+                  note="The agent can use the device’s sensors and controls. Changing devices clears this permission."
+                  onChange={(e) => set({ tool_settings: withPermission(toolSettings, "embedded", e.target.checked ? "allow" : undefined, "deny") })} />
+              )}
               {/* Said, never done silently: the box-only tools this pick took off, which its run shell doesn't run here. */}
               {shellOff.length > 0 && <p className="text-small text-muted-foreground" role="status">{shellOffWords(shellOff)}</p>}
             </div>
