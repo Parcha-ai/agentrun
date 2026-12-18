@@ -13,6 +13,12 @@ import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
+import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { decisionRecovery } from "../dist/workflow/decision-recovery.js";
+import { readDecisions } from "../dist/workflow/decisions.js";
+import { decisionJudge } from "../dist/runner/workflow-spec.js";
+import { journalSessions } from "../dist/runner/sessions.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { judgeFromProviders, runWorkflow } from "@parcha/agentrun-dsl";
@@ -910,6 +916,132 @@ async function appendJobEnd(journal) {
   const entry = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end-of-run.job", data: { end, endedAt: Date.now() } };
   await commitWrites(journal, [{ type: "entry", value: entry }], BACKGROUND_CONTEXT);
 }
+
+function explicitCapTurn(f, claim) {
+  const ledger = runnerLedger(f.store, claim, 1);
+  const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
+  return { ledger, held, async decide() {
+    await held.child.provider.decide(ask, { decisionId: "other", signal: new AbortController().signal, deadlineMs: 5000 });
+    await ledger.flush(5000);
+  } };
+}
+
+// The cap commits the decision charge before the workflow commits the receipt.
+// Close the harness between claims so both the reader and recovery use durable rows.
+async function workflowStore(f, claim) {
+  const harness = await Harness.open(f.store.journal(claim), { registry: createRegistry(), models: createModels() }, BACKGROUND_CONTEXT);
+  const recovery = decisionRecovery({ key: "run", runtime: harness, context: BACKGROUND_CONTEXT });
+  return { recovery, harness, close: () => harness.close(BACKGROUND_CONTEXT) };
+}
+
+async function workflowBooking(f, claim, { after = false, legacy = false, bound = true, crash = false } = {}) {
+  const { recovery, harness, close } = await workflowStore(f, claim);
+  const sessions = journalSessions(harness, BACKGROUND_CONTEXT, f.store);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, ...(bound && { hostDecisionCharger: "typesafe" }) });
+  const steps = await cap.decisions(await sessions.open("decisions"));
+  const turn = bound && explicitCapTurn(f, claim);
+  const providers = bound ? { providers: { jev: turn.held.child.provider }, default: "jev", chargedBy: { jev: "typesafe" } }
+    : crash ? { providers: { parallel: { id: "parallel" } }, default: "parallel" } : { providers: { jev: { id: "jev" } }, default: "jev" };
+  const answer = bound ? judgeFromProviders(providers) : async req => ({
+    answers: Object.fromEntries(Object.keys(req.questions).map(key => [key, { type: "noul", noul: 0.92 }])),
+    cost_usd: crash ? 0.01 : 0, cost_basis: "reported", provider: crash ? "other" : "jev",
+  });
+  let id;
+  try {
+    if (after) await appendJobEnd(f.store.journal(claim));
+    const runJudge = decisionJudge(answer, { getCap: () => steps, providers, park() {} });
+    await runWorkflow({ ...judgments, root: { node: "chain", steps: [judgments.root.steps[2]] } }, { doc: "sample" }, {
+      runJudge, recordDecision: async (receipt, exchange) => {
+        id = receipt.id;
+        if (!crash) await recovery.recordDecision(legacy ? { ...receipt, operator_paid: undefined } : receipt, exchange);
+      },
+    });
+    if (turn) await turn.ledger.flush(5000);
+    return id;
+  } finally { await close(); }
+}
+
+for (const mode of ["marked", "bound legacy", "unbound legacy"]) test(`durable Jev payer survives recovery (${mode})`, async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const bound = mode !== "unbound legacy";
+  const id = await workflowBooking(f, claim, { after: bound, bound, legacy: mode !== "marked" });
+  await f.store.release(claim);
+  const next = await f.firstClaim();
+  const { recovery, harness, close } = await workflowStore(f, next);
+  try {
+    const [stored] = await readDecisions(harness);
+    const recovered = await recovery.decision(id);
+    for (const receipt of [stored, recovered]) {
+      assert.equal(receipt.cost_usd, 0);
+      assert.equal(receipt.operator_paid, mode === "marked" ? true : undefined);
+    }
+  } finally { await close(); }
+  await f.store.runs.update(next, { state: "ended", costUsd: 0, metrics: { path: "agent" } });
+  const { lines, total } = await runUsageOverStore(f.store, "run");
+  const { body: { cost } } = await server.api("GET", "/runs/run");
+  const expected = mode === "bound legacy" ? null : 0;
+  assert.equal(total.usd, expected);
+  assert.equal(cost.usd, expected);
+  assert.deepEqual(lines.map(l => [l.billable, l.usd]), [[!bound, expected]]);
+  if (expected === null) assert.equal(lines[0].unpriced, 1);
+});
+
+for (const mode of ["before", "after", "same price", "unrelated"]) test(`one host charge per decision when a crash loses the receipt (${mode})`, async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const after = mode === "after";
+  const unrelated = mode === "unrelated";
+  await workflowBooking(f, claim, { after, bound: !unrelated, crash: true });
+  if (unrelated || mode === "same price") await explicitCapTurn(f, claim).decide();
+  await f.store.release(claim);
+  const next = await f.firstClaim();
+  const { harness, close } = await workflowStore(f, next);
+  try { assert.deepEqual(await readDecisions(harness), []); } finally { await close(); }
+  const expected = after ? 0 : mode === "before" ? 0.01 : 0.02;
+  await f.store.runs.update(next, { state: "ended", costUsd: after ? 0 : 0.01, metrics: { path: "agent" } });
+  assert.equal((await f.store.runs.get("run")).costUsd, expected);
+  const { lines, total } = await runUsageOverStore(f.store, "run");
+  assert.equal(total.usd, expected);
+  assert.equal(lines.reduce((sum, line) => sum + (line.requests ?? line.quantity), 0), f.gw.requests.length + Number(unrelated));
+  assert.equal(lines.filter(l => l.charged_by === "typesafe").length, mode === "same price" ? 2 : 1);
+  assert.ok(lines.every(l => l.billable === !after));
+  if (after) assert.equal(Object.values((await f.operator()).late)[0].usd, 0.01);
+});
+
+for (const loaded of [false, true]) test(`the successor releases only the frozen Jev hold after reclaim (loaded=${loaded})`, async t => {
+  const sent = Promise.withResolvers();
+  const server = await storeOn(t);
+  const f = await fixture(t, { server, gateway: { cost: 0.01, hold() { sent.resolve(); return true; } } });
+  const claim = await f.firstClaim();
+  const journal = f.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const first = explicitCapTurn(f, claim);
+  await first.ledger.over(undefined).admit(toolStep("other", 0.1));
+  const answer = first.decide();
+  await Promise.race([sent.promise, answer]);
+  let successor;
+  try {
+    await appendJobEnd(journal);
+    server.clock.now = claim.until + 1;
+    const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
+    const next = await store.claim("run", "next");
+    successor = runnerLedger(store, next, 1);
+    if (loaded) assert.ok(await successor.spentUsd() > 0.1);
+  } finally {
+    f.gw.release();
+    await answer;
+  }
+  assert.equal((await f.operator()).spent, 10_000);
+  const [id] = Object.keys((await f.operator()).late);
+  assert.equal(await successor.spentUsd(), 0.1);
+  await assert.rejects(f.store.settings.settleLateDecision("run", id, claim.epoch, { usd: 0.01, billable: true }), /no outstanding/);
+  const paid = successor.over(undefined);
+  await paid.admit(toolStep("fits", 0.9));
+  assert.equal(await successor.spentUsd(), 1);
+  await assert.rejects(paid.admit(toolStep("extra", 0.001)), CapRefused);
+});
 
 for (const unknown of [false, true]) test(`a decision outstanding at the job-end marker settles during learning as operator spend (unknown=${unknown})`, async t => {
   const sent = Promise.withResolvers();
