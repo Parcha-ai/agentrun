@@ -10,7 +10,7 @@ import { DUE_KEPT } from "../dist/triggers.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { base, k151, lab, other, board, second, sensor, thermometer } from "./device-support.mjs";
 import { agent, FAUX, follow, printed, scratch, withEnv } from "./support.mjs";
-import { hookServer, until } from "./trigger-support.mjs";
+import { fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const source = { kind: "device", computer: sensor.computer, event: "sensor.reading", metric: "temperature", unit: "F", above: 85 };
 const target = { kind: "start_run", agent_id: "monitor", input: { content: "Report." }, max_cost_usd: 0.5 };
@@ -337,7 +337,7 @@ test("one clap signed for three targets carries only each target's authorized co
 });
 
 test("a full subscription leaves the crossing retryable without starving later subscriptions", async (t) => {
-  const host = await setup(t);
+  const host = await setup(t, { triggerClock: fakeClock(new Date().toISOString()) });
   const report = reporter(host, await host.enroll(sensor));
   assert.equal((await host.owner("POST", "/agents", agent("monitor"))).status, 201);
   await watch(host);
@@ -367,7 +367,7 @@ async function fillQueue(triggers, id, now) {
 }
 
 test("a clap accepted by another subscription still receives the microphone acknowledgement", async (t) => {
-  const host = await setup(t);
+  const host = await setup(t, { triggerClock: fakeClock(new Date().toISOString()) });
   const report = reporter(host, await host.enroll(board));
   assert.equal((await host.owner("POST", "/agents", agent("monitor"))).status, 201);
   const source = { kind: "device", computer: board.computer, event: "board.double_clap" };
