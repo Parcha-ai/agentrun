@@ -978,14 +978,18 @@ const mountsAgentFolder = (launch: Pick<RunLaunch, "paneFolders">, name: string)
  *  its start names, or main) while another live pane of the agent mounts that same folder on the same disk: refused
  *  (409 pane_limit, naming that pane) before the start reserves or holds anything. The agent's maximum of live panes
  *  counts folders of their own; two panes in one folder would meet at its mount's hold. Read under no lock, as livePanes
- *  is: a start that races past it meets that hold at its claim. A start that joins a live pane (its name's, or with no
- *  name the newest) mounts nothing new, and one with no disk named yet is none of these. */
+ *  is: a start that races past it meets that hold at its claim. Only a start that makes a pane is checked: one that joins
+ *  its name's live pane (Runs.create PaneLive, whatever disk it names), or with no name the newest, mounts nothing new.
+ *  One with no disk named yet is none of these. */
 async function refuseSharedFolder(store: Store, agentId: string, launch: RunLaunch, paneMax: number): Promise<void> {
   const name = launch.paneName;
   const diskId = launch.archilDisk?.diskId;
   if (!launch.pane || paneMax <= 1 || name === undefined || diskId === undefined || !mountsAgentFolder(launch, name)) return;
+  const panes = await store.runs.livePanes(agentId);
+  // Its name's live pane, not asked to stop: the start joins it.
+  if (panes.some((one) => one.name === name && !one.stopping)) return;
   const holders: { name: string; runId: string }[] = [];
-  for (const live of await store.runs.livePanes(agentId)) {
+  for (const live of panes) {
     if (live.name === name) continue;
     const held = readLaunchBody((await store.runs.launch(live.runId).catch(() => undefined))?.body);
     if (held?.archilDisk?.diskId === diskId && mountsAgentFolder(held, live.name)) holders.push(live);

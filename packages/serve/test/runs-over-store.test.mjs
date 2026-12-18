@@ -1170,6 +1170,31 @@ test("named pane folders on: a second named pane on the same explicit archil_dis
   assert.deepEqual((await store.runs.livePanes("a1")).map((one) => [one.name, one.runId]).sort(), [["feat-b", again.id], ["feat-c", other.id]]);
 });
 
+test("named pane folders on: a start that names a live pane joins it whatever disk it names; a new name on a disk another live pane's agent folder is on is still refused", async () => {
+  const store = await freshStore();
+  const deps = startDeps({
+    planeEnv: () => ({ AGENTRUN_PANES_PER_AGENT: "4" }),
+    pinnedOf: async () => ({ revision: revisionOf({ computer: { kind: "sandbox", provider: "e2b" } }), version: 1 }),
+    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
+    paneDiskOf: async () => undefined,
+  });
+  const start = (name, disk) => startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", pane_name: name, archil_disk: { disk_id: disk } });
+  const featA = await start("feat-a", "dsk-00000000000000d1");
+  const featB = await start("feat-b", "dsk-00000000000000d2");
+  // feat-a asked again on feat-b's disk: it joins feat-a, which mounts nothing new (Runs.create PaneLive).
+  const joined = await start("feat-a", "dsk-00000000000000d2");
+  assert.deepEqual([joined.id, joined.existing], [featA.id, true]);
+  await assert.rejects(start("feat-c", "dsk-00000000000000d2"), (e) => e.code === "pane_limit" && JSON.stringify(e.extra.details) === JSON.stringify({ max_panes: 1, panes: [{ name: "feat-b", run_id: featB.id }] }));
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => one.name).sort(), ["feat-a", "feat-b"]);
+  // A pane never counts against itself: feat-b asked on its own disk joins it, and feat-b asked to stop before any runner
+  // claimed it is ended by a start of its name on that disk, which takes its place.
+  assert.deepEqual([(await start("feat-b", "dsk-00000000000000d2")).id], [featB.id]);
+  await store.command(featB.id, { kind: "stop", body: {} });
+  const again = await start("feat-b", "dsk-00000000000000d2");
+  assert.notEqual(again.id, featB.id);
+  assert.deepEqual((await store.runs.livePanes("a1")).map((one) => [one.name, one.runId]).sort(), [["feat-a", featA.id], ["feat-b", again.id]]);
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });

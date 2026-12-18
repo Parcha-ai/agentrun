@@ -7,13 +7,17 @@
 //   (its sandbox's release among it), and for main, whose folder is the agent's own workspace; else the folder and the
 //   store's row of the name go.
 // - the janitor (sweepPaneFolders, jobs/pane-folder-janitor.ts): a folder whose pane has ended, or that has none, and that
-//   neither its pane nor anything else changed for the days the operator keeps them (AGENTRUN_PANE_FOLDER_DAYS).
+//   neither its pane nor anything else changed for the days the operator keeps them (AGENTRUN_PANE_FOLDER_DAYS); a
+//   sync.json left beside no folder the same way.
+// Each removes the name's folder with its exec spill folder and its sync.json beside it (removeFolder), and takes the name
+// only while its row is the run whose end and release it checked. A link where the folders are (Mode 1's wt or wt/<agent>)
+// is never followed: both refuse it (localPaneFolders).
 // Both take the name in the store first (Runs.forgetPane, under the agent's pane lock, only once its run has ended): a
 // mark that refuses every start of the name while the folder and its exec spill folder beside it (archil.ts
 // spillFolderOf) are removed, so no pane mounts a folder under removal. The mark goes once both are (Runs.releasePane). A
 // removal cut short keeps it: the name's next DELETE, or the janitor's next sweep, finishes the removal.
 import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ApiError } from "./errors.js";
 import { PANE_MAIN, PANE_NAME, PANES_PER_AGENT_ENV, paneFoldersOn } from "./pane-names.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -26,14 +30,22 @@ import { type Entry, isWorkspaceError, type Workspace } from "./workspace/worksp
 export type PaneFoldersOf = (agentId: string) => Promise<Workspace | undefined>;
 
 /** Mode 1's: under this machine's data directory, `<data>/disk/wt/<agent>`; undefined while it is not there (no pane of
- *  the agent has had a folder yet). Any other failure to read it (a folder it can't open, a disk's error) is thrown. */
+ *  the agent has had a folder yet). A link at `wt` or at `wt/<agent>` is never followed (a removal through it would remove
+ *  what it points at): it is thrown, as any other failure to read it (a folder it can't open, a disk's error) is. */
 export const localPaneFolders = (data: string): PaneFoldersOf => async (agentId) => {
-  const root = join(data, DISK_DIR, paneFoldersKey(agentId));
-  const there = await lstat(root).then(() => true, (error: unknown) => ((error as NodeJS.ErrnoException)?.code === "ENOENT" ? false : Promise.reject(error)));
-  return there ? localWorkspace(root) : undefined;
+  const wt = join(data, DISK_DIR, paneFoldersKey(agentId));
+  for (const path of [dirname(wt), wt]) {
+    const found = await lstat(path).catch((error: unknown) => ((error as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : Promise.reject(error)));
+    if (found === undefined) return undefined;
+    if (found.isSymbolicLink()) throw new Error(`${path} is a link, which pane folders are never removed through`);
+  }
+  return localWorkspace(wt);
 };
 
 const SPILL = ".exec-out";
+/** A pane folder's sync.json beside it (archil.ts syncMetaOf: `<root>.sync.json`): its modes and links, which a synced
+ *  sandbox's claim records and a later one of the name would read again. */
+const SYNC_META = ".sync.json";
 
 /** What is in `folders` (wt/<agent>): nothing when it is not there yet. */
 async function listed(folders: Workspace): Promise<Entry[]> {
@@ -43,10 +55,13 @@ async function listed(folders: Workspace): Promise<Entry[]> {
   });
 }
 
-/** Pane `name`'s spill folder, then its folder, removed: whole trees, no link in them followed; one not there is gone. The
- *  spill folder first, so a removal cut short leaves the folder a DELETE asked again still finds. */
+/** Pane `name`'s spill folder and its sync.json, then its folder, removed: whole trees, no link in them followed; one not
+ *  there is gone. Its own two beside it, never another name's: a pane started again in the name finds no link an earlier
+ *  synced claim recorded, which would take a regular file of the new checkout for that link. The folder last, so a
+ *  removal cut short leaves the folder a DELETE asked again still finds. */
 async function removeFolder(folders: Workspace, name: string): Promise<void> {
   await folders.remove(`${name}${SPILL}`, { recursive: true, force: true });
+  await folders.remove(`${name}${SYNC_META}`, { recursive: true, force: true });
   await folders.remove(name, { recursive: true, force: true });
 }
 
@@ -81,6 +96,15 @@ export interface PaneFolderDeps {
   readonly folders: PaneFoldersOf;
 }
 
+/** The refusal of pane `name`'s delete when the name's row is no longer the one its checks read (`read`): a pane of the
+ *  name started since. Live, as stillLive; ended (its sandbox's release not checked) or gone, retryable: asked again, the
+ *  delete checks what the name is now. */
+function nameMoved(name: string, now: KeptPane | undefined, read: KeptPane | undefined): ApiError {
+  if (now !== undefined && !isFinalRunState(now.state)) return stillLive(name, now);
+  const runId = now?.runId ?? read?.runId;
+  return new ApiError("pane_not_deletable", `The pane ${name} changed while it was being deleted (a pane of the name started since): delete it again to remove it as it is now.`, { retryable: true, details: { reason: "stopping", ...(runId !== undefined ? { run_id: runId } : {}) } });
+}
+
 /** DELETE /agents/{agent_id}/panes/{name}: pane `name`'s folder of agent `agentId` (already read) removed, with the store's
  *  row of the name, once no pane of it is live or stopping. 404 pane_not_found where names have no folders (`env`), and for
  *  a name with neither a row nor a folder; 409 for main, for a pane that has not ended, and (retryable) for one whose
@@ -103,10 +127,10 @@ export async function deleteAgentPane(deps: PaneFolderDeps & { readonly env: Nod
   const there = folders === undefined ? false : (await folders.stat(name).catch(failed("could not be read"))) !== undefined;
   const removing = (await deps.store.runs.removingPanes(agentId)).includes(name);
   if (kept === undefined && !there && !removing) throw unknown();
-  if ((await deps.store.runs.forgetPane(agentId, name)) === "live") {
-    // A start of the name made a new pane after the read above.
-    const now = (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name);
-    throw stillLive(name, now ?? kept ?? { runId: "?", stopping: false });
+  // Taken only while the name's row is still the run whose end and release were checked above (none, or a removal's
+  // mark, as read): a pane of the name started since, ended or not, keeps its folder.
+  if ((await deps.store.runs.forgetPane(agentId, name, kept?.runId ?? (removing ? "" : null))) === "live") {
+    throw nameMoved(name, (await deps.store.runs.keptPanes(agentId)).find((one) => one.name === name), kept);
   }
   if (folders !== undefined) await removeFolder(folders, name).catch(failed("was not removed"));
   await deps.store.runs.releasePane(agentId, name);
@@ -142,11 +166,14 @@ export async function sweepPaneFolders(deps: SweepDeps): Promise<string[]> {
     const removing = new Set(await deps.store.runs.removingPanes(id));
     if (folders === undefined || (entries.length === 0 && removing.size === 0)) continue;
     const kept = new Map((await deps.store.runs.keptPanes(id)).map((one) => [one.name, one]));
-    // Each pane name with a folder or a spill folder here (main has none), and each whose removal is unfinished.
+    // Each pane name with a folder, a spill folder or a sync.json here (main has none: a sync.json beside no folder is
+    // one a removal before it kept), and each whose removal is unfinished.
     const names = new Map<string, number>();
     for (const entry of entries) {
-      const name = entry.name.endsWith(SPILL) ? entry.name.slice(0, -SPILL.length) : entry.name;
-      if (entry.kind === "dir" && name !== PANE_MAIN && PANE_NAME.test(name)) names.set(name, Math.max(names.get(name) ?? 0, entry.mtimeMs));
+      const meta = entry.kind === "file" && entry.name.endsWith(SYNC_META);
+      if (entry.kind !== "dir" && !meta) continue;
+      const name = meta ? entry.name.slice(0, -SYNC_META.length) : entry.name.endsWith(SPILL) ? entry.name.slice(0, -SPILL.length) : entry.name;
+      if (name !== PANE_MAIN && PANE_NAME.test(name)) names.set(name, Math.max(names.get(name) ?? 0, entry.mtimeMs));
     }
     for (const name of removing) names.set(name, 0);
     for (const [name, listedAt] of names) {
