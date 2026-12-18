@@ -936,7 +936,12 @@ const jevStep = (id, holdUsd) => ({
 for (const [why, provider, allowance, entries, room, rate] of [
   ["Parallel uses its allowance", "parallel", 0.4, journalCharge("parallel", 0.4), 0.6],
   ["the model leaves the shared pool intact", "openai", 0.5, journalCharge("openai", 0.5), 0.5],
-  ["an outstanding model hold", "openai", 0.5, journalCharge("openai", 0.25, { open: true }), 0.5],
+  ["a model hold draws on the pool until answered", "openai", 0.5, journalCharge("openai", 0.25, { open: true }), 0.25],
+  ["a hold beside another provider's reserve still fits", "parallel", 0.5, journalCharge("openai", 0.25, { open: true }), 0.25],
+  ...[TOOL_SESSION, DECISION_SESSION].map(key => [`an outstanding ${key} hold has a fixed provider`, "parallel", 0.5, [
+    { kind: "agentrun.session.key", data: { key, conversation: 2 } },
+    ...journalCharge("parallel", 0.5, { open: true }),
+  ], 0.5]),
   ["served deployment overrides the fallback", "azure", 0.5, journalCharge("openai", 0.25, { servedHost: "demo.openai.azure.com" }), 0.5],
   ["a different provider keeps its reserve", "openai", 0.5, journalCharge("parallel", 0.2), 0.3],
   ["only the amount spent is credited", "parallel", 0.4, journalCharge("parallel", 0.1), 0.6],
@@ -960,6 +965,42 @@ for (const [why, provider, allowance, entries, room, rate] of [
   await paid.admit(jevStep("fits", room));
   assert.equal(reads, 2, "one journal snapshot per admission");
   assert.equal(await ledger.spentUsd(), room, "the host does not book the child's charge again");
+});
+
+for (const servedHost of ["demo.openai.azure.com", "api.openai.com"]) test(`operator decision room waits for a routed model's provider (${servedHost})`, async t => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  const { launchAllowancesOf } = await import("../dist/run-limits.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const limits = providerLimits("openai", 0.5);
+  const f = await fixture(t, { limits });
+  const claim = await f.firstClaim();
+  const { sessions, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const policy = launchAllowancesOf({ limits });
+  const model = { id: "gpt-5-mini", api: "openai-responses", chargedBy: "openai", outputCeiling: 1000,
+    price: { input: 250, output: 250, cacheRead: 0, cacheWrite: 0 } };
+  const cap = runCap({ ...policy, sessions, capUsd: () => 1, modelOf: () => model });
+  const key = "harness";
+  const { models } = await modelPortFor(await sessions.open(key), { ...policy, key, beforeRequest: cap.before });
+  const ticket = await models.beforeRequest({ key, label: "ask", model: model.id, turn: 1, maxTurns: null,
+    spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 });
+  const start = (await sessions.read(key)).find(r => r.kind === "runner.request").data;
+  assert.deepEqual([start.charged_by, start.heldUsd], ["openai", 0.5]);
+  const ledger = runnerLedger(f.store, claim, 1, undefined, policy.rateOf, undefined, limits, async by => {
+    const journal = f.store.readJournal("run");
+    try {
+      return besideHostSpend(await journalEntries(journal, BACKGROUND_CONTEXT), new Set(), policy.rateOf, by);
+    } finally {
+      await journal.close(BACKGROUND_CONTEXT);
+    }
+  });
+  const paid = ledger.over(undefined);
+  await assert.rejects(paid.admit(jevStep("concurrent", 0.5)), { name: "CapRefusal" });
+  await models.afterRequest({ input: 1000, output: 1000, cacheRead: 0, usd: 0.5, servedHost }, ticket);
+  const retry = paid.admit(jevStep("after", 0.5));
+  if (servedHost === "api.openai.com") await retry;
+  else await assert.rejects(retry, { name: "CapRefusal" });
 });
 
 for (const rate of [1, 2]) test("open, settled and mirrored host bookings draw the allowance once at rate " + rate, async t => {
