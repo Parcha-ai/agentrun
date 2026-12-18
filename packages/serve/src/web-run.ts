@@ -326,8 +326,10 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
       const binding = fee.by === "jev" ? hostedJev(env) : undefined;
       if (binding?.route !== "operator_gateway") return paidRequest(fee, send);
       const rank = await binding.ranking?.();
-      return paidRequest({ ...fee, by: "typesafe", operatorRank: rank?.tag ?? "operator_jev_rank" },
-        held => rank ? ranking.run(rank, send, held) : send(held));
+      if (!rank) throw Object.assign(new Error("Operator Jev ranking is unavailable. Retry the request."), {
+        code: "operator_jev_unavailable", unsent: true, retryable: true,
+      });
+      return paidRequest({ ...fee, by: "typesafe", operatorRank: rank.tag }, held => ranking.run(rank, send, held));
     }
     if (!tools || !request || (proxy && fee.by === "firecrawl") ||
         (fee.by === "jev" && (hostedJev(env) || handedKeyOf(env, JEV_KEY_ENV) === undefined))) {
