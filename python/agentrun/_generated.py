@@ -597,6 +597,7 @@ __all__ = [
     "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
+    "GetRunLearningResponseObjectCompiledRepick",
     "GetRunLearningResponseObjectGraded",
     "GetRunLearningResponseObjectProblemsItem",
     "GetRunLearningResponseObjectUsed",
@@ -802,6 +803,8 @@ __all__ = [
     "LearningResource",
     "Limits",
     "LimitsMaxCostUsd",
+    "ListAgentPanesResponse",
+    "ListAgentPanesResponsePanesItem",
     "ListAgentsResponse",
     "ListAllRunsResponse",
     "ListApiKeysResponse",
@@ -827,6 +830,9 @@ __all__ = [
     "ListComputerProvidersResponse",
     "ListComputerProvidersResponseObject1",
     "ListComputerProvidersResponseObject1PicksItem",
+    "ListComputerProvidersResponseObject1PicksItemAvailability",
+    "ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItem",
+    "ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItemGpu",
     "ListComputerProvidersResponseObject1PicksItemGpu",
     "ListComputerProvidersResponseObject1PicksItemNetwork1",
     "ListComputerProvidersResponseObject1PicksItemNetwork2",
@@ -842,9 +848,15 @@ __all__ = [
     "ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb",
     "ListComputerProvidersResponseObject1PicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject1SkippedItem",
+    "ListComputerProvidersResponseObject1SkippedItemAvailability",
+    "ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItem",
+    "ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItemGpu",
     "ListComputerProvidersResponseObject2",
     "ListComputerProvidersResponseObject2KindsItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemAvailability",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItemGpu",
     "ListComputerProvidersResponseObject2KindsItemPicksItemGpu",
     "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1",
     "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork2",
@@ -860,6 +872,9 @@ __all__ = [
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject2KindsItemSkippedItem",
+    "ListComputerProvidersResponseObject2KindsItemSkippedItemAvailability",
+    "ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItem",
+    "ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItemGpu",
     "ListComputerVolumesResponse",
     "ListComputerVolumesResponseVolumesItem",
     "ListComputersResponse",
@@ -1503,6 +1518,9 @@ __all__ = [
     "StartHeldComputerResponseObject1Size",
     "StartHeldComputerResponseObject1TriedItem",
     "StartHeldComputerResponseObject1Why",
+    "StartHeldComputerResponseObject1WhyAvailability",
+    "StartHeldComputerResponseObject1WhyAvailabilityRowsItem",
+    "StartHeldComputerResponseObject1WhyAvailabilityRowsItemGpu",
     "StartHeldComputerResponseObject1WhyGpu",
     "StartHeldComputerResponseObject1WhyNetwork1",
     "StartHeldComputerResponseObject1WhyNetwork2",
@@ -3678,6 +3696,20 @@ class GetAgentPackageResponseReportRemadeItem(TypedDict):
     reason: str
 
 
+class ListAgentPanesResponse(TypedDict):
+    panes: list[ListAgentPanesResponsePanesItem]
+    max_panes: int | None
+
+
+class ListAgentPanesResponsePanesItem(TypedDict):
+    name: str
+    run_id: str
+    cli: str | None
+    state: str
+    stopping: bool
+    folder: str
+
+
 class ResolveSourceSyncBody(TypedDict):
     revision: str
     snapshot: str
@@ -5116,6 +5148,7 @@ class _ListComputerProvidersResponseObject1PicksItemRequired(TypedDict):
 
 
 class ListComputerProvidersResponseObject1PicksItem(_ListComputerProvidersResponseObject1PicksItemRequired, total=False):
+    availability: ListComputerProvidersResponseObject1PicksItemAvailability
     billing: str
 
 
@@ -5216,9 +5249,79 @@ class ListComputerProvidersResponseObject1PicksItemSize(_ListComputerProvidersRe
     disk_gb: float
 
 
-class ListComputerProvidersResponseObject1SkippedItem(TypedDict):
+class _ListComputerProvidersResponseObject1PicksItemAvailabilityRequired(TypedDict):
+    source: Literal["vendor", "declared"]
+    evidence: Literal["capacity", "catalog", "quota", "unknown"]
+    read_at: str
+    rows: list[ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItem]
+
+
+class ListComputerProvidersResponseObject1PicksItemAvailability(_ListComputerProvidersResponseObject1PicksItemAvailabilityRequired, total=False):
+    error: str
+
+
+class _ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItemRequired(TypedDict):
+    type: str
+    regions_with_capacity: list[str] | None
+
+
+class ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItem(_ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItemRequired, total=False):
+    startable: bool
+    gpu: ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItemGpu
+    aliases: list[str]
+    cpus: float
+    memory_gb: float
+    arch: Literal["amd64", "arm64"]
+    usd_per_hour: float
+    billing: str
+    observed_at: str
+
+
+class ListComputerProvidersResponseObject1PicksItemAvailabilityRowsItemGpu(TypedDict):
+    type: str
+    count: int
+
+
+class _ListComputerProvidersResponseObject1SkippedItemRequired(TypedDict):
     provider: str
     reason: str
+
+
+class ListComputerProvidersResponseObject1SkippedItem(_ListComputerProvidersResponseObject1SkippedItemRequired, total=False):
+    availability: ListComputerProvidersResponseObject1SkippedItemAvailability
+
+
+class _ListComputerProvidersResponseObject1SkippedItemAvailabilityRequired(TypedDict):
+    source: Literal["vendor", "declared"]
+    evidence: Literal["capacity", "catalog", "quota", "unknown"]
+    read_at: str
+    rows: list[ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItem]
+
+
+class ListComputerProvidersResponseObject1SkippedItemAvailability(_ListComputerProvidersResponseObject1SkippedItemAvailabilityRequired, total=False):
+    error: str
+
+
+class _ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItemRequired(TypedDict):
+    type: str
+    regions_with_capacity: list[str] | None
+
+
+class ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItem(_ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItemRequired, total=False):
+    startable: bool
+    gpu: ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItemGpu
+    aliases: list[str]
+    cpus: float
+    memory_gb: float
+    arch: Literal["amd64", "arm64"]
+    usd_per_hour: float
+    billing: str
+    observed_at: str
+
+
+class ListComputerProvidersResponseObject1SkippedItemAvailabilityRowsItemGpu(TypedDict):
+    type: str
+    count: int
 
 
 class ListComputerProvidersResponseObject2(TypedDict):
@@ -5255,6 +5358,7 @@ class _ListComputerProvidersResponseObject2KindsItemPicksItemRequired(TypedDict)
 
 
 class ListComputerProvidersResponseObject2KindsItemPicksItem(_ListComputerProvidersResponseObject2KindsItemPicksItemRequired, total=False):
+    availability: ListComputerProvidersResponseObject2KindsItemPicksItemAvailability
     billing: str
 
 
@@ -5355,9 +5459,79 @@ class ListComputerProvidersResponseObject2KindsItemPicksItemSize(_ListComputerPr
     disk_gb: float
 
 
-class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
+class _ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRequired(TypedDict):
+    source: Literal["vendor", "declared"]
+    evidence: Literal["capacity", "catalog", "quota", "unknown"]
+    read_at: str
+    rows: list[ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItem]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemAvailability(_ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRequired, total=False):
+    error: str
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItemRequired(TypedDict):
+    type: str
+    regions_with_capacity: list[str] | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItem(_ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItemRequired, total=False):
+    startable: bool
+    gpu: ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItemGpu
+    aliases: list[str]
+    cpus: float
+    memory_gb: float
+    arch: Literal["amd64", "arm64"]
+    usd_per_hour: float
+    billing: str
+    observed_at: str
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemAvailabilityRowsItemGpu(TypedDict):
+    type: str
+    count: int
+
+
+class _ListComputerProvidersResponseObject2KindsItemSkippedItemRequired(TypedDict):
     provider: str
     reason: str
+
+
+class ListComputerProvidersResponseObject2KindsItemSkippedItem(_ListComputerProvidersResponseObject2KindsItemSkippedItemRequired, total=False):
+    availability: ListComputerProvidersResponseObject2KindsItemSkippedItemAvailability
+
+
+class _ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRequired(TypedDict):
+    source: Literal["vendor", "declared"]
+    evidence: Literal["capacity", "catalog", "quota", "unknown"]
+    read_at: str
+    rows: list[ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItem]
+
+
+class ListComputerProvidersResponseObject2KindsItemSkippedItemAvailability(_ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRequired, total=False):
+    error: str
+
+
+class _ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItemRequired(TypedDict):
+    type: str
+    regions_with_capacity: list[str] | None
+
+
+class ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItem(_ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItemRequired, total=False):
+    startable: bool
+    gpu: ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItemGpu
+    aliases: list[str]
+    cpus: float
+    memory_gb: float
+    arch: Literal["amd64", "arm64"]
+    usd_per_hour: float
+    billing: str
+    observed_at: str
+
+
+class ListComputerProvidersResponseObject2KindsItemSkippedItemAvailabilityRowsItemGpu(TypedDict):
+    type: str
+    count: int
 
 
 class PushHeldComputerResponse(TypedDict):
@@ -5525,6 +5699,7 @@ class _StartHeldComputerResponseObject1WhyRequired(TypedDict):
 
 
 class StartHeldComputerResponseObject1Why(_StartHeldComputerResponseObject1WhyRequired, total=False):
+    availability: StartHeldComputerResponseObject1WhyAvailability
     billing: str
 
 
@@ -5623,6 +5798,39 @@ class StartHeldComputerResponseObject1WhySize(_StartHeldComputerResponseObject1W
     cpus: float
     memory_gb: float
     disk_gb: float
+
+
+class _StartHeldComputerResponseObject1WhyAvailabilityRequired(TypedDict):
+    source: Literal["vendor", "declared"]
+    evidence: Literal["capacity", "catalog", "quota", "unknown"]
+    read_at: str
+    rows: list[StartHeldComputerResponseObject1WhyAvailabilityRowsItem]
+
+
+class StartHeldComputerResponseObject1WhyAvailability(_StartHeldComputerResponseObject1WhyAvailabilityRequired, total=False):
+    error: str
+
+
+class _StartHeldComputerResponseObject1WhyAvailabilityRowsItemRequired(TypedDict):
+    type: str
+    regions_with_capacity: list[str] | None
+
+
+class StartHeldComputerResponseObject1WhyAvailabilityRowsItem(_StartHeldComputerResponseObject1WhyAvailabilityRowsItemRequired, total=False):
+    startable: bool
+    gpu: StartHeldComputerResponseObject1WhyAvailabilityRowsItemGpu
+    aliases: list[str]
+    cpus: float
+    memory_gb: float
+    arch: Literal["amd64", "arm64"]
+    usd_per_hour: float
+    billing: str
+    observed_at: str
+
+
+class StartHeldComputerResponseObject1WhyAvailabilityRowsItemGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _StartHeldComputerResponseObject1TriedItemRequired(TypedDict):
@@ -9935,6 +10143,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    pane_name: str
 
 
 class ExternalRef(TypedDict):
@@ -10372,11 +10581,20 @@ class _GetRunLearningResponseObjectCompiledRequired(TypedDict):
 
 class GetRunLearningResponseObjectCompiled(_GetRunLearningResponseObjectCompiledRequired, total=False):
     stopped: Literal["learning_bound"]
+    repick: GetRunLearningResponseObjectCompiledRepick
 
 
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class _GetRunLearningResponseObjectCompiledRepickRequired(TypedDict):
+    outcome: Literal["rewritten", "unreached", "refused"]
+
+
+class GetRunLearningResponseObjectCompiledRepick(_GetRunLearningResponseObjectCompiledRepickRequired, total=False):
+    rules: list[str]
 
 
 class GetRunLearningResponseObjectCompile1(TypedDict):
@@ -10600,6 +10818,7 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    pane_name: str
     mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
 
@@ -15113,6 +15332,7 @@ OPERATIONS: dict[str, Operation] = {
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listAgentPanes": Operation(method="GET", path="/agents/{agent_id}/panes", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreLearningFile": Operation(method="POST", path="/agents/{agent_id}/learning/files/{file}/restore", path_params=("agent_id", "file"), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="text", secret=False, public_fields=(), tagged=True),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15139,7 +15359,7 @@ OPERATIONS: dict[str, Operation] = {
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "openHeldComputerPort": Operation(method="POST", path="/computers/held/{id}/ports", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "live", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pushHeldComputer": Operation(method="POST", path="/computers/held/{id}/push", path_params=("id",), multi_segment=(), query=("to", "ignore", "force"), headers=(), body=OperationBody(required=True, types=("application/x-tar", "application/gzip", "application/octet-stream")), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15427,6 +15647,10 @@ class AgentsResource(Group):
         """The agent's current revision as a template package (GET /agents/{agent_id}/package)."""
         return self._call("getAgentPackage", (agent_id,), None, None, timeout=timeout)
 
+    def panes(self, agent_id: str, *, timeout: float | None = None) -> ListAgentPanesResponse:
+        """EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes)."""
+        return self._call("listAgentPanes", (agent_id,), None, None, timeout=timeout)
+
     def resolve_source_sync(self, agent_id: str, body: ResolveSourceSyncBody, *, timeout: float | None = None) -> ResolveSourceSyncResponse:
         """Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve)."""
         return self._call("resolveSourceSync", (agent_id,), body, None, timeout=timeout)
@@ -15539,9 +15763,9 @@ class ComputersResource(Group):
         """Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports)."""
         return self._call("openHeldComputerPort", (id,), body, None, timeout=timeout)
 
-    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, volumes: str | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
+    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, live: bool | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, volumes: str | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
-        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb, "volumes": volumes}, timeout=timeout)
+        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "live": live, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb, "volumes": volumes}, timeout=timeout)
 
     def push(self, id: str, body: RawBody, *, to: str | None = None, ignore: str | None = None, force: Literal["true", "false"] | None = None, body_type: str | None = None, timeout: float | None = None) -> PushHeldComputerResponse:
         """Push a folder of files onto a held computer (POST /computers/held/{id}/push)."""

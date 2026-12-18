@@ -92,7 +92,7 @@ interface Position { pointer: string; path: string; node: Record<string, unknown
 const esc = (key: string) => key.replace(/~/g, "~0").replace(/\//g, "~1");
 
 /** The schema positions directly below `node`, in the order they are visited. */
-function childrenOf({ pointer, path, node, inAllOf }: Position): Position[] {
+function childrenOf({ pointer, path, node, inAllOf }: Position, wire: boolean): Position[] {
   const out: Position[] = [];
   const add = (sub: unknown, at: string, readable: string, allOf = inAllOf): void => {
     if (isObject(sub)) out.push({ pointer: at, path: readable, node: sub, inAllOf: allOf });
@@ -110,6 +110,8 @@ function childrenOf({ pointer, path, node, inAllOf }: Position): Position[] {
     if (isObject(sub)) add(sub, `${pointer}/${key}`, key === "items" ? `${path}[]` : `${path}${path ? "." : ""}(${key})`);
     else if (Array.isArray(sub)) sub.forEach((s, i) => add(s, `${pointer}/${key}/${i}`, `${path}[${i}]`));
   }
+  // Pi shares the Responses policy but can forward schemas the Codex CLI strips whole.
+  if (wire) for (const key of ["contains", "propertyNames", "additionalItems"]) add(node[key], `${pointer}/${key}`, `${path}.${key}`);
   for (const key of ["not", "if", "then", "else"]) add(node[key], `${pointer}/${key}`, `${path}${path ? "." : ""}(${key})`);
   if (Array.isArray(node.prefixItems)) node.prefixItems.forEach((s, i) => add(s, `${pointer}/prefixItems/${i}`, `${path}[${i}]`));
   if (isObject(node.patternProperties)) for (const [name, sub] of Object.entries(node.patternProperties)) add(sub, `${pointer}/patternProperties/${esc(name)}`, `${path}.(${name})`);
@@ -118,7 +120,7 @@ function childrenOf({ pointer, path, node, inAllOf }: Position): Position[] {
 
 /** Every schema position of `schema`, depth first, with `$defs` and union branches. A loop with its own stack, so no
  *  depth of schema overflows the call stack. */
-function positions(schema: unknown): Position[] {
+function positions(schema: unknown, wire = false): Position[] {
   const out: Position[] = [];
   if (!isObject(schema)) return out;
   const stack: Position[] = [{ pointer: "", path: "", node: schema, inAllOf: false }];
@@ -129,10 +131,21 @@ function positions(schema: unknown): Position[] {
     if (seen.has(here.node)) continue;
     seen.add(here.node);
     out.push(here);
-    const below = childrenOf(here);
+    const below = childrenOf(here, wire);
     for (let i = below.length - 1; i >= 0; i -= 1) stack.push(below[i]!);
   }
   return out;
+}
+
+/** Responses can fail to compile a pattern intersected with a length range, rejecting the
+ *  whole request. Keep the range on the model's copy. The original still validates calls. */
+export function catalogParameters(schema: unknown): unknown {
+  const paired = ({ node }: Position) => typeof node.pattern === "string" &&
+    (typeof node.minLength === "number" || typeof node.maxLength === "number");
+  if (!positions(schema, true).some(paired)) return schema;
+  const copy = structuredClone(schema);
+  for (const position of positions(copy, true)) if (paired(position)) delete position.node.pattern;
+  return copy;
 }
 
 /** The shapes of `schema` Codex would drop or retype, as one refusal each: `<tool>: <pointer>: <keyword> is not supported by

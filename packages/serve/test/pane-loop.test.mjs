@@ -46,7 +46,7 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 clockHook.deregister();
-const { bridgeConnection, sharedBox, startCodexAttach } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, codexOnRunner, sharedBox, startCodexAttach } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
@@ -592,7 +592,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -650,18 +650,27 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
     ...hosted,
   };
   // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
-  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
-  const runner = startRunner({
-    store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
-    // in its runner is a process of its own; else the pane loop alone, in this process.
-    createLoop: ownProcesses || isolation
-      ? childLoops({ deps: host, isolation: isolation ?? { kind: "process", why: "a test's runner" }, log: host.log })
-      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
-  });
-  t.after(() => runner.close().catch(() => {}));
+  // `unheard`: the runner hears no command written (a store in another process) and its command poll's tick never comes, so
+  // a row sent is handed on by no delivery: only a read of the close's own finds it.
+  const watched = (target) => (listen) => target.watchCommands((event) => (unheard && event.what === "written" ? undefined : listen(event)));
+  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : key === "watchCommands" ? watched(target) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const runnerOf = (name, deps) => {
+    const one = startRunner({
+      store: claimed, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...(unheard ? { commandPollMs: 600_000 } : {}),
+      // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
+      // in its runner is a process of its own; else the pane loop alone, in this process.
+      createLoop: ownProcesses || isolation
+        ? childLoops({ deps, isolation: isolation ?? { kind: "process", why: "a test's runner" }, log: host.log })
+        : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, deps) : undefined) }),
+    });
+    t.after(() => one.close().catch(() => {}));
+    return one;
+  };
+  const runner = runnerOf("runner-a", host);
+  // `another(hosted)`: a second runner over the same store, its host as `hosted` changes it.
+  const another = (more = {}) => runnerOf("runner-b", { ...host, ...more });
   const entries = async () => (await journalEntries(server.readJournal(started?.runId ?? RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, store, sandbox, logged, requests, entries, runner, dir };
+  return { server, store, sandbox, logged, requests, entries, runner, another, dir };
 }
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
@@ -801,9 +810,14 @@ test("an owner-only pane on a host where the jail can't hold (neither tier) runs
   // Said in the runner's log too, with why, not only on the run's row.
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
-  // Its class, on the end the run's error is served from.
+  // Its class, on the end the run's error is served from: its start failed before its session, so no model was called.
+  // The run's setup failed (the computer's jail), never its CLI's or its model's error, and no model named.
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.deepEqual(failedView.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(failedView.error));
+  assert.deepEqual(failedView.error?.details, { reason: "setup" }, JSON.stringify(failedView.error));
+  assert.doesNotMatch(failedView.error?.message ?? "", /model/i, JSON.stringify(failedView.error));
+  const ends = (await failing.entries()).filter((e) => e.kind === KINDS.end);
+  assert.deepEqual(ends.map((e) => [e.data.state, e.data.cause]), [["failed", "setup"]], JSON.stringify(ends));
+  assert.doesNotMatch(ends[0].data.error, /model/i, JSON.stringify(ends));
 
   const jailed = await paneRun(t, { hosted: { serverFacts: () => ({ runner: { placement: "separate" } }) } });
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
@@ -1875,6 +1889,39 @@ async function paidSearch(t, { capUsd, fees, collect }) {
   return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
 }
 
+test("a live pane stop waits for an accepted price before its end", { timeout: 120_000 }, async t => {
+  const { EndReports } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const price = Promise.withResolvers(), ready = Promise.withResolvers();
+  const finish = EndReports.prototype.finish;
+  t.mock.method(EndReports.prototype, "finish", function () {
+    const done = finish.call(this);
+    setImmediate(() => price.resolve(0.25));
+    return done;
+  });
+  let reported;
+  const { server, entries } = await paneRun(t, {
+    instructions: "Code. Then call web_search.",
+    launched: { max_cost_usd: 5, host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { live_usage_v1: true } },
+    hosted: { paneWeb: () => ({
+      web_search: async () => {
+        const paid = paidLedger();
+        await paid.admit({ id: "job", name: "search", holdUsd: 1, basis: "estimate" });
+        await paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
+        reported = paid.amend("receipt", () => { ready.resolve(); return price.promise; });
+        reported.catch(() => {});
+        return { ok: true, text: "found" };
+      },
+      web_fetch: async () => ({ ok: true, text: "page" }),
+    }) },
+  });
+  await ready.promise;
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", "pane stopped");
+  assert.deepEqual((await entries()).filter(e => e.kind === "runner.charge").map(e => e.data.usd), [0.25]);
+  assert.equal(await reported, 0.25);
+  assert.equal((await paidPartsOverStore(server, RUN)).tools_usd, 0.25);
+});
+
 test("a pane forwards a later reported price to its paid session", { timeout: 120_000 }, async (t) => {
   const collect = async (paid) => {
     await paid.admit({ id: "job", name: "search", holdUsd: 1, basis: "estimate" });
@@ -2255,6 +2302,100 @@ test("a Codex pane's call of an agent's priced MCP tool is booked on the run's l
   assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - 0.05) < 1e-9, `tools_usd is the tool's price: ${JSON.stringify(parts)}`);
 });
 
+const LTX = "lightricks/ltx-2.5/text-to-video/fast";
+const KLING = "fal-ai/kling-video/v2.5-turbo/pro/text-to-video";
+const FAL_REQUEST = "00000000-0000-4000-8000-0000000000b2";
+const asText = (body) => ({ content: [{ type: "text", text: JSON.stringify(body) }] });
+
+/** A fake fal server (fal-estimated-mcp-run.test.mjs's) saved with the toolkit fal and pinned with fal's meter, and a capped
+ *  Codex pane of an agent granted its submit_job whose session submits `job` once and never waits for it, then is stopped:
+ *  how many submits reached the server, the paid turns booked on the run's paid-tools session, the runner's log lines
+ *  about settles, and the run's tool lines. `pricing`: get_pricing's answer. `journalOf`: the claim's journal, as handed. */
+async function falJobAtStop(t, { job, pricing, journalOf }) {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
+  const token = `not-a-secret-${"pane-agent-fal-bearer"}`;
+  const fake = await startFakeMcp({ token });
+  t.after(() => fake.close());
+  fake.tools.get_pricing = { description: "fal's price for an endpoint.", input: { type: "object", properties: { endpoint_id: { type: "string" } }, required: ["endpoint_id"], additionalProperties: false }, run: (args) => pricing ? pricing(args) : asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.01, unit: "units", currency: "USD" }], next_cursor: null, has_more: false }) };
+  fake.tools.submit_job = { description: "Submit a fal job.", input: { type: "object", properties: {} }, run: (args) => asText({ status: "submitted", endpoint_id: args.endpoint_id, request_id: FAL_REQUEST, has_result: false, submission_replayed: false, next_action: "call wait_for_jobs with this request_id" }) };
+  fake.tools.wait_for_jobs = { description: "Wait for fal jobs.", input: { type: "object", properties: {} }, run: () => asText({ status: "resolved", all_terminal: true, jobs: [] }) };
+  const revised = async (server) => {
+    const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
+    registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
+    t.after(() => registry.close());
+    await registry.save("fal", { url: fake.url, auth: { type: "bearer", token }, toolkit: "fal" });
+    const row = await server.mcp.server("fal");
+    const tools = row.tools.filter((tool) => tool.name === "submit_job" || tool.name === "wait_for_jobs").map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema }));
+    return { body: { tools: ["mcp:fal/submit_job", "mcp:fal/wait_for_jobs"], approvals: "never" }, mcpPin: { fal: { url: row.url, tools, meter: "fal" } } };
+  };
+  const { server, entries, logged } = await paneRun(t, { revised, instructions: `Code. [fake: call submit_job ${JSON.stringify(job)}]`, launched: { max_cost_usd: 5 }, hosted: { mcpLoopback: true }, ...(journalOf ? { journalOf } : {}) });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  await until(async () => (await lines()).find((line) => line.server === "fal"), `the agent's fal server reached through the pane: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const journal = await entries();
+  const paid = journal.filter((e) => e.kind === RUNNER_RECORDS.request && e.data?.paid === true);
+  const inPaid = new Set(paid.map((e) => String(e.conversationId)));
+  const usage = await runUsageOverStore(server, RUN);
+  return {
+    submits: fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "submit_job").length,
+    held: paid.map((e) => e.data.heldUsd ?? null),
+    turns: journal.filter((e) => e.kind === RUNNER_RECORDS.turn && inPaid.has(String(e.conversationId))).map((e) => e.data),
+    settleLogs: logged.filter((line) => /could not be settled|could not be opened again/.test(line)),
+    toolLines: (usage?.lines ?? []).filter((line) => line.meter === "tools"),
+  };
+}
+
+test("a fal job a Codex pane's call left running is settled at the pane's end by the claim's MCP, as a headless run's is: an estimated job at its estimate, its receipt kept with that estimate as its ceiling", { timeout: 120_000 }, async (t) => {
+  const { submits, turns, settleLogs, toolLines } = await falJobAtStop(t, { job: { endpoint_id: LTX, input: { prompt: "a fox" } } });
+  assert.equal(submits, 1);
+  assert.deepEqual(turns.map((turn) => turn.usd), [2.6], `settled once, at its estimate: ${JSON.stringify(turns)}`);
+  assert.equal(turns[0].awaitingCharge?.ceilingUsd, 2.6, "its receipt kept, so fal's charge may lower it: the hold fallback writes a bare figure");
+  assert.deepEqual(settleLogs, [], "nothing left for the fallback");
+  assert.deepEqual(toolLines.map((line) => [line.usd, line.billable]), [[2.6, true]]);
+});
+
+test("a fal job a Codex pane's call left running whose price fal would not give is booked at the pane's end unknown, with its receipt: never at its hold as a charge, never $0", { timeout: 120_000 }, async (t) => {
+  const { submits, held, turns, settleLogs } = await falJobAtStop(t, { job: { endpoint_id: KLING, input: { prompt: "a wave", duration: "5" } }, pricing: () => ({ content: [{ type: "text", text: "rate limited" }], isError: true }) });
+  assert.equal(submits, 1, "sent under the cap, unpriced");
+  assert.ok(held.length === 1 && held[0] > 0, `held room on the cap: ${JSON.stringify(held)}`);
+  assert.deepEqual(turns.map((turn) => [turn.usd, turn.awaitingCharge !== undefined]), [[null, true]], `unknown with its receipt: ${JSON.stringify(turns)}`);
+  assert.deepEqual(settleLogs, []);
+});
+
+test("a fal job left running at a Codex pane's end whose settle the store refuses once is still booked: the failed paid-tools session is opened again before the fallback", { timeout: 120_000 }, async (t) => {
+  let refuse = 1;
+  const refused = [];
+  // The claim's journal, its first commit of a paid step's settle (a runner.turn with no model usage) refused, as a store
+  // that fails one write would.
+  const journalOf = (journal) => new Proxy(journal, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          const text = JSON.stringify(batches);
+          if (refuse > 0 && text.includes(RUNNER_RECORDS.turn) && !text.includes("usage")) {
+            refuse -= 1;
+            refused.push(text.slice(0, 120));
+            throw new Error("the store refused this write");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const { submits, turns, settleLogs, toolLines } = await falJobAtStop(t, { job: { endpoint_id: LTX, input: { prompt: "a fox" } }, journalOf });
+  assert.equal(submits, 1);
+  assert.equal(refused.length, 1, "the job's settle met the refusal");
+  // The reopened session's open writes the refused settle as the claim's MCP asked for it: at the estimate, its receipt kept.
+  assert.deepEqual(turns.map((turn) => [turn.usd, turn.awaitingCharge?.ceilingUsd]), [[2.6, 2.6]], `booked once all the same: ${JSON.stringify(turns)}`);
+  assert.deepEqual(settleLogs, [], `no settle left failing: ${JSON.stringify(settleLogs)}`);
+  assert.deepEqual(toolLines.map((line) => [line.usd, line.billable, line.absorbed ?? null]), [[2.6, true, null]], `in the run's cost, not absorbed: ${JSON.stringify(toolLines)}`);
+});
+
 /** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
 async function fakeGitHubApp(t) {
   const minted = [];
@@ -2403,6 +2544,94 @@ test("a pane whose CLI ends with no runner closing still fails, in the same word
     return now.state === "failed" && now.runner === null && now;
   }, `the pane fails: ${said()}`);
   assert.equal(row.summary, "Codex's session ended: app-server exited (0)");
+  // Still its CLI's own error, served with its model: a CLI that ran and ended is never the harness missing.
+  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(view.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(view.error));
+});
+
+/** A fetch of the pane's Codex on the runner, run as runnerCodex runs its own (codexOnRunner), that waits on a child of
+ *  its shell until something signals it: the child's pid written to `pid` once it runs. */
+function stalledFetch(t) {
+  const pid = join(scratch(t, "stalled-fetch"), "pid");
+  return { pid, fetch: () => codexOnRunner(`set -eu\nsleep 60 &\necho $! > ${JSON.stringify(pid)}\nwait $!`) };
+}
+
+/** The pid `fetching`'s child wrote, once the pane waits on the fetch to start its CLI (it says what the CLI is told
+ *  right before): a signal then ends the step before the session, never the setup before it. */
+async function fetchWaitedOn(fetching, logged) {
+  const said = () => logged.join("\n");
+  await until(() => /Codex is told \d+ bytes of instructions/.test(said()), `the pane waits on its Codex: ${said()}`);
+  return Number(await until(() => existsSync(fetching.pid) && readFileSync(fetching.pid, "utf8").trim(), `the fetch runs: ${said()}`));
+}
+
+test("a pane whose Codex fetch on the runner a machine's stop ends as its runner closes is handed back, not failed, and the next runner starts it", { timeout: 120_000 }, async (t) => {
+  const fetching = stalledFetch(t);
+  const { server, runner, another, logged, entries } = await paneRun(t, { hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  // The stop's signal reaches the fetch's child first (its shell exits 143, "Terminated"); the runner's own is handled a
+  // moment later (runner.ts RUN_GONE_CLOSE_WAIT_MS).
+  process.kill(await fetchWaitedOn(fetching, logged), "SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.notEqual(row.state, "failed", `the machine's stop failed the pane before its session: ${JSON.stringify(row)} ${said()}`);
+  assert.equal(row.runner, null, "its claim was let go");
+  assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.end), [], "no end written: the next claim starts it");
+  // The next runner claims it and its Codex starts there.
+  another({ paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the next runner's session is handed over: ${said()}`);
+  const resumed = await server.runs.get(RUN);
+  assert.equal(resumed.runner, "runner-b", JSON.stringify(resumed));
+  assert.notEqual(resumed.state, "failed", JSON.stringify(resumed));
+});
+
+test("a pane whose Codex fetch on the runner fails with no runner closing fails as the harness not available here, never as its model's error", { timeout: 120_000 }, async (t) => {
+  // Signalled too, but by nothing that closes the runner: the run fails once the runner's close does not come.
+  const fetching = stalledFetch(t);
+  const signalled = await paneRun(t, { hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  process.kill(await fetchWaitedOn(fetching, signalled.logged), "SIGTERM");
+  const row = await until(async () => {
+    const now = await signalled.server.runs.get(RUN);
+    return now.state === "failed" && now.runner === null && now;
+  }, `the pane fails: ${signalled.logged.join("\n")}`);
+  assert.match(row.summary, /^Codex \S+ on the runner: /, JSON.stringify(row));
+  const view = await viewOverStore(signalled.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(view.error?.details, { reason: "harness_install" }, JSON.stringify(view.error));
+
+  // A fetch that fails on its own: its words, the same class.
+  const failing = await paneRun(t, { hosted: { paneCodex: { fetch: () => codexOnRunner("echo 'the Codex package fetched is not the pinned one (sha512-x)' >&2; exit 4"), boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const failed = await until(async () => {
+    const now = await failing.server.runs.get(RUN);
+    return now.state === "failed" && now;
+  }, `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match(failed.summary, /^Codex \S+ on the runner: the Codex package fetched is not the pinned one \(sha512-x\)$/);
+  assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: Codex \\S+ on the runner: the Codex package fetched`), failing.logged.join("\n"));
+  const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(failedView.error?.details, { reason: "harness_install" }, JSON.stringify(failedView.error));
+});
+
+test("a person's stop no delivery has handed on yet, when its runner's close hands back a pane whose Codex fetch a machine's stop ended, ends it at that close, stopped: no later claim fetches its CLI again", { timeout: 120_000 }, async (t) => {
+  const fetching = stalledFetch(t);
+  const { server, runner, another, logged, entries } = await paneRun(t, { unheard: true, hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  const pid = await fetchWaitedOn(fetching, logged);
+  // Written before the close, never handed on: the runner did not hear it and its command poll's tick has not come.
+  const sent = await sendCommand(server, RUN, { kind: "stop" });
+  process.kill(pid, "SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.outcome, row.summary, row.runner], ["stopped", "cancelled", "stopped by a person", null], `the queued stop ends the pane at the close: ${JSON.stringify(row)} ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === KINDS.end).length, 1, "its end is written once");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.id === sent.id);
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+  // A runner that starts after it never claims the run, so never fetches its Codex again.
+  let fetched = 0;
+  another({ paneCodex: { fetch: async () => (fetched++, APP_SERVER), boxBinary: "/fake/codex", jail: FAKE_JAIL } });
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  assert.equal(fetched, 0, `a later claim fetched the CLI again: ${said()}`);
+  const after = await server.runs.get(RUN);
+  assert.deepEqual([after.state, after.runner], ["stopped", null], JSON.stringify(after));
 });
 
 test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {

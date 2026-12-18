@@ -13,9 +13,14 @@ import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { pageGuardFrom, webJevOff, webResultGuardFrom } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
-import { paidRequest } from "./paid-calls.js";
+import { bookingRefusal, paidRequest, roomOf, webSlot } from "./paid-calls.js";
+import { PaidRefused, type Pay } from "@parcha/agentrun-web";
+import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
+import { held } from "./runner/held.js";
+import { digest, DirectRefusal, dispatchTool, observation, type Direct } from "./direct-tools.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
+import { until } from "./until.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { type HeldView, heldViewOf, webHoldOptions } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
@@ -227,6 +232,158 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
+const directWeb = new WeakMap<NodeJS.ProcessEnv, Exclude<Direct, undefined>>();
+export const heldWeb = (env: NodeJS.ProcessEnv) => directWeb.get(env) === false ? held() : undefined;
+export const hasDirectWeb = (env: NodeJS.ProcessEnv) => directWeb.has(env);
+export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
+  if (tools !== undefined) directWeb.set(env, tools);
+}
+
+// One approved tool invocation can use several providers. Keep the approval
+// local to that invocation, never on the shared Web or its environment.
+const webApproval = new AsyncLocalStorage<{ claim(signal?: AbortSignal): Promise<void>; sends: number; blocked: boolean }>();
+export async function withWebApproval<T>(check: { spend?: () => Promise<string | undefined>; release?: () => Promise<void> },
+    run: () => Promise<T>): Promise<T> {
+  const { spend, release } = check;
+  if (!spend) return run();
+  let spent: Promise<string | undefined> | undefined;
+  let interrupted = false;
+  const approval = {
+    sends: 0,
+    blocked: false,
+    async claim(signal?: AbortSignal) {
+      if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+      try {
+        signal?.throwIfAborted();
+        spent ??= spend();
+        const refusal = await (signal ? until(spent, signal) : spent);
+        signal?.throwIfAborted();
+        if (refusal !== undefined) throw new PaidRefused(refusal);
+      } catch (error) {
+        approval.blocked = true;
+        interrupted = signal?.aborted === true;
+        throw error;
+      }
+    },
+  };
+  try { return await webApproval.run(approval, run); }
+  finally {
+    approval.blocked = true;
+    if (spent && !approval.sends) {
+      // The store write may still commit after the caller stops. Give back
+      // only a successful spend, without extending the cancelled request.
+      const cleanup = spent.then(refusal => refusal === undefined ? release?.() : undefined);
+      if (interrupted) void cleanup.catch(() => serverLog(logLine("web_approval_release_failed", {})));
+      else await cleanup;
+    }
+  }
+}
+
+// Direct fetch and keyless providers have no paid claim.
+// Check at dispatch so an unused fallback cannot consume the approval.
+async function claimWebSend(signal?: AbortSignal) {
+  const approval = webApproval.getStore();
+  if (!approval) return;
+  await approval.claim(signal);
+  signal?.throwIfAborted();
+  if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+  approval.sends++;
+}
+
+// Parallel adds a random session to each Web. A resumed claim gets a new
+// Web, but the same approved search or extract must still match its receipt.
+function replayBody(provider: string, path: string, body: unknown) {
+  if (provider !== "parallel" || (path !== "/v1/search" && path !== "/v1/extract") || typeof body !== "string") return body;
+  const input: unknown = JSON.parse(body);
+  if (!input || typeof input !== "object" || !Object.hasOwn(input, "session_id")) return body;
+  delete (input as Record<string, unknown>).session_id;
+  return JSON.stringify(input);
+}
+
+export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
+  return async (fee, send, request) => {
+    const tools = directWeb.get(env);
+    if (tools === undefined) return paidRequest(fee, send);
+    if (!tools || !request || (proxy && fee.by === "firecrawl") ||
+        (fee.by === "jev" && handedKeyOf(env, JEV_KEY_ENV) === undefined)) {
+      throw new PaidRefused("Web admission unavailable for this route.");
+    }
+    if (fee.unpriced && !request.reportsBilled) {
+      throw new PaidRefused("Unpriced web requests require a provider that reports a billed figure.");
+    }
+    const { call, ordinal, paid } = webSlot();
+    const call_id = "web-" + digest([call, ordinal]);
+    const signal = request.signal ?? new AbortController().signal;
+    const approval = webApproval.getStore();
+    let admitted = false;
+    try {
+      if (approval?.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+      const snapshot = digest([request.path, request.body]);
+      const body = replayBody(fee.by, request.path, request.body);
+      const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
+        input_digest: body === request.body ? snapshot : digest([request.path, body]) };
+      const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
+      const direct: typeof tools = approval ? { ...tools, beforeClaim: async (...args) => {
+        await tools.beforeClaim?.(...args);
+        await approval.claim(signal);
+      } } : tools;
+      return await dispatchTool(direct, paid, signal, action,
+        async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
+        async (c, booking) => {
+          admitted = true;
+          if (approval?.blocked || signal.aborted || c.provider_micros !== provider_micros || snapshot !== digest([request.path, request.body])) {
+            if (approval) approval.blocked = true;
+            await booking.release();
+            await tools.journal.record({ ...observation(c, "unsent"), reason: "request_changed", billable: false });
+            return { kind: "unsent" as const, why: "Web request changed before dispatch." };
+          }
+          // Throws are uncertain. Only explicit evidence of no send frees the approval.
+          if (approval) approval.sends++;
+          const sent = await send(fee.usd);
+          if ("unbilled" in sent) {
+            if (approval) { approval.sends--; approval.blocked = true; }
+            await booking.release();
+            await tools.journal.record({ ...observation(c, "unsent"), reason: "provider_unsent", billable: false });
+            return { kind: "unsent" as const, why: sent.unbilled };
+          }
+          const billed = sent.billed;
+          const stated = billed === true ? sent.providerUsd :
+            billed === false && (sent.providerUsd === undefined || sent.providerUsd === 0) ? 0 : undefined;
+          const actual = stated !== undefined && Number.isFinite(stated) && stated >= 0 ? Math.round(stated * 1e6) : null;
+          if (actual === null || !Number.isSafeInteger(actual)) {
+            // Preserve the answer and the hold until provider evidence resolves the charge.
+            await tools.journal.record(observation(c, "uncertain"));
+            return { kind: "held" as const, usd: fee.usd };
+          }
+          const local = Math.round(settledUsd(sent, fee.usd) * 1e6);
+          // The cap covers both the provider bill and the web price. Preserve
+          // the admitted rating inside the quote, including sponsorship.
+          const basis = Math.max(actual, local);
+          const correct = billed && (provider_micros === null || basis > provider_micros);
+          const rated = correct ? booking.measuredMicros(call_id, basis) : undefined;
+          if (!Number.isSafeInteger(local) || (correct && rated === undefined)) {
+            await tools.journal.record({ ...observation(c, "uncertain"), actual_provider_micros: actual });
+            return { kind: "held" as const, usd: fee.usd };
+          }
+          try {
+            if (billed) await booking.settle(call_id, local, rated);
+            else await booking.release();
+          } finally {
+            await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),
+              actual_provider_micros: actual, billable: billed,
+              ...(local !== actual && { web_settled_micros: local }) });
+          }
+          return settledCharge(sent, fee.usd);
+        }, async () => { throw new PaidRefused("Web call already dispatched."); });
+    } catch (error) {
+      if (approval) approval.blocked = true;
+      if (error instanceof PaidRefused) throw error;
+      if (!admitted && roomOf(error)) throw new PaidRefused((await bookingRefusal(error, call, fee)).refused);
+      if (error instanceof DirectRefusal) throw new PaidRefused(error.message);
+      throw new PaidRefused("Web call could not be confirmed. Do not retry this request.");
+    }
+  };
+}
 /** One Robots for each run's environment, as its Web: web_fetch and web_save count a host's first pages together and
  *  share its robots.txt. */
 const robotsKept = new WeakMap<NodeJS.ProcessEnv, Robots>();
@@ -252,7 +409,7 @@ export function robotsOf(env: NodeJS.ProcessEnv): Robots {
  *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
  *  keyless, any hold known then, and its classifier (Jev's model and that it ranks, or off); never a key. A search's deadlines
  *  are its call's (web-search.ts), never the Web's. */
-export function webOf(env: NodeJS.ProcessEnv): Web {
+export function webOf(env: NodeJS.ProcessEnv, runnerBudget?: ReturnType<typeof admitFetchOf>): Web {
   const made = webs.get(env);
   if (made) return made;
   const order = ordersOf(env);
@@ -272,7 +429,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
   const runId = fetchRunOf(env);
-  const budget = admitFetchOf(runId ?? randomUUID());
+  const budget = runnerBudget ?? admitFetchOf(runId ?? randomUUID());
   const pageGuard = pageGuardFrom(env);
   const resultGuard = webResultGuardFrom(env);
   const resultLog = (line: string) => errLine(line, "info", runId);
@@ -290,9 +447,15 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
+    beforeKeyless: claimWebSend,
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
-    guard: GUARD,
-    pay: paidRequest,
+    guard: { ...GUARD, async fetch(url, options) {
+      // A failed admission must not fall through to a direct fetch and cache
+      // its answer while the approved call is waiting to resume.
+      await claimWebSend(options.signal);
+      return GUARD.fetch(url, options);
+    } },
+    pay: webPay(env, firecrawlProxy !== undefined),
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
@@ -310,6 +473,16 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     admit: async (host, url) => (await robots.check(url, await fetchOptions(env, FAUX_ENV))) ?? budget(host),
     ...webHoldOptions(env, serverLog),
   });
+  // A separate run process cannot mint a quote. Its runner rebuilds the
+  // provider request from the launch and the web tool's arguments.
+  const seam = heldWeb(env);
+  if (seam) {
+    web.search = (input, options) => seam.webSearch({ ...input, n: input.n ?? options?.n }, options?.signal);
+    web.fetch = (url, options) => {
+      const part = options?.part ?? options?.fallback;
+      return seam.webFetch({ url, offset: part?.offset, max_chars: part?.maxChars, objective: options?.find }, options?.signal);
+    };
+  }
   webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));
   return web;
