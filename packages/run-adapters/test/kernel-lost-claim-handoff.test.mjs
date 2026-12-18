@@ -122,3 +122,17 @@ test("another run's booking never takes what a lost claim of this run handed on"
   assert.equal(turns.length, 1);
   assert.equal(turns[0].data.cut, true, `the other run's own request is cut, never booked at this run's cost: ${JSON.stringify(turns[0])}`);
 });
+
+test("a handed-off answer settles its reservation once after the replacement writer records it", async () => {
+  const store = memorySessionStore({ scope: "reservation-handoff" });
+  const settled = [];
+  const first = await modelPortFor(await store.open(KEY), {
+    key: KEY, beforeRequest: () => ({ holdUsd: HOLD, reservation: { id: "first", settle: async usd => settled.push(usd) } }),
+  });
+  const ticket = await first.models.beforeRequest({ model: MODEL });
+  const again = await claimOf(store);
+  await assert.rejects(first.models.afterRequest(KNOWN, ticket, { end: "answered", usd: KNOWN.usd }), SessionFenced);
+  await again.booking.bookCut();
+  await again.booking.bookCut();
+  assert.deepEqual(settled, [KNOWN.usd]);
+});

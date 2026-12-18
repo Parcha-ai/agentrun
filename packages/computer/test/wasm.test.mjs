@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { helloMismatch, kindCases, kindOf, PROTOCOL_VERSION } from "../dist/index.js";
 import { createSurface } from "../dist/surface/index.js";
 
 const hello = {
@@ -28,6 +29,18 @@ function device(value = receipt, features = hello.features) {
 	}, { ...hello, features });
 	return { surface, calls };
 }
+
+test("an embedded computer pairs with only wasm at 0.3 and has its own conformance case", () => {
+	assert.equal(PROTOCOL_VERSION, "0.2");
+	const paired = { name: "Board", hello };
+	assert.equal(helloMismatch(paired, hello), undefined);
+	assert.equal(kindOf(hello), "embedded");
+	for (const patch of [{ protocol: "0.2" }, { groups: [] }, { groups: ["wasm", "exec"] }, { os: "linux" }]) {
+		assert.ok(helloMismatch(paired, { ...hello, ...patch }));
+	}
+	const ids = kindCases("embedded").map((c) => c.id);
+	assert.ok(ids.includes("wasm.run-bounded") && !ids.includes("exec.argv"));
+});
 
 test("the surface compiles WAT and sends only the module, label and event, returning the device receipt", async () => {
 	const { surface, calls } = device();

@@ -31,6 +31,10 @@ interface LearningWriteDeps {
   lookingBack(row: RunRow): Promise<KeptEnd | undefined>;
   saveGrade(agentId: string, grade: Grade, label: string | undefined): Promise<Grade>;
   auditGrade(row: RunRow, grade: Grade): Promise<void>;
+  /** Refuses a grade with words (`label`, which its feedback round sends the run as a steer and reopens it on) from any
+   *  caller but a server token, on a run whose computer has open egress: 409, or a retryable 503 while its launch cannot
+   *  be read (server.ts). */
+  refuseOpenLabel(req: IncomingMessage, runId: string): Promise<void>;
   learnedDraftToolsOf(id: string): ReturnType<DraftTools>;
   reset(id: string): Promise<void>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -41,7 +45,7 @@ const ifMatch = (req: IncomingMessage) => typeof req.headers["if-match"] === "st
 
 export function learningWriteRoutes({
   store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, reset, send,
-  bodyOf, runWrite, lookingBack, saveGrade, auditGrade,
+  bodyOf, runWrite, lookingBack, saveGrade, auditGrade, refuseOpenLabel,
 }: LearningWriteDeps) {
   async function getLearningCorrections(res: ServerResponse, id: string) {
     await needAgent(id);
@@ -105,6 +109,9 @@ export function learningWriteRoutes({
       ...(typeof m.workflow === "string" ? { workflow: m.workflow } : {}), ...(typeof m.workflow_digest === "string" ? { digest: m.workflow_digest } : {}),
       ...(typeof m.workflow_promotion === "number" ? { promotion: m.workflow_promotion } : {}),
     };
+    // Words with it reopen an ended run for a turn on them (runner/feedback-round.ts): on a run whose computer has open
+    // egress, a server token's alone, refused before anything is written. A grade with none writes only the grade.
+    if (typeof body.label === "string" && body.label.trim()) await refuseOpenLabel(req, row.id);
     // The grade and its audit row are written to the agent's learning in its delete turn (agentWrite): a grade whose body
     // came in while a DELETE ran waits for it and finds the agent gone, so nothing is written after its learning went.
     const kept = await runWrite(row.agentId, row.id, async () => {

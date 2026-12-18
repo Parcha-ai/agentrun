@@ -137,14 +137,17 @@ export interface McpForClaimOptions {
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
  *  whether its launch has a cap, and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
-export function claimMetering(deps: { readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
-  web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd">):
+export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "settings" | "commands">; readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
+  web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd" | "turnRates">):
   Pick<McpForClaimOptions, "capped" | "media" | "data" | "protectedMcp"> {
   const protectedMcp: McpToolsFor = async (claim, turnId) => {
     const tools = await deps.mcpTools?.(claim, turnId);
     if (!tools || !turnId || tools.key.turn_id !== turnId || tools.version !== 1 || !launch.hostScope || !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)
         || tools.key.run_id !== claim.runId || tools.key.claim_epoch !== claim.epoch) return null;
-    return tools;
+    if (!launch.features?.turn_budget_v1) return tools;
+    if (!deps.store) throw new Error("Missing turn ledger.");
+    const { protectedLedger } = await import("./runner-ledger.js");
+    return { ...tools, runner: protectedLedger(deps.store, claim, launch) };
   };
   return { data: deps.data, capped: launch.maxCostUsd !== undefined, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };

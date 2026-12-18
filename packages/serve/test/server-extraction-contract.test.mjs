@@ -80,8 +80,10 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 269);
-  assert.equal(digest(JSON.stringify(routes)), "c6371a020b258a486b57fca7929206ba5a667fde05acfd8f3535a83671b357cc");
+  assert.equal(routes.length, 277);
+  const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
+  assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
+  assert.equal(digest(JSON.stringify(routes)), "ca11476e03143d5e5f74948ed530e80d8f8fdc756c011589b08ed40c1cec886e");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -233,6 +235,70 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   const { accounts, document } = await servedOpenapi(t);
   await checkServedOpenapi(document);
   const { schemas, securitySchemes } = document.components;
+  const { paths } = document;
+  for (const [path, method, operation] of [
+    ["/embedded-device", "get", "getEmbeddedDevice"],
+    ["/embedded-device/reservations", "get", "listEmbeddedReservations"],
+    ["/embedded-device/pairings", "post", "createEmbeddedPairing"],
+    ["/embedded-device/pair", "post", "pairEmbeddedDevice"],
+    ["/embedded-device/attach", "get", "attachEmbeddedDevice"],
+    ["/embedded-device/{provider}", "delete", "deleteEmbeddedDevice"],
+    ["/embedded-device/events", "post", "receiveEmbeddedEvent"],
+    ["/computers/events", "post", "receiveBoardEvent"],
+  ]) assert.equal(paths[path][method].operationId, operation, path);
+  for (const path of ["/embedded-device", "/embedded-device/reservations", "/embedded-device/attach"]) {
+    const { responses } = paths[path].get;
+    assert.deepEqual(responses[429], { $ref: "#/components/responses/RateLimited" }, path);
+    assert.deepEqual(responses[503], { $ref: "#/components/responses/Unavailable" }, path);
+  }
+  const inventory = paths["/embedded-device/reservations"].get.responses[200].content["application/json"].schema;
+  assert.equal(inventory.additionalProperties, false);
+  assert.deepEqual(inventory.required, ["devices"]);
+  const { minItems, maxItems, items } = inventory.properties.devices;
+  assert.deepEqual([minItems, maxItems], [1, 16]);
+  assert.equal(items.additionalProperties, false);
+  assert.deepEqual(items.required, ["provider", "profile", "status"]);
+  assert.deepEqual(Object.keys(items.properties), items.required);
+  assert.deepEqual(items.properties.profile.enum, ["board.v1", "thermometer.v1"]);
+  assert.deepEqual(items.properties.status.enum, ["unpaired", "online", "offline", "retired", "unavailable"]);
+
+  const reserved = paths["/embedded-device/events"].post;
+  const paired = paths["/computers/events"].post;
+  const events = reserved.requestBody.content["application/json"].schema.oneOf;
+  assert.equal(events.length, 2);
+  const [event, reading] = events;
+  assert.deepEqual(paired.requestBody.content["application/json"].schema, event);
+  assert.equal(event.additionalProperties, false);
+  assert.deepEqual(event.required, ["id", "type", "gap_ms", "peak"]);
+  assert.deepEqual(Object.keys(event.properties), event.required);
+  assert.equal(event.properties.type.const, "board.double_clap");
+  assert.equal(reading.additionalProperties, false);
+  assert.deepEqual(reading.required, ["id", "type", "metric", "unit", "value", "observed_at"]);
+  assert.deepEqual(Object.keys(reading.properties), reading.required);
+  assert.equal(reading.properties.type.const, "sensor.reading");
+  assert.equal(reading.properties.metric.const, "temperature");
+  assert.equal(reading.properties.unit.const, "F");
+  assert.equal(reading.properties.value.type, "number");
+  assert.equal(reading.properties.observed_at.type, "integer");
+  // A single legacy grant still gets only an acknowledgement. A profile returns matching firing keys.
+  const responses = reserved.responses[202].content["application/json"].schema.oneOf;
+  assert.equal(responses.length, 2);
+  const [legacy, profiled] = responses;
+  assert.deepEqual(legacy.properties, { accepted: { const: true } });
+  assert.equal(profiled.additionalProperties, false);
+  assert.deepEqual(profiled.required, ["firings"]);
+  assert.deepEqual(profiled.properties.firings.items, {
+    type: "object", additionalProperties: false, required: ["key"],
+    properties: { key: { type: "string", pattern: "^fir_[0-9a-f]{32}$" } },
+  });
+  assert.deepEqual(paired.responses[202].content["application/json"].schema.required, ["firings"]);
+  const settings = schemas.DefinitionInput.properties.tool_settings.properties;
+  const updating = paths["/settings/tools"].put.requestBody.content["application/json"].schema.properties;
+  for (const fields of [settings, updating]) {
+    const permission = fields.embedded.properties.permission;
+    assert.deepEqual(permission.enum, ["allow", "deny"]);
+    assert.equal(permission.description, fields.read.properties.permission.description);
+  }
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.ok(schemas.Capabilities.required.includes("result_guard"));
   assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "operator_gateway", "unavailable"]);

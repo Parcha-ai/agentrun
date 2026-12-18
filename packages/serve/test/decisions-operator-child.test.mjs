@@ -39,6 +39,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
     body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
+        turnRates: { "*": 1 },
         ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
@@ -57,9 +58,15 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
     }
     return claim;
   };
-  const start = async (exercise, prepare) => {
+  const start = async (exercise, prepare, { isolated = turnRoom === undefined } = {}) => {
     const claim = await firstClaim();
     await prepare?.(store, claim);
+    if (!isolated) {
+      const { held, decide, ledger } = decisionTurn({ store, env }, claim, live ? cap : undefined);
+      const outcome = promise => promise.then(() => "ok", error => error);
+      try { return await exercise({ decide, page: text => held.page(text, t.signal), outcome }); }
+      finally { await ledger.flush(5000); await store.release(claim); }
+    }
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -93,6 +100,14 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   return { gw, start, firstClaim, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
+test("an isolated protected turn refuses before sending or booking an operator decision", async t => {
+  const f = await fixture(t, { turnRoom: hold });
+  await assert.rejects(f.start(({ decide }) => decide(), undefined, { isolated: true }), /isolated runner cannot enforce a protected launch/);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.ledger(), undefined);
+  assert.equal(await f.operator(), undefined);
+});
+
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
   const f = await fixture(t, { turnRoom: hold, absorbed });
   const [first, second, guard] = await f.start(async ({ decide, page, outcome }) =>
@@ -106,10 +121,13 @@ for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw o
     assert.equal(row?.charges, undefined);
   } else {
     assert.match(second.message, /cap|budget/i);
-    assert.equal(row.by.typesafe, 5);
-    assert.equal(row.settled, 5);
-    assert.deepEqual(row.turn, { id: "one", settled: 5 });
-    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 5 }]);
+    assert.equal(row.by.typesafe, 6);
+    assert.equal(row.settled, 6);
+    assert.deepEqual(row.turn, { id: "one", settled: 6 });
+    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 6 }]);
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.ledgerCharges.find(c => c.id === Object.keys(row.charges)[0]).providerMicros, 5);
+    assert.deepEqual(sample.lines.filter(line => line.billable && line.charged_by === "typesafe").map(line => line.providerMicros), [5]);
   }
   assert.equal(f.gw.requests.length, absorbed ? 3 : 2);
   assert.equal((await f.operator()).spent, absorbed ? 18 : 12);
@@ -140,6 +158,16 @@ async function sampleDecision(store) {
   const sample = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
   assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
 }
+
+test("a fractional decision keeps its rounded-up admission cost after sampling", async t => {
+  const f = await fixture(t, { live: true, cap: 0.0001, turnRoom: 1_000_000_000 });
+  const turn = decisionTurn(f, await f.firstClaim(), 0.0001);
+  await turn.decide();
+  const ask = () => turn.ledger.over().admit(toolStep("fits after five micros", 0.000095));
+  await assert.rejects(ask(), { name: "CapRefusal" });
+  await sampleDecision(f.store);
+  await assert.rejects(ask(), { name: "CapRefusal" });
+});
 
 for (const cap of [undefined, 0.05]) {
   test(`sampled operator settlements count once against the ${cap ? "run cap across turns" : "turn guard"}`, async t => {
@@ -787,13 +815,14 @@ test("a child-supplied ranking tag cannot absorb an unpriced direct decision", a
 for (const host of [true, false]) test(`in-flight operator decision cut by ${host ? "host deadline" : "caller cancellation"}`, async t => {
   const deadline = new AbortController(), caller = new AbortController();
   const f = await fixture(t, { turnRoom: 1_000_000_000, gateway: { hold() { (host ? deadline : caller).abort(); return true; } } });
-  const { held } = decisionTurn(f, await f.firstClaim());
+  const { held, ledger } = decisionTurn(f, await f.firstClaim());
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => ms === 30_000 ? deadline.signal : timeout(ms));
   await assert.rejects(held.child.provider.decide(ask, { decisionId: "ask", signal: caller.signal, deadlineMs: null }),
     host ? { code: "outcome_unknown", costUsd: null, costBasis: "unknown" } : { code: "aborted" });
   assert.equal(f.gw.requests.length, 1);
   assert.equal((await f.operator()).spent, hold);
+  await ledger.flush(5000);
   assert.equal(await f.customer(), hold);
 });
 
