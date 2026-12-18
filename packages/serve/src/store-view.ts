@@ -982,9 +982,9 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const whole = booked && split ? book(await priced(full, unpricedPaidCalls(full).size > 0)) : booked;
   // The host settles a whole claim, including learning. Only the full journal can
   // match that total. Without a booking we cannot assign the excess to either part.
-  const journal = whole?.total;
+  const before = whole && { usd: whole.total.usd, unpriced: whole.total.unpriced };
   if (whole) includeOperatorDecisions(whole, operator, attempts);
-  const unassigned = split && (whole?.total.usd !== journal?.usd || whole?.total.unpriced !== journal?.unpriced);
+  const unassigned = split && (whole?.total.usd !== before?.usd || whole?.total.unpriced !== before?.unpriced);
   const bill = !unassigned && booked && bound && bound.unpriced && retriesPriced(entries, attempts, bound.unpriced)
     ? billAtBound(bound, booked, whole) : undefined;
   const exactBill = bill !== undefined && booked && booked.total.usd !== null
