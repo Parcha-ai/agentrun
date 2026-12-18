@@ -3,9 +3,10 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import initWabt from "wabt";
 import { WebSocketServer } from "ws";
 import { enrollVirtualBoard, startVirtualBoard } from "./virtual.mjs";
@@ -171,6 +172,35 @@ test("only pair on loopback and never forward the code through a redirect", asyn
   assert.equal(tries, 1);
 });
 
+test("a copied driver needs only its installed dependencies", async (t) => {
+  const dir = await mkdtemp(new URL("./standalone-", import.meta.url));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const copy = pathToFileURL(dir + "/virtual.mjs");
+  await copyFile(new URL("./virtual.mjs", import.meta.url), copy);
+  assert.equal(typeof (await import(copy)).enrollVirtualBoard, "function");
+});
+
+test("the CLI keeps its pairing while the server takes six seconds to admit it", { timeout: 20_000 }, async (t) => {
+  const { server, ws, computer } = await endpoints(t);
+  ws.on("connection", (socket) => {
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: "cli", method: "hello" }));
+    socket.once("message", () => {
+      const admission = setTimeout(() => {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "ping" }));
+        socket.once("message", () => socket.close(1000));
+      }, 6000);
+      socket.once("close", () => clearTimeout(admission));
+    });
+  });
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./virtual.mjs", import.meta.url)), server]);
+  t.after(() => child.kill());
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stdin.end(code + "\n");
+  assert.equal((await once(child, "close"))[0], 0);
+  assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
+});
+
 test("the CLI pairs once, prints one selection and reattaches on each runner handoff", { timeout: 5000 }, async (t) => {
   const { server, ws, computer, token, http } = await endpoints(t);
   let pairs = 0, sockets = 0;
@@ -327,6 +357,30 @@ test("a refusal or redirect consumes the gesture, exposes no peak and never rese
   assert.deepEqual(await board.doubleClap(next), { status: 307, body: null });
   assert.equal(await readPeak(call), 0);
   assert.deepEqual(seen, [clap.id, next.id]);
+});
+
+test("a started subscription keeps its own reading when the next delivery fails", async (t) => {
+  for (const dropped of [false, true]) {
+    const started = Promise.withResolvers();
+    const { board, call } = await paired(t, (_body, res) => started.resolve(res));
+    board.arm();
+    const sent = board.doubleClap(clap);
+    const response = await started.promise;
+    const first = readPeak(call, clap.id);
+    if (dropped) {
+      response.destroy();
+      await assert.rejects(sent);
+    } else {
+      response.writeHead(500).end();
+      assert.equal((await sent).status, 500);
+    }
+    assert.equal(await first, clap.peak);
+    assert.equal(await readPeak(call), 0, "no unscoped reading without an acknowledgement");
+    assert.equal(await readPeak(call, "a".repeat(32)), 0);
+    board.arm();
+    await assert.rejects(board.doubleClap(clap), /already used/i);
+    assert.equal(await readPeak(call, clap.id), 0);
+  }
 });
 
 test("a run arriving during the event POST waits for acceptance before reading the clap", async (t) => {

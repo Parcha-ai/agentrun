@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { request } from "node:http";
 import WebSocket from "ws";
-import { isMain } from "../../scripts/is-main.mjs";
 
 const hello = {
   protocol: "0.3", version: "0.3.0", os: "esp-idf", kind: "embedded", arch: "xtensa",
@@ -154,10 +153,13 @@ export async function enrollVirtualBoard({ server, code }) {
   return { computer, connect: () => connect(endpoint, computer, token, state) };
 }
 
+// A store writer can hold up admission for ten seconds. Bound the whole attach, including the upgrade.
+const attachTimeoutMs = 15_000;
+
 async function connect(endpoint, computer, token, state) {
   const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
     agent: false, headers: { authorization: `Bearer ${token}` },
-    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: 5000,
+    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: attachTimeoutMs,
   });
   let armedUntil = 0;
   function arm() {
@@ -180,10 +182,13 @@ async function connect(endpoint, computer, token, state) {
     if (state.seen.has(id)) throw new Error("Double clap ID already used");
     if (state.seen.size >= 4096) throw new Error("Pair again to send more virtual events");
     state.seen.add(id);
-    const reading = { id, peak: 0, expires: now + 90_000 };
+    const reading = { id, peak, accepted: false, expires: now + 90_000 };
     state.snapshot = reading;
     reading.delivery = post(endpoint, "/events", { id, type: "board.double_clap", gap_ms, peak }, token).then(reply => {
-      if (reply.status === 202) reading.peak = peak;
+      // One subscription can start before another fails. A lost reply or server error
+      // leaves the sample available by event ID only. An explicit refusal clears it.
+      if (reply.status === 202) reading.accepted = true;
+      else if (reply.status < 500) reading.peak = 0;
       return reply;
     });
     return reading.delivery;
@@ -191,14 +196,14 @@ async function connect(endpoint, computer, token, state) {
   function peakFor(event) {
     const { snapshot } = state;
     if (!snapshot || performance.now() >= snapshot.expires) return 0;
-    return event === undefined || event === snapshot.id ? snapshot.peak : 0;
+    return event === snapshot.id || (event === undefined && snapshot.accepted) ? snapshot.peak : 0;
   }
 
   const waiting = new Map();
   let online = false;
   const ready = Promise.withResolvers();
   const closed = Promise.withResolvers();
-  const timeout = setTimeout(() => ws.terminate(), 5000);
+  const timeout = setTimeout(() => ws.terminate(), attachTimeoutMs);
   let lastSeen = performance.now();
   function heard() { lastSeen = performance.now(); }
   const heartbeat = setInterval(() => {
@@ -296,7 +301,7 @@ async function main(server = "http://127.0.0.1:7340") {
   }
 }
 
-if (isMain(import.meta)) {
+if (import.meta.main) {
   main(process.argv[2]).catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
