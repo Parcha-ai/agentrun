@@ -122,6 +122,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions" | "reportSignal"> & {
 };
 import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
 import { queuedReport } from "./end-reports.js";
+import { FalCostLost } from "./paid-receipts.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
@@ -1577,8 +1578,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refusedFor: ((refusal: PaidCallRefused) => Promise<void>) | undefined;
         // Count the report before paidOf can yield to the stop. A report
         // already in this handoff still owns its place in the end drain.
-        const amend: NonNullable<RunTools["amend"]> = async (key, price) => {
-          const amount = await (await paidOf()).amend?.(key, price);
+        const amend: NonNullable<RunTools["amend"]> = async (key, price, delivery) => {
+          const amount = await (await paidOf()).amend?.(key, price, delivery);
           if (amount !== undefined) absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
           return amount;
         };
@@ -1604,8 +1605,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
           paid: {
             rememberCharge: async (id, receipt) => (await paidOf()).rememberCharge?.(id, receipt),
-            amend: (key, price) => specNow?.runCap?.drainReports
-              ? reports.collect(() => amend(key, price)) : amend(key, price),
+            amend: (key, price, delivery) => specNow?.runCap?.drainReports
+              ? reports.collect(() => amend(key, price, delivery)) : amend(key, price, delivery),
             admit: async (request) => {
               const admission = await (await paidOf()).admit(request);
               if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy, request.tool === "browser" || request.tool === "compute" ? request.tool : "tools"), stays: request.hold === true || request.pending === true });
@@ -1784,7 +1785,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         const paidUnder: PaidBooking = {
           rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
-          amend: async (key, price) => checkAmend(await paid.amend?.(key, price)),
+          amend: async (key, price, delivery) => checkAmend(await paid.amend?.(key, price, delivery)),
           ...(paid.queuedAmend && { queuedAmend: async (key, ready) => checkAmend(await paid.queuedAmend!(key, ready)) }),
           admit: async (request) => {
             const admitted = await paid.admit({ ...request, under: spec.session.key });
@@ -1896,6 +1897,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             staleReads = 0;
             return answer;
           } catch (error) {
+            if (spec.runCap.turnBudget && error instanceof FalCostLost) {
+              const terminal = { refuse: error.message, forGood: true, ends: "platform" as const };
+              await pauseFor?.(terminal);
+              return terminal;
+            }
             if (spec.runCap.turnBudget && error instanceof Error && error.name === "UsageCutUnavailable" && ++staleReads >= 3) {
               throw new Error(staleUsage);
             }

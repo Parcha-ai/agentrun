@@ -884,11 +884,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
-            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price, delivery) => (await openTools()).amend?.(key, price, delivery);
             panePaid = {
               ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
+              amend: (key, price, delivery) => reports ? reports.collect(() => amend(key, price, delivery)) : amend(key, price, delivery),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it

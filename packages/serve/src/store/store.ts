@@ -499,6 +499,11 @@ export interface TurnReopen {
 }
 export class TurnConflict extends Error {}
 
+/** The admission write did not run. Its claim held, but the checked journal prefix moved. */
+export class JournalPositionChanged extends Error {
+  constructor(readonly nextSeq: number) { super("The journal changed during admission."); }
+}
+
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
@@ -1881,14 +1886,14 @@ export interface Settings {
    *  was refused. The nonempty prefix must contain the key, and limit must be a positive safe integer. With `claim`,
    *  holds the run's shared row lock and checks its epoch/lease in the same transaction as the insert, as replaceIf
    *  does: a stale claim throws Fenced and nothing is written. */
-  putIfAbsent(key: string, value: unknown, capacity?: { readonly prefix: string; readonly limit: number }, claim?: Claim): Promise<unknown>;
+  putIfAbsent(key: string, value: unknown, capacity?: { readonly prefix: string; readonly limit: number }, claim?: Claim & { journalNextSeq?: number }): Promise<unknown>;
   /** Saves `value` under `key` only while its row still holds `was` (as get read it), in one statement: a compare-and-set,
    *  so of two writers that read one row only one replaces it. True when it was replaced; false, with nothing written,
    *  when the row changed since or is gone. With `claim`, holds the run's shared row lock and checks its epoch/lease in
    *  the same transaction as the setting update; a stale claim throws Fenced without changing the setting.
    *  With source guards, lock their keys and this destination key in sorted order, compare the guards, then perform
    *  the same CAS. A changed/missing guard refuses the transaction; a stale destination still answers false. */
-  replaceIf(key: string, was: unknown, value: unknown, claim?: Claim, guards?: readonly SettingsGuard[]): Promise<boolean>;
+  replaceIf(key: string, was: unknown, value: unknown, claim?: Claim & { journalNextSeq?: number }, guards?: readonly SettingsGuard[]): Promise<boolean>;
   /** Compare and replace all rows in one transaction. An absent expected value means insert only.
    * Each key occurs once. A concurrent change returns false with every row left as it was. */
   replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
