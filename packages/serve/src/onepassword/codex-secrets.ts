@@ -15,11 +15,12 @@
 // Codex sent or to its own environment, and never to a file, an argv, $HOME or a git config. A refused command gets none.
 // The pane gets no `github` under a bash policy (pane-loop.ts), so such a pane's commands get none either.
 //
-// Refuse a file that contains a held value. A patch can write its input back, so never substitute masked bytes.
+// Refuse a file that contains a held value in any form a command's output is cut for (screen-mask.ts bytesHold). A patch
+// can write its input back, so never substitute masked bytes.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneGithub } from "../runner/pane-bridge.js";
 import type { PaneSecrets } from "./pane-secrets.js";
-import { byteMask } from "./screen-mask.js";
+import { byteMask, bytesHold } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
@@ -176,7 +177,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS,
       if (processId === null) {
         if (typeof result?.dataBase64 !== "string") return frame;
         const file = Buffer.from(result.dataBase64, "base64");
-        if (!values().some((value) => file.includes(value) || file.includes(JSON.stringify(value).slice(1, -1)))) return frame;
+        if (!bytesHold(values(), file)) return frame;
         return JSON.stringify({ id: message.id, error: { code: -32000, message: "The pane cannot read a file containing a held value." } });
       }
       if (processId === undefined || !result || !Array.isArray(result.chunks) || !values().length) return frame;
