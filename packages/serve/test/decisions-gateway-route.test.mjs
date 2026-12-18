@@ -386,8 +386,9 @@ test("hosted Jev gateway host: with the route unset only the run key reaches the
   const { gw, transport } = await captureGateway(t);
   const origin = "https://api.typesafe.ai";
   const env = layJevRunKey({ AGENT_MODEL_BASE_URL: origin, AGENTRUN_JEV_OPERATOR_KEY: OPERATOR }, { origin, key: () => RUN_KEY });
-  const { providers } = await decisionProvidersIn(env);
-  await providers.jev.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  const decisions = await decisionProvidersIn(env);
+  assert.ok(decisions?.providers.jev, "the run key must still reach the direct Jev provider with no hosted route");
+  await decisions.providers.jev.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
   assert.deepEqual(transport.mock.calls.map(c => String(c.arguments[0])), [origin + SYSTEMONE_PATH]);
   assert.deepEqual(gw.requests.map(r => r.bearer), [RUN_KEY]);
 });
