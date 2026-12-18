@@ -2876,6 +2876,9 @@ computer.
     scroll, and `hold`;
   - on macOS, a right-button double click or drag;
   - `+` as a key, since it joins Orgo's combinations.
+- **Scrolling.** Each Windows or macOS connection accepts up to 100 scroll calls across running and queued
+  batches. Each call covers up to 50 wheel clicks. A 120-click scroll uses three calls. If a batch would exceed
+  the limit, it returns `limit` with `done: 0`. Wait for earlier input to finish or split the batch.
 - **down and up.** Orgo has no separate press and release. A `down` is held in the client, across batches as the
   protocol says. Its `up` becomes one click (the pointer did not move) or one drag (from where it went down). A batch
   that fails releases a press it holds.
