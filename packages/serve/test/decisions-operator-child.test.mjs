@@ -16,6 +16,7 @@ import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { judgeFromProviders, runWorkflow } from "@parcha/agentrun-dsl";
+import { knownLinesOverStore } from "../dist/store-view.js";
 import { runUsageOverStore, usageJournalSample, usageLinesOf } from "../dist/run-usage.js";
 import { heldJev } from "../dist/runner/held-jev.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
@@ -671,6 +672,36 @@ for (const alongside of ["search only", "priced absorbed decision", "unpriced bi
     assert.equal(cost.learning_spend.bill_usd, billable ? null : search);
   });
 }
+
+test("a cut ranking leaves the priced claim subtotal in known lines exactly once", async t => {
+  const server = await serve(t, { runner: false });
+  const { f, claim } = await operatorSearch(t, true, { omitUsage: true }, server);
+  await (await jevAllowance(f.store, claim, {}, () => {})(0.005))(0.005, false);
+  const part = (await f.operator()).decisions[claim.epoch];
+  assert.ok(part.unpricedRanks.length > 0);
+  assert.equal(part.so_far_usd, 0.005);
+  await f.store.runs.update(claim, { state: "ended", costUsd: null, metrics: { path: "agent" } });
+  assert.deepEqual(await knownLinesOverStore(f.store, "run"), { usd: 0.006, billable_usd: 0.001 });
+  assert.equal((await server.api("GET", "/runs/run")).body.cost.billable_usd, 0.001);
+});
+
+test("without operator decisions the bill still excludes absorbed browser time once", async t => {
+  const server = await serve(t, { runner: false });
+  const f = await fixture(t, { server });
+  const claim = await f.firstClaim();
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  await paid.admit(toolStep("search", 0.001));
+  await paid.settle("search", 0.001, {});
+  await paid.admit({ ...toolStep("browser", 0.005), tool: "browser", tag: "unheld:session" });
+  await paid.settle("browser", 0.005, {});
+  await paid.admit(toolStep("cut", 0.01));
+  await paid.settle("cut", null, {});
+  await f.store.runs.update(claim, { state: "ended", costUsd: null, metrics: { path: "agent" } });
+  assert.equal((await f.operator())?.decisions, undefined);
+  assert.deepEqual(await knownLinesOverStore(f.store, "run"), { usd: 0.006, billable_usd: 0.001 });
+  assert.equal((await server.api("GET", "/runs/run")).body.cost.billable_usd, 0.001);
+});
 
 for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
   const priced = kind === "priced", lost = kind === "thrown";
