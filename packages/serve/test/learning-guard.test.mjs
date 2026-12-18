@@ -455,6 +455,18 @@ test("a browser session's reserve held on the run's own process alone is never r
   assert.equal(await guardRoomOf(store, "run-1", undefined, undefined, roomReads), 0);
 });
 
+test("a served run held to its turn's guard with no cap goes on to its audit at its end, as a capped run does: its journal is read for its shadow's room", async () => {
+  const { withAudit } = await import("../dist/runner/audit.js");
+  for (const launch of [guarded, { ...guarded, maxCostUsd: 5 }]) {
+    // A store that records each thing read of it and refuses it: a start that reads nothing is seen to read nothing.
+    const touched = [];
+    const store = new Proxy({}, { get(_, key) { touched.push(String(key)); throw new Error(`store.${String(key)} read`); } });
+    const end = withAudit(undefined, { store, agentId: "a", revisionId: "r", context: {}, shown: async () => ({ text: "" }), log: () => {}, launch: { input: { content: "Start." }, harness: "pi", learning: { settings: {} }, ...launch }, redact: (text) => text });
+    await end({ runId: "run-1" });
+    assert.ok(touched.length > 0, `read for the audit: ${JSON.stringify(launch)}`);
+  }
+});
+
 test("a run in its own process: its runner's room reads (run-child-host heldFor) take off what the runner's ledger and the process's hold open, handed by its end step whatever step follows", async (t) => {
   const { storeOn, queued } = await import("./store-helpers.mjs");
   const { heldFor } = await import("../dist/runner/run-child-host.js");

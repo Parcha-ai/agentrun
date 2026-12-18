@@ -40,8 +40,10 @@ import { labelsOf } from "./run-labels.js";
 import { harnessOfBody } from "./harness.js";
 import { uuidv7 } from "./ids.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
-import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
-import { thinkingLevel } from "./model.js";
+import { chooseWorkflows, learnedSection, type LearnedWorkflow, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
+import { thinkingLevel, workflowNodes } from "./model.js";
+import { decisionModelsNamed } from "./decisions.js";
+import { inspectWorkflow } from "@parcha/agentrun-dsl";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -758,6 +760,9 @@ export interface StartDeps {
   /** The server's learning switch (learning.ts LearningMode): a run learns only when it is not "off" and its revision says
    *  so. Absent, no run learns. */
   readonly learning?: LearningMode;
+  /** An OpenRouter decision model's price, read from its catalog now (server.ts decisionPrice): what a start held to a
+   *  turn budget prices its learned workflows' decisions by (refuseUnpricedLearnedDecisions). Absent: none is read. */
+  decisionPrice?(model: string): Promise<unknown>;
   /** The agent's learning seed, read now (learning-run.ts seedFor): the learning commit a run starts from, or a reason it
    *  could not be read. Only read for a run that learns. */
   seedFor?(agentId: string): Promise<{ seed: Seed } | { failed: string }>;
@@ -828,7 +833,7 @@ const noShown: Shown = { text: (text) => text, name: (name) => name, holds: () =
  *  folder seedFor reads (seedFailed `other_disk`: it starts with nothing learned). `rounds`: a run's start reads its agent's
  *  open rounds (StartDeps.openRounds) first and names them (`after`). `denies`: the start denies tools of its own
  *  (RunCreate tool_settings), so the run is outside learning, as with the server's learning off (see below). */
-export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revision: Revision, rbody: StartBody, { use = false, settings, noWorkflows = false, model, disk, rounds = false, denies = false }: { use?: boolean; settings?: LearningLoop; noWorkflows?: boolean; model?: string; disk: string | null; rounds?: boolean; denies?: boolean }): Promise<NonNullable<RunLaunch["learning"]> | undefined> {
+export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revision: Revision, rbody: StartBody, { use = false, settings, noWorkflows = false, model, disk, rounds = false, denies = false, laid }: { use?: boolean; settings?: LearningLoop; noWorkflows?: boolean; model?: string; disk: string | null; rounds?: boolean; denies?: boolean; laid?: (flows: readonly LearnedWorkflow[]) => Promise<void> }): Promise<NonNullable<RunLaunch["learning"]> | undefined> {
   // A run started with `learning: "use"` starts from what its agent learned whatever its revision says, and keeps
   // nothing; one started with `learning: {settings}` learns for its agent with those loop numbers whatever its revision
   // says. The server's learning off still gives either nothing, and so does a start that denies tools of its own: one
@@ -851,11 +856,44 @@ export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revis
   // The folder could not be read (main's STOPPED.unreadable), or what it read could not be made into the start (main's
   // copy that threw, STOPPED.notCopied): the run starts with nothing learned, and its learning end says which.
   if (!("seed" in seeded)) return { seed: null, section: "", seedFailed: "unreadable", ...own };
+  let start: NonNullable<RunLaunch["learning"]>;
   try {
-    const start = startOfSeed(seeded.seed, deps.shown ? deps.shown() : noShown, own);
-    return after.length ? { ...start, after: [...after] } : start;
+    start = startOfSeed(seeded.seed, deps.shown ? deps.shown() : noShown, own);
   } catch {
     return { seed: null, section: "", seedFailed: "not_copied", ...own };
+  }
+  // `laid`: what the start checks of the workflows its seed lays (the ones startOfSeed named), outside the catch above, so
+  // its refusal refuses the start and never reads as a seed that could not be copied.
+  const names = start.workflows ?? [];
+  if (laid && names.length) await laid(seeded.seed.workflows.filter((flow) => names.includes(flow.name)));
+  return after.length ? { ...start, after: [...after] } : start;
+}
+
+/** Refuses a start held to a turn budget whose learned workflows (`flows`, as its seed lays them) ask an OpenRouter
+ *  decision model its catalog does not price (`price`, server.ts decisionPrice): under a turn's read the cap's rule takes
+ *  a model with no price while room is left (kernel/cap/port.ts), so that decision's spend would be kept to no budget.
+ *  As a capped workflow's start is refused for one (runnable.ts blockersOf), in its words. A catalog that can't be read is
+ *  no price. A workflow that does not parse is skipped: its call refuses it and nothing runs. */
+export async function refuseUnpricedLearnedDecisions(flows: readonly LearnedWorkflow[], price: (model: string) => Promise<unknown>): Promise<void> {
+  for (const flow of flows) {
+    let nodes: Record<string, unknown>[];
+    try {
+      const doc = JSON.parse(flow.workflow) as unknown;
+      nodes = workflowNodes(doc, inspectWorkflow(doc as Parameters<typeof inspectWorkflow>[0]));
+    } catch {
+      continue;
+    }
+    for (const { label, provider, model } of decisionModelsNamed(nodes)) {
+      if (provider !== "openrouter") continue;
+      const read = await price(model).then((value) => ({ value }), () => undefined);
+      if (read?.value) continue;
+      const retire = `Its owner can retire that workflow (POST /agents/{agent_id}/learning/files/{file}/retire, its workflows/${flow.name}/README.md), and no later run is given it.`;
+      const message = read
+        ? `The agent's learned workflow ${flow.name} asks the decision model ${model} at its node ${label}, which has no price in OpenRouter's catalog, so this run's turn budget cannot be kept on it.`
+        : `OpenRouter's catalog could not be read, so the price of the decision model ${model} that the agent's learned workflow ${flow.name} asks at its node ${label} is not known and this run's turn budget cannot be kept on it.`;
+      const fix = read ? retire : `Try the run again once OpenRouter's catalog answers. ${retire}`;
+      throw new ApiError("agent_not_runnable", message, { fields: [{ field: "learning", reason: "not_set_up_here", message, fix }], details: { learned_workflow: flow.name } });
+    }
   }
 }
 
@@ -1591,7 +1629,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // a disk its launch names is never started from the default disk's.
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
-  const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined });
+  const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined, ...(protectedTurn && deps.decisionPrice ? { laid: (flows) => refuseUnpricedLearnedDecisions(flows, deps.decisionPrice!) } : {}) });
   // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
   // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
   // its harness's thinking, its guidance and its metrics all read the one value.

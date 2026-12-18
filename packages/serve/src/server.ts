@@ -2569,6 +2569,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
     told,
     runnable,
+    // A start held to a turn budget prices its learned workflows' OpenRouter decisions at it (runs-over-store.ts
+    // refuseUnpricedLearnedDecisions), from the catalog as a capped start's check reads it.
+    decisionPrice,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
     // start, at the place it would run.

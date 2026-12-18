@@ -97,7 +97,7 @@ test("R8 (unit): readiness is read at each call, never kept", async () => {
 });
 
 /** prepareLaunch with the server's deps reduced to what a start reads here (turn-limits.test.mjs). */
-function prepare(body, { scoped, ownModelKey = true, media = false, refused, trigger } = {}) {
+function prepare(body, { scoped, ownModelKey = true, media = false, refused, trigger, learned, price } = {}) {
   const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, ...(body.hold ? { computer: { kind: "sandbox", provider: "docker" } } : {}) } };
   const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
   const calls = { scoped: 0, capped: [] };
@@ -109,9 +109,13 @@ function prepare(body, { scoped, ownModelKey = true, media = false, refused, tri
     runnable: async (_revision, _place, options) => (calls.capped.push(options.capped), options.held && refused ? { refused } : undefined), readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
     serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
     mediaReady: async () => true,
+    // The agent's learning, when the row gives it learned workflows: on, its seed laying them, and the catalog's prices.
+    ...(learned ? { learning: "on", seedFor: async () => ({ seed: { sha: "s1", corrections: "", workflows: learned } }), decisionPrice: price ?? (async () => null) } : {}),
   };
   const media_program = media ? { version: 1, language: "javascript", code: "return 42" } : undefined;
-  const launched = prepareLaunch(deps, entry, { input: { content: "Start." }, ...(media_program ? { media_program } : {}), ...body }, { ...(ownModelKey ? { ownModelKey } : {}), ...(trigger ? { trigger } : {}) });
+  // A protected start sends its turn rates beside its host scope, as a host does.
+  const rates = body.host_scope && scoped ? { turn_rates: { "*": 1 } } : {};
+  const launched = prepareLaunch(deps, entry, { input: { content: "Start." }, ...(media_program ? { media_program } : {}), ...rates, ...body }, { ...(ownModelKey ? { ownModelKey } : {}), ...(trigger ? { trigger } : {}) });
   return { launched, calls };
 }
 const scope = { source: "sample", kind: "session", id: "one", version: "1" };
@@ -179,7 +183,7 @@ test("a protected learning start with no cap counts its learning work's spend be
   const store = { runs: { get: async () => ({ state: "ended", costUsd: 3 }), launch: async () => ({ body: {} }) }, settings: { get: async () => undefined } };
   const learning = { seed: null, section: "" };
   const beside = (launch) => spentBesideOf({ input: { content: "Do it." }, title: "t", place: { mode: "runner" }, harness: "pi", learning, ...launch }, store, "run-1");
-  assert.equal(await beside({ hostScope: scope, initialTurnId: "turn-1", features: ON })(), 3);
+  assert.equal(await beside({ hostScope: scope, initialTurnId: "turn-1", features: ON, turnRates: { "*": 1 } })(), 3);
   assert.equal(await beside({ maxCostUsd: 5 })(), 3);
   assert.equal(beside({ features: { live_usage_v1: true } }), undefined);
   assert.equal(spentBesideOf({ input: { content: "Do it." }, title: "t", place: { mode: "runner" }, harness: "pi", features: ON }, store, "run-1"), undefined);
@@ -190,6 +194,48 @@ test("R10: switch on but no host scope is an ordinary start: readiness is never 
   const { launch } = await launched;
   assert.equal(Object.hasOwn(launch, "features"), false);
   assert.equal(calls.scoped, 0);
+});
+
+/** A learned workflow whose one decision asks OpenRouter's `model` (a judge, as learning compiles one). */
+const learnedFlow = (model, name = "coi-check") => ({ name, description: "Says whether a document is a certificate of incorporation.", workflow: JSON.stringify({
+  v: 2, name,
+  schemas: { In: { type: "object", required: ["doc"], properties: { doc: { type: "string" } } }, Coi: { type: "object", additionalProperties: false, required: ["is_coi"], properties: { is_coi: { type: "boolean", description: "Is `doc` a certificate of incorporation?" } } } },
+  input: { schemaId: "In" }, output: { schemaId: "Coi", path: "coi" },
+  root: { node: "chain", steps: [{ node: "judge", label: "coi", provider: "openrouter", model, state: { doc: "{doc}" }, out: "Coi", as: "coi" }] },
+}) });
+const pricedAt = (prices) => async (model) => (Object.hasOwn(prices, model) ? prices[model] : null);
+
+test("R13: a start held to a turn budget whose learned workflow asks a decision model the catalog does not price is refused, naming the workflow and how its owner retires it", async () => {
+  const learned = [learnedFlow("priced/one", "first"), learnedFlow("unpriced/two", "second")];
+  const price = pricedAt({ "priced/one": { promptUsd: 1e-6, completionUsd: 2e-6 } });
+  await assert.rejects(prepare({ host_scope: scope, learning: "use" }, { scoped: async () => ON, learned, price }).launched, (error) => {
+    assert.equal(error.code, "agent_not_runnable");
+    assert.match(error.message, /learned workflow second asks the decision model unpriced\/two at its node coi, which has no price in OpenRouter's catalog, so this run's turn budget cannot be kept on it/);
+    assert.deepEqual(error.extra.fields.map(({ field, reason }) => [field, reason]), [["learning", "not_set_up_here"]]);
+    assert.match(error.extra.fields[0].fix, /retire that workflow .*workflows\/second\/README\.md/);
+    assert.equal(error.extra.details.learned_workflow, "second");
+    return true;
+  });
+  // Capped too: a turn's read admits a model with no price under either bound.
+  await assert.rejects(prepare({ host_scope: scope, learning: "use", max_cost_usd: 5 }, { scoped: async () => ON, learned, price }).launched, (error) => error.code === "agent_not_runnable");
+  // A catalog that can't be read is no price: refused, retry named.
+  await assert.rejects(prepare({ host_scope: scope, learning: "use" }, { scoped: async () => ON, learned: [learnedFlow("priced/one")], price: async () => { throw new Error("down"); } }).launched, (error) => error.code === "agent_not_runnable" && /could not be read/.test(error.message) && /Try the run again/.test(error.extra.fields[0].fix));
+  // Every decision priced: it starts, its workflows laid.
+  const { launch } = await prepare({ host_scope: scope, learning: "use" }, { scoped: async () => ON, learned: [learnedFlow("priced/one")], price }).launched;
+  assert.deepEqual(launch.learning.workflows, ["coi-check"]);
+  assert.deepEqual(launch.features, ON);
+});
+
+test("R13 (flags off): with no turn budget pinned the same learned workflow starts as on main, its price never read", async () => {
+  let reads = 0;
+  const price = async () => (reads++, null);
+  const learned = [learnedFlow("unpriced/two")];
+  for (const [body, options] of [[{ host_scope: scope, learning: "use", max_cost_usd: 5 }, {}], [{ learning: "use", max_cost_usd: 5 }, { scoped: async () => ON }], [{ learning: "use" }, {}]]) {
+    const { launch } = await prepare(body, { ...options, learned, price }).launched;
+    assert.deepEqual(launch.learning.workflows, ["coi-check"]);
+    assert.equal(Object.hasOwn(launch, "features"), false);
+  }
+  assert.equal(reads, 0);
 });
 
 test("R1 (launch): without the scoped check a host-scoped start is as on main: no features", async () => {
@@ -241,7 +287,7 @@ test("R2/R8/R9 (server): capabilities and starts read readiness live; a started 
   withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1", ...GATEWAY }, SWITCHES);
   const { api, store } = await serve(t, { runner: false, faux: undefined, usageAdapters: adapters });
   await answered(api("POST", "/agents", GATEWAY_AGENT), 201);
-  const start = (key, fields = {}) => api("POST", "/agents/summary/runs", { input, host_scope: hostScope, model_key: "not-a-secret-run", ...fields }, { "idempotency-key": key });
+  const start = (key, fields = {}) => api("POST", "/agents/summary/runs", { input, host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run", ...fields }, { "idempotency-key": key });
 
   // R5 at the server: no runner yet.
   let caps = await answered(api("GET", "/capabilities"), 200);
@@ -265,7 +311,7 @@ test("R2/R8/R9 (server): capabilities and starts read readiness live; a started 
 
   // R6 at the server: the run key is missing.
   // The server holds a key of its own, so only the scoped rule refuses this start.
-  const nokey = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope }, { "idempotency-key": "nokey" }), 422);
+  const nokey = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope, turn_rates: { "*": 1 } }, { "idempotency-key": "nokey" }), 422);
   assert.equal(nokey.body.error.code, "input_invalid");
   assert.match(JSON.stringify(nokey.body.error), /model_key/);
 
@@ -288,7 +334,7 @@ test("R3 (server): the turn switch on without usage adapters refuses every host-
   const { api, store } = await serve(t, { runner: false, faux: undefined });
   await answered(api("POST", "/agents", GATEWAY_AGENT), 201);
   await runnerSays(store, TURN_BUDGET_FLOOR);
-  const refused = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope, model_key: "not-a-secret-run" }, { "idempotency-key": "k" }), 503);
+  const refused = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }, { "idempotency-key": "k" }), 503);
   assert.match(refused.body.error.message, /usage adapters/);
   const caps = await answered(api("GET", "/capabilities"), 200);
   assert.equal(Object.hasOwn(caps.body.features, "turn_budget_v1"), false);
@@ -319,9 +365,9 @@ test("R12 (server): a protected pane start never joins a live pane of its host s
   const { revision } = await store.agents.get("summary").then((got) => ({ revision: got.currentRevision }));
   /** A live pi pane of this host scope, as a start made it: `features`, what that start pinned (none: before the switch). */
   const livePane = async (id, features) => {
-    await store.runs.create({ id, agentId: "summary", revisionId: revision, pane: { max: 1 } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, pane: "pi", host_scope: hostScope, ...(features ? { turn_id: "turn-0", features } : {}) } });
+    await store.runs.create({ id, agentId: "summary", revisionId: revision, pane: { max: 1 } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, pane: "pi", host_scope: hostScope, turn_rates: { "*": 1 }, ...(features ? { turn_id: "turn-0", features } : {}) } });
   };
-  const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "pi", host_scope: hostScope, model_key: "not-a-secret-run" }, { "idempotency-key": key });
+  const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "pi", host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }, { "idempotency-key": key });
   await livePane("pane-unprotected");
   const refused = await start("join-unprotected");
   assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(refused.body));
@@ -341,11 +387,11 @@ test("R13 (server): with the turn switch on, a host-scoped workflow start is ref
   const start = (key, fields) => api("POST", "/agents/flow/runs", { input: { question: "Why?" }, ...fields }, { "idempotency-key": key });
   const WORDS = "This workflow can't run with a turn budget yet.";
   // Not ready (no runner): refused in its own words, never the readiness 503 whose retry could not help.
-  const early = await answered(start("early", { host_scope: hostScope, model_key: "not-a-secret-run" }), 422);
+  const early = await answered(start("early", { host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }), 422);
   assert.deepEqual([early.body.error.message, early.body.error.retryable, early.body.error.fields?.[0]?.field], [WORDS, false, "host_scope"]);
   // Ready: refused the same.
   await runnerSays(store, TURN_BUDGET_FLOOR);
-  const ready = await answered(start("ready", { host_scope: hostScope, model_key: "not-a-secret-run" }), 422);
+  const ready = await answered(start("ready", { host_scope: hostScope, turn_rates: { "*": 1 }, model_key: "not-a-secret-run" }), 422);
   assert.equal(ready.body.error.message, WORDS);
   assert.equal(ready.headers?.["retry-after"] ?? ready.headers?.get?.("retry-after") ?? undefined, undefined, "no Retry-After");
   assert.equal((await store.runs.list({ agentId: "flow" })).length, 0, "nothing made, so nothing held or sent");
