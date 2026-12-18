@@ -15,14 +15,16 @@ const script = fileURLToPath(new URL('./helm-push-retry.sh', import.meta.url));
 // beta.1063's push, as helm printed it.
 const TAG_RACE = 'Error: failed to perform "Tag" on destination: sha256:581131e578bb418e475fea368d59c699240ee75221a1784db6ea179caa2e574f: not found';
 const ARGS = ['/tmp/chart/agentrun-0.1.0-beta.99.tgz', 'oci://ghcr.io/parcha-ai/charts'];
+// One logged helm call: each argument followed by "|".
+const PUSH = ['push', ...ARGS].map(arg => `${arg}|`).join('');
 
 async function run(env, args = ARGS) {
   const dir = await mkdtemp(join(tmpdir(), 'helm-push-retry-'));
   try {
     await mkdir(join(dir, 'bin'));
-    // Stub helm: logs each call, fails while fewer than FAILS calls came before (printing FAIL_WITH, exit FAIL_STATUS), then succeeds.
+    // Stub helm: logs each call as its arguments, each ending in "|" so that two arguments never read as one, fails while fewer than FAILS calls came before (printing FAIL_WITH, exit FAIL_STATUS), then succeeds.
     await writeFile(join(dir, 'bin/helm'), `#!/bin/sh
-echo "$*" >> "${dir}/calls"
+printf '%s|' "$@" >> "${dir}/calls"; echo >> "${dir}/calls"
 n=$(wc -l < "${dir}/calls")
 if [ "$n" -le "\${FAILS:-0}" ]; then printf '%s\\n' "$FAIL_WITH" >&2; exit "\${FAIL_STATUS:-1}"; fi
 echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"
@@ -32,8 +34,8 @@ echo "Pushed: ghcr.io/parcha-ai/charts/agentrun:0.1.0-beta.99"
 echo "$*" >> "${dir}/sleeps"
 `);
     await chmod(join(dir, 'bin/sleep'), 0o755);
-    // An env value of undefined leaves that variable unset, so the script's default applies.
-    const merged = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_RETRY_SECONDS: '0', ...env };
+    // An env value of undefined leaves that variable unset, so the script's default applies; HELM_PUSH_TRIES is never inherited.
+    const merged = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HELM_PUSH_TRIES: undefined, HELM_PUSH_RETRY_SECONDS: '0', ...env };
     for (const name of Object.keys(merged)) if (merged[name] === undefined) delete merged[name];
     const done = await exec('bash', [script, ...args], { env: merged })
       .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
@@ -47,7 +49,7 @@ echo "$*" >> "${dir}/sleeps"
 test('a push that succeeds is run once, with the arguments given, and says what helm said', async () => {
   const { status, stdout, calls } = await run({});
   assert.equal(status, 0);
-  assert.deepEqual(calls, [`push ${ARGS.join(' ')}`]);
+  assert.deepEqual(calls, [PUSH]);
   assert.match(stdout, /^Pushed: ghcr\.io\/parcha-ai\/charts\/agentrun:0\.1\.0-beta\.99$/m);
 });
 
@@ -55,7 +57,7 @@ test('a push whose tag could not find the manifest it uploaded is tried again un
   const { status, stdout, calls } = await run({ FAILS: '2', FAIL_WITH: TAG_RACE });
   assert.equal(status, 0);
   assert.equal(calls.length, 3);
-  assert.ok(calls.every(call => call === `push ${ARGS.join(' ')}`), 'the same push each time');
+  assert.ok(calls.every(call => call === PUSH), 'the same push each time');
   assert.equal(stdout.split('\n').filter(line => line === TAG_RACE).length, 2, 'each failed try\'s output is printed');
   assert.match(stdout, /try 1 of 4\): trying again in 0 s\./);
   assert.match(stdout, /try 2 of 4\): trying again in 0 s\./);
