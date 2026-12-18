@@ -17,6 +17,7 @@ import { providerCases } from "./provider.js";
 import { screenCases } from "./screen.js";
 import { touchCases } from "./touch.js";
 import { uiCases } from "./ui.js";
+import { wasmCases } from "./wasm.js";
 
 export { browserCases, browserOnlyCases } from "./browser.js";
 
@@ -36,6 +37,7 @@ export const conformanceCases: Case[] = [
 	...uiCases,
 	...lifetimeCases,
 	...gpuCases,
+	...wasmCases,
 ];
 
 /**

@@ -30,7 +30,8 @@ import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
-import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
+import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
@@ -43,6 +44,7 @@ import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
 import { heldRedactor, keepText } from "./redact.js";
 import { proxyLogLine } from "./proxy-log.js";
+import type { SubagentPolicy } from "../subagents-setting.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -115,6 +117,9 @@ export type CodexAttachOptions = {
   readonly jail?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
+  /** Whether the session's Codex may start sub-agents, and how many (pane-drivers.ts PaneCommon.subagents). Absent or
+   *  off: none, its config and policy as before the setting. */
+  readonly subagents?: SubagentPolicy;
   /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
    *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
    *  how work leaves it. */
@@ -476,7 +481,7 @@ export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remo
 
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -500,12 +505,18 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "[analytics]",
     "enabled = false",
     "",
-    // No sub-agents: the policy offers none of the collaboration tools (attachPolicy), and Codex sends a model its catalog
-    // marks V2 (luna, sol) a developer message saying it can spawn them unless agents are off. As the headless harness's
-    // config (run-adapters-codex config.ts) sets it.
+    // Sub-agents, as the run's setting says (subagents-setting.ts). On: every thread is this app-server's, on the run's one
+    // model proxy (booked on its ledger, under its cap) and the box's one exec-server (environments.toml has no local
+    // environment), and its rollout is a file under sessions/ the pane mirrors whole; the policy keeps the collaboration
+    // tools (attachPolicy's `collaboration`). max_depth bounds a V1 model's tree; Codex 0.172 ignores it for a V2 model
+    // (its doctor says so, and a V2 model is told its sub-agents may spawn their own), whose bound is the thread cap:
+    // max_concurrent_threads_per_session is the most sub-agents at once, the root not counted (0.172 tells a V2 model
+    // N + 1 slots "including you"). Off, or no setting: none, and the policy offers none of the tools, as the headless
+    // harness's config (run-adapters-codex config.ts) sets it; Codex then tells no V2 model (luna, sol) it can spawn any.
     "[agents]",
-    "enabled = false",
-    "max_depth = 0",
+    ...(opts.subagents?.enabled
+      ? ["enabled = true", `max_depth = ${opts.subagents.maxDepth}`, `max_concurrent_threads_per_session = ${opts.subagents.maxThreads}`]
+      : ["enabled = false", "max_depth = 0"]),
     "",
     "[model_providers.agentrun]",
     'name = "AgentRun model proxy"',
@@ -546,6 +557,96 @@ export function offeredToolNames(body: unknown): string[] {
  *  (an interactive client's choice of a provider's tier, which prices a request apart from the run's price: the request
  *  goes at the default tier its price is for). */
 const CLIENT_DROPPED = ["service_tier"];
+
+/** The pane's own policy for the tools a request offers: Codex's, keeping the collaboration tools of a code-mode request
+ *  only when the session's sub-agents are on (codexPolicy's `collaboration`). */
+export function codexPanePolicy(codexPolicy: typeof CodexPolicy, model: { readonly model: string; readonly plan?: boolean }, subagents?: SubagentPolicy): (tools: readonly string[]) => ProviderPolicy {
+  const collaboration = subagents?.enabled === true;
+  return (tools) => codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
+}
+
+/** The words a request refused for its sub-agent's depth starts with: what the pane shows for that sub-agent's turn. */
+export const SUBAGENT_DEPTH_REFUSED = "sub-agent depth limit reached";
+
+/** A session's sub-agent tree as Codex's requests say it (0.172: `thread-id` names the thread that sends one, a spawned
+ *  thread's also names its parent, `x-codex-parent-thread-id`, and every sub-agent's carries `x-openai-subagent`), each
+ *  thread's depth and root kept from its first request, a root thread's depth 0 and its root itself. A request of a thread deeper than `maxDepth` is refused
+ *  before it is sent, so no turn of a sub-agent past the setting's depth runs, whatever Codex lets a model spawn (a V2
+ *  model's spawns ignore Codex's own max_depth). A sub-agent whose parent this session never saw, or that names no
+ *  thread, counts as too deep: the check fails closed. One exception: a review (`x-openai-subagent: review`, /review and
+ *  `codex review`) whose parent this session never saw. A review is often a fresh pane's first action, or the first
+ *  after a runner restart, before its root thread has sent anything. It is placed at `maxDepth`, so it runs but
+ *  anything it spawns is refused. Its root, when it speaks later, is a root as any other. */
+export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequestContext | undefined): { readonly depth: number; readonly root?: string } } {
+  const depths = new Map<string, number>();
+  const roots = new Map<string, string>();
+  const one = (context: ProxyRequestContext | undefined, name: string) => {
+    const value = context?.headers?.[name];
+    return typeof value === "string" && value !== "" ? value : undefined;
+  };
+  return {
+    admit(context) {
+      const thread = one(context, "thread-id");
+      const parent = one(context, "x-codex-parent-thread-id");
+      const kind = one(context, "x-openai-subagent");
+      const known = thread === undefined ? undefined : depths.get(thread);
+      const above = parent === undefined ? undefined : depths.get(parent);
+      const depth = known ?? (parent !== undefined ? (above !== undefined ? above + 1 : kind === "review" ? maxDepth : Infinity) : kind !== undefined ? Infinity : 0);
+      if (thread !== undefined && known === undefined) {
+        depths.set(thread, depth);
+        const root = depth === 0 ? thread : parent === undefined ? undefined : roots.get(parent);
+        if (root !== undefined) roots.set(thread, root);
+      }
+      if (depth > maxDepth) {
+        throw new ProxyRefusal(403, Number.isFinite(depth)
+          ? `${SUBAGENT_DEPTH_REFUSED}: this sub-agent is at depth ${depth}, and this run's sub-agents go ${maxDepth} deep at most`
+          : `${SUBAGENT_DEPTH_REFUSED}: this sub-agent's parent thread is not one this session started, so its depth is not known`);
+      }
+      const root = thread === undefined ? undefined : roots.get(thread);
+      return { depth, ...(root !== undefined ? { root } : {}) };
+    },
+  };
+}
+
+/** `policy`, each request's thread first admitted by `depth` (subagentDepthGuard), and a sub-agent's request sent at the
+ *  run's effort (`effort`, else its own root thread's as that root last sent it): a spawn's reasoning_effort override never
+ *  reaches the provider, as its model override never does (codexPolicy sets the session's model). A review with neither
+ *  effort known (a fresh pane's first /review) keeps its own. The host's own side request (ProxyRequestContext.host) is
+ *  no thread's. */
+function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentDepthGuard>, effort: string | undefined, rootEfforts: Map<string, string>): ProviderPolicy {
+  return {
+    ...policy,
+    apply: (body, route, context) => {
+      if (context?.host !== undefined || body === null || typeof body !== "object" || Array.isArray(body)) return policy.apply(body, route, context);
+      const sent = body as Record<string, unknown>;
+      const reasoning = sent.reasoning !== null && typeof sent.reasoning === "object" && !Array.isArray(sent.reasoning) ? (sent.reasoning as Record<string, unknown>) : undefined;
+      const { depth: at, root } = depth.admit(context);
+      if (at === 0) {
+        if (root !== undefined && typeof reasoning?.effort === "string") rootEfforts.set(root, reasoning.effort);
+        return policy.apply(body, route, context);
+      }
+      const runs = effort ?? (root === undefined ? undefined : rootEfforts.get(root));
+      if (runs === undefined && (reasoning === undefined || context?.headers?.["x-openai-subagent"] === "review")) return policy.apply(body, route, context);
+      const { effort: _asked, ...rest } = reasoning ?? {};
+      return policy.apply({ ...sent, reasoning: runs === undefined ? rest : { ...rest, effort: runs } }, route, context);
+    },
+  };
+}
+
+/** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
+ *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
+ *  reaches both here. */
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
+  // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
+  const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
+  // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
+  const rootEfforts = new Map<string, string>();
+  const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
+  return {
+    policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
+    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+  };
+}
 
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
@@ -693,7 +794,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const setup = codexPaneSetup(opts, codex.codexPolicy);
+    const make = setup.policy;
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
@@ -717,7 +819,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
-    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
+    await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(
