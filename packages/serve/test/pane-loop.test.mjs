@@ -591,7 +591,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await meter?.stop("archil", id); await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -1037,6 +1037,51 @@ test("a runner gone between a stopped pane's end and its sandbox's release: the 
   finish();
   await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
   assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
+});
+
+for (const end of ["parked", "failed", "stopped"]) storeTest(`a pane waits for a release already in progress unless a person stops it: ${end}`, { timeout: 60_000 }, async (t) => {
+  const { piDriver } = await import("../dist/runner/pane-drivers.js");
+  const deleted = Promise.withResolvers();
+  t.after(() => deleted.resolve());
+  let stopped = false;
+  let metering = false;
+  const every = () => {
+    metering = true;
+    return () => { metering = false; };
+  };
+  t.mock.method(piDriver, "start", async ({ common }) => {
+    const box = sharedBox(common.makeBox, 60_000, common.clock);
+    const held = await box.get(() => undefined);
+    void box.drop("process start timed out", held, "idle");
+    return {
+      ended: new Promise(() => {}),
+      async stop() {
+        await box.drop("the session stopped");
+        stopped = true;
+        if (end === "failed") throw new Error("session cleanup failed");
+      },
+    };
+  });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const { server, sandbox, logged } = await paneRun(t, {
+    storeOpen: (options) => openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } }),
+    launched: { pane: "pi" }, idleMs: 100, mirrorMs: 20, metered: true, every, intervals: true, releaseWaits: deleted.promise,
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  await until(() => stopped && sandbox.made.releasing === 1, `the session ended during release: ${logged.join("\n")}`);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal((await server.runs.get(RUN)).state, "running");
+  assert.equal(metering, true);
+  if (end === "stopped") {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", "a person's stop still ends the run immediately");
+    assert.equal(sandbox.made.released, 0);
+  }
+  deleted.resolve();
+  await until(async () => sandbox.made.released === 1 && (await server.runs.get(RUN)).state === end, "release finished once");
+  assert.equal(metering, false);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.endedAt !== null && interval.bookedMs >= 250);
 });
 
 test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {
@@ -4061,4 +4106,149 @@ for (const [lost, host, rate] of [
   assert.equal(turn.usd, 0.00014);
   assert.equal((await row()).settled, 420);
   assert.equal(turn.servedHost, "example.openai.azure.com");
+});
+
+// A pane's model requests are booked in ROOT with no session key naming them; its cap reads them as its "pane" session's.
+// A usage sample in the turn proves that prefix, so the cap counts the model once, as it does before any sample and at
+// the turn's end. The run's journal is sampled by the server's own usage delivery; the turn's other sources (tools,
+// gateway, compute and browser time) are fed complete and empty, as this harness has no producers for them.
+const paneCapRows = [
+  { id: "A3", tokens: 3_000_000, tool: null, edge: 2, endUsd: 5 },
+  { id: "B1", tokens: 100_000, tool: 1, edge: 3.9, endUsd: 5 },
+];
+for (const row of paneCapRows) test(`a pane turn's cap counts its model once after an in-turn sample (${row.id}: the $${row.edge} edge on a $5 cap)`, { timeout: 120_000 }, async (t) => {
+  const { usageDelivery } = await import("../dist/usage-coverage.js");
+  let serverRef, entriesRef;
+  let queue = Promise.resolve();
+  const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
+  let feed = async () => {};
+  let quiet = false;
+  // At most one timer feed is pending: a tick that finds one still running is skipped, so the drain before the
+  // stand-in's first ask stays one feed long however slow the machine is.
+  let feeding = false;
+  const times = { start: Date.now() };
+  // Set, and any sample in flight drained, before the runner's first model request is written: the journal is then
+  // never sampled with that request open, so the cut before the stand-in's sample is a complete one with no model line.
+  let booking = false;
+  const journalOf = (real) => new Proxy(real, { get(target, key) {
+    if (key === "commit") return async (batches, ...rest) => {
+      if (!booking && batches.flat().some((w) => w.type === "entry" && w.value.kind === RUNNER_RECORDS.request)) {
+        booking = true;
+        times.request = Date.now() - times.start;
+        await queue;
+      }
+      return target.commit(batches, ...rest);
+    };
+    return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+  } });
+  const asked = [];
+  // A paid call of `usd`: whether the cap admitted it. A refusal is the cap's for room alone (the run's ledger told of
+  // its figures) with nothing sent; anything else fails the row.
+  const ask = async (usd) => {
+    let sends = 0;
+    try {
+      await paidRequest({ name: "Test search", by: "parallel", usd, basis: "a test's price" }, async () => (sends++, { billed: true }));
+      assert.equal(sends, 1, `$${usd} admitted, sent once`);
+      asked.push([usd, true]);
+      return true;
+    } catch (error) {
+      const said = String(error?.message ?? error);
+      if (error?.name !== "PaidRefused" || !said.startsWith("spend_cap_reached: ") || sends !== 0) throw Object.assign(new Error(`$${usd}: not the cap's refusal (sends ${sends}): ${said}`), { cause: error });
+      asked.push([usd, false, said.match(/spent (\$[\d.]+) of/)?.[1]]);
+      return false;
+    }
+  };
+  const sampled = async () => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await serial(() => feed(true));
+      const latest = await serverRef.usageSnapshots.latest(RUN, Date.now());
+      if (latest.cut?.complete && (latest.cut.lines ?? []).some((x) => x.meter === "tokens" && x.providerMicros !== null)) return latest.cut;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail("a complete cut with the model's priced line");
+  };
+  const edge = { before: [], after: [] };
+  const stub = {
+    web_search: async () => {
+      for (let i = 0; i < 200 && !(serverRef && entriesRef); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      quiet = true;
+      times.stub = Date.now() - times.start;
+      await queue;
+      times.ask = Date.now() - times.start;
+      try {
+        if (row.tool !== null) await ask(row.tool);
+        edge.before = [await ask(row.edge + 0.000001)];
+        const cut = await sampled();
+        edge.cut = cut.journalThrough ?? null;
+        edge.after = [await ask(row.edge + 0.000001), await ask(row.edge)];
+      } catch (error) {
+        edge.error = error;
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const respond = (res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end([{ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: row.tokens, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } } } }]
+      .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  };
+  const storeOpen = async (options) => {
+    const opened = await openSqliteStore(options);
+    if (options.role !== "server") return opened;
+    const delivery = usageDelivery(opened, async () => {});
+    feed = async (journal) => {
+      const run = await opened.runs.get(RUN);
+      if (!run || !(await opened.usageSnapshots.head(RUN))) return;
+      const now = Date.now();
+      if (journal) await delivery.refresh(RUN, now);
+      for (const source of ["compute_time", "browser_time", "tools", "gateway"]) {
+        const head = await opened.usageSnapshots.head(RUN);
+        const base = { runId: RUN, turnId: head.turnId, revision: head.sequence + 1, claimEpoch: run.epoch, observedThrough: new Date(now - 1).toISOString(), validUntil: new Date(now + 60_000).toISOString(), complete: true, lines: [] };
+        await (source.endsWith("_time") ? opened.usageSnapshots.recordTimeSample({ ...base, source }) : opened.usageSnapshots.recordSource({ ...base, source, unmatched: [] })).catch(() => {});
+      }
+    };
+    // Before the model is asked, the journal is sampled with no model request booked (a valid prior cut); from then on
+    // only the stub samples it.
+    const timer = setInterval(() => {
+      if (quiet || feeding) return;
+      feeding = true;
+      serial(async () => feed(!booking)).catch(() => {}).finally(() => { feeding = false; });
+    }, 150);
+    t.after(() => clearInterval(timer));
+    return opened;
+  };
+  const launched = { max_cost_usd: 5, host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, live_usage_v1: true } };
+  // Before the runner claims the run, one sample of every source: the pane's first model request then finds a usable
+  // cut however slow the first timer feed is, and is never refused unsent for the lack of one.
+  const ready = async (store) => {
+    await serial(() => feed(true));
+    const cut = (await store.usageSnapshots.latest(RUN, Date.now())).cut;
+    assert.ok(cut?.complete, `a complete cut before the claim: ${JSON.stringify(cut && { complete: cut.complete, sequence: cut.sequence })}`);
+    times.ready = Date.now() - times.start;
+  };
+  const { server, entries, logged } = await paneRun(t, { storeOpen, journalOf, setup: ready, instructions: "Code. Then call web_search.", launched, chargedBy: "openai", answer: respond, hosted: { paneWeb: () => stub } });
+  serverRef = server;
+  entriesRef = entries;
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered (ms from start: ${JSON.stringify(times)}): ${logged.join("\n")}`);
+  assert.equal(edge.error, undefined, `the stand-in's asks: ${edge.error?.stack ?? ""} ${edge.error?.cause?.stack ?? ""} ${JSON.stringify(asked)} (ms from start: ${JSON.stringify(times)})`);
+  assert.deepEqual(edge.before, [false], "before a sample: a millionth past the edge is refused");
+  assert.deepEqual(edge.after, [false, true], `after the sample: $${row.edge} fits exactly, a millionth more does not (${JSON.stringify(asked)}; ${JSON.stringify(edge.cut)})`);
+  assert.equal(edge.cut?.pane?.through, 1, `the sample proves the pane's model prefix: ${JSON.stringify(edge.cut)}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${logged.join("\n")}`);
+  // A stopped run's claim reads are fenced (readClaimBudget), so the turn's end is read as the public read does: from
+  // the server's own cut after the end, rated by the run's cap.
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  let end;
+  await until(async () => {
+    await serial(() => feed(true));
+    end = (await server.usageSnapshots.latest(RUN, Date.now())).cut;
+    return end?.complete;
+  }, "a complete cut after the end");
+  const budget = turnBudget(end, 5).turn_budget;
+  assert.equal(budget.turn_spent_micros, row.endUsd * 1e6, "the turn's end counts the model once, and each admitted call once");
+  assert.equal(budget.cap_remaining_micros, 0, "the turn's end leaves no room on the $5 cap");
+  assert.equal(Math.round((await server.runs.get(RUN)).costUsd * 1e6), row.endUsd * 1e6, "the run's cost: the same, the credit moves only the in-turn figure");
 });

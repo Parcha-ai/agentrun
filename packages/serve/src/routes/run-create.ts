@@ -288,7 +288,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
-        mark("run.queued", stepNow());
+        const queued = stepNow();
+        mark("run.queued", queued, {}, queued);
       }
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
