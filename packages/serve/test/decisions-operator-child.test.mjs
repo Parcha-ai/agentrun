@@ -921,7 +921,7 @@ for (const state of ["ended", "failed", "stopped"]) test(`a job-end marker survi
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
   await appendJobEnd(journal);
   server.clock.now = claim.until + 1; // Neither a release nor a final patch.
-  const { store } = await storeOn(t, { file: server.file, clock: server.clock });
+  const { store } = await storeOn(t, { file: server.file, clock: server.clock, role: "runner" });
   await store.runs.create({ id: "other", agentId: "agent", revisionId: "rev" });
   const other = await store.claim("other", "runner");
   await decisionTurn({ ...f, store }, other, 1).decide();
