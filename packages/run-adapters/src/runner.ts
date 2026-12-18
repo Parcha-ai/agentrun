@@ -321,7 +321,7 @@ export function paidMeter(tool: string | undefined): RateMeter {
 }
 
 /** The same request numbering and meter on restore, rerating and amendment. */
-function metersOf(records: readonly SessionRecord[], numbered?: Map<SessionRecord, number>) {
+export function metersOf(records: readonly SessionRecord[], numbered?: Map<SessionRecord, number>) {
   const meters = new Map<number, RateMeter>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
     const data = r.data as { turn?: unknown; tool?: string; paid?: boolean; model?: unknown; charged_by?: unknown } | undefined;
