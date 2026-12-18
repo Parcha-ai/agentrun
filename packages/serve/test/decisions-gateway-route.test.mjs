@@ -318,7 +318,39 @@ test("9. a run handed its first model key after its web tools were made has its 
 const OPERATOR = "operator-test-credential";
 const hosted = (gw, route = "operator_gateway") => ({
   AGENTRUN_JEV_ROUTE: route, AGENTRUN_JEV_OPERATOR_KEY: OPERATOR, AGENT_MODEL_BASE_URL: gw.url + "/v1", AGENT_MODEL: MODEL,
-  TYPESAFE_BASE_URL: gw.url, AGENT_MODEL_API_KEY: SERVER_KEY,
+  TYPESAFE_BASE_URL: "https://direct.example", AGENT_MODEL_API_KEY: SERVER_KEY,
+});
+
+for (const [name, base, direct = "https://direct.example", forwards = false] of [
+  ["trailing dot", "https://api.typesafe.ai."],
+  ["double trailing dot", "https://api.typesafe.ai.."],
+  ["uppercase", "https://API.TYPESAFE.AI"],
+  ["default port", "https://api.typesafe.ai:443"],
+  ["userinfo", "https://user@api.typesafe.ai"],
+  ["vendor subdomain", "https://any.sub.typesafe.ai"],
+  ["vendor apex", "https://typesafe.ai"],
+  ["configured API", "https://direct.example:8443", "https://DIRECT.example./api"],
+  ["dotted gateway matching configured API", "https://direct.example."],
+  ["invalid gateway", "bad URL"],
+  ["empty base", ""],
+  ["empty gateway host", "https://..."],
+  ["invalid API", "https://gateway.example", "bad URL"],
+  ["empty API host", "https://gateway.example", "https://..."],
+  ["gateway", "https://gateway.example", undefined, true],
+  ["lookalike", "https://xtypesafe.ai", undefined, true],
+  ["IP gateway", undefined, undefined, true],
+]) test(`hosted Jev gateway host: ${name}`, async t => {
+  const { hostedJev } = await import("../dist/jev-operator.js");
+  const gw = await gatewayFor(t, { keys: [OPERATOR] });
+  const gateway = base ?? gw.url;
+  const send = globalThis.fetch;
+  const transport = t.mock.method(globalThis, "fetch", (url, init) => send(gw.url + new URL(url).pathname, init));
+  const binding = hostedJev({ ...hosted(gw), AGENT_MODEL_BASE_URL: gateway, TYPESAFE_BASE_URL: direct });
+  await binding.provider?.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  assert.deepEqual(gw.requests.map(r => [r.path, r.bearer]), forwards ? [[SYSTEMONE_PATH, OPERATOR]] : []);
+  assert.deepEqual(transport.mock.calls.map(c => String(c.arguments[0])), forwards ? [gateway + SYSTEMONE_PATH] : []);
+  assert.equal(binding.route, forwards ? "operator_gateway" : "unavailable");
+  if (!forwards) assert.equal(binding.guard, undefined);
 });
 
 for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${route} selects the configured payer even with saved provider keys`, async t => {
@@ -464,7 +496,7 @@ test("hosted Jev: operator calls ignore a run key and ambient bases, never follo
   const { JEV_MODEL } = await import("@parcha/agentrun-web");
   for (const options of [{ redirectTo: target.url }, { exhausted: [OPERATOR] }, { keys: [RUN_KEY] }, {}]) {
     const gw = await gatewayFor(t, options);
-    const env = withJevRunKey({ ...hosted(gw), TYPESAFE_BASE_URL: target.url, OPENROUTER_API_KEY: OPENROUTER_KEY, AGENTRUN_SERVE_FAUX_OPENROUTER: LOOPBACK_ONLY,
+    const env = withJevRunKey({ ...hosted(gw), OPENROUTER_API_KEY: OPENROUTER_KEY, AGENTRUN_SERVE_FAUX_OPENROUTER: LOOPBACK_ONLY,
       [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, () => RUN_KEY);
     const { providers } = await decisionProvidersIn(env);
     const request = { label: "x", kind: "judge", state: {}, questions: QUESTION };
