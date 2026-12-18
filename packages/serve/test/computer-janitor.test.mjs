@@ -1558,3 +1558,36 @@ test("closing the janitor cuts a pending confirmation even when the provider ign
   await new Promise(resolve => setImmediate(resolve));
   assert.equal((await server.computerIntervals.forRun("run-over"))[0].endedAt, null);
 });
+
+test("a slow Lambda interval read waits for orphan cleanup at the next provider's own sweep time", async () => {
+  let now = NOW;
+  const lambda = provider("lambda", []);
+  const list = lambda.made.list;
+  lambda.made.list = async () => {
+    now += 60_000;
+    return list();
+  };
+  const pending = Promise.withResolvers();
+  const confirming = Promise.withResolvers();
+  lambda.made.confirmGone = async () => {
+    confirming.resolve("checking");
+    return pending.promise;
+  };
+  const orphan = (name, offset) => ({ name, labels: labels("run-parked", 2), deadline: new Date(NOW + offset) });
+  const boxes = provider("boxes", [orphan("expired", -1), orphan("during-first-list", 30_000), orphan("future", 90_000)]);
+  const computerIntervals = {
+    pendingEnds: async () => [{ providerId: "missing" }],
+    ended: async () => {},
+  };
+  const pass = sweepServerComputers({
+    store: { ...store(), computerIntervals }, now: () => now,
+    computers: computers([lambda, boxes], { LAMBDA_KEY: "fake-test-key", BOXES_KEY: "fake-test-key" }),
+  });
+  try {
+    assert.equal(await Promise.race([confirming.promise, pass]), "checking");
+    assert.deepEqual(boxes.released, [["expired", "delete"], ["during-first-list", "delete"]]);
+  } finally {
+    pending.resolve({ ok: true, value: false });
+    await pass;
+  }
+});

@@ -532,7 +532,7 @@ async function confirmIntervals(
 export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>): Promise<ProviderSweep[]> {
   const { store, computers } = deps;
   const writes = intervalWrites(store, deps.log, deps.now);
-  const at = (deps.now ?? Date.now)();
+  const now = deps.now ?? Date.now;
   let runs: Promise<RunRow[]> | undefined;
   const readRuns = () => (runs ??= store.runs.list({}));
   let terminalHashes: Promise<ReadonlySet<string>> | undefined;
@@ -551,11 +551,12 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   // The default also covers rows written before a box carried its own region.
   const providerSettings = await providerSettingsNow(computers.settings, store, deps.env);
   const out: ProviderSweep[] = [];
+  const confirmations: { id: string; confirm: NonNullable<ComputerProvider["confirmGone"]> }[] = [];
   const scopedProviders: { id: string; provider: ComputerProvider; list: NonNullable<ComputerProvider["listForRecovery"]>; lookbackMs: number }[] = [];
   const failed = (id: string, error: unknown, region?: string) => {
     out.push({ provider: id, ...(region ? { region } : {}), swept: fail("refused", error instanceof Error ? error.message : String(error)) });
   };
-  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, scopedList?: RecoveryList, account?: KeptMarks["account"]) => {
+  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, at: number, scopedList?: RecoveryList, account?: KeptMarks["account"]) => {
     const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, id) : undefined;
     const keeps = settings ? { settings, entry: id, ...(account ? { account } : {}), ...(revokeMount ? { revokeMount } : {}) } : undefined;
     const filtered = terminalRecovery && !scopedList ? provider.listForBulkRecovery?.bind(provider) : undefined;
@@ -598,9 +599,9 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
         if (list && Number.isSafeInteger(lookbackMs) && lookbackMs > 0) scopedProviders.push({ id: entry.id, provider, list, lookbackMs });
         const boxRegion = regional ? region ?? archilBoxRegion(providerSettings) : undefined;
         const account = boxRegion ? { region: boxRegion, byDefault: !region } : undefined;
-        if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", undefined, account);
+        if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", now(), undefined, account);
         // An interval has no regional account key. A miss in another account proves nothing.
-        if (!regional && provider.confirmGone) await confirmIntervals(deps, entry.id, provider.confirmGone.bind(provider), cursor, signal);
+        if (!regional && provider.confirmGone) confirmations.push({ id: entry.id, confirm: provider.confirmGone.bind(provider) });
       } catch (error) {
         failed(entry.id, error, region);
       }
@@ -612,10 +613,21 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   for (const { id, provider, list, lookbackMs } of scopedProviders) {
     if (signal?.aborted) break;
     try {
-      await sweepProvider(id, provider, true, async (cut) => {
+      const at = now();
+      await sweepProvider(id, provider, true, at, async (cut) => {
         const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback, releasedBy(at)));
         return listScopedRuns(store, runs, list, at - lookbackMs, cut);
       });
+    } catch (error) {
+      failed(id, error);
+    }
+  }
+  // Cleanup has priority across accounts, including scoped recovery. A slow
+  // read for an old interval spends only its own confirmation budget.
+  for (const { id, confirm } of confirmations) {
+    if (signal?.aborted) break;
+    try {
+      await confirmIntervals(deps, id, confirm, cursor, signal);
     } catch (error) {
       failed(id, error);
     }
