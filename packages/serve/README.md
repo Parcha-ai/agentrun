@@ -7098,8 +7098,9 @@ under the key, on any server, gets `409 idempotency_in_progress` until the first
 mid-request, the row stops holding the key 30 seconds after the server's last renewal, and the next retry does the work.
 A run create, a pause or resume, an SDK run start and a guarded message write their own receipt with their effect, so a
 retry after such a crash still answers what was done. Other routes do the work again, as after a restart without the
-answer. Each start imports the file's answers that are still within the window: an answer already in the store wins,
-and an answer naming a run or agent a delete forgot is not imported. The server still writes the file, so a rollback to
+answer. Each start imports the file's answers that are still within the window: a live answer or a request at work in
+the store wins, a pending row whose lease ran out gives way to the file's answer, and an answer naming a run or agent a
+delete forgot is not imported. The server still writes the file, so a rollback to
 a release that reads only the file replays the same answers. If that release purges a run or an agent, the next start
 of a newer server forgets the store's answers that name it.
 
