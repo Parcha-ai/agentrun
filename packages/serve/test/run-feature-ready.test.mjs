@@ -243,3 +243,43 @@ test("R3 (server): the turn switch on without usage adapters refuses every host-
   const caps = await answered(api("GET", "/capabilities"), 200);
   assert.equal(Object.hasOwn(caps.body.features, "turn_budget_v1"), false);
 });
+
+/** A fake docker first on PATH and Docker's box listed (agent-workspace.test.mjs's): a pane's agent has a sandbox
+ *  computer, and with no runner here none is ever started. */
+async function fakeDocker(t) {
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { scratch } = await import("./support.mjs");
+  const dir = await scratch(t);
+  const bin = join(dir, "bin");
+  const state = join(dir, "state");
+  await mkdir(bin);
+  await mkdir(state);
+  const fake = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
+  await writeFile(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${fake}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
+}
+
+test("R12 (server): a protected pane start never joins a live pane of its host scope that isn't held to a turn budget; one that is, it joins", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1", AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", ...GATEWAY }, [...SWITCHES, "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  await fakeDocker(t);
+  const { api, store } = await serve(t, { runner: false, faux: undefined, usageAdapters: adapters });
+  await answered(api("POST", "/agents", agent("summary", { model: "agent-model/claude-sonnet-5-5", computer: { kind: "sandbox", provider: "docker" } })), 201);
+  await runnerSays(store, TURN_BUDGET_FLOOR);
+  const { revision } = await store.agents.get("summary").then((got) => ({ revision: got.currentRevision }));
+  /** A live pi pane of this host scope, as a start made it: `features`, what that start pinned (none: before the switch). */
+  const livePane = async (id, features) => {
+    await store.runs.create({ id, agentId: "summary", revisionId: revision, pane: { max: 1 } }, { body: { input: { content: "" }, title: "pane", place: { mode: "runner" }, pane: "pi", host_scope: hostScope, ...(features ? { turn_id: "turn-0", features } : {}) } });
+  };
+  const start = (key) => api("POST", "/agents/summary/runs", { input: { content: "" }, pane: "pi", host_scope: hostScope, model_key: "not-a-secret-run" }, { "idempotency-key": key });
+  await livePane("pane-unprotected");
+  const refused = await start("join-unprotected");
+  assert.notEqual(refused.status, 202, JSON.stringify(refused.body));
+  assert.match(JSON.stringify(refused.body), /not held to a turn budget/);
+  // Ended (never claimed, a cancel ends it), and a pane held to a turn budget live in its place: joined, as before.
+  await store.command("pane-unprotected", { kind: "cancel" });
+  await livePane("pane-protected", ON);
+  const joined = await start("join-protected");
+  assert.equal(joined.status, 200, JSON.stringify(joined.body));
+  assert.deepEqual([joined.body.run_id, joined.body.existing], ["pane-protected", true]);
+});

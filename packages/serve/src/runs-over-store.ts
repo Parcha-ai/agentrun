@@ -1062,6 +1062,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         if (launch.hostScope && (!heldLaunch?.hostScope || canonical(launch.hostScope) !== canonical(heldLaunch.hostScope))) {
           throw new ApiError("agent_not_runnable", "The live pane has a different host scope.");
         }
+        // A start held to its turn's budget joins only a pane held to one: the live pane runs as it was started, so one
+        // started without it would spend past the guard this start asked for.
+        if (launch.features?.turn_budget_v1 === true && heldLaunch?.features?.turn_budget_v1 !== true) {
+          throw new ApiError("agent_not_runnable", "The live pane is not held to a turn budget. End it before starting a pane that is.");
+        }
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
