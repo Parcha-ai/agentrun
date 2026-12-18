@@ -633,10 +633,8 @@ for (const other of ["none", "matched", "unmatched"]) {
   });
 }
 
-for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
-  const priced = kind === "priced", lost = kind === "thrown";
-  const gateway = lost ? { unknown: true } : priced ? { cost: 0.000005 } : { omitUsage: true };
-  const f = await fixture(t, { tools: ["web_search"], absorbed, gateway, turnRoom: 1_000_000_000 });
+async function operatorSearch(t, absorbed, gateway, server) {
+  const f = await fixture(t, { server, tools: ["web_search"], absorbed, gateway, turnRoom: 1_000_000_000 });
   const claim = await f.firstClaim();
   const { sessions, paid, close } = await openToolSession(f.store, "run", claim.epoch);
   t.after(close);
@@ -646,6 +644,38 @@ for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["price
     AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
     [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) }, held.child);
   const found = await bookedIn({ call: "rank", paid }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
+  return { f, claim, turn, sessions, paid, ledger, found };
+}
+
+for (const alongside of ["search only", "priced absorbed decision", "unpriced billable decision"]) {
+  test(`an unpriced absorbed ranking preserves the known customer bill (${alongside})`, async t => {
+    const server = await serve(t, { runner: false });
+    const billable = alongside === "unpriced billable decision";
+    const { f, claim, found } = await operatorSearch(t, !billable, { omitUsage: true }, server);
+    assert.equal(found.error, undefined);
+    if (alongside !== "search only") {
+      const settle = await jevAllowance(f.store, claim, {}, () => {})(0.02);
+      await settle(billable ? null : 0.02, billable);
+    }
+    await f.store.runs.update(claim, { state: "ended", costUsd: null, metrics: { path: "agent" } });
+    const { lines } = await runUsageOverStore(f.store, "run");
+    const search = lines.find(l => l.charged_by === "parallel" && l.billable).usd;
+    assert.ok(search > 0);
+    assert.ok(lines.some(l => l.charged_by === "typesafe" && l.absorbed === "cut_unpriced"));
+    if (alongside !== "search only") {
+      assert.equal(lines.find(l => l.charged_by === "typesafe" && !l.absorbed && l.billable === billable).usd, billable ? null : 0.02);
+    }
+    const { body: { cost } } = await server.api("GET", "/runs/run");
+    assert.equal(cost.usd, null);
+    assert.equal(cost.billable_usd, billable ? null : search);
+    assert.equal(cost.learning_spend.bill_usd, billable ? null : search);
+  });
+}
+
+for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
+  const priced = kind === "priced", lost = kind === "thrown";
+  const gateway = lost ? { unknown: true } : priced ? { cost: 0.000005 } : { omitUsage: true };
+  const { f, claim, turn, sessions, paid, ledger, found } = await operatorSearch(t, absorbed, gateway);
   if (lost) assert.match(found.error, /ranking/i);
   else {
     assert.equal(found.error, undefined);
