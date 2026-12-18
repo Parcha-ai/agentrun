@@ -1386,7 +1386,7 @@ export function startRunner(options: RunnerOptions): Runner {
 
   /** Ends the run under `claim` stopped on its untaken `stop` (or cancel) row (endRun). False when that end may withdraw a
    *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
-  const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost?: EndCost): Promise<boolean> => {
+  const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
     try {
       const end = stopEnd(stop.kind === "cancel");
       await endRun(claim, end, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
@@ -1421,7 +1421,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * 11 tries at the cap): 6 growing waits (5 s to 160 s, 315 s in all), then 11 of 5 min, so about an hour (3,615 s) of
    * retries, and the 18th refusal gives up.
    */
-  const endRefused = async (claim: Claim, stop: Command, refused: EndNotWithdrawn, landed: () => void, cost?: EndCost) => {
+  const endRefused = async (claim: Claim, stop: Command, refused: EndNotWithdrawn, landed: () => void, cost: EndCost) => {
     const tries = await store.retry(claim, stop.id);
     const why = message(refused.cause);
     if (tries >= endRetryCapFrom + endRetryAtCap) {
@@ -1489,6 +1489,11 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  // A runner ending a failed loop or retrying a stop reads the whole booking without cutting
+  // requests. A stalled read leaves the cost unknown until a later read can heal it.
+  const readEndCost = async (claim: Claim): Promise<EndCost> =>
+    (await within(bookedOf(claim, false), END_PATCH_MS)).made ?? costUnread;
+
   const sampleClaim = (claim: Claim, liveUsage: boolean) => {
     if (!liveUsage || !store.usageSnapshots) return;
     const failed = (error: unknown) => emit({ type: "error", runId: claim.runId, step: "usage time", message: message(error) });
@@ -1510,7 +1515,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
       const landed = () => (only.landed = true);
-      let cost: EndCost | undefined;
+      let cost: EndCost;
       try {
         // An unstarted claim (including an expired learning child) has no tool
         // receipts. Only read a launch when the root names a paid session.
@@ -1527,12 +1532,12 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         // Only overdue learning runs also cut model requests. An ordinary
         // stop reads the resulting cost without cutting the other sessions.
-        cost = booked || receipts ? await bookedOf(claim, booked) : undefined;
+        cost = booked ? await bookedOf(claim) : await readEndCost(claim);
       } catch (error) {
         if (isFenced(error)) throw error;
         // An unreadable receipt is a refused end. Count it on the same
         // stop row so a bad journal cannot defeat the bounded fallback.
-        await endRefused(claim, stop, new EndNotWithdrawn(claim.runId, error), landed);
+        await endRefused(claim, stop, new EndNotWithdrawn(claim.runId, error), landed, costUnread);
         return;
       }
       if (await endStopped(claim, stop, landed, cost)) await releaseStopped(claim, stop);
@@ -1736,9 +1741,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
         // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
         // and says so.
-        // Read the booking without cutting requests or writing new charges. A stalled read must
-        // still let the runner end the run, with its cost unknown until a later read can heal it.
-        const cost = (await within(bookedOf(claim, false), END_PATCH_MS)).made ?? costUnread;
+        const cost = await readEndCost(claim);
         const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
           if (!(await endStopped(claim, stop, landed, cost))) return;
@@ -1852,7 +1855,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
-      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }))) await releaseStopped(claim, stop);
+      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim))) await releaseStopped(claim, stop);
       return;
     }
     if (woke) {
