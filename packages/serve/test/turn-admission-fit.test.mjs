@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { modelPortFor } from "@parcha/agentrun-kernel";
+import { modelPortFor, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { beforeRequestOf, capRequestOf, DECISION_SESSION, parkOf, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { learningCeilingOf } from "../dist/learning-work.js";
@@ -59,6 +59,33 @@ test("compile admission rechecks a taken raise, the funded bound and the turn gu
   assert.ok((await request()).refuse);
   turn.guardUsd = 2.2;
   assert.ok((await request()).reservation);
+});
+
+test("a funded compile checks the turn guard before asking for a reservation", async () => {
+  const sessions = memorySessionStore();
+  await (await sessions.open("prior")).append([
+    { kind: RUNNER_RECORDS.request, data: { model: "paid:search", turn: 1, heldUsd: 0.1, charged_by: "search", paid: true, tool: "tools" } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 0.1, bookedUsd: 0.1 } },
+  ]);
+  // The prior tool counts at twice its price. The next $0.10 fits the learning ceiling and key.
+  const { turn } = room();
+  let reserves = 0;
+  let judged;
+  const reserve = async () => { reserves++; return { id: "compile", settle: async () => {} }; };
+  const run = runCap({ sessions, capUsd: () => 0.1, modelKeyUsd: () => 0.35,
+    modelOf: () => ({ ...model, price: { input: 1, output: 0 }, outputCeiling: 100 }),
+    rateOf: (by, meter) => (by === "search" || by === undefined) && meter === "tools" ? 2 : 1,
+    servedBy: servedProviderOfHost, compiling: () => true, learningCeilingUsd: () => 0.5,
+    turnBudget: async () => ({ ...turn, reserve }), judged: request => { judged = request; },
+  });
+  const request = () => run.before({ key: "chat", label: "chat", model: model.id, turn: 1, maxTurns: null, inputTokensMax: 100_000, spentUsd: 0 });
+  turn.guardUsd = 0.25;
+  assert.ok((await request()).refuse);
+  assert.deepEqual([judged.spentUsd, judged.keySpentUsd], [0.2, 0.2]);
+  assert.equal(reserves, 0);
+  turn.guardUsd = 0.31;
+  assert.ok((await request()).reservation);
+  assert.equal(reserves, 1);
 });
 
 const routed = { ...ask, outputTokensAsked: 4000, outputTokensLeast: 1024 };
