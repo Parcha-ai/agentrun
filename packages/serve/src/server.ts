@@ -740,7 +740,7 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
  *  browser that opens it a console session (page.ts ConsoleSessions). */
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
-export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(runnerDrain?: Promise<void>): Promise<void>;
   /** The live sockets of the computers paired with this server (computer-attach.ts): a runner beside the server in this
    *  process takes it (runner/beside.ts), so its runs can use them. */
   attachHub: AttachHub;
@@ -5223,7 +5223,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const setupUrl = owner && !owner.hasPassword() ? owner.setupLink() : undefined;
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
-  async function stop(): Promise<void> {
+  async function stop(runnerDrain?: Promise<void>): Promise<void> {
     // The server writes rows and a runner (its own process) runs every run, so this stop drains no run process and writes
     // no "stopping" mark for a start to wait on: the store's EXCLUSIVE lock is this server's one-server lock, released as
     // the store closes, and the next server takes it. The deliveries, the import, the installs and the listener stop first;
@@ -5244,7 +5244,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The CLI's sign-in still waiting for its browser ends with the server, which forgets it: left running, its CLI would
     // keep the browser's callback port from the next server's sign-in. Awaited until its process is gone.
     const signInStopped = claudeSignIns.close();
-    const observationStopped = Promise.all([stopObservationRetention(), gpu?.stop(), stopReleases?.()]);
+    const observationStopped = stopObservationRetention();
     // A harness install under way stops with the server: npm gets SIGTERM, then SIGKILL, and nothing half installed stays.
     const installStopped = Promise.all(Object.values(installs).map((install) => install.stop()));
     // Aborted now, so nothing it writes races the next server on the same refresh token; drained before the store closes.
@@ -5261,6 +5261,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await installStopped;
     await signInStopped;
     await planStopped;
+    // Keep expiry alarms and their release worker live until the last claim stops.
+    if (gpu && runnerDrain) await Promise.allSettled([runnerDrain]);
+    await gpu?.stop();
+    await stopReleases?.();
     await observationStopped;
     await localSync.current;
     // The ends' follower stops before the webhooks it feeds and the store it reads.
@@ -5328,7 +5332,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),
     // Once: a second call, at any time, is the first one's promise, so a close repeated after the next server started
     // never writes this data root's record again (the next server's, by then).
-    close: () => (stopped ??= stop()),
+    close: (runnerDrain) => (stopped ??= stop(runnerDrain)),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
     stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),

@@ -8,6 +8,9 @@ import { gpuGuard, watchGpuDeadlines } from "../dist/gpu-deadline.js";
 import { releasePending, releaseStart } from "../dist/balance-release.js";
 import { sameResource } from "../dist/store/balance-control.js";
 import { intervalWrites } from "../dist/workspace/computer-intervals.js";
+import { sampleTime } from "../dist/usage-sampler.js";
+import { liveUsageOverStore } from "../dist/run-usage.js";
+import { computePriceEnvOf } from "../dist/compute-cost.js";
 
 const runId = "run-1";
 const scope = { source: "example", kind: "session", id: "one", version: "1" };
@@ -884,9 +887,6 @@ for (const missing of ["h100-sxm", "h100-pcie"]) test("no dispatch when the alia
 
 for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"], ["H100-other", "0.005"], ["H100-unpriced", undefined]]) {
   test("a generic Lambda hold covers delivery of " + type, async t => {
-    const { sampleTime } = await import("../dist/usage-sampler.js");
-    const { liveUsageOverStore } = await import("../dist/run-usage.js");
-    const { computePriceEnvOf } = await import("../dist/compute-cost.js");
     const { store, claim, host, clock, watch, tx, commands, observe, timer } = await setup(t, { count: 0 });
     host.readRoom = async request => lambdaQuote(request);
     const watcher = await watch();
@@ -962,9 +962,6 @@ for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"],
 
 for (const [confirmed, type] of [[false, "H100-other"], [true, "H100-other"], [true, "H100-PCIe"]]) {
   test(`late Lambda interval for ${type} ${confirmed ? "after" : "before"} confirmation keeps its admission evidence`, async t => {
-    const { sampleTime } = await import("../dist/usage-sampler.js");
-    const { liveUsageOverStore } = await import("../dist/run-usage.js");
-    const { computePriceEnvOf } = await import("../dist/compute-cost.js");
     const { store, claim, clock, timer, host, watch, commands } = await setup(t, { count: 0 });
     host.readRoom = async request => lambdaQuote(request);
     await watch();
@@ -1025,9 +1022,6 @@ test("without protected usage the provider receives an alias request unchanged",
 });
 
 for (const late of [false, true]) test("a missing alias hold requires review on " + (late ? "late" : "immediate") + " delivery", async t => {
-  const { sampleTime } = await import("../dist/usage-sampler.js");
-  const { liveUsageOverStore } = await import("../dist/run-usage.js");
-  const { computePriceEnvOf } = await import("../dist/compute-cost.js");
   const { turnBudget } = await import("../dist/turn-budget.js");
   const { store, claim, clock, timer, host, watch, observe, tx } = await setup(t, { count: 0 });
   host.readRoom = async request => lambdaQuote(request);
@@ -1169,7 +1163,6 @@ for (const gpuType of ["H100-other", null, "H100-SXM"]) test(`a closed ${gpuType
   await store.command(runId, { kind: "stop" });
   await until(async () => (await store.runs.get(runId)).runner === null, "stopped");
   await observe(["gateway", "tools", "journal"]);
-  const { liveUsageOverStore } = await import("../dist/run-usage.js");
   const usage = await liveUsageOverStore(store, runId, clock.now, true);
   assert.equal(usage.final, gpuType !== null);
   const lines = usage.lines.filter(line => line.unexpected_variant);
@@ -1187,7 +1180,6 @@ test("two attempts share one unexpected GPU delivery limit", async () => {
   const provider = "lambda", providerId = "private-machine";
   const row = { provider, providerId, startedAt: 0, endedAt: 300000, gpuType: "other", gpuCount: 1,
     cpus: 2, memoryMb: 1024, diskGb: null };
-  const { computePriceEnvOf } = await import("../dist/compute-cost.js");
   const sample = () => computeTime({ through: 300000, activeEpoch: null,
     env: { [computePriceEnvOf("gpu", provider, "other")]: "0.002384" },
     attempts: [1, 2].map(epoch => ({ epoch, claimedAt: (epoch - 1) * 150000, attempt: epoch })),
@@ -1219,4 +1211,17 @@ test("failed preparation with unconfirmed deletion retains the handle through ex
   }, timer);
   assert.deepEqual(released, ["left"]);
   assert.deepEqual(await store.balance.pending(), []);
+});
+
+test("a GPU deadline still releases during runner drain", { timeout: 120000 }, async t => {
+  const { startServe, scratch, FAUX } = await import("./support.mjs");
+  const { store, clock, watch } = await setup(t);
+  await (await watch()).stop();
+  const drain = Promise.withResolvers(), released = Promise.withResolvers();
+  const server = await startServe({ data: await scratch(t), port: 0, faux: FAUX, openStore: async () => store,
+    balanceHost: { async releaseResource({ resource }) { released.resolve(resource.id); return { resource, billingStoppedAt: clock.now }; } } });
+  const closing = server.close(drain.promise);
+  clock.now += 55000;
+  try { assert.equal(await Promise.race([released.promise, closing]), "gpu-0"); }
+  finally { drain.resolve(); await closing; }
 });
