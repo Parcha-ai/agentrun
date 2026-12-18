@@ -9,7 +9,7 @@ import { agent, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
 const paneMode = "token_in_box";
 const optIn = { "AgentRun-OnePassword": paneMode };
-const pane = { input: { content: "" }, pane: "codex" };
+const pane = { input: { content: "" }, pane: "pi" };
 const path = "/agents/coder/runs";
 const fakeKey = "fixture-provider-credential-for-panes";
 
@@ -25,6 +25,16 @@ async function panes(t, options = {}) {
   }
   return server;
 }
+
+test("a Codex pane refuses the 1Password opt-in before creating a run and still starts without it", async (t) => {
+  const { api, store } = await panes(t);
+  const codex = { ...pane, pane: "codex" };
+  const refused = await api("POST", path, codex, optIn);
+  assert.equal(refused.status, 422);
+  assert.match(JSON.stringify(refused.body.error), /Codex.*1Password/);
+  assert.equal((await store.runs.list({ agentId: "coder" })).length, 0);
+  assert.equal((await api("POST", path, codex)).status, 202);
+});
 
 test("an operator opts one pane into 1Password, keeps only the flag on re-claim and cannot change a live pane by joining it", async (t) => {
   const { api, store } = await panes(t);

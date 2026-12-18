@@ -36,7 +36,7 @@ import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
-import { CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
+import { CLAUDE_CLI, CODEX_CLI, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import { paneRaiseIssue } from "../run-limits.js";
@@ -433,6 +433,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
           };
           try {
+            if (launch.tokenInBox && cli === CODEX_CLI) throw new Error("Codex panes do not support 1Password service account access.");
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             let home: string;
             if (driver.claimSlot && host.takePaneSlot) {

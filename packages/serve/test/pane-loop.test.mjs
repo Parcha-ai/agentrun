@@ -17,7 +17,6 @@ import { parse as parseToml } from "smol-toml";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { savedPaneConnection } from "./fixtures/onepassword.mjs";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
 // Observe work starting even while other work is alive, so a receipt can wait for the next admission in the retry test.
@@ -563,7 +562,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
         const data = p.out.subarray(params.offset);
         return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
       }
-      if (method === "exec.run") return made.exec?.(params) ?? { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
       return { ok: false, error: { code: "unknown_method", method } };
     },
   };
@@ -674,42 +673,15 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   return { server, store, sandbox, logged, requests, entries, runner, another, dir };
 }
 
-test("a claimed pane tells Codex how to use op and masks its saved connection on the way to the viewer and journal", { timeout: 120_000 }, async (t) => {
-  const { WebSocket } = await import("ws");
-  const { putSealedKey, removeSealedKey } = await import("../dist/server-keys.js");
-  const value = "fixture-pane-connection-0123456789";
-  const { server, sandbox, logged, entries } = await paneRun(t, {
-    launched: { onepassword: { token_in_box: true } },
-    setup: (store) => putSealedKey(store, SEAL_KEY, "OP_SERVICE_ACCOUNT_TOKEN", value),
-  });
-  const hand = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "pane attached");
-  const instructions = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT)
-    .flatMap((e) => e.data.text.trim().split("\n")).map((line) => JSON.parse(line)).find((line) => line.instructions)?.instructions, "instructions mirrored");
-  assert.match(instructions, /op run --env-file.*op read.*op inject.*never print a secret/i);
-  const calls = [];
-  sandbox.made.exec = (params) => {
-    calls.push(params);
-    const stdout = Buffer.from(params.env?.OP_SERVICE_ACCOUNT_TOKEN ?? "missing").toString("base64");
-    return { ok: true, value: { exitCode: 0, stdout, stderr: "" } };
-  };
-  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
-  t.after(() => ws.terminate());
-  const got = [];
-  ws.on("message", (data) => got.push(JSON.parse(data.toString())));
-  await once(ws, "open");
-  const run = (id) => {
-    ws.send(JSON.stringify({ id, method: "command/exec", params: { command: ["printenv", "OP_SERVICE_ACCOUNT_TOKEN"] } }));
-    return until(() => got.find((m) => m.id === id)?.result, "the command result");
-  };
-  assert.equal((await run(1)).stdout, "*".repeat(value.length));
-  assert.deepEqual(calls[0].env, { OP_SERVICE_ACCOUNT_TOKEN: value });
-  assert.deepEqual(calls[0].argv, ["printenv", "OP_SERVICE_ACCOUNT_TOKEN"]);
-  await removeSealedKey(server, "OP_SERVICE_ACCOUNT_TOKEN");
-  assert.equal((await run(2)).exitCode, 2);
-  assert.equal(calls.length, 1);
-  await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === "stopped", "the pane stopped");
-  assert.ok(!JSON.stringify([got, logged, await entries(), await server.runs.launch(RUN)]).includes(value));
+test("a claimed pane refuses saved Codex service account access before handover", { timeout: 60_000 }, async (t) => {
+  const takePaneSlot = t.mock.fn(async () => { throw new Error("no slot available"); });
+  const { server } = await paneRun(t, { launched: { onepassword: { token_in_box: true } }, hosted: { takePaneSlot } });
+  await until(async () => (await server.runs.get(RUN)).state === "failed" || await readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the startup decision");
+  const row = await server.runs.get(RUN);
+  assert.equal(row.state, "failed");
+  assert.match(row.summary, /Codex.*1Password/);
+  assert.equal(takePaneSlot.mock.callCount(), 0);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined);
 });
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
@@ -3456,64 +3428,6 @@ async function bridgeSession(t, underClaim, makeBox, options = {}) {
   t.after(() => session.stop());
   return { session, hand };
 }
-
-async function pendingFrontCommand(t) {
-  const { WebSocket } = await import("ws");
-  const release = Promise.withResolvers();
-  t.after(() => release.resolve());
-  const connection = await savedPaneConnection();
-  const starts = [];
-  const client = {
-    async call(method, params) {
-      if (method !== "exec.run") return { ok: false };
-      starts.push(params.env.OP_SERVICE_ACCOUNT_TOKEN);
-      return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
-    },
-  };
-  const { hand } = await bridgeSession(t, (operation) => operation(connection.readKey, async () => {}), async () => {
-    await release.promise;
-    return { client, release: async () => {} };
-  }, { boxBinary: "/fake/codex", secrets: connection.secrets });
-  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
-  t.after(() => ws.terminate());
-  const got = [];
-  ws.on("message", (data) => got.push(JSON.parse(data.toString())));
-  await once(ws, "open");
-  return { ...connection, starts, ws, got, release };
-}
-
-for (const change of ["disconnect", "rotation", "no change"]) {
-  test(`the Codex bridge checks the front connection at handoff after ${change} during sandbox acquisition`, { timeout: 20_000 }, async (t) => {
-    const { secrets, token, starts, audit, change: update, ws, got, release } = await pendingFrontCommand(t);
-    ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"] } }));
-    await until(() => secrets.shown().includes(token), "grant before handoff");
-    await update(change);
-    release.resolve();
-    const { result } = await until(() => got.find((m) => m.id === 1), "command reply");
-    const current = change === "no change";
-    assert.equal(result.exitCode, current ? 0 : 2);
-    assert.deepEqual(starts, current ? [token] : []);
-    assert.deepEqual(audit.map((line) => line.outcome), [current ? "granted" : "refused"]);
-    if (!current) assert.match(result.stdout, /1Password connection/);
-  });
-}
-
-test("the Codex bridge withholds a grant interrupted while acquiring the box and audits the next command", { timeout: 20_000 }, async (t) => {
-  const { secrets, token: value, starts, audit, ws, got, release } = await pendingFrontCommand(t);
-  const threadId = "th-1";
-  ws.send(JSON.stringify({ id: 1, method: "thread/shellCommand", params: { threadId, command: "pwd" } }));
-  const turnId = await until(() => secrets.shown().length && got.find((m) => m.method === "turn/started")?.params.turn.id, "grant before handoff");
-  ws.send(JSON.stringify({ id: 2, method: "turn/interrupt", params: { threadId, turnId } }));
-  await until(() => got.find((m) => m.id === 2), "interrupt acknowledged");
-  release.resolve();
-  await until(() => got.find((m) => m.method === "turn/completed"), "interrupted turn");
-  assert.equal(starts.length, 0);
-  assert.deepEqual(audit, []);
-  ws.send(JSON.stringify({ id: 3, method: "command/exec", params: { command: ["pwd"] } }));
-  await until(() => got.find((m) => m.id === 3), "next command");
-  assert.deepEqual(starts, [value]);
-  assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
-});
 
 test("the Codex bridge does not install Codex on a computer delivered after a handoff", { timeout: 15_000 }, async (t) => {
   const making = Promise.withResolvers();

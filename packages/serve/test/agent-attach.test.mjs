@@ -12,11 +12,6 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { secretRun } from "../dist/onepassword/codex-secrets.js";
-import { VaultLease } from "../dist/onepassword/lease.js";
-import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
-import { TOKEN_ENV } from "../dist/onepassword/vault.js";
-import { putSealedKey } from "../dist/server-keys.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { stopSignalled } from "../dist/runner/run-death.js";
@@ -551,77 +546,6 @@ test("a person's interrupt of their own !command stops it in the box: the front 
   client.send({ id: 3, method: "turn/interrupt", params: { threadId: "th-1", turnId: "model-turn-7" } });
   await client.until(() => app.got.some((m) => m.method === "turn/interrupt"));
   assert.equal(app.got.find((m) => m.method === "turn/interrupt").params.turnId, "model-turn-7", "a model turn's interrupt is app-server's");
-});
-
-// Hold the first saved connection after its row was read. A later command must read its own row.
-async function heldConnectionFront(t) {
-  const { store } = await storeOn(t);
-  const save = (value) => putSealedKey(store, KEY, TOKEN_ENV, value);
-  await save(token());
-  const started = Promise.withResolvers(), release = Promise.withResolvers();
-  t.after(() => release.resolve());
-  const get = store.sealedKeys.get;
-  t.mock.method(store.sealedKeys, "get", async (name) => {
-    const row = await get(name);
-    started.resolve();
-    await release.promise;
-    return row;
-  }, { times: 1 });
-  const lease = new VaultLease({ store, sealKey: KEY, env: {}, maker: async () => assert.fail("no vault request") });
-  const audit = [], ran = [];
-  const secrets = paneSecrets({
-    agentId: "coder", tokenInBox: new AbortController().signal, settings: store.settings,
-    lease: () => lease, carry() {}, audit: (lines) => audit.push(...lines),
-  });
-  const grant = t.mock.method(secrets, "grant");
-  const app = await standInAppServer(t), sessionToken = token();
-  const front = await startCodexFront({
-    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
-    run: secretRun(async (command) => {
-      ran.push(command);
-      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
-    }, secrets),
-  });
-  t.after(() => front.close());
-  const client = await frontClient(front.port, sessionToken);
-  t.after(() => client.ws.terminate());
-  return { client, started: started.promise, release: release.resolve, ran, audit, grant, save };
-}
-
-test("command/exec spends its timeout on a stalled 1Password lookup and a later command gets only the rotated token", { timeout: 15_000 }, async (t) => {
-  const { client, started, release, ran, audit, grant, save } = await heldConnectionFront(t);
-  const at = performance.now();
-  client.send({ id: 1, method: "command/exec", params: { command: ["pwd"], timeoutMs: 1_000 } });
-  await started;
-  await client.until(() => client.got.some((m) => m.id === 1), 2_500);
-  assert.ok(performance.now() - at >= 900, "the lookup had the command's time to answer");
-  assert.deepEqual(client.got.find((m) => m.id === 1).result, { exitCode: 124, stdout: "", stderr: "" });
-  assert.equal(ran.length, 0);
-
-  const rotated = token();
-  await save(rotated);
-  client.send({ id: 2, method: "command/exec", params: { command: ["pwd"] } });
-  await client.until(() => grant.mock.callCount() === 2);
-  release();
-  await client.until(() => client.got.some((m) => m.id === 2));
-  assert.equal(client.got.find((m) => m.id === 2).result.exitCode, 0);
-  assert.deepEqual(ran.map((command) => command.env[TOKEN_ENV]), [rotated]);
-  assert.deepEqual(audit.map((line) => [line.outcome, line.reason]), [["refused", LATE], ["granted", undefined]]);
-});
-
-test("turn/interrupt ends a shell command during a stalled 1Password lookup without dispatching it", { timeout: 15_000 }, async (t) => {
-  const { client, started, release, ran, grant } = await heldConnectionFront(t);
-  client.send({ id: 1, method: "thread/shellCommand", params: { threadId: "th-1", command: "pwd" } });
-  await started;
-  await client.until(() => client.got.some((m) => m.method === "turn/started"));
-  const turnId = client.got.find((m) => m.method === "turn/started").params.turn.id;
-  client.send({ id: 2, method: "turn/interrupt", params: { threadId: "th-1", turnId } });
-  await client.until(() => client.got.some((m) => m.method === "turn/completed"), 1_000);
-  assert.equal(client.got.find((m) => m.method === "turn/completed").params.turn.status, "interrupted");
-  assert.match(client.got.find((m) => m.method === "item/completed").params.item.aggregatedOutput, /interrupted/);
-  release();
-  assert.ok("refused" in await grant.mock.calls[0].result);
-  assert.equal(ran.length, 0);
 });
 
 test("the session's front runs a view's command (command/exec: /diff's git) in the box as asked, and refuses one that needs a terminal", { timeout: 30_000 }, async (t) => {
