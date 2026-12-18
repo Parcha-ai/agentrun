@@ -1,5 +1,5 @@
 import { drainReportsFor } from "./end-reports.js";
-import { turnAdmission, turnPolicy } from "./turn-limits.js";
+import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
 // tools, model route, spend cap and end metrics to the adapter loop.
 // The dispatch switch (dispatch.ts resolve) runs a pi run on `createAdapterLoop((claim, run) =>
@@ -1217,7 +1217,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them: it settles no audit and starts no replay run, starts on no workflow, and its tool runs
   // none (so no learned tier is routed, below).
-  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget), ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)), ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
   // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
   // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
@@ -1398,7 +1398,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     log,
     // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
     decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
-  }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget) });
+  }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)) });
   // The rest of the spec after its route: the adapter, its session, its gate, its learned first choice and its tiers.
   mark("child.session", at);
 

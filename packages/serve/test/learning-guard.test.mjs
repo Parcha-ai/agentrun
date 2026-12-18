@@ -592,6 +592,68 @@ test("an operator decision the runner settled alone, which books nothing in the 
   assert.equal(await unread.roomReads.openHoldsUsd(undefined), null);
 });
 
+test("in a run's own claim, a protected tool call its turn's ledger settled at the host's rating, above the provider's price the journal books, counts at the rating until the turn's cut does, then once; a ledger that can't be read leaves no room", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { roomReadsOf } = await import("../dist/runner/learning-end.js");
+  const { turnRate } = await import("../dist/turn-rates.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  let budget = { ...BUDGET, spentUsd: 0, turnId: "turn-1", baselineSequence: 1, heldByFlight: {}, compute: { through: 0, turn: 0, run: 0 } };
+  const rateOf = turnRate({ "*": 1 }, "run-1", true);
+  const ledger = runnerLedger(rows, await rows.claim("run-1", "runner-1", { leaseMs: 60_000 }), undefined, () => {}, rateOf, async () => budget);
+  const { store } = storeOf();
+  const process = { paid: { capHeldUsd: () => 0 } };
+  const room = (entries, protectedReads = ledger) => guardRoomOf(store, "run-1", rateOf, entries, roomReadsOf(process, async () => budget, protectedReads).roomReads);
+  assert.equal(await room([]), 1000);
+  // Rated $800, priced $1, booked as paid-calls.ts bookToolDecision does: the rating on the turn's ledger, the price under its id.
+  let ledgerId;
+  const child = { admit: async (request) => { ledgerId = request.ledgerId; return {}; }, settle: async () => {}, spentUsd: () => 0, heldUsd: () => 0 };
+  const paid = ledger.over(child, new Map([["call-1:0", 800_000_000]]));
+  await paid.admit({ id: "call-1:0", call: "call-1", name: "search", chargedBy: "vendor", basis: "quote", holdUsd: 1, pending: true, pendingEstimate: true });
+  assert.equal(typeof ledgerId, "string");
+  await paid.settle("call-1:0", 1, { trackOverage: true });
+  const journal = [
+    { id: 1, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, paid: true, tool: "search", charged_by: "vendor", ledgerId } },
+    { id: 2, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 1 } }];
+  // Settled on the turn's ledger, the cut not caught up: $200 left, never $999; the journal's request comes off once.
+  assert.equal(await room(journal), 200);
+  // The cut counts it now, by the same booking: counted once, never twice.
+  budget = { ...budget, spentUsd: 800, ledgerCharges: { [ledgerId]: { turnId: "turn-1", micros: 800_000_000 } } };
+  assert.equal(await room(journal), 200);
+  budget = { ...budget, spentUsd: 0, ledgerCharges: {} };
+  assert.equal(await room(journal, { heldRead: async () => ({ usd: 0, ids: new Map() }), settledSinceCutRead: async () => null }), 0);
+  assert.equal(await room(journal, { heldRead: async () => { throw new Error("unread"); }, settledSinceCutRead: async () => ({ usd: 0, ids: new Map() }) }), 0);
+});
+
+test("a protected run held to its own cap counts a tool call its turn's ledger settled at the host's rating, which the journal books at the provider's price, once and at the rating; a ledger that can't be read leaves no room", async (t) => {
+  const { storeOn, queued } = await import("./store-helpers.mjs");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { roomReadsOf } = await import("../dist/runner/learning-end.js");
+  const { turnRate } = await import("../dist/turn-rates.js");
+  const { store: rows } = await storeOn(t);
+  await queued(rows, "run-1");
+  const rateOf = turnRate({ "*": 1 }, "run-1", true);
+  const first = await rows.claim("run-1", "runner-1", { leaseMs: 60_000 });
+  const ledger = runnerLedger(rows, first, 1000, () => {}, rateOf, async () => ({ ...BUDGET, turnId: "turn-1", baselineSequence: 1 }));
+  let ledgerId;
+  const child = { admit: async (request) => { ledgerId = request.ledgerId; return {}; }, settle: async () => {}, spentUsd: () => 0, heldUsd: () => 0 };
+  const paid = ledger.over(child, new Map([["call-1:0", 800_000_000]]));
+  await paid.admit({ id: "call-1:0", call: "call-1", name: "search", chargedBy: "vendor", basis: "quote", holdUsd: 1, pending: true, pendingEstimate: true });
+  await paid.settle("call-1:0", 1, { trackOverage: true });
+  const journal = [{ id: 1, conversationId: 2, kind: RUNNER_RECORDS.request, data: { turn: 1, paid: true, tool: "search", charged_by: "vendor", ledgerId } },
+    { id: 2, conversationId: 2, kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 1 } }];
+  const { store } = storeOf();
+  const room = (turn) => learningRoomOf(store, "run-1", { ...guarded, maxCostUsd: 1000 }, journal, roomReadsOf({ paid: { capHeldUsd: () => 0 } }, claimReads(store).turnBudget, turn).roomReads);
+  // $800 at the host's rating, never the journal's $1; and never $801.
+  assert.equal(await room(ledger), learningCeilingOf(1000) - 800);
+  assert.equal(await room({ ...ledger, settledRead: async () => { throw new Error("unread"); } }), 0);
+  // Reopened under a later claim on a later turn: the run's ledger row carries what the earlier claim settled.
+  await ledger.flush(5000); await rows.release(first);
+  const later = runnerLedger(rows, await rows.claim("run-1", "runner-2", { leaseMs: 60_000 }), 1000, () => {}, rateOf, async () => ({ ...BUDGET, turnId: "turn-2", baselineSequence: 2 }));
+  assert.equal(await room(later), learningCeilingOf(1000) - 800);
+});
+
 test("the settled read is the room's own cut's: a cut that catches up on an operator decision between the room's read and it never drops the decision from both", async (t) => {
   const { storeOn, queued } = await import("./store-helpers.mjs");
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");

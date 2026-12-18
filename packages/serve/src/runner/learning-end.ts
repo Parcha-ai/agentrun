@@ -314,17 +314,17 @@ export async function shadowBesideOf(store: Pick<Store, "runs">, runId: string):
  *  On a run with rates (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the
  *  child's own cap, which carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its
  *  learning work spends beside it (capSpendOf). */
-export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number> {
+export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf, settled?: number | BookingsRead): Promise<number> {
   const capUsd = capNowOf(launchCapUsd, entries)!;
-  const spent = await capSpendOf(store, runId, entries, rateOf);
+  const spent = await capSpendOf(store, runId, entries, rateOf, settled);
   const left = spent === null ? learningOverCapOf(capUsd) : Math.max(0, learningCeilingOf(capUsd) - spent);
   return rateOf ? left / rateOf(undefined) : left;
 }
 
 /** What run `runId`'s learning bound leaves at its end (auditRoomOf over its journal read now): what a check on its own
  *  key shares among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. */
-export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number> {
-  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
+export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf, settled?: number | BookingsRead): Promise<number> {
+  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf, settled);
 }
 
 /** What a learning room reads of the claim that ends its run (guardRoomOf): `turnBudget`, the claim's own read of its
@@ -335,17 +335,53 @@ export type RoomReads = {
   /** Given the cut `turn` the room read, so what it reads beside the cut is read against that same cut. A plain number
    *  names no booking it counted, so the room takes none off its journal read. */
   readonly openHoldsUsd?: (turn: TurnCut) => Promise<number | BookingsRead | null>;
+  /** On a protected turn, its ledger's settled total with its bookings (settledRead), for a capped room (capSpendOf). */
+  readonly settledUsd?: () => Promise<number | BookingsRead>;
 };
 /** A figure read beside the journal with the bookings it counted (`ids`, each a `ledgerId` with what the read holds of
  *  it in micros, from the same read). */
 export type BookingsRead = { readonly usd: number; readonly ids: ReadonlyMap<string, number> };
 type TurnCut = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
 
+/** What a turn's own ledger reads for a learning room (runner-ledger.ts heldRead, settledSinceCutRead): what it holds open,
+ *  and what it settled that the turn's cut doesn't count yet, read against that cut. */
+export type TurnLedgerReads = {
+  heldRead(): Promise<number | BookingsRead>;
+  settledSinceCutRead(turn: TurnCut | undefined): Promise<number | BookingsRead | null>;
+  /** What it settled for the run in all, with its charges' bookings: for a capped room, which reads no cut. */
+  settledRead(): Promise<number | BookingsRead>;
+};
+
 /** The room reads of an in-process claim: its turn's counter as its admissions read it (turn-limits.ts turnAdmission),
  *  and the paid steps and computers its own ledger `ledger` (adapter-loop.ts RunLedger) holds open, as its cap reads
- *  them, naming no booking (so the journal read keeps every request); no holds read without a ledger. */
-export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"]): { roomReads: RoomReads } =>
-  ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(ledger ? { openHoldsUsd: async () => ledger.paid.capHeldUsd() } : {}) } });
+ *  them; no holds read without a ledger. On a protected turn, its turn's ledger too (`turn`, turn-limits.ts
+ *  turnLedgerReads): a tool call it settled at the host's rating books only its provider's price in the journal, so until
+ *  the cut counts it, nothing else counts the rest. Its reads name the bookings they counted, which the room takes off its
+ *  journal read; a settled read that can't be made leaves no room. Without one, naming no booking (so the journal read
+ *  keeps every request). */
+export const roomReadsOf = (ledger: Pick<RunLedger, "paid"> | undefined, turnBudget: RoomReads["turnBudget"], turn?: TurnLedgerReads): { roomReads: RoomReads } =>
+  ({ roomReads: { ...(turnBudget ? { turnBudget } : {}), ...(turn ? { settledUsd: () => turn.settledRead() } : {}), ...(ledger ? { openHoldsUsd: async (cut) => {
+    const own = ledger.paid.capHeldUsd();
+    if (!turn || own === null) return own;
+    const heldRead = await turn.heldRead();
+    // Settled read after held: a step settled between the two is in one read or both, never in neither.
+    const settledRead = await turn.settledSinceCutRead(cut);
+    return settledRead === null ? null : withRunnerReads(own, heldRead, settledRead);
+  } } : {}) } });
+
+/** `besideUsd` (what another ledger holds open) with a runner ledger's held and settled reads: each below nothing holds
+ *  nothing, never room. The bookings the two reads counted are named only when both name theirs, so a read that can't
+ *  name its bookings leaves every request in the journal read (counted twice at worst, never in neither); a booking both
+ *  read (held at the first, settled by the second) counts at the larger of the two. */
+function withRunnerReads(besideUsd: number, heldRead: number | BookingsRead, settledRead: number | BookingsRead): number | BookingsRead {
+  const held = typeof heldRead === "number" ? heldRead : heldRead.usd;
+  const settled = typeof settledRead === "number" ? settledRead : settledRead.usd;
+  const usd = Math.max(0, held) + besideUsd + Math.max(0, settled);
+  if (typeof heldRead === "number" || typeof settledRead === "number") return usd;
+  const ids = new Map(heldRead.ids);
+  for (const [id, micros] of settledRead.ids) ids.set(id, Math.max(micros, ids.get(id) ?? 0));
+  return { usd, ids };
+}
 
 /** Whether `holds` is what a run's process hands for its ledger's open holds (held.ts ProcessHolds). */
 const processHoldsOf = (holds: unknown): ProcessHolds | null => {
@@ -378,17 +414,7 @@ export function processRoomReads(turnBudget: NonNullable<RoomReads["turnBudget"]
         const settledRead = await runnerSettled(turn);
         const theirs = processHoldsOf(handed);
         if (theirs === null || settledRead === null) return null;
-        const own = typeof ownRead === "number" ? ownRead : ownRead.usd;
-        const settled = typeof settledRead === "number" ? settledRead : settledRead.usd;
-        // One below nothing holds nothing, never room; one that isn't a number leaves none (guardRoomOf).
-        const usd = Math.max(0, own) + theirs.heldUsd + Math.max(0, settled);
-        // The bookings the two runner reads counted, each from its own read: named only when both name theirs, so a read
-        // that can't name its bookings leaves every request in the journal read (counted twice at worst, never in neither).
-        if (typeof ownRead === "number" || typeof settledRead === "number") return usd;
-        // A booking both read (held at the first, settled by the second) counts at the larger of the two.
-        const ids = new Map(ownRead.ids);
-        for (const [id, held] of settledRead.ids) ids.set(id, Math.max(held, ids.get(id) ?? 0));
-        return { usd, ids };
+        return withRunnerReads(theirs.heldUsd, ownRead, settledRead);
       },
     },
     hand: (openHolds) => {
@@ -496,8 +522,11 @@ export async function learningRoomOf(store: Store, runId: string, launch: RunLau
   const protectedTurn = launch.features?.turn_budget_v1 === true;
   if (protectedTurn && !turnRatesOf(launch.turnRates)) return 0;
   const rateOf = protectedTurn ? turnRate(launch.turnRates, runId, true) : rateOfLimits(launch.limits);
+  // On a protected turn under a cap, its turn's ledger's settled total too; one that can't be read leaves no room.
+  const settled = protectedTurn && launch.maxCostUsd !== undefined && reads?.settledUsd ? await reads.settledUsd().catch(() => null) : undefined;
+  if (settled === null) return 0;
   const room = launch.maxCostUsd !== undefined
-    ? await (entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf))
+    ? await (entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf, settled) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf, settled))
     // Under the guard, never entries read before its holds (guardRoomOf reads its journal after them).
     : guardBound(launch) ? await guardRoomOf(store, runId, rateOf, undefined, reads) : undefined;
   // On a protected turn, a room its child's cap can't hold in whole micros (a turn rate so small that what is left, in the
@@ -517,13 +546,16 @@ export async function learningRoomOf(store: Store, runId: string, launch: RunLau
  *  unknown (a held figure is the cap's, never a charge). Only a request held at no figure (none is, under a cap) leaves
  *  the spend itself unknown: then nothing more is sent under the cap, and the words say the spend is unknown, as the
  *  kernel's unknownSpend refusal does, never "no room". */
-export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
+export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf, settled?: number | BookingsRead): Promise<number | null> {
   // On a run with rates, the host's dollars: its sessions at their providers' rates, and its learning work, whose cost
-  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way).
-  const spent = bookedCapSpend(entries, rateOf);
+  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way). With
+  // its turn's ledger's settled total (`settled`, a protected tool call at the host's rating), less the requests it names.
+  const own = settled === undefined || typeof settled === "number" ? entries : withoutRunnerBookings(entries, settled.ids, rateOf);
+  const spent = bookedCapSpend(own, rateOf);
   if (spent === null) return null;
+  const ledger = settled === undefined ? 0 : Math.max(0, typeof settled === "number" ? settled : settled.usd);
   const beside = await childrenBesideOf(store, runId);
-  return beside === null ? null : spent + (rateOf ? beside * rateOf(undefined) : beside);
+  return beside === null ? null : spent + ledger + (rateOf ? beside * rateOf(undefined) : beside);
 }
 
 /**

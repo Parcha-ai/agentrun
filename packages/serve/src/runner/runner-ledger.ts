@@ -253,6 +253,8 @@ export interface RunnerLedger {
    *  guard, the cut's turn's, and none while its row is on another turn), from the same read. A charge the cut proves is
    *  in `credit` there, so the cut counts it. */
   settledSinceCutRead?(turn: Budget | undefined): Promise<LedgerRead | null>;
+  /** All its steps settled for the run, with each charge it keeps by booking (learning-end.ts capSpendOf, no cut). */
+  settledRead?(): Promise<LedgerRead>;
   /** Price an unquoted meter or overage at the rate stamped on its open booking. */
   measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
@@ -483,6 +485,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const reserved = limitsNowOf(limits, commands)!.allowances.reduce((sum, a) =>
       sum + (a.provider === "typesafe" ? 0 : Math.max(0, micro(a.usd) - (paid[a.provider] ?? 0))), 0);
     return cap - reserved / 1e6;
+  };
+  const settledRead = async (): Promise<LedgerRead> => {
+    await queue;
+    await writes;
+    const at = row ?? (await load());
+    return { usd: at.settled / 1e6, ids: new Map(Object.entries(at.charges ?? {}).map(([id, charge]) => [id, charge.micros] as const)) };
   };
   const settledSinceCutRead = async (turn: Budget | undefined): Promise<LedgerRead | null> => {
     if (!turn) return null;
@@ -958,6 +966,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       return (await settledSinceCutRead(turn))?.usd ?? null;
     },
     settledSinceCutRead,
+    settledRead,
     async flush(boundMs) {
       if (pending === 0) return true;
       let timer: NodeJS.Timeout | undefined;
