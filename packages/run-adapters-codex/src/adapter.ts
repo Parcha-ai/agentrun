@@ -491,11 +491,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         const entry = { of: current, done: harness.drive(current) };
         driving = entry;
         const clear = () => void (driving === entry && (driving = undefined));
-        void entry.done.then(clear, (error: unknown) => {
-          clear();
-          if (woken) wakeFailures += 1;
-          if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
-        });
+        void entry.done
+          .then(clear, (error: unknown) => {
+            clear();
+            if (woken) wakeFailures += 1;
+            if (woken && !current.signal.aborted) options.log?.("codex: an attached session's drive failed", { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          })
+          // Clients still here (the hold reached the invocation's end): the next drive now, not at their next request.
+          .finally(() => void (hub?.size && !driving && wake()));
         return entry;
       };
       /** The drive of a turn begun after `before` turns: its end in the log, or the drive's end (its failure thrown). Without
