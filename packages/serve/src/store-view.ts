@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { absorbedUsdOf, billedEntries, displayReceipts, reportedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -996,14 +996,16 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (runRow.importedFrom || launch?.native || launch?.sdk) return undefined;
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
-  const billed = await billedEntries(store, runId, entries, reports);
+  const billed = reportedEntries(entries, reports);
+  // A missing acknowledgement withholds the destination from the display
+  // only. The known lines still include its durable charge.
+  if (!reports.pendingRedirects?.length && !unpricedPaidCalls(entries).size && !unpricedPaidCalls(billed).size) return undefined;
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);
   if (pending?.size) return undefined;
@@ -1053,8 +1055,8 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
       ? await knownLinesOverStore(snapshot, runId, checked) : undefined;
     // An ended run's ledger falls back to its stored cost for a null view.
-    // Keep an unchecked ceiling out of that fallback in the same epoch.
-    const unchecked = checked?.storedCeiling && checked.reports === null && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
+    // Never replace a checked partial with a stored amount in the same epoch.
+    const unchecked = checked && unpriced && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
     return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   const all = read.mine && await runAllInOf(store, read.mine);
@@ -1134,8 +1136,11 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   if (!project) return;
   return async store => {
     const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
-    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
-    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
+    const redirects = reports?.pendingRedirects?.length || reports?.mismatches.some(m => m.intended !== m.observed);
+    const endCost = reports === null ? bookingTotal(project(null))
+      : !reports.committed.length && !redirects ? cost
+      : bookingTotal(displayReceipts(reportedEntries(entries.slice(), reports, false), reports.pendingRedirects));
+    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling: storedCeiling || Boolean(redirects) } };
   };
 }
 

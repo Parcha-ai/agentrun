@@ -38,8 +38,20 @@ async function fixture(t, { estimated = true, live = false } = {}) {
   let ledger = runnerLedger(store, claim, 40);
   await ledger.spentUsd();
   const read = () => store.settings.get(key);
+  let reads = 0;
+  function counted(from) {
+    return new Proxy(from, { get(target, name) {
+      if (name === "snapshot") return work => target.snapshot(inner => work(counted(inner)));
+      if (name === "settings") return { ...target.settings, get(k) {
+        if (k === key) reads++;
+        return target.settings.get(k);
+      } };
+      const value = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  }
   const { runRead } = runReadRoutes({
-    ctx, readSources: { store }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
+    ctx, readSources: { store: counted(store) }, runReadDepsFor: () => ({ origin: "", serverSecrets: () => [] }),
     learning: "off", learningShown: async () => ({ name: x => x }),
   });
   return {
@@ -48,9 +60,9 @@ async function fixture(t, { estimated = true, live = false } = {}) {
       const row = await read();
       assert.equal(await store.settings.replaceIf(key, row, update(row), claim), true);
     },
-    async deliver(child, loss) {
+    async deliver(child, loss, to = destination) {
       const delivery = ledger.over({ ...paid, amend: async (_, price) => {
-        const result = await paid.amend(destination, async (...args) => {
+        const result = await paid.amend(to, async (...args) => {
           await price(...args);
           if (loss === "before") throw new Error("delivery lost");
           return child;
@@ -94,7 +106,9 @@ async function fixture(t, { estimated = true, live = false } = {}) {
       await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000, ...(stored !== undefined && { costUsd: stored }) });
     },
     async view() {
+      reads = 0;
       const cost = (await runRead(id, "")).cost;
+      assert.equal(reads, 1, "the view, tools and bill share one receipt read");
       const usage = await runUsageOverStore(store, id);
       return { cost, usage, line: name => usage.lines.find(l => l.charged_by === name) };
     },
@@ -232,4 +246,25 @@ test("a loss before the child write leaves no destination charge to bill", async
   const view = await f.view();
   checkPartial(view, 0.4, 0.4);
   assert.equal(view.line("other").usd, null);
+});
+
+test("an amount disagreement on the same receipt keeps the journal booking on the run read", async t => {
+  const f = await fixture(t);
+  await f.deliver(0.9, undefined, source);
+  assert.equal((await f.read()).pendingRedirects, undefined);
+  await f.finish({ independent: 0.9 });
+  const { cost, usage, line } = await f.view();
+  assert.equal(line("other").usd, 0.9);
+  assert.deepEqual([cost.usd, cost.tools_usd, cost.billable_usd, usage.total.usd], [1.8, 1.8, 1.8, 1.3]);
+});
+
+test("delivering the source on reclaim cannot confirm an earlier charge on another receipt", async t => {
+  const f = await fixture(t);
+  await f.deliver(0.9, "after");
+  await f.reclaim();
+  await f.deliver(0.4, undefined, source);
+  assert.deepEqual((await f.read()).pendingRedirects, [marker]);
+  await f.finish();
+  assert.equal(await healedOverStore(f.store, id), false);
+  checkPartial(await f.view(), 0.4, 1.3);
 });
