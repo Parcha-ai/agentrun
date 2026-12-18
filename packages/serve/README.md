@@ -3210,6 +3210,16 @@ is used in its place.
 - **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
   settled usage for the final charge. A host can credit the submission after the error. The tool reports
   `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
+- **Playing a generated voice.** When the run already has the fal tool, its own gateway key and a paired
+  K151 with voice playback enabled, Code Mode can use a requested WAV without a second upload. For a fresh
+  `audio` or `audio_file` result on fal storage, pass the matching `job.files[i].path.split("/").pop()` as
+  `voice_file` to `computer_wasm_run`. Use mono PCM16 at 8 or 16 kHz, at most two seconds and 66,000 bytes.
+  The compiled module with the voice must still fit in 16 KiB.
+  The runner remembers the last eight gateway submissions and up to eight WAVs during this claim.
+  It checks a private copy against its SHA-256 digest and never opens a media path for playback.
+  Kept files, direct fal jobs, unrelated request IDs and previous claims cannot supply voices.
+  An upload with the same basename makes the selection ambiguous. If unavailable, ask for a compatible
+  upload. Do not resubmit a paid job to recover a voice.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
@@ -5806,11 +5816,179 @@ workspaces named, or of a workspace and of none, is refused to every caller: `42
 `disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
 reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
-A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
-in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
-`definition.place`), nothing written; a run of an agent in a workspace whose revision names one fails its claim with
-`computer_unavailable`, in the same words. `features.computers` in a workspace's `GET /capabilities` counts no kind a
-paired computer alone offers.
+By default a workspace cannot use a computer paired with the server. Naming one as a provider or place's box
+returns `422` at `definition.computer` or `definition.place` on save. A previously saved agent is refused at start
+(`409`) and a queued run at claim (`computer_unavailable`). The paired list and pairing stay with the operator.
+A workspace's `GET /capabilities` counts no kind a paired computer alone offers.
+
+For a single embedded device in one workspace, use the following setting. For independent pairings, see
+[multiple reservations](#multiple-reservations-and-event-only-devices). Either
+[pair the computer](#a-persons-own-computer) first or reserve a fresh id to enroll a board through the API-only
+server. Set the same environment variable on the server and each runner before starting them, substituting the
+workspace name and the paired or reserved id.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANT='{"workspace":"org:one","computer":"cmp-abcdefghijkmnpqr"}'
+```
+
+When a runner runs in a separate process, give it `AGENTRUN_PUBLIC_URL` pointing to the server's HTTPS
+address. This enables the paired-computer relay. The board will reconnect as a job takes and releases
+its connection. An online board alone tells you only that the server has a connection.
+
+Set the agent's `computer` to `{"kind":"embedded","provider":"cmp-abcdefghijkmnpqr"}` and
+`definition.tool_settings.embedded.permission` to `"allow"`. A server denial overrides this grant. Only that paired driver
+can reconnect to an API-only server with its own device token. An offline device can be saved but must connect
+before the run starts. The run and agent must belong to the granted workspace. The grant cannot be used for
+held computers. Invalid or absent settings grant nothing. Remove the pairing to block new starts and claims,
+or unset the variable and restart both server and runners.
+
+On voice-capable boards, a run can play a short WAV without shell or file tools. Upload the file
+with the run at `mail.wav` or `input_files/mail.wav` and pass `voice_file: "mail.wav"` with
+`wat` to `computer_wasm_run`. Use clip 3 once. The name must select exactly one input in those
+locations. The file must be mono PCM16 at 8000 or 16000 Hz, no longer than two seconds or 66,000
+bytes. The encoded audio and program share the 16 KiB limit. An invalid file stops the invocation
+before sending a program. See the [computer package](../computer/README.md) for conversion and
+a complete call. A simulated receipt confirms execution in the simulator only.
+
+The backend can read the assignment with `GET /v2/embedded-device` on an API-only server. Send
+`AgentRun-Workspace` and a bearer token whose id is listed in `AGENTRUN_WORKSPACE_TOKENS`. Omit
+`AgentRun-Caller`. The response contains only `{"provider":"cmp-abcdefghijkmnpqr","online":true}`.
+A fresh reservation returns 404. Once revoked, the same reservation still returns 404, with
+`error.details.reason` set to `reservation_retired` and `error.details.provider` naming the retired id.
+The operator must reserve a new id before another pairing.
+`online` is true while this server has a live connection with an accepted driver handshake. An offline
+board or a connection relayed to a separate runner returns `false`. A missing grant, another workspace,
+or a missing, invalid or revoked pairing returns `404 not_found`.
+
+To enroll a StackChan K151 on an API-only server, the operator generates a unique id for this enrollment
+(`cmp-` followed by 16 random characters from `abcdefghijkmnpqrstuvwxyz23456789`) and configures the grant
+above before issuing a code. Keep the backend routes private. The board needs only the exchange and WebSocket
+routes over TLS.
+
+1. The backend uses the same headers as the assignment read to send
+   `POST /v2/embedded-device/pairings` with only `{"provider":"cmp-abcdefghijkmnpqr"}`.
+   `201` returns `code` and `expires_at` (UTC). Show the code only to the person pairing the board.
+   It expires after ten minutes, works once and replaces the previous code for that reservation.
+2. The board sends `POST /v2/embedded-device/pair` with only `code`, `name` and its `hello` object.
+   The code is the credential. Omit Authorization, cookies, workspace and caller headers. The board
+   must report protocol `0.3`, kind `embedded`, OS `esp-idf`, architecture `xtensa`, maker `M5Stack`,
+   model `StackChan K151`, only the `wasm` group and both `wasm.named` and `wasm.mic_event` enabled.
+   `201` returns `computer` and `token` to the board alone. Never log codes or tokens. Wrong, expired,
+   replaced or consumed codes return `404`. Operator pairing codes do not work here.
+3. The board connects to `/v2/embedded-device/attach` with its bearer token and the
+   `agentrun.computer.0.3` WebSocket subprotocol. It answers the same hello on each connection,
+   including when reconnecting to reach a separate runner. A hosted machine token is refused.
+4. To retire the board, the backend sends `DELETE /v2/embedded-device/cmp-abcdefghijkmnpqr` with
+   its workspace headers. A successful `204` revokes the token and closes the live socket. Both issuance
+   and removal require the exact expected provider. A stale provider returns `404`. Issuing a code for
+   an already paired or revoked id returns `409`. Use a fresh id and update the grant for a new enrollment.
+
+With the single grant and a launch hook, this same workspace backend can subscribe an assigned agent to a double clap.
+Use `POST /v2/triggers` with a `start_run` target and the following source.
+
+```json
+{"kind":"device","computer":"cmp-abcdefghijkmnpqr","event":"board.double_clap"}
+```
+
+The agent must select the reserved board and allow its embedded tools. An administrator can create
+the trigger disabled and enable it after confirming the intended run and budget. With either grant
+format, a workspace member can pause the subscription with `{"enabled":false}`. Changing run limits
+or resuming it requires the workspace backend. The API-only server refuses manual firing. A paired board can submit a double clap to
+`POST /v2/embedded-device/events` with its bearer token and
+`{"id":"0123456789abcdef0123456789abcdef","type":"board.double_clap","gap_ms":450,"peak":2000}`.
+Never send samples. If delivery is uncertain, retry promptly with the same id. Outside its visible
+history each trigger keeps up to 5,000 event keys from the past day, dropping the oldest first.
+Once the key is gone, replaying a clap can start another job. A `202` acknowledges the report
+without revealing any matching triggers. The signed launch hook identifies these starts with `source_kind: "device"`, with the payload
+marked as untrusted. A deactivated trigger, a removed assignment or a revoked board cannot authorize
+a fresh start from an earlier handoff.
+
+#### Multiple reservations and event-only devices
+
+For independent devices, use `AGENTRUN_EMBEDDED_GRANTS` **instead of** the single setting on the API-only
+server and every runner. Each entry reserves a fresh computer id before enrollment. Here is one example.
+
+```sh
+export AGENTRUN_EMBEDDED_GRANTS='[{"workspace":"org:one","computer":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1"},{"workspace":"org:one","computer":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1"}]'
+```
+
+Choose 1 to 16 exact records. A repeated computer id, duplicate key, invalid entry, unknown profile or setting
+both variables disables all grants. Reserve a fresh, randomly generated id for each device. A change of workspace,
+profile or grant format cannot transfer a pairing. Revoke before changing a reservation.
+
+To show all reservations in one read, the API-only backend sends `GET /v2/embedded-device/reservations`
+with the same workspace token and `AgentRun-Workspace` header as the assignment read. Omit
+`AgentRun-Caller`, query parameters and the request body. The response uses `Cache-Control: no-store`
+and lists only that workspace's reservations in grant order. The single legacy setting or a workspace
+without grants returns 404. For the example above, a response could look like this.
+
+```json
+{"devices":[{"provider":"cmp-aaaaaaaaaaaaaaaa","profile":"thermometer.v1","status":"offline"},{"provider":"cmp-bbbbbbbbbbbbbbbb","profile":"board.v1","status":"unpaired"}]}
+```
+
+Offer pairing only for `unpaired`, which means no pairing exists even if a code is pending.
+An eligible pairing is `online` after a confirmed handshake on this server and `offline` otherwise.
+A revoked pairing for this exact reservation is `retired`. Any other existing pairing is
+`unavailable`, including one whose workspace or profile changed.
+
+Use the backend headers, issuance and retirement routes above for each provider. Read status with
+`GET /v2/embedded-device?provider=cmp-aaaaaaaaaaaaaaaa`. Omitting the provider works only when that
+workspace has one reservation. The same code exchange accepts the K151 hello above for `board.v1`
+and this exact hello for `thermometer.v1`.
+
+```json
+{
+  "protocol": "0.3", "version": "0.3.0", "kind": "embedded", "os": "esp-idf", "arch": "xtensa",
+  "groups": ["events"], "device": {"maker": "Lab", "model": "Thermometer"},
+  "features": {"events.temperature_f": true}
+}
+```
+
+A thermometer bridge may instead report its own OS (`linux`, `macos`, `windows`) and architecture
+(`x64`, `arm64`, `arm`, `ia32`). Keep the other fields unchanged. A sensor can report without a socket.
+If connected, it must keep its profile. An events-only device cannot be an agent's computer.
+
+With a launch hook configured, the workspace backend can create a subscription with `POST /v2/triggers`.
+Set an appropriate budget and confirm the agent and threshold before enabling it with `PATCH /v2/triggers/{id}`.
+
+```json
+{
+  "name": "Warm room", "enabled": false,
+  "source": {
+    "kind": "device", "computer": "cmp-aaaaaaaaaaaaaaaa", "event": "sensor.reading",
+    "metric": "temperature", "unit": "F", "above": 85
+  },
+  "target": {
+    "kind": "start_run", "agent_id": "monitor",
+    "input": {"content": "Report the temperature."}, "max_cost_usd": 0.5
+  }
+}
+```
+
+For a clap, substitute `{"kind":"device","computer":"cmp-bbbbbbbbbbbbbbbb","event":"board.double_clap"}`
+and send the existing clap report. Either source can start an agent without a computer. To use a board as
+output, assign that device in the same workspace and explicitly allow its embedded tools. The source can
+be a different device. Manual firing is unavailable. The normal signed launch hook and run limits apply.
+Use the scoped backend token without a caller to start the handed firing. The API and runner recheck the
+subscription, pairing and permissions before starting work.
+
+The thermometer posts one report to `/v2/embedded-device/events` with its own bearer. Generate a new
+16-byte lowercase hex id per reading. Replace `observed_at` with its actual Unix time in milliseconds.
+
+```json
+{"type":"sensor.reading","id":"0123456789abcdef0123456789abcdef","metric":"temperature","unit":"F","value":86.5,"observed_at":1700000000000}
+```
+
+Readings must be finite, at most 120 seconds old and at most 5 seconds ahead. For each subscription the first
+reading sets the baseline. A later reading fires only when the previous reading was at or below `above`
+(−100 to 250 inclusive) and the new one is higher than that threshold. At 85°F, the sequence
+84, 85, 86, 87, 85, 86 fires on readings three and six. The baseline survives restarts. A disabled subscription
+accepts no readings and starts over when enabled. Retry an uncertain report unchanged only while fresh.
+A reading every 30 seconds stays below 5,000 keys per day, including non-crossings. Equal or earlier times
+cannot move the baseline. A `202` returns `{"firings":[]}` or matching `{"key":"fir_…"}` entries.
+A key identifies a firing. The launch hook and run history show whether a job actually started.
+
+#### Workspace callers
 
 A backend that serves many people on one server token names the person each request is for in the `AgentRun-Caller`
 header, 1 to 128 letters, digits, `:`, `.`, `_`, `@` or `-`, an opaque name the server keeps on each run that request

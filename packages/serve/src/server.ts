@@ -3910,7 +3910,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (row.state === "queued" && !row.existing) {
       const mark = stepMarks(row.id, log);
       mark("run.create", at);
-      mark("run.queued", stepNow());
+      const queued = stepNow();
+      mark("run.queued", queued, {}, queued);
     }
     return row;
   }
