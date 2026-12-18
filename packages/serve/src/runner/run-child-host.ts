@@ -2461,7 +2461,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const endFlushMs = (): number => {
           const by = endFlushBy;
           endFlushBy = undefined;
-          return by === undefined ? loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS : Math.max(0, by - Date.now());
+          return by === undefined ? loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS : Math.max(0, by - performance.now());
         };
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
@@ -2612,9 +2612,14 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return (await loopDeps.stillHolds?.()) === true;
               case "ledgerSettled":
                 // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
-                // for up to the release's margin, which its end commit's wait then shares (endFlushMs).
-                endFlushBy = Date.now() + (loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS);
-                return void (await heldSide.ledger.flush(endFlushBy - Date.now()));
+                // for up to the release's margin, which its end commit's wait then shares (endFlushMs). Both on the
+                // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
+                // it a second margin.
+                {
+                  const marginMs = loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS;
+                  endFlushBy = performance.now() + marginMs;
+                  return void (await heldSide.ledger.flush(marginMs));
+                }
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();

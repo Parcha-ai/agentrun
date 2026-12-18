@@ -174,3 +174,56 @@ test("a run's end whose ledger write outlasts its wait commits with what is left
   assert.ok(bounds[0] > MARGIN_MS / 2, `the end's own wait had the margin: ${JSON.stringify(bounds)}`);
   assert.ok(bounds[1] < MARGIN_MS / 2, `the end's commit had only what the end's wait left of the margin: ${JSON.stringify(bounds)}`);
 });
+
+// The two waits share their one margin on the monotonic clock (run-child-host.ts endFlushMs): a wall clock stepped back
+// between the end's ask and its commit (an NTP step) hands the commit no second margin, nor one longer by the step.
+test("a wall clock stepped back during a run's end hands its commit no second margin for a write that outlasts the end's wait", { timeout: 150_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const MARGIN_MS = 2_345;
+  const STEP_MS = 20_000;
+  const lines = [];
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  t.after(() => open());
+  const watchRunnerStore = (store) => {
+    const settings = store.settings;
+    const replaceIf = settings.replaceIf.bind(settings);
+    settings.replaceIf = async (key, stored, row, ...rest) => {
+      if (key.startsWith(runnerLedgerKey("")) && row?.settled > 0) await opened;
+      return replaceIf(key, stored, row, ...rest);
+    };
+  };
+  // The end's ask arms its wait with the margin: the wall clock steps back by STEP_MS then, once.
+  const realSetTimeout = globalThis.setTimeout;
+  const wall = Date.now.bind(Date);
+  let stepped = false;
+  const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+    if (ms === MARGIN_MS && !stepped) {
+      stepped = true;
+      mock.method(Date, "now", () => wall() - STEP_MS);
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  });
+  t.after(() => { timers.mock.restore(); mock.restoreAll(); });
+  const server = await serve(t, { faux: FAUX_MCP, accounts: true, openSetup: true, childRuns: { log: (line) => void lines.push(line) }, runnerTiming: { releaseMarginMs: MARGIN_MS }, watchRunnerStore });
+  const { api } = server;
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN }, prices: { paid: 0.05 } })).status, 200);
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
+  const made = await whenFree(() => api("POST", "/agents", agent("payer-stepped", { tools: ["mcp:fake/paid"] })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const started = await whenFree(() => api("POST", "/agents/payer-stepped/runs", { input: { content: 'Call mcp__fake__paid with {"query":"ada"}' }, max_cost_usd: 1 }));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const ended = await until(async () => {
+    const row = await server.store.runs.get(runId);
+    return row?.state !== "running" && row?.state !== "queued" && row;
+  }, "the run's end", 90_000);
+  assert.ok(stepped, "the end's ask armed its wait with the margin");
+  assert.equal(ended.state, "ended", `${JSON.stringify(ended)}\n${lines.slice(-20).join("\n")}`);
+  const bounds = lines.filter((line) => line.includes("event=runner_ledger_unflushed")).map((line) => Number(/bound_ms=(\d+)/.exec(line)?.[1]));
+  assert.ok(bounds.length >= 2, `the end's wait and its commit's were each cut: ${JSON.stringify(bounds)}\n${lines.slice(-20).join("\n")}`);
+  assert.equal(bounds[0], MARGIN_MS, `the end's own wait had the margin: ${JSON.stringify(bounds)}`);
+  assert.ok(bounds[1] < MARGIN_MS / 2, `the end's commit had only what the end's wait left of the margin, the step added nothing: ${JSON.stringify(bounds)}`);
+});
