@@ -67,6 +67,7 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
   const seed = await seedOf(dir, server, "agent-1");
   const body = { input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, learning: { seed: seed.sha, section: "" }, max_cost_usd: capUsd };
   if (runCap.turnBudget) {
+    body.turn_rates = { "*": 1 };
     body.features = { turn_budget_v1: true };
     body.host_scope = { source: "example", kind: "session", id: "one", version: "1" };
   }

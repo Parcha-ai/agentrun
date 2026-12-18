@@ -6,6 +6,7 @@
 // environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
 // the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
 // and calls a web tool its instructions name.
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -89,7 +90,20 @@ if (mcp) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // What the config says of the box's folder: whether Codex would read project docs there (project_doc_max_bytes, the
+  // fallback names) and load its .codex/config.toml (the folder's trust_level). The real CLI's discovery isn't modelled.
+  const folder = {
+    docBytes: /^project_doc_max_bytes = (\d+)$/m.exec(config)?.[1] ?? null,
+    fallbacks: /^project_doc_fallback_filenames = (.*)$/m.exec(config)?.[1] ?? null,
+    trust: /^\[projects\."\/workspace"\]\n(?:#.*\n)*trust_level = "([a-z]+)"$/m.exec(config)?.[1] ?? null,
+  };
+  // And a digest of the words as this CLI was given them, which a cut of the mirrored line's text leaves as it is.
+  const given = instructions ? JSON.parse(instructions[1]) : null;
+  const instructionsSha256 = given === null ? null : createHash("sha256").update(given).digest("hex");
+  // The names of any GitHub credential variables in its own environment (a pane's CLI is handed none: repo-token.ts), by
+  // name alone, since a value would be cut by the run's redactor before a test could read it.
+  const githubEnv = Object.keys(process.env).filter((name) => /^(GH_|GITHUB_|GIT_CONFIG_|GIT_ASKPASS$)/.test(name)).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: given, folder, instructionsSha256, github_env: githubEnv })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;

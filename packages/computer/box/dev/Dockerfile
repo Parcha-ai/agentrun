@@ -11,9 +11,10 @@
 #   - PostgreSQL 17 with pgvector and Valkey (Redis's protocol, also as redis-server and redis-cli; Debian's own redis
 #     is Redis 8, under the AGPL), from Debian, with no cluster and nothing started: agentrun-dev-services starts both
 #     as the tool user, on 127.0.0.1 alone, with their data under that user's home;
-#   - jq, zip and unzip, openssh-client, procps, lsof and less;
+#   - jq, zip and unzip, openssh-client, procps, lsof, less and gpgv;
 #   - op, a shim for the 1Password CLI, not the CLI: 1Password's terms give no right to redistribute the binary, so the
-#     shim downloads the pinned release on a user's first call, checks its SHA-256, and keeps it in that user's home.
+#     shim downloads the pinned release on a user's first call, checks the zip's and the binary's SHA-256 and, with gpgv,
+#     1Password's signature, and keeps it in that user's home.
 #
 # No docker, no sudo, and no secret or account of any kind. Every step is install-dev.sh's, which this file copies with
 # the helper and runs as root, as the box image's Dockerfile runs install.sh. USER and CMD are the box image's.

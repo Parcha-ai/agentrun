@@ -163,7 +163,11 @@ async function relayed(t, secrets, github) {
   };
   // What the relay sent exec-server: each frame of Codex's as it went on.
   const forwarded = () => client.written.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  return { run, read, folder, sent: () => ws.sent.join("\n"), forwarded };
+  const readFile = async (path) => {
+    send({ id: ++id, method: "fs/readFile", params: { path: pathToFileURL(path).href } });
+    return until((m) => m.id === id && (m.result || m.error), "file answer");
+  };
+  return { run, read, readFile, folder, sent: () => ws.sent.join("\n"), forwarded };
 }
 
 test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -230,6 +234,12 @@ test("a value granted to a Codex pane's agent is cut from what any of its comman
   await secrets.prime();
   const codex = await relayed(t, secrets);
   writeFileSync(join(codex.folder, "held.txt"), `token=${fx.values.github}\n`);
+  const held = await codex.readFile(join(codex.folder, "held.txt"));
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = join(codex.folder, "plain.txt");
+  writeFileSync(plain, "unchanged");
+  assert.equal(Buffer.from((await codex.readFile(plain)).result.dataBase64, "base64").toString(), "unchanged");
   const shown = await codex.run("cat held.txt");
   assert.equal(shown.output, `token=${stars(fx.values.github)}\n`);
   const split = await codex.run("head -c 18 held.txt; sleep 0.4; tail -c +19 held.txt");
@@ -278,6 +288,23 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   const again = read.result.chunks.map((one) => text(one.chunk));
   assert.deepEqual(again.map((one) => one.length), [head, tail].map((one) => text(one.chunk).length), "each chunk keeps its length");
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
+});
+
+test("a file read whose content holds a value only in its JSON-escaped form (a quote and a newline escaped) is refused; a read of other content passes", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = 'ghp_quote"and\nnewline0123456789';
+  const relay = codexRelay({ shown: () => [value] });
+  const file = JSON.stringify({ token: value });
+  assert.equal(file.includes(value), false, "the file holds only the escaped form");
+  const answer = async (id, content) => {
+    await relay.inbound(JSON.stringify({ id, method: "fs/readFile", params: { path: "/tmp/settings.json" } }));
+    return JSON.parse(relay.outbound(JSON.stringify({ id, result: { dataBase64: Buffer.from(content).toString("base64") } })));
+  };
+  const held = await answer(1, file);
+  assert.equal(held.error?.code, -32000);
+  assert.equal(held.result, undefined);
+  const plain = await answer(2, JSON.stringify({ token: "other" }));
+  assert.equal(Buffer.from(plain.result.dataBase64, "base64").toString(), '{"token":"other"}');
 });
 
 test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {

@@ -22,6 +22,7 @@ import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd, runner
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { currentSubscription } from "../trigger-device.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES, runAndRevision } from "./adapter-run-spec.js";
@@ -39,6 +40,8 @@ import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
 import { held } from "./held.js";
+import { monidWebOf, parseToolName } from "../tool-names.js";
+import { builtInWebOn } from "./monid-run.js";
 import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
@@ -84,6 +87,22 @@ export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts"
   if (why) throw new ClaimRefused(notAllowedEnd(why));
 }
 
+/** A host can enqueue the run long before the runner claims it. The durable launch carries
+ * the subscription's activation. Check it in the trusted runner before opening a run process. */
+export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" | "computerDeps">, launch: RunLaunch, runId: string): Promise<void> {
+  const { trigger } = launch;
+  if (!trigger?.attrs?._activation) return;
+  const { store } = deps;
+  const current = await store.triggers.get(trigger.id);
+  const run = await store.runs.get(runId);
+  const workspace = await store.runs.workspace(runId);
+  if (!run || !current || current.agentId !== run.agentId ||
+      workspace !== await store.agents.workspace(run.agentId) ||
+      !(await currentSubscription(store, deps.computerDeps.embeddedGrant, current, trigger.attrs, workspace === null ? "operator" : "workspace"))) {
+    throw new ClaimRefused("The device subscription or its permissions are no longer active.");
+  }
+}
+
 /** The dispatch's `resolve`, built from the runner's deps: it reads the run's revision (for a workflow revision) and
  *  returns the loop the run runs on, or undefined when this runner does not run it (the dispatch fails it in words).
  *  `keysCounted`: a run's own process (run-child.ts), whose runner counted its harness's key rows before it made the
@@ -98,6 +117,7 @@ export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly ke
       // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
       if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);
+      await refuseInactiveDevice(given, launch, runId);
     }
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A
@@ -177,9 +197,15 @@ const directToolsOf = (deps: AdapterSpecDeps) =>
 /** Check the effective revision before handing a claim to its process and
  * when choosing a loop. Only the parent needs a direct sender and seal key. */
 export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
-  const required = requiredCarriers(launch, await toolingOf(revision));
+  const tooling = await toolingOf(revision);
+  const on = builtInWebOn(tooling.tools, launch.plane);
+  const required = requiredCarriers(launch, { ...tooling, tools: tooling.tools.filter(name => {
+    const tool = parseToolName(name);
+    const web = !tooling.workflow && tool?.kind === "monid" && monidWebOf(tool.provider, tool.endpoint);
+    return !web || !on.includes(web.tool);
+  }) });
   const isolated = deps.sealKey === undefined && held() !== undefined;
-  if (required.some(c => c === "web" || c === "monid") && !directToolsOf(deps) && !isolated) {
+  if (required.includes("monid") || (required.includes("web") && !directToolsOf(deps) && !isolated)) {
     throw new Error("Protected direct tool route is unavailable.");
   }
 }

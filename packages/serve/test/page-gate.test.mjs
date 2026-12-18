@@ -132,8 +132,7 @@ test("an unavailable judge holds both fetch and browser gates for retry", async 
   assert.equal(answer[1].retryable, true);
   assert.match(answer[1].withheld, /page guard.*unavailable/);
   assert.equal(events.length, 2);
-  assert.match(events[0], /action=withhold error=unavailable/);
-  assert.match(events[1], /action=withhold error=unavailable/);
+  for (const line of events) assertNotFailure(line, /action=withhold guard_error=unavailable/);
 });
 
 const urls = [url, "http://public.example/long.txt", "http://public.example/"];
@@ -191,7 +190,7 @@ test("gateway-only guard decisions each log unavailable and make zero gateway re
   assert.equal(existsSync(calls), false, "no Jev transport request");
   assert.equal(usage.length, 0);
   assert.equal(events.length, 5);
-  for (const line of events) assert.match(line, /mode=shadow .*action=allow error=unavailable/);
+  for (const line of events) assertNotFailure(line, /mode=shadow .*action=allow guard_error=unavailable/);
   assert.match(answer.output[0].text, /untrusted_start.*Plain notes/);
   assert.doesNotMatch(answer.output[0].text, /warning/);
   await logged(() => read(env, url, { objective: "notes" }), paid);
@@ -299,3 +298,47 @@ for (const mode of ["shadow", "warn", "gate"]) {
     }
   });
 }
+
+/** A page_guard line with a guard outcome names it guard_error: serve's log export turns an error field into
+ *  agentrun.error, which the production "logged failures" alert matches on every unscreened page. */
+function assertNotFailure(line, shape) {
+  assert.match(line, shape);
+  assert.doesNotMatch(line, / error=/);
+  const { attributes, severityText } = logRecordOf(line, "info");
+  assert.equal(attributes["agentrun.guard_error"], "unavailable");
+  assert.equal("agentrun.error" in attributes, false);
+  assert.doesNotMatch(severityText, /error|fatal/i);
+}
+
+for (const transient of [true, false]) test(`a cached fetch retries a Jev ceiling refusal only for a live reservation (transient=${transient})`, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { bindJev } = await import("../dist/jev-operator.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: ["web_fetch"] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" });
+  const reserve = jevAllowance(store, await store.claim("run", "runner"), {}, () => {});
+  const settle = await reserve(0.5);
+  if (!transient) await settle(0.5);
+  let attempts = 0, sent = 0;
+  const web = webOf(bindJev(run({ AGENTRUN_PAGE_GUARD: "gate" }), {
+    route: "run_gateway", async guard() {
+      attempts++;
+      const done = await reserve(0.001);
+      sent++;
+      await done(0.001);
+      return { wall: null, injection: 0, cost: { usd: 0.001, basis: "reported" } };
+    },
+  }));
+  const options = (await import("./fixtures/fake-network.mjs")).network();
+  const first = await web.fetch(url, options);
+  assert.equal(first.answer.withheld, true);
+  assert.equal(!!first.answer.retryable, transient);
+  assert.equal(sent, 0);
+  if (transient) await settle(0.01);
+  const next = await web.fetch(url, options);
+  assert.equal(next.receipt.cache, "hit");
+  assert.equal(next.answer.ok, transient);
+  assert.equal(attempts, transient ? 2 : 1);
+  assert.equal(sent, transient ? 1 : 0);
+});
