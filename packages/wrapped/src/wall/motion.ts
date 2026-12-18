@@ -359,6 +359,10 @@ export function createWrappedCardPlayer(
     }
     if (phase === "exit") return exitDeferred?.promise ?? Promise.resolve();
     stopFrame();
+    if (phase === "entry") {
+      enterDeferred?.resolve();
+      enterDeferred = undefined;
+    }
     phase = "exit";
     phaseElapsed = 0;
     exitDarkPx = 0;
@@ -378,6 +382,7 @@ export function createWrappedCardPlayer(
     resume(): void {
       if (destroyed) return;
       paused = false;
+      if (reducedMotion) return;
       lastTimestamp = undefined;
       if ((phase === "entry" || phase === "hold" || phase === "exit") && !frame) frame = requestAnimationFrame(tick);
     },
