@@ -464,18 +464,19 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
 });
 
-for (const [scenario, phase, early] of [
-  ["timeout at initialize", "initialize", false],
-  ["timeout at thread/start", "thread/start", false],
-  ["early CLI exit", "thread/start", true],
+for (const [scenario, phase, action] of [
+  ["timeout at initialize", "initialize", "wait"],
+  ["timeout at thread/start", "thread/start", "wait"],
+  ["early CLI exit", "thread/start", "exit"],
+  ["worker cancellation", "initialize", "cancel"],
 ]) test(`Codex cleanup on ${scenario} leaves no pipe holder`, { timeout: 20_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-upstream-timeout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "requests");
   // Let a separate test runner fail on its real deadline. Bound even a regression that leaves its pipes open.
   const fixture = fileURLToPath(new URL("./fixtures/codex-upstream.mjs", import.meta.url));
-  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase, early ? "exit" : "wait"],
-    { env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 8000, killSignal: "SIGKILL" });
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase, action],
+    { env: { PATH: process.env.PATH, TMPDIR: dir }, encoding: "utf8", timeout: 8000, killSignal: "SIGKILL" });
   const [first, ...requests] = readFileSync(log, "utf8").trim().split("\n");
   const pids = first.split(" ").map(Number);
   const alive = (pid) => {
@@ -489,15 +490,15 @@ for (const [scenario, phase, early] of [
     }
   };
   assert.equal(pids.length, 2);
-  for (const pid of pids) {
-    assert.ok(Number.isInteger(pid) && pid > 1);
-    t.after(() => { if (alive(pid)) process.kill(pid, "SIGKILL"); });
-  }
+  for (const pid of pids) assert.ok(Number.isInteger(pid) && pid > 1);
   assert.ok(requests.some(line => JSON.parse(line).method === phase), phase);
   assert.ifError(result.error);
-  assert.equal(result.status, 1, result.stderr);
-  // When the CLI exits, losing the reply should fail the thread assertion before the timeout.
-  assert.match(result.stdout, early ? /app-server started a thread/ : /testTimeoutFailure/);
+  if (action === "cancel") assert.equal(result.signal, "SIGKILL", result.stderr);
+  else {
+    assert.equal(result.status, 1, result.stderr);
+    // When the CLI exits, losing the reply should fail the thread assertion before the timeout.
+    assert.match(result.stdout, action === "exit" ? /app-server started a thread/ : /testTimeoutFailure/);
+  }
   for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(pids.filter(alive), [], "neither process outlives the test");
 });
