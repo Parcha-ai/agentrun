@@ -4,7 +4,7 @@
 // it when that fits); the ledger is the runner's (its runner.request and runner.turn
 // records) until the cutover binds CapMarks to those records and createCap's own ledger goes.
 import type { InputRead } from "../../booking.js";
-import { paidMeter, type RateMeter, type Reservation, type Refusal, type BeforeRequest } from "../../runner.js";
+import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, type BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
@@ -141,7 +141,7 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
     id,
     model,
     inputTokens: request.inputTokensMax,
-    ...(options.rateOf ? { rate: options.rateOf(model.chargedBy, "tokens") } : {}),
+    ...(options.rateOf ? { rate: options.rateOf(model.chargedBy, modelMeter(request.model, model.chargedBy)) } : {}),
     ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
     ...(request.outputTokensLeast === undefined ? {} : { outputTokensLeast: request.outputTokensLeast }),
@@ -182,7 +182,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // On a run with rates, what the step's provider's dollars count at (its model's, as `asked` is priced; a paid call's
     // charged_by), and a figure the host gives that names no provider at the rate of one that names none.
     const rateOf = options.rateOf;
-    const rate = rateOf ? rateOf(provider, request.paid ? paidMeter(request.paid.tool) : "tokens") : undefined;
+    const rate = rateOf ? rateOf(provider, request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, provider)) : undefined;
     const unnamed = (usd: number | null): number | null => (rateOf && isFigure(usd) ? usd * rateOf(undefined) : usd);
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
@@ -325,6 +325,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };
+        // A fixed decision fee already is the provider amount. Dividing the
+        // rated product back out can add a micro to the shared reservation.
+        if (turn && modelRate && request.feeUsd && request.model.startsWith(DECISION_KEY) &&
+            judged.heldUsd === request.feeUsd * modelRate) provided.holdUsd = request.feeUsd;
         // What it is booked at if it ends with no usage reported: its input and at most the base ceiling's output, never
         // past its hold (noUsageOf). Absent: its hold, as ever.
         const noUsage = base === undefined ? undefined : noUsageOf(sized, judged.outputTokensMax, base);

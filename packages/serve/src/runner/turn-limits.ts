@@ -23,7 +23,7 @@ export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, 
   });
   const recoverReservation = async (id: string, usd: number | null, servedBy?: string) =>
     (await owner()).settleTurn(id, usd, servedBy, true);
-  const amendReservation = async (id: string, usd: number) => (await owner()).amendSettled(id, usd);
+  const amendReservation = async (id: string, usd: number, unpriced?: boolean) => (await owner()).amendSettled(id, usd, unpriced);
   return { rateOf, recoverReservation, amendReservation, turnBudget: async () => {
     const budget = await read();
     const reserve = async (ask: TurnAsk) => {

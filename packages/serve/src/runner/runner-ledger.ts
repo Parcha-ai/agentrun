@@ -163,7 +163,7 @@ export interface TurnAsk {
 export interface TurnReservations {
   reserveTurn(ask: TurnAsk): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
   settleTurn(id: string, usd: number | null, servedBy?: string, recovered?: boolean, amendable?: boolean): Promise<void>;
-  amendSettled(id: string, usd: number): Promise<void>;
+  amendSettled(id: string, usd: number, unpriced?: boolean): Promise<void>;
 }
 
 /** A claim's ledger of the runner's paid steps for its run. */
@@ -537,7 +537,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
       ...(step.computeEnd !== undefined && { compute: metered(at.compute, step.computeEnd, charge) }),
-      ...(step.ledgerId && at.turn && charge > 0 && {
+      ...(step.ledgerId && at.turn && (charge > 0 || amendable) && {
         charges: { ...at.charges, [step.ledgerId]: { turnId: at.turn.id, micros: charge,
           ...(amendable && step.meter && { amendRate: step.rate }) } },
       }),
@@ -580,7 +580,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       kernel.set(id, ask.meter);
       return { id };
     },
-    async amendSettled(id, usd) {
+    async amendSettled(id, usd, unpriced) {
       if (!turnBudget || !Number.isFinite(usd) || usd < 0) return;
       await inTurn(async () => {
         const at = row ?? await load();
@@ -589,8 +589,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         // A lost settle write can leave the original reservation at its hold.
         const rate = was.amendRate ?? was.inherited?.rate;
         if (rate === undefined) return;
-        const micros = Math.min(was.micros, reservationMicros(usd, rate));
-        if (micros === was.micros) return;
+        // Only the first synced price can replace an estimate above its hold.
+        const first = unpriced && !was.corrected;
+        const actual = reservationMicros(usd, rate);
+        const micros = first ? actual : Math.min(was.micros, actual);
+        if (!first && micros === was.micros) return;
         const released = was.micros - micros;
         const next = { ...at, settled: at.settled - released,
           charges: { ...at.charges, [id]: { turnId: was.turnId, micros, amendRate: rate, corrected: true as const } },

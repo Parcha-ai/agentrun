@@ -976,3 +976,39 @@ test("gateway requests reserve the most expensive possible serving deployment un
   await first.reservation.settle(0.04, "openai");
   assert.equal(read().settled, 40_000);
 });
+
+for (const by of ["parallel", "openrouter"]) test("a decision uses its charged meter through reopen: " + by, async () => {
+  const { claim, read } = sharedRoom(0.2, { "*": 1, "parallel/tools": 3, "openrouter/tools": 4 });
+  const sessions = memorySessionStore(), expected = by === "parallel" ? 3 : 1;
+  const open = async () => runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 0.2 }).decisions(await sessions.open(DECISION_SESSION));
+  const decisions = await open();
+  await decisions.admit({ kind: "decision", id: "pick", model: { id: "parallel", api: "openrouter", chargedBy: by, price: { input: 0, output: 0 }, outputCeiling: null }, inputTokens: 0, requestUsd: 0.05 });
+  assert.equal(Object.values(read().open)[0].usd, 50_000 * expected);
+  await decisions.settle("pick", { usd: 0.02 });
+  assert.equal(read().settled, 20_000 * expected);
+  assert.equal((await open()).capSpentUsd(), 0.02 * expected);
+});
+
+for (const estimate of [0, 0.03]) test("the first priced receipt can exceed an unknown booking: " + estimate, async () => {
+  const { claim, read, store } = sharedRoom(0.1, { "*": 1, "a/tools": 2 });
+  const sessions = memorySessionStore(), policy = claim(1);
+  const paid = await runCap({ ...policy, sessions, capUsd: () => 0.1, modelOf: () => model }).tools(await sessions.open(TOOL_SESSION));
+  await paid.admit({ ...job("lookup", estimate), chargedBy: "a" });
+  const [id] = Object.keys(read().open);
+  await paid.settle("lookup", null, { awaitingCharge: { key: "receipt" } });
+  if (estimate === 0) {
+    const replace = store.settings.replaceIf;
+    store.settings.replaceIf = async (...args) => {
+      if (args[2].settled === 140000) throw new Error("ledger offline");
+      return replace(...args);
+    };
+    await assert.rejects(paid.amend("receipt", () => 0.07), /ledger offline/);
+    store.settings.replaceIf = replace;
+    await paid.amend("receipt", () => assert.fail("already priced"));
+  } else assert.equal(await paid.amend("receipt", () => 0.07), 0.07);
+  assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+  assert.equal(await paid.amend("receipt", () => 0.08), undefined);
+  await policy.amendReservation(id, 0.08, true);
+  assert.deepEqual([read().settled, read().turn.settled, read().charges?.[id]?.micros], [140000, 140000, 140000]);
+  assert.equal((await (await policy.turnBudget()).reserve({ meter: "browser", holdUsd: 0.01 })).code, "spend_cap_reached");
+});
