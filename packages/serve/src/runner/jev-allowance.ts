@@ -46,6 +46,8 @@ export async function operatorDecisions(store: Pick<Store, "settings">, runId: s
 
 // Keep exact provider dollars beside the rounded ceiling, grouped by the claim that spent them.
 function recordDecision(next: JevAllowanceRow, epoch: number, decision: Decision) {
+  // A reported zero needs frozen payer evidence, but adds no job spend.
+  if (decision.usd === 0) return;
   const prev = next.decisions?.[epoch];
   const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
   const unpriced = (prev?.unpriced ?? 0) + (decision.usd === null ? 1 : 0);
@@ -174,7 +176,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      return change(id, reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId, digest } : undefined);
+      return change(id, reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, digest } : undefined);
     };
     return Object.assign(settle, { id, operatorOnly });
   };

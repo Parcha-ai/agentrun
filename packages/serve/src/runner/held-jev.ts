@@ -89,7 +89,9 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     } finally {
       try {
         try {
-          operatorPaid = await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag, digest) === true;
+          // An unsent or refused call releases room without reporting a zero-price answer.
+          const released = actual === 0 && (!sent || failure !== undefined);
+          operatorPaid = await settle(actual, guard || released ? undefined : !!paid, ledgerId, rankTag, digest) === true;
           if (operatorPaid && failure) Object.assign(failure, { costUsd: 0, costBasis: "reported", operatorPaid: "jev" });
         } finally {
           // Only this booking can be released. Keep the host's actual on
