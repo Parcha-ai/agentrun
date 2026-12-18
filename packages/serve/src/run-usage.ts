@@ -60,6 +60,8 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
+import { PANE_SESSION } from "./runner/pane-session.js";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { pendingToolSteps } from "./paid-calls.js";
 import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, sessionConversations, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
@@ -1170,7 +1172,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
-  const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
+  const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
+    prefixSessions(entries, !!launch?.pane));
   const absorbedRanks = new Map<number, Set<string>>();
   const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, absorbedRanks }) };
   if (prefixes) {
@@ -1284,9 +1287,26 @@ class AdmissionSteps extends Map<RunUsageLine, string[]> {
   through?: (overlap: Record<string, number>) => JournalThrough;
 }
 
+/** The conversation each session's prefix is proven from: the session keys, and on a pane (only its stored launch
+ * says so) PANE_SESSION from ROOT, where its model's records are. A key naming "pane" elsewhere, or ROOT under another
+ * key, leaves the pane with no prefix. Every key entry is read, not only the first for each key. */
+function prefixSessions(entries: readonly EntryLike[], pane: boolean): ReadonlyMap<string, number> {
+  const sessions = sessionConversations(entries);
+  if (!pane) return sessions;
+  const own = new Map(sessions);
+  const conflict = entries.some((e) => {
+    if (e.kind !== KINDS.sessionKey) return false;
+    const { key, conversation } = (e.data ?? {}) as { key?: unknown; conversation?: unknown };
+    return (key === PANE_SESSION) !== (Number(conversation) === ROOT_CONVERSATION_ID);
+  });
+  if (conflict) own.delete(PANE_SESSION);
+  else own.set(PANE_SESSION, ROOT_CONVERSATION_ID);
+  return own;
+}
+
 class JournalPrefixes {
   private readonly figures = new Map<number, Map<number, number>>();
-  constructor(private readonly rateOf: Rate | undefined) {}
+  constructor(private readonly rateOf: Rate | undefined, private readonly sessions: ReadonlyMap<string, number>) {}
 
   include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools") {
     // A line is rounded once. Never grant more overlap than the line proves.
@@ -1328,7 +1348,7 @@ class JournalPrefixes {
       }
       requests.set(e.conversationId, numbers);
     }
-    for (const [key, id] of sessionConversations(entries)) {
+    for (const [key, id] of this.sessions) {
       const figures = this.figures.get(id);
       if (seen.has(id) || !bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
       seen.add(id);
