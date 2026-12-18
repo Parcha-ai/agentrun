@@ -4100,7 +4100,8 @@ agy) and pi's lines to a person's pi are cut the same way before any viewer, or 
 gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
 their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
 view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
-reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+reads itself (an @-mentioned file or a patch's read) is refused if it contains a held value; any other file is returned
+as it is, so a patch never writes `*`s over a key. That
 cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
