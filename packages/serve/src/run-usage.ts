@@ -48,7 +48,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
-import { operatorDecisions } from "./runner/jev-allowance.js";
+import { decisionDigest, operatorDecisions } from "./runner/jev-allowance.js";
 import { chargeMismatches, journalBookings, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
@@ -475,13 +475,20 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const decisionTokens = new Map<string, { input: number; output: number }>();
   // The host of the deployment each model request's gateway said served it, by its turn (its booking's `servedHost`).
   const servedHosts = new Map<string, unknown>();
+  // A crash can leave the kernel booking without its receipt. Only the same
+  // claim and decision can identify its host copy. Equal prices prove nothing.
+  const mirrors = new Map<number, Set<string>>(), frozen = new Map<number, Set<string>>();
+  for (const [epoch, usage] of Object.entries(options.operator ?? {})) {
+    if (usage.ids) mirrors.set(Number(epoch), new Set(usage.ids));
+    if (usage.operatorPaid) frozen.set(Number(epoch), new Set(usage.operatorPaid));
+  }
   const ambiguous = options.ambiguous ?? new Set<string>();
   const zeroCost = new Set<string>();
   for (const e of entries) {
     const host = e.kind === RUNNER_RECORDS.turn ? (e.data as { servedHost?: unknown } | undefined)?.servedHost : undefined;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
     const cost = e.data as { usd?: unknown; bookedUsd?: unknown } | null;
-    if (receipts.size && e.kind === RUNNER_RECORDS.turn && cost?.usd === 0 &&
+    if ((receipts.size || frozen.size) && e.kind === RUNNER_RECORDS.turn && cost?.usd === 0 &&
         (cost.bookedUsd === undefined || cost.bookedUsd === 0)) zeroCost.add(turnOf(e));
   }
   for (const e of entries) {
@@ -490,6 +497,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     // A computer's time (compute-cost.ts) by its provider and resource (its tag); a browser's by its provider.
     const epoch = claimAt?.(Number(e.id))?.epoch;
     const operator = epoch === undefined ? undefined : options.operator?.[epoch];
+    let mirrored = false;
     if (conv(e) === paidConv && pendingReports?.has(turnOf(e))) {
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: at(e), pendingReport: true });
     } else if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
@@ -497,16 +505,21 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       heldOf.set(turnOf(e), (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
     } else if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e), ...(d.on_model_key === true ? { onModelKey: true as const } : {}) });
     else if (named(d.model)?.startsWith("decision:")) {
-      const receipt = receipts.get(String(d.model).slice("decision:".length));
+      const id = String(d.model).slice("decision:".length);
+      const receipt = receipts.get(id);
+      const digest = operator?.bound ? decisionDigest(id) : undefined;
+      mirrored = digest !== undefined && epoch !== undefined && mirrors.get(epoch)?.delete(digest) === true;
+      const paidAfterEnd = digest !== undefined && epoch !== undefined && frozen.get(epoch)?.delete(digest) === true;
       if (receipt && chargedByParallel(receipt)) {
         groups.set(turnOf(e), { meter: "tools", name: PARALLEL_CHARGER, at: at(e) });
         continue;
       }
       // A receipt that names no model leaves `model` null: its provider is said as the provider, never as a model.
-      groups.set(turnOf(e), receipt ? { meter: "tokens", name: named(receipt.model), provider: named(receipt.provider), at: at(e) } : { meter: "tokens", name: null, provider: null, at: at(e) });
+      const provider = mirrored || paidAfterEnd ? "jev" : named(receipt?.provider);
+      groups.set(turnOf(e), { meter: "tokens", name: named(receipt?.model), provider, at: at(e) });
       // A child receipt may label a zero run share. It cannot waive a charge.
       const missingPayer = operator?.bound && receipt?.cost_usd === 0 && receipt.operator_paid === undefined;
-      if (receipt?.provider === "jev" && (receipt.operator_paid === true || missingPayer) && zeroCost.has(turnOf(e))) {
+      if (provider === "jev" && (receipt?.operator_paid === true || missingPayer || (!receipt && paidAfterEnd)) && zeroCost.has(turnOf(e))) {
         if (missingPayer) ambiguous.add(turnOf(e));
         const group = groups.get(turnOf(e))!;
         group.at = { ...group.at, billable: false };
@@ -534,7 +547,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       options.absorbedRanks.set(epoch, tags.add(d.tag));
     }
     if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
-        (group.provider === "jev" && named(d.model)?.startsWith("decision:")))) {
+        (group.provider === "jev" && (!operator.bound || mirrored) && named(d.model)?.startsWith("decision:")))) {
       group.at = { ...group.at, billable: group.at.billable && operator.billable };
       if (group.meter === "tokens") group.chargedBy = { provider: "typesafe", fallback: false };
     }

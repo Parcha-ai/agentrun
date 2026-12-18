@@ -7,7 +7,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
 import { type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
-import { jevAllowance } from "./jev-allowance.js";
+import { decisionDigest, jevAllowance } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
 import type { RunnerLedger } from "./runner-ledger.js";
 
@@ -21,7 +21,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const reserve = jevAllowance(store, claim, binding ? env : {}, log);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
-  async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string) {
+  async function send<T>(holdUsd: number, guard: boolean, signal: AbortSignal, invoke: () => Promise<T>, cost: (answer: T) => number | null, rankTag?: string, digest?: string) {
     if (blocked) throw refusal("The operator Jev account refused this run.");
     signal.throwIfAborted();
     const id = randomUUID();
@@ -57,7 +57,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     } finally {
       try {
         try {
-          operatorPaid = await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag) === true;
+          operatorPaid = await settle(actual, guard ? undefined : !!paid, ledgerId, rankTag, digest) === true;
           if (operatorPaid && failure) Object.assign(failure, { costUsd: 0, costBasis: "reported", operatorPaid: "jev" });
         } finally {
           // Only this booking can be released. Keep the host's actual on
@@ -113,7 +113,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
           }
           throw error;
         }
-      }, r => r.cost_usd, rankTag);
+      }, r => r.cost_usd, rankTag, !rankTag && typeof ctx.decisionId === "string" ? decisionDigest(ctx.decisionId) : undefined);
     };
   };
   const provider = raw && { id: raw.id, capabilities: raw.capabilities, needs: raw.needs, decide: decide() };
