@@ -81,8 +81,9 @@ export type Reader<S extends string = string, C = unknown> = {
   name: string;
   /** The harness of serve that runs what the source ran. */
   harness: string;
-  /** The candidate locators of the source under `home`, any order (`env`: where the source's own directory is named). */
-  discover: (home: string, env?: Env) => Promise<Locator[]>;
+  /** The candidate locators of the source under `home`, any order (`env`: where the source's own directory is named).
+   *  A bounded aggregate may pass `progress`; call it after a directory or other discovery unit finishes. */
+  discover: (home: string, env?: Env, progress?: () => void) => Promise<Locator[]>;
   /** The id the read gives the locator's session when no record of it names one (Claude Code's always: its file's
    *  name). A caller that names a session without reading it (a listing's probe) takes the same id. */
   idOf: (locator: Locator) => string;

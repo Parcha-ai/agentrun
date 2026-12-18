@@ -50,7 +50,7 @@ export type ReadContext<O = unknown> = {
 /** A JSONL source: where its files are, and how it reads one record of one into the session. */
 export type LineSource<S extends string, O> = Pick<Reader<S>, "source" | "name" | "harness" | "order"> & {
   /** The candidate session files under `home`, any order; links are dropped by the caller. */
-  files: (home: string, env?: Env) => Promise<string[]>;
+  files: (home: string, env?: Env, progress?: () => void) => Promise<string[]>;
   /** Subagents' session files that name no parent themselves, each with the session file it ran under (`of`). */
   children?: (home: string, env?: Env) => Promise<{ file: string; of: string }[]>;
   /** The source's own state for a new file. */
@@ -333,7 +333,7 @@ export function lineReader<S extends string, O>(spec: LineSource<S, O>): Reader<
     name,
     harness,
     ...(order ? { order } : {}),
-    discover: async (home, env) => (await spec.files(home, env)).map((file): Locator => ({ file })),
+    discover: async (home, env, progress) => (await spec.files(home, env, progress)).map((file): Locator => ({ file })),
     idOf: ({ file }) => spec.idOf(file),
     read: (locator, cursor, options) => readLines(spec, fields, locator.file, cursor, options),
     ...(children ? { children: async (home: string, env?: Env) => (await children(home, env)).map(({ file, of }) => ({ locator: { file }, of: { file: of } })) } : {}),

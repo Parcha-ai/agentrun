@@ -457,23 +457,35 @@ class SourceTimedOut extends Error {
   }
 }
 
-async function beforeStall<T>(promise: Promise<T>, stallMs: number | undefined, files: number): Promise<T> {
-  if (stallMs === undefined) return promise;
+async function beforeStall<T>(operation: (progress: () => void) => Promise<T>, stallMs: number | undefined, files: number): Promise<T> {
+  if (stallMs === undefined) return operation(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => { timer = setTimeout(reject, stallMs, new SourceTimedOut(files)); }),
-    ]);
+    return await new Promise<T>((resolve, reject) => {
+      const progress = () => {
+        if (settled) return;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(reject, stallMs, new SourceTimedOut(files));
+      };
+      progress();
+      operation(progress).then(resolve, reject);
+    });
   } finally {
+    settled = true;
     if (timer !== undefined) clearTimeout(timer);
   }
 }
 
-async function listSource(home: string, source: string, readers: Readers, env: Env | undefined, sized = false): Promise<Listing> {
-  const listed = await inOrder(await sessionLocators(home, source, { ...(env ? { env } : {}), readers }), source, readers);
+async function listSource(home: string, source: string, readers: Readers, env: Env | undefined, sized = false, progress?: () => void): Promise<Listing> {
+  const listed = await inOrder(await sessionLocators(home, source, { ...(env ? { env } : {}), readers, ...(progress ? { progress } : {}) }), source, readers, progress);
   const children = await childrenOf(home, source, { ...(env ? { env } : {}), readers });
-  const childList = await Promise.all(children.map(async (child) => ({ ...child, size: sized ? ((await stat(child.locator.file).catch(() => undefined))?.size ?? 0) : 0 })));
+  progress?.();
+  const childList = await Promise.all(children.map(async (child) => {
+    const found = { ...child, size: sized ? ((await stat(child.locator.file).catch(() => undefined))?.size ?? 0) : 0 };
+    progress?.();
+    return found;
+  }));
   return { listed, childList };
 }
 
@@ -608,7 +620,7 @@ export function locatorWriter(state: HomeState | undefined, source: string) {
 export async function readSource(home: string, source: string, readers: Readers, env: Env | undefined, state: HomeState | undefined, lookups: Map<string, unknown>, pricer: Pricer, whole: boolean, listing?: Listing, each?: Each, sourceStallMs?: number): Promise<{ tops: Part[]; children: (Part & { of: Locator })[]; unread: { locator: Locator; error: unknown }[]; files: number }> {
   const reader = readerOf(source, readers);
   // The pool's listing, when parseHome read this source ahead (pool.ts); each read is taken below in order, or made again.
-  const { listed, childList, reads: ahead } = listing ?? (await beforeStall(listSource(home, source, readers, env), sourceStallMs, 0));
+  const { listed, childList, reads: ahead } = listing ?? (await beforeStall((progress) => listSource(home, source, readers, env, false, progress), sourceStallMs, 0));
   const files = listed.length + childList.length;
   // Each locator's place in this pass's order of reading.
   const place = new Map([...listed.map(({ locator }) => locatorKey(locator)), ...childList.map(({ locator }) => locatorKey(locator))].map((key, at) => [key, at]));
@@ -636,7 +648,7 @@ export async function readSource(home: string, source: string, readers: Readers,
         : { turns: false, totals: true, seen, lookups, [DROPS_CURSOR]: !kept, [REQUIRE_NEWLINE]: true };
       let result: ReadResult | undefined;
       try {
-        result = await beforeStall(reader.read(locator, cursor, options), sourceStallMs, files);
+        result = await beforeStall(() => reader.read(locator, cursor, options), sourceStallMs, files);
       } catch (error) {
         if (error instanceof SourceTimedOut) {
           writer.moveLocator({ kind: "fail", attempt });

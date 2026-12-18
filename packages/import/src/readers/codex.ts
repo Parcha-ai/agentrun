@@ -700,12 +700,13 @@ const spec: LineSource<"codex", Own> = {
   source: "codex",
   name: "Codex",
   harness: "codex",
-  async files(home, env) {
+  async files(home, env, progress) {
     const out: string[] = [];
     const walk = async (dir: string, depth: number): Promise<void> => {
       for (const entry of await entries(dir)) {
         if (entry.isDirectory() && depth < 3) await walk(join(dir, entry.name), depth + 1);
         else if (entry.isFile() && depth === 3 && /^rollout-.*\.jsonl(\.zst)?$/.test(entry.name)) out.push(join(dir, entry.name));
+        progress?.();
       }
     };
     // CODEX_HOME where the environment names it, else ~/.codex.
