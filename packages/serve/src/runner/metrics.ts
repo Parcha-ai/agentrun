@@ -73,6 +73,18 @@ export function withoutOpenRequests(entries: readonly EntryLike[], cut: boolean)
     (cut && Number(e.conversationId) !== paid && Number(e.conversationId) !== decisions));
 }
 
+/** Keep the first booking of each paid turn when projecting the tools meter, as bookedSpend does. */
+export function firstPaidBookings(entries: readonly EntryLike[]): readonly EntryLike[] {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return entries;
+  const seen = new Set<number>();
+  return entries.filter((e) => {
+    if (e.kind !== RUNNER_RECORDS.turn || Number(e.conversationId) !== paid) return true;
+    const turn = (e.data as { turn?: unknown } | undefined)?.turn;
+    return !rebooked(seen, typeof turn === "number" ? turn : undefined);
+  });
+}
+
 /** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:
  *  each request once, and only where that cut is its booking (the first runner.turn of its turn, as every reader of the
  *  booking takes it). The run read's `cut_at_end`: why its cost is a bound, or unknown. */

@@ -7,7 +7,7 @@ import { type MeterFigures, meterFiguresFromYielding, spentFromYielding } from "
 import { decodeRunLife, isStopCandidate, type RunLife } from "../store/run-life.js";
 import type { EntryLike } from "../timeline/index.js";
 import { type JournalReadOptions, type PurgeKept, type Store } from "../store/store.js";
-import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, runCostOf, withoutOpenRequests } from "../runner/metrics.js";
+import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliModelWorked, type BookedSpend, type CostBasis, type RunCost, costBasisOf, costIsBooked, runCostOf, firstPaidBookings, withoutOpenRequests } from "../runner/metrics.js";
 import { journalSubmissions, type JournalRecords } from "../runner/journal-reader.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
@@ -167,7 +167,7 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     }
     return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0, known: { tokens: 0, browser: 0, compute: 0, others: 0 } };
   }
-  const figures = await meterFiguresFromYielding(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
+  const figures = await meterFiguresFromYielding(withPaidCosts(firstPaidBookings(raw)).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   // Live and stopped turns keep their booked subtotal when any price is unknown.
