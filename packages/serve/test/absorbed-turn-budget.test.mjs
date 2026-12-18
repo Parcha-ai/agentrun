@@ -229,12 +229,16 @@ test("the server reads its absorbed providers once at its start: a later change 
   process.env.AGENTRUN_ABSORBED_PROVIDERS = "parallel";
   await paidCalls(store, claim, [{ by: "openai", usd: 2 }, { by: "parallel", usd: 1 }]);
   monitor.changed(id);
+  // The monitor's start samples at once, maybe before the paid calls are written; it samples again on the wake and every
+  // 5 s (usage-coverage.ts). Wait past that for a cut that holds both paid lines, not only one that carries the set.
+  const paid = (one) => one?.lines.filter((line) => line.charged_by === "openai" || line.charged_by === "parallel").length === 2;
   let cut;
-  for (let i = 0; i < 100 && !cut?.absorbedProviders; i++) {
+  for (const until = Date.now() + 12_000; !paid(cut) && Date.now() < until;) {
     const { sequence } = await store.usageSnapshots.head(id);
     if (sequence) cut = await store.usageSnapshots.cut(id, sequence);
-    if (!cut?.absorbedProviders) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (!paid(cut)) await new Promise((resolve) => setTimeout(resolve, 50));
   }
+  assert.ok(paid(cut), `no cut holds the paid lines: ${JSON.stringify(cut?.lines)}`);
   assert.deepEqual(cut?.absorbedProviders, ["openai"], "the set its start read");
   assert.deepEqual(cut.lines.filter((line) => line.hostAbsorbed).map((line) => line.charged_by), ["openai"]);
 });
