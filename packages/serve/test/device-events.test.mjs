@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
 import { openapiDocument } from "../dist/openapi.js";
+import { DUE_KEPT } from "../dist/triggers.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { base, k151, lab, other, board, second, sensor, thermometer } from "./device-support.mjs";
 import { agent, FAUX, follow, printed, scratch, withEnv } from "./support.mjs";
@@ -333,4 +334,52 @@ test("one clap signed for three targets carries only each target's authorized co
   assert.equal((await revoke(second)).status, 204);
   assert.equal((await start(owner, sent.different)).status, 422, "losing the output invalidates its signed handoff");
   assert.equal((await start(owner, sent.none)).status, 202, "the source still authorizes the plain agent");
+});
+
+test("a full subscription leaves the crossing retryable without starving later subscriptions", async (t) => {
+  const host = await setup(t);
+  const report = reporter(host, await host.enroll(sensor));
+  assert.equal((await host.owner("POST", "/agents", agent("monitor"))).status, 201);
+  await watch(host);
+  await watch(host, { ...trigger, name: "Also warm" });
+  const { triggers } = host.server.store;
+  const [first, second] = await triggers.all();
+  const now = Date.now() - 500;
+  assert.deepEqual(await keys(report, sample(84, now)), []);
+  await fillQueue(triggers, first.id, now);
+  const crossing = sample(86, now + 1);
+  assert.equal((await report(crossing)).status, 429);
+  const [accepted] = await triggers.firings(second.id);
+  assert.ok(accepted, "the next subscription received the crossing");
+  assert.equal((await report(crossing)).status, 429);
+  await triggers.settle(first.id, "waiting-0", { status: "skipped", reason: "Room available" });
+  const retry = await keys(report, crossing);
+  assert.equal(retry.length, 2);
+  assert.ok(retry.includes(accepted.key));
+  assert.equal((await triggers.firings(second.id)).length, 1);
+});
+
+async function fillQueue(triggers, id, now) {
+  const waiting = Array.from({ length: DUE_KEPT }, (_, i) => ({
+    key: "waiting-" + i, by: "device", nominalAt: now, status: "due",
+  }));
+  await triggers.record(id, waiting);
+}
+
+test("a clap accepted by another subscription still receives the microphone acknowledgement", async (t) => {
+  const host = await setup(t);
+  const report = reporter(host, await host.enroll(board));
+  assert.equal((await host.owner("POST", "/agents", agent("monitor"))).status, 201);
+  const source = { kind: "device", computer: board.computer, event: "board.double_clap" };
+  await watch(host, { name: "First", source, target });
+  await watch(host, { name: "Second", source, target });
+  const { triggers } = host.server.store;
+  const [first, second] = await triggers.all();
+  await fillQueue(triggers, first.id, Date.now());
+  const event = { type: source.event, id: sample(1).id, gap_ms: 300, peak: 2000 };
+  const accepted = await keys(report, event);
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(await keys(report, event), accepted);
+  await fillQueue(triggers, second.id, Date.now());
+  assert.equal((await report({ ...event, id: sample(2).id })).status, 429);
 });

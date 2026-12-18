@@ -200,24 +200,53 @@ test("on restart a queued clap cannot follow a changed board or outlive revocati
     ["changed", other.computer, active.computer],
     ["revoked", removed.computer, removed.computer],
     ["adopted", active.computer, active.computer],
+    ["unchanged", active.computer, active.computer],
   ]) {
     await made(api, agent);
     const { body, status } = await api("POST", "/triggers", trigger(computer, agent));
     assert.equal(status, 201);
-    pending.push({ id: body.id, sender });
+    pending.push({ id: body.id, sender, agent });
   }
-  await store.agents.adoptWorkspace("adopted", "workspace-a");
-  assert.equal((await api("DELETE", `/computers/${removed.computer}`)).status, 204);
   await first.close();
   // A crash after recording but before dispatch left these events due.
   for (const { id, sender } of pending) {
     const key = keyOf("device", id, `${sender}/${clap.id}`);
     await store.triggers.record(id, [{ key, by: "device", nominalAt: Date.now(), status: "due",
-      attrs: { computer: sender, event: clap.type }, payload: JSON.stringify(clap) }]);
+      attrs: { computer: sender, event: clap.type }, payload: JSON.stringify(clap) }], {
+      device: { trigger: await store.triggers.get(id), computer: sender, pairingId: (await store.pairedComputers.get(sender)).pairingId },
+    });
+    assert.equal(await store.triggers.deviceActivation(id), key);
   }
+  await store.agents.adoptWorkspace("adopted", "workspace-a");
+  assert.ok(await store.pairedComputers.revoke(removed.computer));
   const second = await serve(t, { data, runner: false });
-  for (const { id } of pending) {
+  for (const { id, agent } of pending) {
     const [firing] = await firings(second.api, id, 1);
-    assert.deepEqual([firing.status, firing.run_id], ["skipped", null]);
+    if (agent === "unchanged") assert.equal(firing.status, "started");
+    else assert.deepEqual([firing.status, firing.run_id], ["skipped", null]);
   }
 });
+
+for (const edit of ["retarget", "pause and resume"]) {
+  test("a pending operator clap cannot survive a " + edit, async (t) => {
+    const hook = await hookServer(t);
+    const { api } = await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+    const { computer, send } = await board(api);
+    const { id, run_id, body } = await messageTrigger(api, computer);
+    assert.equal((await send()).status, 202);
+    await firings(api, id, 1);
+    const patch = async (change) => assert.equal((await api("PATCH", "/triggers/" + id, change)).status, 200);
+    if (edit === "retarget") {
+      await patch({ target: { ...body.target, input: { content: "New instruction." } } });
+    } else {
+      await patch({ enabled: false });
+      await patch({ enabled: true });
+    }
+    const sent = hook.got[0].sent;
+    const delivery = await api("POST", "/runs/" + run_id + "/messages", {
+      content: sent.input.content, trigger_firing: { trigger_id: id, firing_id: sent.firing_id },
+    });
+    assert.equal(delivery.status, 422);
+    assert.equal(delivery.body.error.fields[0].reason, "not_allowed");
+  });
+}
