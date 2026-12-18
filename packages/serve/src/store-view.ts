@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, billedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { absorbedUsdOf, billedEntries, displayReceipts, mayHaveRedelivered, reportedEntries, holdsAbsorbed, unpricedPaidCalls, receiptProjection, usageReports, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import type { ReceiptReports } from "./runner/runner-ledger.js";
 import { readReceiptReports } from "./runner/end-reports.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -303,6 +303,9 @@ const factsOf = (run: StoreRun): RunFacts => ({ budgetWaiting: () => run.budget 
 // Shared only within one GET. A follow-up claim must read its own reports.
 export type CheckedReceipts = { readonly epoch: number; readonly reports: ReceiptReports | null; readonly storedCeiling: boolean };
 
+const hasRedirect = (reports: ReceiptReports) =>
+  Boolean(reports.pendingRedirects?.length || reports.mismatches.some(m => m.intended !== m.observed));
+
 // Undefined needs a read. Null preserves a failed check in this epoch.
 function reportsFor(row: RunRow, checked?: CheckedReceipts): ReceiptReports | null | undefined {
   return checked && checked.epoch === row.epoch ? checked.reports : undefined;
@@ -403,7 +406,7 @@ interface StoreRun {
   readonly lookingBack?: true;
   /** What its view's learning_work reads of the run's own learning (learning-work.ts learningWorkOf), from the reads above. */
   readonly ownLearning: OwnLearning;
-  /** While the run is at work: what its absorbed usage lines cost (absorbedOfRecords), read from the same journal records
+  /** While the run is at work: what its absorbed usage lines cost (absorbedOfEntries), read from the same journal records
    *  as its cost's `usd`, so the run read's `billable_usd` subtracts only time that `usd` holds. Undefined once it ended. */
   readonly absorbedAtWork?: number | null;
 }
@@ -546,7 +549,7 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await store.commands(runId, 0);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
-  if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
+  if (!FINAL_STATES.includes(stored.state)) await absorbedOfEntries(store, runId, jobEntriesOf(records));
   const launch = await launchOf(store, runId);
   await store.agents.revision(read.revision);
   await store.agents.revisions(read.agent);
@@ -587,7 +590,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const commandsNow = async () => (commandRows ??= await store.commands(runId, 0));
   // A run looking back after its job ended is that end, as every reader serves it (lookingBackOf).
   const lookingBack = await lookingBackOf(stored, records.entries, commandsNow);
-  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await absorbedOfRecords(store, runId, records);
+  const absorbedAtWork = FINAL_STATES.includes(stored.state) ? undefined : await absorbedOfEntries(store, runId, jobEntriesOf(records));
   const runRow: RunRow = lookingBack ? { ...stored, state: lookingBack.state, summary: lookingBack.summary ?? null, outcome: lookingBack.outcome ?? null, endedAt: lookingBack.endedAt } : stored;
   const row: typeof read = lookingBack ? keptRead(read, runRow) : read;
   const launch = await launchOf(store, runId);
@@ -950,15 +953,20 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await absorbedOfRecords(store, runId, records, ended, launch);
-  if (!ended) return { tools_usd: null, absorbed_usd };
+  if (!ended) return { tools_usd: null, absorbed_usd: await absorbedOfEntries(store, runId, entries, false, launch) };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   // A call the run ended with no figure is left out (withoutAbsorbed), but never one /usage bills: a source whose redirect
   // was refused is read at the runner's recorded amount (billedEntries), as its usage line is.
-  const reports = reportsFor(runRow, checked);
-  const paid = await billedEntries(store, runId, entries, reports, unpricedPaidCalls(entries).size > 0);
+  const checkedReports = reportsFor(runRow, checked);
+  const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const paid = await billedEntries(store, runId, entries, reports, rawGap);
+  // A redirect can price the last missing call. Count absorbed time on
+  // those same lines so the original gap cannot hide a known bill.
+  const reconciled = rawGap && reports && hasRedirect(reports) ? paid : entries;
+  const absorbed_usd = await absorbedOfEntries(store, runId, reconciled, true, launch);
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(paid, true, pending);
   if (pending?.size) return { tools_usd: null, absorbed_usd };
@@ -973,11 +981,10 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
   return records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as unknown as EntryLike[];
 }
 
-/** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its journal `records`' job entries,
+/** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its job entries,
  *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
  *  none): 0 with none, null while one's cost is unknown. */
-async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false, launch?: RunLaunch): Promise<number | null> {
-  const entries = jobEntriesOf(records);
+async function absorbedOfEntries(store: Store, runId: string, entries: readonly EntryLike[], ended = false, launch?: RunLaunch): Promise<number | null> {
   const attempts = holdsAbsorbed(entries, ended) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   return absorbedUsdOf(entries, attempts, ended, undefined, launch);
 }
@@ -997,14 +1004,19 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   if (runRow.importedFrom || launch?.native || launch?.sdk) return undefined;
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  if (unpricedPaidCalls(entries).size === 0) return undefined;
   // Its calls as /usage bills them (billedEntries): a source whose redirect was refused at the runner's recorded amount,
   // never left out as a call with no figure, so these lines are never below what /usage bills.
   const checkedReports = reportsFor(runRow, checked);
   const reports = checkedReports === undefined ? await usageReports(store, runId, entries) : checkedReports;
   // The tools line retains an unchecked receipt, but its ceiling cannot establish a bill.
   if (reports === null) return undefined;
-  const billed = await billedEntries(store, runId, entries, reports);
+  // As on the tools line, a redirect alone must leave unrelated
+  // acknowledgements at their journaled prices.
+  const rawGap = unpricedPaidCalls(entries).size > 0;
+  const billed = reportedEntries(entries, reports, rawGap);
+  // A missing acknowledgement withholds the destination from the display
+  // only. The known lines still include its durable charge.
+  if (!reports.pendingRedirects?.length && !rawGap && !unpricedPaidCalls(billed).size) return undefined;
   const pending = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
   const billable = withoutAbsorbed(billed, true, pending);
   if (pending?.size) return undefined;
@@ -1013,6 +1025,10 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   const known = runCostOf(billable, { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
+  // Removing a copied charge or overriding a stored figure can leave
+  // nothing priced. A newly partial total cannot establish a zero bill.
+  // An existing journal gap with no stored figure keeps its known lines.
+  if (known.usd === 0 && hasRedirect(reports) && (!rawGap || runRow.costUsd !== null)) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
   const absorbed = absorbedUsdOf(billed, attempts, true, "cut_unpriced", launch);
   if (absorbed === null) return undefined;
@@ -1054,8 +1070,9 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     const known_lines = unpriced && (parts.absorbed_usd === null || parts.tools_usd !== null)
       ? await knownLinesOverStore(snapshot, runId, checked) : undefined;
     // An ended run's ledger falls back to its stored cost for a null view.
-    // Keep an unchecked ceiling out of that fallback in the same epoch.
-    const unchecked = checked?.storedCeiling && checked.reports === null && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
+    // A failed ceiling check or a partial redirect supersedes that amount.
+    const unchecked = checked && (checked.reports === null ? checked.storedCeiling : unpriced && hasRedirect(checked.reports))
+      && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
     return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
   const all = read.mine && await runAllInOf(store, read.mine);
@@ -1132,11 +1149,18 @@ function reportCheck(cost: RunCost | undefined, row: RunRow, entries: readonly E
   // ceiling. In that case the checked projection supersedes both figures.
   const storedCeiling = cost.usd !== null && row.costUsd === cost.usd;
   const project = receiptProjection(entries);
-  if (!project) return;
+  if (!project && !mayHaveRedelivered(entries)) return;
   return async store => {
-    const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(() => null);
-    const endCost = reports?.committed.length === 0 ? cost : bookingTotal(project(reports));
-    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling } };
+    const reports = await readReceiptReports(store.settings, row.id, RELEASE_MARGIN_MS).catch(error => {
+      // Without an outstanding ceiling, a failed ledger read still rejects.
+      if (!project) throw error;
+      return null;
+    });
+    const redirects = reports !== null && hasRedirect(reports);
+    const endCost = reports === null ? bookingTotal(project!(null))
+      : !reports.committed.length && !redirects ? cost
+      : bookingTotal(displayReceipts(reportedEntries(entries.slice(), reports, false), reports.pendingRedirects));
+    return { endCost, checked: { epoch: row.epoch, reports, storedCeiling: storedCeiling || redirects } };
   };
 }
 

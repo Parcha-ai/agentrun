@@ -15,16 +15,11 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // run's entries with only that part's requests left in, so a line's figure follows the one rule its sum does; and the
 // lines join (costWordsOf) to `total`, which is the run's `cost.usd`: the same booking outside its end-of-run (learning)
 // turn, as `cost.tools_usd` reads it (store-view.ts toolsUsdOverStore). That turn is the server's own work for the agent,
-// not the run's task, and `cost.usd` leaves it out the same way. One exception: when an off-key paid call was
-// acknowledged with an amount or receipt other than the provider amount this server's runner recorded for it (a charge
-// mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total` follows it
-// (reportedTools). `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged
-// amount. An acknowledgement on another receipt is refused (runner-ledger.ts amend): the run's process books nothing on
-// that receipt, and the run's cap and the runner's ledger both keep the call at its hold while its `tools` line carries
-// the runner's amount, so a runner's amount above the hold is billed and counted at the hold: the run can pass its cap
-// by at most that difference. An acknowledgement on the call's own receipt at another amount is booked at that amount
-// on the run's cap, and the runner's ledger counts the runner's amount at the run's rate. Only acknowledgements written
-// after this server records mismatches are corrected. Unknown is never $0: a line whose
+// not the run's task, and `cost.usd` leaves it out the same way. A confirmed redirect is read at the runner's price
+// on its source. Only its copy on the destination is undone. Until the acknowledgement identifies that copy, the
+// destination stays in the bill at its durable figure, but its contribution to the displayed total is unknown.
+// A refusal writes no copy. An acknowledgement on the call's own receipt at another amount is booked at that
+// amount on the run's cap, and the runner's ledger counts the runner's amount at the run's rate. A line whose
 // charge is unknown says so (`usd` null, what is known beside it), and a run the server cannot split says why
 // (`reason`) with no lines.
 //
@@ -392,7 +387,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; absorbedRanks?: Map<number, Set<string>>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -720,7 +715,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // time no charge booked is unknown beside it: the total is too, with the booking's figure as what is known.
   // The tools line retains the receipt while its report is unreadable. Its
   // ceiling cannot contribute to the known part of the run's total.
-  const paid = options.uncheckedReceipts ? receiptProjection(entries)?.(null) ?? entries : entries;
+  const paid = options.uncheckedReceipts ? receiptProjection(entries)?.(null) ?? entries
+    : displayReceipts(entries, options.pendingRedirects);
   const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(paid, "paid"), bookedSpend(entries, "decisions")]);
   const unbooked = lines.filter((line) => line.usd === null && line.meter === "browser_time" && line.so_far_usd === undefined).length;
   if (!unbooked) return { lines, total };
@@ -972,6 +968,23 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   };
 }
 
+/** After a retry, a delivery on the original receipt can remove its ceiling
+ *  without resolving an earlier delivery to another receipt. A unit-bound
+ *  source can also redirect before it has a price. */
+export function mayHaveRedelivered(entries: readonly EntryLike[]): boolean {
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return false;
+  let keyed = 0, bounded = false;
+  for (const entry of entries) {
+    if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
+    const data = entry.data as { usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
+    if (!data?.awaitingCharge) continue;
+    keyed++;
+    if (data.awaitingCharge.unitLimit !== undefined && (data.usd === null || typeof data.usd === "number")) bounded = true;
+  }
+  return bounded && keyed > 1;
+}
+
 // Only turns with a receipt can have been amended.
 function hasReceipts(entries: readonly EntryLike[]): boolean {
   return entries.some(e => e.kind === RUNNER_RECORDS.turn && (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge);
@@ -1009,11 +1022,40 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
  *  whose redirect was refused included (reportedTools over the runner ledger row's mismatches). The run read's figures
  *  that leave out a call with no figure (store-view.ts knownLinesOverStore, paidPartsOverStore) read these, so a call
  *  /usage bills is never left out of them as one with none. */
-export async function billedEntries(store: Pick<Store, "settings">, runId: string, entries: EntryLike[], checked?: ReceiptReports | null, correctMismatches = true): Promise<EntryLike[]> {
+export async function billedEntries(store: Pick<Store, "settings">, runId: string, entries: EntryLike[], checked?: ReceiptReports | null, correctAmounts = true): Promise<EntryLike[]> {
   const reports = checked === undefined ? await usageReports(store, runId, entries) : checked;
-  if (!reports) return entries;
+  return reports ? reportedEntries(entries, reports, correctAmounts) : entries;
+}
+
+/** Lower the source ceiling first, then undo confirmed copies. A folded
+ * destination has a price in the journal even when no price belongs to it. */
+export function reportedEntries(entries: EntryLike[], reports: ReceiptReports, correctAmounts = true): EntryLike[] {
   const priced = reports.committed.length ? receiptProjection(entries)?.(reports) : undefined;
-  return correctMismatches ? reportedTools(priced ?? entries, reports.mismatches) : priced ?? entries;
+  // For a priced journal the run read keeps a same-receipt disagreement
+  // at the acknowledged amount. A redirect changes the receipt itself.
+  const mismatches = correctAmounts ? reports.mismatches : reports.mismatches.filter(m => m.intended !== m.observed);
+  return reportedTools(priced ?? entries, mismatches);
+}
+
+/** Only the displayed total withholds an ambiguous price. The paid line
+ * still carries the recorded charge: treating it as cut would absorb it. */
+export function displayReceipts(entries: readonly EntryLike[], pending: ReceiptReports["pendingRedirects"]): readonly EntryLike[] {
+  if (!pending?.length) return entries;
+  const paid = sessionConversations(entries).get(TOOL_SESSION);
+  if (paid === undefined) return entries;
+  const destinations = new Set(pending.map(m => m.observed));
+  const positive = new Set(pending.filter(m => m.usd > 0).map(m => m.observed));
+  return entries.map(entry => {
+    if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) return entry;
+    const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
+    if (!data?.awaitingCharge) return entry;
+    const receipt = receiptDigest(data.awaitingCharge.key);
+    if (!destinations.has(receipt)) return entry;
+    // Whether copied or independent, a recorded zero beside a zero
+    // report leaves exactly the same total.
+    if (data.usd === 0 && !positive.has(receipt)) return entry;
+    return { ...entry, data: { turn: data.turn, usd: null } };
+  });
 }
 
 /** Correct the usage copy only. The journal reader has already folded the first
@@ -1175,7 +1217,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
     prefixSessions(entries, !!launch?.pane));
   const absorbedRanks = new Map<number, Set<string>>();
-  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, absorbedRanks }) };
+  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, absorbedRanks }) };
   if (prefixes) {
     prefixes.write(entries, journalThrough!);
     if (unknowns instanceof AdmissionSteps && unknowns.size) {
