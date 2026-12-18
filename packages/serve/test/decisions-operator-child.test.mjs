@@ -933,21 +933,26 @@ const jevStep = (id, holdUsd) => ({
   id, name: "Jev decision", tag: "operator_jev", chargedBy: "typesafe", holdUsd, basis: "test",
 });
 
+const parallelDecision = usd => [
+  { kind: "agentrun.session.key", data: { key: DECISION_SESSION, conversation: 2 } },
+  ...journalCharge("parallel", usd),
+];
+
 for (const [why, provider, allowance, entries, room, rate] of [
-  ["Parallel uses its allowance", "parallel", 0.4, journalCharge("parallel", 0.4), 0.6],
-  ["the model leaves the shared pool intact", "openai", 0.5, journalCharge("openai", 0.5), 0.5],
-  ["a model hold draws on the pool until answered", "openai", 0.5, journalCharge("openai", 0.25, { open: true }), 0.25],
+  ["Parallel uses its allowance", "parallel", 0.4, parallelDecision(0.4), 0.6],
+  ["the model leaves the shared pool intact", "openai", 0.5, journalCharge("openai", 0.5, { servedHost: "api.openai.com" }), 0.5],
+  ["a model hold draws on the pool until its payer is known", "openai", 0.5, journalCharge("openai", 0.25, { open: true }), 0.25],
   ["a hold beside another provider's reserve still fits", "parallel", 0.5, journalCharge("openai", 0.25, { open: true }), 0.25],
   ...[TOOL_SESSION, DECISION_SESSION].map(key => [`an outstanding ${key} hold has a fixed provider`, "parallel", 0.5, [
     { kind: "agentrun.session.key", data: { key, conversation: 2 } },
     ...journalCharge("parallel", 0.5, { open: true }),
   ], 0.5]),
   ["served deployment overrides the fallback", "azure", 0.5, journalCharge("openai", 0.25, { servedHost: "demo.openai.azure.com" }), 0.5],
-  ["a different provider keeps its reserve", "openai", 0.5, journalCharge("parallel", 0.2), 0.3],
-  ["only the amount spent is credited", "parallel", 0.4, journalCharge("parallel", 0.1), 0.6],
-  ["excess spend draws on the pool", "parallel", 0.4, journalCharge("parallel", 0.5), 0.5],
-  ["an exact microdollar survives conversion", "parallel", 0.4, journalCharge("parallel", 0.000249), 0.6],
-  ["rated amounts count in host dollars", "parallel", 0.4, journalCharge("parallel", 0.2), 0.6, 2],
+  ["a different provider keeps its reserve", "openai", 0.5, parallelDecision(0.2), 0.3],
+  ["only the amount spent is credited", "parallel", 0.4, parallelDecision(0.1), 0.6],
+  ["excess spend draws on the pool", "parallel", 0.4, parallelDecision(0.5), 0.5],
+  ["an exact microdollar survives conversion", "parallel", 0.4, parallelDecision(0.000249), 0.6],
+  ["rated amounts count in host dollars", "parallel", 0.4, parallelDecision(0.2), 0.6, 2],
   ["absorbed work spends no allowance", "parallel", 0.4, journalCharge("sponsored", 0.2), 0.6],
 ]) test(`operator decision room beside child spend: ${why}`, async t => {
   const { besideHostSpend } = await import("../dist/runner/metrics.js");
@@ -967,7 +972,8 @@ for (const [why, provider, allowance, entries, room, rate] of [
   assert.equal(await ledger.spentUsd(), room, "the host does not book the child's charge again");
 });
 
-for (const servedHost of ["demo.openai.azure.com", "api.openai.com"]) test(`operator decision room waits for a routed model's provider (${servedHost})`, async t => {
+for (const outcome of ["cut", "no header", "unmapped.example", "demo.openai.azure.com", "api.openai.com"]) test(`operator decision room waits for a routed model's provider (${outcome})`, async t => {
+  const { servedHostOf } = await import("@parcha/agentrun-kernel/host");
   const { modelPortFor } = await import("@parcha/agentrun-kernel");
   const { launchAllowancesOf } = await import("../dist/run-limits.js");
   const { journalEntries } = await import("../dist/runner/journal-reader.js");
@@ -982,7 +988,10 @@ for (const servedHost of ["demo.openai.azure.com", "api.openai.com"]) test(`oper
     price: { input: 250, output: 250, cacheRead: 0, cacheWrite: 0 } };
   const cap = runCap({ ...policy, sessions, capUsd: () => 1, modelOf: () => model });
   const key = "harness";
-  const { models } = await modelPortFor(await sessions.open(key), { ...policy, key, beforeRequest: cap.before });
+  const writer = await sessions.open(key);
+  // A lost process cannot hand its in-flight answer to the successor in memory.
+  const { models } = await modelPortFor(outcome === "cut" ? { ...writer, scope: undefined } : writer,
+    { ...policy, key, beforeRequest: cap.before });
   const ticket = await models.beforeRequest({ key, label: "ask", model: model.id, turn: 1, maxTurns: null,
     spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 });
   const start = (await sessions.read(key)).find(r => r.kind === "runner.request").data;
@@ -997,9 +1006,20 @@ for (const servedHost of ["demo.openai.azure.com", "api.openai.com"]) test(`oper
   });
   const paid = ledger.over(undefined);
   await assert.rejects(paid.admit(jevStep("concurrent", 0.5)), { name: "CapRefusal" });
-  await models.afterRequest({ input: 1000, output: 1000, cacheRead: 0, usd: 0.5, servedHost }, ticket);
+  if (outcome === "cut") {
+    const successor = await modelPortFor(await sessions.open(key), { key });
+    await successor.bookCut();
+  } else {
+    const response = new Response(null, { status: 200, headers: outcome === "no header" ? {} : { "x-litellm-model-api-base": outcome } });
+    const servedHost = servedHostOf(response.headers);
+    await models.afterRequest({ input: 1000, output: 1000, cacheRead: 0, usd: 0.5, servedHost }, ticket);
+  }
+  const answer = (await sessions.read(key)).find(r => r.kind === "runner.turn").data;
+  assert.equal(answer.cut === true, outcome === "cut");
+  assert.equal(answer.servedHost, outcome === "cut" || outcome === "no header" ? undefined : outcome);
+  assert.equal(answer.bookedUsd ?? answer.usd, 0.5);
   const retry = paid.admit(jevStep("after", 0.5));
-  if (servedHost === "api.openai.com") await retry;
+  if (outcome === "api.openai.com") await retry;
   else await assert.rejects(retry, { name: "CapRefusal" });
 });
 
@@ -1035,7 +1055,7 @@ test("the launch channel makes the last shared dollars available after the model
     const journal = store.journal(claim);
     const conversationId = await journal.mintId();
     const writes = [{ type: "conversation", value: { id: conversationId } }];
-    for (const entry of journalCharge("openai", 0.5)) {
+    for (const entry of journalCharge("openai", 0.5, { servedHost: "api.openai.com" })) {
       writes.push({ type: "entry", value: { ...entry, conversationId, id: await journal.mintId() } });
     }
     await commitWrites(journal, writes, BACKGROUND_CONTEXT);
@@ -1313,7 +1333,7 @@ test("partial provider figures cannot admit an unpriced decision or hold the MCP
   const ledger = runnerLedger(f.store, claim, 1, undefined, undefined, undefined,
     providerLimits("openai", 0.5), async by => {
       reads++;
-      const entries = journalCharge("openai", 0.5);
+      const entries = journalCharge("openai", 0.5, { servedHost: "api.openai.com" });
       entries.push({ conversationId: 3, kind: "runner.request", data: { turn: 1, charged_by: "parallel" } });
       if (priced) entries.push({ conversationId: 3, kind: "runner.turn", data: { turn: 1, usd: 0.1, bookedUsd: 0.1 } });
       const cost = besideHostSpend(entries, new Set(), undefined, by);
