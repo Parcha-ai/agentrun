@@ -3,6 +3,12 @@
 // initialize, ids of each TUI's own, a thread's events to its subscribers, and each of app-server's own requests to
 // exactly one TUI, answered once, never left with no one to answer it. app-server here is a stand-in on two streams.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { openCodex } from "./fixtures/codex-upstream.mjs";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
@@ -442,44 +448,8 @@ test("well formed: a cancel, rewritten to name its request as app-server knows i
 });
 
 test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 120_000, skip: codexSkip }, async (t) => {
-  const { spawn } = await import("node:child_process");
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const { RECORD_CHARS, userShellRecord } = await import("../dist/runner/codex-front.js");
-  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
-  let app;
-  t.after(() => {
-    // A descendant can keep the pipes open after the CLI exits, even when the test timed out.
-    try {
-      if (app?.pid !== undefined) process.kill(-app.pid, "SIGKILL");
-    } catch (error) {
-      if (error.code !== "ESRCH") throw error;
-    } finally {
-      for (const pipe of app?.stdio ?? []) pipe.destroy();
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-  // No turn runs, so the provider is never called: nothing listens on its port.
-  writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
-  app = spawn(codexPath, ["app-server"], { detached: true, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" }, stdio: ["pipe", "pipe", "pipe"] });
-  const stderr = [];
-  app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
-  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });
-  t.after(() => upstream.close());
-  await upstream.ready;
-  const got = new Map();
-  const client = upstream.attach({ message: (message) => message.id !== undefined && !message.method && got.set(message.id, message), ended: () => undefined });
-  const answer = async (id, ms = 8_000) => {
-    for (const until = Date.now() + ms; !t.signal.aborted && Date.now() < until; ) {
-      if (got.has(id)) return got.get(id);
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    return undefined;
-  };
-  client.send({ id: 1, method: "thread/start", params: { cwd: home } });
-  const threadId = (await answer(1, 20_000))?.result?.thread?.id;
-  assert.ok(threadId, `app-server started a thread: ${stderr.join("").slice(-400)}`);
+  const { client, threadId, answer, stderr } = await openCodex(t, codexPath, ["app-server"]);
   const inject = (id, text) => client.send({ id, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
 
   const record = userShellRecord("cat notes.md", 0, 12, `${"a".repeat(RECORD_CHARS - 1)}${EMOJI} and more`);
@@ -492,4 +462,37 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   inject(4, `whole ${EMOJI}`);
   assert.ok(await answer(4), "control: a whole emoji");
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
+});
+
+for (const phase of ["initialize", "thread/start"]) test(`timing out at ${phase} stops Codex and its pipe holder`, { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-upstream-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "requests");
+  // Let a separate test runner fail on its real deadline. Bound even a regression that leaves its pipes open.
+  const fixture = fileURLToPath(new URL("./fixtures/codex-upstream.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase],
+    { env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 8000, killSignal: "SIGKILL" });
+  const [first, ...requests] = readFileSync(log, "utf8").trim().split("\n");
+  const pids = first.split(" ").map(Number);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      // A dead child may still be waiting to be reaped.
+      return process.platform !== "linux" || !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+    } catch (error) {
+      if (error.code !== "ESRCH" && error.code !== "ENOENT") throw error;
+      return false;
+    }
+  };
+  assert.equal(pids.length, 2);
+  for (const pid of pids) {
+    assert.ok(Number.isInteger(pid) && pid > 1);
+    t.after(() => { if (alive(pid)) process.kill(pid, "SIGKILL"); });
+  }
+  assert.ok(requests.some(line => JSON.parse(line).method === phase), phase);
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /testTimeoutFailure/);
+  for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(pids.filter(alive), [], "neither process outlives the timeout");
 });
