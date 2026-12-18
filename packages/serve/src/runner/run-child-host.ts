@@ -2060,6 +2060,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // harnessLook) reads only what changed since.
   warmHarnessLooks(options.deps.env ?? process.env);
   return createDispatchLoop({
+    recoveryStore: options.deps.store,
     // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
     // its process reads its launch (learning-reseed.ts).
     launchOf: async (runId, epoch, signal) => {

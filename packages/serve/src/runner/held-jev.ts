@@ -7,6 +7,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
 import { OPERATOR_JEV_MODELS, ranking as currentRanking, type HostedJev } from "../jev-operator.js";
 import type { Store } from "../store/store.js";
+import { admittingDecision } from "./decision-ticket.js";
 import { jevAllowance, jevCeilingError, jevOperatorLimit } from "./jev-allowance.js";
 import type { Claim } from "./loop-contract.js";
 import type { RunnerLedger } from "./runner-ledger.js";
@@ -64,7 +65,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
           if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
         } finally {
           const record = ledger !== "journal" && !guard && sent && (!failure || actual !== 0);
-          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag);
+          const local = ledger === "journal" && !guard && !rankTag && sent && (!failure || actual !== 0);
+          await settle(actual, record ? !!paid : undefined, ledgerId, rankTag, local ? admittingDecision.getStore()?.ticket : undefined);
         }
       } catch (error) {
         if (guard || !sent) throw error;

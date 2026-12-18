@@ -304,6 +304,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
  *  start and the test server pass this to startRunner. */
 export function dispatchRunner(deps: AdapterSpecDeps): LoopFactory {
   return createDispatchLoop({
+    recoveryStore: deps.store,
     // A run started while its agent's learning round was open reads its seed again first (learning-reseed.ts).
     launchOf: reseededLaunchOf({ store: deps.store, data: deps.data, shown: runnerShown(deps), log: deps.log ?? (() => undefined), waitMs: roundWaitMsOf(deps.env) }),
     resolve: resolveRunnerLoop(deps),

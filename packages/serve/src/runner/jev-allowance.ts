@@ -1,6 +1,7 @@
 // One operator account allowance per run. Only the claim holder can change it. A reservation is already
 // spend: losing the runner, the answer or the settle leaves it counted, including after a reclaim.
 import { randomUUID } from "node:crypto";
+import type { DecisionTicket, LocalReceipt } from "./decision-ticket.js";
 import type { CostWords } from "./metrics.js";
 import type { Claim } from "./loop-contract.js";
 import type { Store } from "../store/store.js";
@@ -24,7 +25,7 @@ export function jevCeilingError(retryable = false) {
 }
 
 type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[]; unpricedRanks?: string[]; pricedRanks?: string[]; rankUsd?: Record<string, number> };
-type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
+type Row = { local?: LocalReceipt[]; write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
 
 export const jevAllowanceKey = (runId: string) => `runner-jev.${runId}`;
 
@@ -39,7 +40,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   let queue = Promise.resolve();
   // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
   let live = 0;
-  const change = (delta: number | null, reserve: boolean, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }) => {
+  const change = (delta: number | null, reserve: boolean, decision?: { usd: number | null; billable: boolean; ledgerId?: string; rankTag?: string }, local?: LocalReceipt) => {
     const turn = queue.then(async () => {
       if (!reserve) live--;
       if (delta === null) return;
@@ -51,6 +52,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       const refused = reserve && spent + delta > limit;
       const next: Row = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
       // Keep exact provider dollars beside the rounded safety ceiling, grouped by the claim that spent them.
+      if (local) next.local = [...(prior?.local ?? []), local];
       if (decision) {
         const prev = prior?.decisions?.[claim.epoch];
         const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
@@ -86,14 +88,15 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     await change(hold, true);
-    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string) => {
+    return async (actual: number | null, billable?: boolean, ledgerId?: string, rankTag?: string, ticket?: DecisionTicket) => {
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
         // Leave the reservation intact. Only decisions, never page guards, contribute to run usage.
         return billable === undefined ? change(null, false) : change(0, false, { usd: null, billable, rankTag });
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined);
+      await change(reported - hold, false, billable !== undefined ? { usd: actual, billable, ledgerId, rankTag } : undefined,
+        ticket && { ...ticket, runId: claim.runId, epoch: claim.epoch, usd: actual });
     };
   };
 }
