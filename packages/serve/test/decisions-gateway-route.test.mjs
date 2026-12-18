@@ -344,6 +344,7 @@ for (const [name, base, forwards = false, direct] of [
   ["gateway", "https://gateway.example", true],
   ["shared API and gateway host", "https://shared.example", true, "https://shared.example/api"],
   ["lookalike", "https://xtypesafe.ai", true],
+  ["unrelated OpenRouter suffix", "https://notopenrouter.ai", true],
   ["IP gateway", undefined, true],
 ]) test(`hosted Jev gateway host: ${name}`, async t => {
   const { hostedJev } = await import("../dist/jev-operator.js");
@@ -358,7 +359,7 @@ for (const [name, base, forwards = false, direct] of [
 });
 
 for (const host of ["openrouter.ai", "OpenRouter.ai", "openrouter.ai.", "openrouter.ai..", "OPENROUTER.AI.",
-  "openrouter.ai.example", "api.openrouter.ai", "API.OpenRouter.ai.."]) {
+  "openrouter.ai.example", "api.openrouter.ai", "API.OpenRouter.ai..", "WWW.OPENROUTER.AI."]) {
   test(`hosted Jev refuses an OpenRouter gateway at ${host}`, async t => {
     const { hostedJev } = await import("../dist/jev-operator.js");
     const { withRunModelKey } = await import("../dist/run-model-key.js");
