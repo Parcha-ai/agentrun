@@ -171,22 +171,22 @@ export type WrappedWorkStyleCopyTable = {
 };
 export const WRAPPED_WORK_STYLE_COPY: WrappedWorkStyleCopyTable = {
   shifts: {
-    night: { name: "Graveyard", tagline: "Worked while the world slept." },
-    early: { name: "Sunrise", tagline: "Started before the day did." },
-    weekend: { name: "Weekend", tagline: "Made weekends mission time." },
-    burst: { name: "Sleeper", tagline: "Moved in focused bursts." },
-    steady: { name: "Relentless", tagline: "Kept the mission moving." },
-    day: { name: "Daylight", tagline: "Worked in broad daylight." },
+    night: { name: "Midnight", tagline: "Sleep is unconfirmed intel." },
+    early: { name: "Daybreak", tagline: "Deployed before standup." },
+    weekend: { name: "Weekend", tagline: "Weekend plans are a cover story." },
+    burst: { name: "Flashpoint", tagline: "Lies low. Then goes loud." },
+    steady: { name: "Clockwork", tagline: "Checks in most weeks. Unprompted." },
+    day: { name: "Daylight", tagline: "Hides in plain sight." },
   },
   roles: {
-    multi_harness: { name: "Double Agent", tagline: "Switched toolkits with ease." },
-    delegator: { name: "Spymaster", tagline: "Sent agents on the mission." },
-    long_session: { name: "Undercover Agent", tagline: "Stayed deep in the mission." },
-    short_session: { name: "Cleaner", tagline: "Kept every mission tight." },
-    single_harness: { name: "Special Agent", tagline: "Mastered one trusted toolkit." },
-    general: { name: "Free Agent", tagline: "Adapted to every assignment." },
+    multi_harness: { name: "Double Agent", tagline: "Every harness thinks it's the one." },
+    delegator: { name: "Spymaster", tagline: "Has agents for that." },
+    long_session: { name: "Infiltrator", tagline: "Said one more fix an hour ago." },
+    short_session: { name: "Ghost", tagline: "In and out in three prompts." },
+    single_harness: { name: "Special Agent", tagline: "One harness. Cannot be turned." },
+    general: { name: "Free Agent", tagline: "Fits no profile. We checked." },
   },
-  low_data: { name: "New Recruit", tagline: "Just getting started." },
+  low_data: { name: "New Recruit", tagline: "Clearance granted. Legend pending." },
 };
 export type WrappedShareChoices = {
   variant: WrappedShareVariant;

@@ -139,7 +139,7 @@ test("role rules use their settled first-match order and skip unavailable aggreg
 
 test("copy passes card limits and the share payload contains only both ids and allowlisted counts", () => {
   assert.deepEqual(validateWrappedWorkStyleCopy(), []);
-  assert.equal(wrappedWorkStyleName("night", "multi_harness"), "The Graveyard Double Agent");
+  assert.equal(wrappedWorkStyleName("night", "multi_harness"), "The Midnight Double Agent");
 
   const summary = deriveWrappedSummary(eligible({
     qualifying_sessions: 20,
