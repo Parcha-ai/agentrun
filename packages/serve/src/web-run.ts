@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
-import { hostedJev } from "./jev-operator.js";
+import { hostedJev, type Ranking } from "./jev-operator.js";
 import { deciderFrom, destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
@@ -120,7 +120,7 @@ export type SearchOn = () => Promise<SearchModels | undefined>;
 export const searchingOn = new AsyncLocalStorage<SearchOn | undefined>();
 
 // A ranking can repeat the same input. Correlate each paid request with just the decision it sends.
-const ranking = new AsyncLocalStorage<string>();
+const ranking = new AsyncLocalStorage<Ranking>();
 
 const serverLog = (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`);
 
@@ -222,8 +222,8 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   if (binding?.provider) {
     const provider = binding.provider;
     const rank = deciderFrom({ ...provider, decide(request, ctx) {
-      const context = { ...ctx, rankTag: ranking.getStore() };
-      return provider.decide(request, context);
+      const current = ranking.getStore();
+      return current ? current.decide(request, ctx) : provider.decide(request, ctx);
     } }, { price: JEV_PUBLISHED_PRICING });
     return { decider: { ...rank, guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) }, model: JEV_MODEL };
   }
@@ -323,9 +323,11 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
     if (tools === undefined) {
-      if (fee.by !== "jev" || hostedJev(env)?.route !== "operator_gateway") return paidRequest(fee, send);
-      const tag = `operator_jev_rank:${randomUUID()}`;
-      return paidRequest({ ...fee, by: "typesafe", operatorRank: tag }, held => ranking.run(tag, send, held));
+      const binding = fee.by === "jev" ? hostedJev(env) : undefined;
+      if (binding?.route !== "operator_gateway") return paidRequest(fee, send);
+      const rank = await binding.ranking?.();
+      return paidRequest({ ...fee, by: "typesafe", operatorRank: rank?.tag ?? "operator_jev_rank" },
+        held => rank ? ranking.run(rank, send, held) : send(held));
     }
     if (!tools || !request || (proxy && fee.by === "firecrawl") ||
         (fee.by === "jev" && (hostedJev(env) || handedKeyOf(env, JEV_KEY_ENV) === undefined))) {

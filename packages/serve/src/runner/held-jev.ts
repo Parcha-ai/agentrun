@@ -1,7 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { DecisionProviderError, type DecisionProvider } from "@parcha/agentrun-dsl";
-import { JEV_MODEL, type WebDecider } from "@parcha/agentrun-web";
-import { GUARD_CHARS, pageGuardRequest } from "@parcha/agentrun-web/server";
+import { JEV_MODEL, type Hit, type WebDecider } from "@parcha/agentrun-web";
+import { GUARD_CHARS, judgeRequest, pageGuardRequest, siftRequest } from "@parcha/agentrun-web/server";
 import { absorbedProviders } from "../absorbed.js";
 import { jevHoldUsd } from "../decision-cap.js";
 import { type HostedJev } from "../jev-operator.js";
@@ -15,7 +16,7 @@ const unbilled = new Set(["configuration", "auth", "payment_required", "rate_lim
 
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
-  ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page") => Promise<boolean>, stop?: AbortSignal) {
+  ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page" | "web_search" | "web_fetch") => Promise<boolean>, stop?: AbortSignal) {
   const reserve = jevAllowance(store, claim, binding ? env : {}, log);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
@@ -66,31 +67,60 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       }
     }
   }
-  const combined = (signal: AbortSignal) => AbortSignal.any([...(stop ? [stop] : []), signal, AbortSignal.timeout(30_000)]);
+  const combined = (signal: AbortSignal, deadline = AbortSignal.timeout(30_000)) =>
+    AbortSignal.any([...(stop ? [stop] : []), signal, deadline]);
   const raw = binding?.provider;
-  const provider: DecisionProvider | undefined = raw && {
-    id: raw.id, capabilities: raw.capabilities, needs: raw.needs,
-    async decide(request, ctx) {
-      if (!await authorized("decision") || (request.model !== undefined && request.model !== JEV_MODEL)) {
+  // A tag supplied by the child cannot identify a host settlement. A ranking
+  // handle binds its own tag to one use of the web package's fixed questions.
+  const decide = (rankTag?: string): DecisionProvider["decide"] => {
+    let used = false;
+    return async (request, ctx) => {
+      const { label, kind, state, questions, images } = request;
+      const tool = kind === "sift" ? "web_search" : "web_fetch";
+      if (rankTag && used) throw new DecisionProviderError("invalid_request", "This ranking booking is spent.", { unsent: true });
+      used = true;
+      if (!raw || !await authorized(rankTag ? tool : "decision") || (request.model !== undefined && request.model !== JEV_MODEL)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
-      // Keep only data the provider takes. In particular, assets are built from the images we priced.
-      const { label, kind, state, questions, images } = request;
       const asked = structuredClone({ label, kind, state, questions, ...(images && { images }), model: JEV_MODEL });
-      const signal = combined(ctx.signal);
+      if (rankTag) {
+        const first = Number(Object.keys(asked.questions)[0]?.slice(1));
+        const input = asked.state as { query: string; task: string; url: string; results?: Record<string, Hit>; passages?: Record<string, string> };
+        const expected = kind === "sift" ? siftRequest(input?.query, Object.values(input?.results ?? {}), input?.task, first)
+          : judgeRequest(input?.url, input?.task, Object.values(input?.passages ?? {}), first);
+        if (!Number.isSafeInteger(first) || first < 1 || !isDeepStrictEqual(asked, { ...expected, model: JEV_MODEL })) {
+          throw new DecisionProviderError("invalid_request", "Only a web ranking request can use this booking.", { unsent: true });
+        }
+      }
+      const deadline = AbortSignal.timeout(30_000);
+      const signal = combined(ctx.signal, deadline);
       const deadlineMs = ctx.deadlineMs === null ? 30_000 : Math.min(ctx.deadlineMs, 30_000);
-      const rankTag = "rankTag" in ctx && typeof ctx.rankTag === "string" &&
-        /^operator_jev_rank:[a-f0-9-]{36}$/.test(ctx.rankTag) ? ctx.rankTag : undefined;
-      return send(jevHoldUsd(asked), false, signal, () => raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs }), r => r.cost_usd, rankTag);
-    },
+      return send(jevHoldUsd(asked), false, signal, async () => {
+        try {
+          return await raw.decide(asked, { decisionId: randomUUID(), signal, deadlineMs });
+        } catch (error) {
+          if (deadline.aborted && signal.reason === deadline.reason && error instanceof DecisionProviderError &&
+              !error.unsent && (error.code === "aborted" || error.code === "timeout")) {
+            throw new DecisionProviderError("outcome_unknown", "The operator deadline expired after dispatch.",
+              { ...error, costUsd: error.costUsd ?? null, costBasis: error.costBasis ?? "unknown", cause: error });
+          }
+          throw error;
+        }
+      }, r => r.cost_usd, rankTag);
+    };
   };
+  const provider = raw && { id: raw.id, capabilities: raw.capabilities, needs: raw.needs, decide: decide() };
+  async function ranking() {
+    const tag = `operator_jev_rank:${randomUUID()}`;
+    return { tag, decide: decide(tag) };
+  }
   const guard: WebDecider["guard"] | undefined = binding?.guard && (async (url, status, text, ctx) => {
     const signal = combined(ctx.signal);
     const ask = pageGuardRequest(url, status, text);
     return send(jevHoldUsd(ask), true, signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
   });
   return {
-    child: binding && { route: binding.route, base: binding.base, ...(provider && { provider }) },
+    child: binding && { route: binding.route, base: binding.base, ...(provider && { provider, ranking }) },
     host: binding && { route: binding.route, base: binding.base, guard },
     async page(text: unknown, signal: unknown) {
       if (!guard || typeof text !== "string" || text.length > GUARD_CHARS || !(signal instanceof AbortSignal)) {

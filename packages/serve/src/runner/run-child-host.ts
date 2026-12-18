@@ -1255,6 +1255,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const allowed = (tool: "web_fetch" | "web_search" | "browser") => tools.includes(tool) &&
       body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
     if (kind === "decision") return allowed("web_fetch") || allowed("web_search");
+    if (kind !== "page") return allowed(kind);
     // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
     return pageGuardFrom(deps.env).mode !== "off" && ((revision.kind === "agentic" && body.computer?.kind === "browser") ||
       allowed("web_fetch") || allowed("browser"));
